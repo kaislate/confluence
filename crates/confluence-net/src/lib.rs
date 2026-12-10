@@ -4,6 +4,7 @@ pub mod discovery;
 pub mod host;
 pub mod identity;
 pub mod packet;
+pub mod pairing;
 pub mod receiver;
 pub mod secure;
 
