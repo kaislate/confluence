@@ -2,7 +2,8 @@
 name = "confluence-shm"
 version = "0.1.0"
 edition.workspace = true
-license.workspace = true
+# Client-facing: a proprietary program links this without the engine's GPL.
+license = "MIT OR Apache-2.0"
 rust-version.workspace = true
 
 [dependencies]

@@ -113,4 +113,10 @@ Plain `cargo test` and CI never open real devices. Opt-in tests on your own hard
       CONFLUENCE_HW_CAPTURE="Microphone (HD Pro Webcam C920)" CONFLUENCE_HW_SOAK_SECONDS=120 \
       cargo test --release -p confluence-engine --test hardware_soak -- --ignored --nocapture
 
-Licensed under GPL-3.0-or-later.
+## Licensing
+
+The engine is **GPL-3.0-or-later** (see `LICENSE`): the ASIO SDK makes that the natural licence for a binary that hosts it.
+
+The client-facing crates - `confluence-api`, `confluence-client` and `confluence-shm` - are **MIT OR Apache-2.0** (see `LICENSE-MIT` and `LICENSE-APACHE`), so another program can talk to the engine without taking on the engine's licence.
+
+Everything else in the workspace is GPL-3.0-or-later unless its own manifest says otherwise.
