@@ -708,6 +708,25 @@ fn the_pairing_screen_shows_this_engines_fingerprint() {
 }
 
 #[test]
+fn a_pairing_request_from_another_engine_appears_without_user_input() {
+    let (da, db) = (EngineDir::new("peer-a"), EngineDir::new("peer-b"));
+    let _ea = Engine::spawn(&da);
+    let _eb = Engine::spawn(&db);
+    let (mut ca, mut cb) = (client(&da), client(&db));
+    let Response::Identity(ia) = ca.call(Command::Identity).unwrap() else { panic!() };
+    let Response::Identity(ib) = cb.call(Command::Identity).unwrap() else { panic!() };
+    // b starts pairing with a; a's screen must show it on its own.
+    cb.call(Command::StartPairing { address: ia.net.unwrap() }).unwrap();
+
+    let mut h = harness(app_for(&da));
+    pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+    h.get_by_label("Pairing").click();
+    pump_until(&mut h, "the request card", LONG, |h| h.query_by_label(&ib.fingerprint).is_some());
+    ca.call(Command::Shutdown).unwrap();
+    cb.call(Command::Shutdown).unwrap();
+}
+
+#[test]
 fn the_devices_screen_shows_positions_and_vasio_a_is_on() {
     let d = EngineDir::new("screen");
     let _engine = Engine::spawn(&d);

@@ -35,9 +35,30 @@ fn ensure_binaries() {
         let cargo = std::env::var_os("CARGO").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("cargo"));
         // The same profile as this test binary: under `cargo test --release`,
         // building debug artifacts would leave the very staleness this avoids.
-        let mut build = vec!["build", "-p", "confluence-engine", "-p", "confluence-test-plugin"];
-        if debug_dir().file_name().is_some_and(|n| n == "release") {
-            build.push("--release");
+        let mut build: Vec<String> =
+            ["build", "-p", "confluence-engine", "-p", "confluence-test-plugin"].iter().map(|s| s.to_string()).collect();
+        let dir = debug_dir();
+        if dir.file_name().is_some_and(|n| n == "release") {
+            build.push("--release".into());
+        }
+        // ...and the same target, when one was given: target/<triple>/<profile>.
+        let mut at = dir.as_path();
+        while let Some(parent) = at.parent() {
+            if parent.file_name().is_some_and(|n| n == "target") {
+                if at != dir {
+                    if let Some(triple) = at.file_name().and_then(|n| n.to_str()) {
+                        build.push("--target".into());
+                        build.push(triple.to_string());
+                    }
+                }
+                break;
+            }
+            at = parent;
+        }
+        // Extra arguments (features, say) for a developer who needs them: no
+        // crate here has a feature that changes the engine binary today.
+        if let Some(extra) = std::env::var_os("CONFLUENCE_TEST_BUILD_ARGS") {
+            build.extend(extra.to_string_lossy().split_whitespace().map(str::to_string));
         }
         let out = Process::new(cargo).args(build).current_dir(workspace_root()).output();
         match out {
