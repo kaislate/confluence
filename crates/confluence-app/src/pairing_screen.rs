@@ -6,7 +6,7 @@
 
 use std::time::Instant;
 
-use confluence_api::{Command, IdentityInfo, PairedInfo, PairingInfo, PairingState, Response};
+use confluence_api::{Command, IdentityInfo, PairedInfo, PairingInfo, PairingState, Peer, Response};
 use eframe::egui::{self, RichText, TextEdit, Vec2};
 
 use crate::gear::paint;
@@ -31,6 +31,8 @@ pub struct ScreenState {
     pub next_refresh: Option<Instant>,
     /// Queries sent and not answered: no new poll while one is out.
     pub outstanding: usize,
+    /// A peer whose approval was clicked, until the reply comes back.
+    pub busy: Option<[u8; 32]>,
     /// The engine's last refusal, until something succeeds.
     pub error: Option<String>,
 }
@@ -39,6 +41,7 @@ impl ScreenState {
     /// Takes one reply from the engine.
     pub fn reply(&mut self, response: Response) {
         self.outstanding = self.outstanding.saturating_sub(1);
+        self.busy = None;
         match response {
             Response::Identity(i) => {
                 self.identity = Some(i);
@@ -66,6 +69,14 @@ pub fn net_label(net: &str) -> String {
     }
 }
 
+/// The address to pair with, for a peer discovery found.
+pub fn peer_address(p: &Peer) -> String {
+    match p.address.parse::<std::net::IpAddr>() {
+        Ok(ip) => std::net::SocketAddr::new(ip, p.port).to_string(),
+        Err(_) => format!("{}:{}", p.address, p.port),
+    }
+}
+
 fn state_word(s: PairingState) -> &'static str {
     match s {
         PairingState::Handshaking => "handshaking",
@@ -89,7 +100,7 @@ fn title(ui: &mut egui::Ui, skin: &GearSkin, text: &str) {
     ui.label(RichText::new(text).size(10.0).color(skin.ink));
 }
 
-pub fn show(ui: &mut egui::Ui, skin: &GearSkin, st: &mut ScreenState) -> Vec<Action> {
+pub fn show(ui: &mut egui::Ui, skin: &GearSkin, st: &mut ScreenState, peers: &[Peer]) -> Vec<Action> {
     let mut actions = Vec::new();
     let full = ui.max_rect();
     paint::ground(ui.painter(), full, skin);
@@ -142,6 +153,23 @@ pub fn show(ui: &mut egui::Ui, skin: &GearSkin, st: &mut ScreenState) -> Vec<Act
         }
     });
 
+    if !peers.is_empty() {
+        ui.label(RichText::new("FOUND ON THE NETWORK").size(10.0).color(skin.ground_ink));
+        for p in peers {
+            card(&mut ui, skin, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&p.name).size(12.0).color(skin.oled));
+                    ui.label(RichText::new(peer_address(p)).size(11.0).color(skin.ink));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if paint::pill_labeled(ui, "Use", "Use this address", skin).clicked() {
+                            st.address = peer_address(p);
+                        }
+                    });
+                });
+            });
+        }
+    }
+
     if !st.pairings.is_empty() {
         ui.label(RichText::new("WAITING FOR APPROVAL").size(10.0).color(skin.ground_ink));
         for p in &st.pairings {
@@ -159,10 +187,13 @@ pub fn show(ui: &mut egui::Ui, skin: &GearSkin, st: &mut ScreenState) -> Vec<Act
                         if paint::pill_labeled(ui, "Deny", "Deny pairing", skin).clicked() {
                             actions.push(Action::Send(Command::DenyPairing { address: p.address.clone() }));
                         }
-                        // Only a key the handshake has proved can be approved.
+                        // Only a key the handshake has proved can be approved,
+                        // and only once until the engine answers.
                         if p.state == PairingState::Asking
+                            && st.busy.is_none()
                             && paint::pill_labeled(ui, "Approve", "Approve pairing", skin).clicked()
                         {
+                            st.busy = Some(p.peer);
                             actions.push(Action::Send(Command::ApprovePairing {
                                 address: p.address.clone(),
                                 peer: p.peer,
@@ -204,6 +235,14 @@ mod tests {
         assert_eq!(net_label("192.168.1.20:6990"), "192.168.1.20:6990");
         assert_eq!(net_label("[::1]:6990"), "[::1]:6990 (this machine only)");
         assert_eq!(net_label("not an address"), "not an address");
+    }
+
+    #[test]
+    fn a_discovered_peer_becomes_an_address_to_type() {
+        let peer = |address: &str, port| Peer { name: "Lilith".into(), address: address.into(), port };
+        assert_eq!(peer_address(&peer("192.168.1.20", 6990)), "192.168.1.20:6990");
+        assert_eq!(peer_address(&peer("::1", 6990)), "[::1]:6990", "IPv6 keeps its brackets");
+        assert_eq!(peer_address(&peer("lilith.local", 6990)), "lilith.local:6990");
     }
 
     #[test]

@@ -907,9 +907,10 @@ impl ConfluenceApp {
             ui.ctx().request_repaint_after(t.saturating_duration_since(now));
         }
         let skin = self.skin();
+        let peers = view.state.as_ref().map(|s| s.peers.clone()).unwrap_or_default();
         let actions = egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
-            .show(ui, |ui| crate::pairing_screen::show(ui, &skin, &mut self.pairing_state))
+            .show(ui, |ui| crate::pairing_screen::show(ui, &skin, &mut self.pairing_state, &peers))
             .inner;
         for a in actions {
             match a {

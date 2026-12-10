@@ -303,6 +303,20 @@ impl PairedEntry {
     }
 }
 
+/// The paired peer a stream at `addr` belongs to: the exact address first
+/// (two engines can share one IP), then the only peer on that IP. Ambiguous
+/// is refused rather than guessed - the wrong key is silence, not a downgrade.
+fn peer_at(paired: &mut HashMap<[u8; 32], PairedEntry>, addr: SocketAddr) -> Option<&mut PairedEntry> {
+    if paired.values().any(|p| p.info.addr == addr) {
+        return paired.values_mut().find(|p| p.info.addr == addr);
+    }
+    if paired.values().filter(|p| p.info.addr.ip() == addr.ip()).count() == 1 {
+        paired.values_mut().find(|p| p.info.addr.ip() == addr.ip())
+    } else {
+        None
+    }
+}
+
 #[derive(Default)]
 struct Inner {
     next_id: u64,
@@ -438,7 +452,7 @@ impl NetHost {
         let id = g.next_id;
         let frames = (spec.rate / 1000).max(1) as usize;
         // A paired peer's stream gets its cipher state (kept across reopens).
-        if let Some(p) = g.paired.values_mut().find(|p| p.info.addr.ip() == spec.dest.ip()) {
+        if let Some(p) = peer_at(&mut g.paired, spec.dest) {
             let _ = p.stream(&spec.stream);
         }
         g.senders.push(SendEntry {
@@ -873,7 +887,7 @@ fn pair_complete(g: &mut Inner, from: SocketAddr, peer: [u8; 32], initiator: boo
         },
     );
     for s in &mut g.senders {
-        if let Some(p) = g.paired.values_mut().find(|p| p.info.addr.ip() == s.spec.dest.ip()) {
+        if let Some(p) = peer_at(&mut g.paired, s.spec.dest) {
             let _ = p.stream(&s.spec.stream);
         }
     }
@@ -982,10 +996,7 @@ fn send(socket: &UdpSocket, s: &mut SendEntry, paired: &mut HashMap<[u8; 32], Pa
             };
             packet::build(&h, &s.part, &mut s.datagram);
             let paired_here = paired.values().any(|p| p.info.addr.ip() == s.spec.dest.ip());
-            let crypto = paired
-                .values_mut()
-                .find(|p| p.info.addr.ip() == s.spec.dest.ip())
-                .and_then(|p| p.stream(&s.spec.stream));
+            let crypto = peer_at(paired, s.spec.dest).and_then(|p| p.stream(&s.spec.stream));
             let sent = match crypto {
                 Some(c) => {
                     c.sealer.seal(&s.datagram, &mut s.sealed).is_ok() && socket.send_to(&s.sealed, s.spec.dest).is_ok()
@@ -1009,6 +1020,25 @@ fn send(socket: &UdpSocket, s: &mut SendEntry, paired: &mut HashMap<[u8; 32], Pa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sender_finds_its_peer_by_address_before_ip() {
+        let entry = |port: u16, key: [u8; 32]| PairedEntry {
+            info: PairedPeer { key, addr: format!("127.0.0.1:{port}").parse().unwrap() },
+            keys: None,
+            initiator: false,
+            streams: HashMap::new(),
+        };
+        let mut paired = HashMap::from([([1u8; 32], entry(7001, [1; 32])), ([2u8; 32], entry(7002, [2; 32]))]);
+        let at = |p: &mut HashMap<[u8; 32], PairedEntry>, a: &str| peer_at(p, a.parse().unwrap()).map(|p| p.info.key);
+        assert_eq!(at(&mut paired, "127.0.0.1:7002"), Some([2; 32]), "the exact address wins");
+        // One peer on an IP: any port there is it.
+        paired.remove(&[2u8; 32]);
+        assert_eq!(at(&mut paired, "127.0.0.1:5555"), Some([1; 32]));
+        // Two peers, neither at that port: refuse rather than guess.
+        paired.insert([2u8; 32], entry(7002, [2; 32]));
+        assert_eq!(at(&mut paired, "127.0.0.1:5555"), None);
+    }
 
     #[test]
     fn a_streams_two_ends_seal_and_open_each_other() {
