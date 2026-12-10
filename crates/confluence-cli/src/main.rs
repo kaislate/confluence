@@ -200,6 +200,8 @@ enum Cmd {
         #[arg(value_parser = parse_key)]
         peer: [u8; 32],
     },
+    /// Show this engine's own fingerprint and where pairing reaches it.
+    Identity,
 }
 
 fn parse_key(s: &str) -> Result<[u8; 32], String> {
@@ -389,6 +391,7 @@ impl Cmd {
             Cmd::Pairings => Command::ListPairings,
             Cmd::Paired => Command::ListPaired,
             Cmd::Unpair { peer } => Command::Unpair { peer },
+            Cmd::Identity => Command::Identity,
         }
     }
 }
@@ -691,6 +694,12 @@ fn render(resp: &Response) -> String {
         Response::Paired(p) => {
             p.iter().map(|r| format!("{}  {}", hex(&r.peer), r.address)).collect::<Vec<_>>().join("\n")
         }
+        Response::Identity(i) => format!(
+            "fingerprint {}\nkey         {}\nnet         {}",
+            i.fingerprint,
+            hex(&i.public),
+            i.net.as_deref().unwrap_or("off")
+        ),
     }
 }
 

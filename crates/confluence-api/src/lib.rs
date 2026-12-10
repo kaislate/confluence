@@ -12,7 +12,7 @@ pub use positions::*;
 pub use state::diff;
 
 /// Protocol version. Bump the major part for incompatible changes.
-pub const API_VERSION: u16 = 15;
+pub const API_VERSION: u16 = 16;
 
 /// The oldest protocol this build speaks. The pipe serves any client in
 /// `MIN_API_VERSION..=API_VERSION` (a newer engine for an older client) and
@@ -334,6 +334,9 @@ pub enum Command {
     Unpair {
         peer: [u8; 32],
     },
+    /// This engine's own identity and where pairing reaches it. Replies
+    /// [`Response::Identity`].
+    Identity,
 }
 
 /// One channel of a slot: an input or an output, 0-based.
@@ -782,6 +785,8 @@ pub enum Response {
     Pairings(Vec<PairingInfo>),
     /// Peers both ends approved (the reply to [`Command::ListPaired`]).
     Paired(Vec<PairedInfo>),
+    /// This engine's own identity (the reply to [`Command::Identity`]).
+    Identity(IdentityInfo),
 }
 
 /// Live engine numbers: in snapshots and in every telemetry event.
@@ -975,6 +980,18 @@ pub struct PairedInfo {
     pub peer: [u8; 32],
     /// Where it was paired (`ip:port`).
     pub address: String,
+}
+
+/// This engine's identity, for a pairing screen: what to show next to the
+/// peer's fingerprint, and where to reach it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityInfo {
+    /// Its static public key.
+    pub public: [u8; 32],
+    /// What the other machine's screen must show the same of.
+    pub fingerprint: String,
+    /// `ip:port` pairing reaches it at (`None`: network audio is off).
+    pub net: Option<String>,
 }
 
 /// Every message on the wire carries the protocol version and a request id.
@@ -1172,7 +1189,7 @@ mod tests {
         assert!(!c.is_mutation(), "positions persist in devices.json");
         let s = PositionStatus::Disabled;
         assert_eq!(postcard::from_bytes::<PositionStatus>(&postcard::to_allocvec(&s).unwrap()).unwrap(), s);
-        assert_eq!(API_VERSION, 15);
+        assert_eq!(API_VERSION, 16);
     }
 
     #[test]

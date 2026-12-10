@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use confluence_api::PointState;
+use confluence_api::{Command, PointState};
 use confluence_client::{ConnState, StateStore, StoreView, Update};
 use eframe::egui::{self, Align, Align2, Id, Key, Layout, Pos2, Rect, Vec2};
 
@@ -201,6 +201,7 @@ pub fn rack_panel_width(window_w: f32) -> f32 {
 pub enum Screen {
     Matrix,
     Devices,
+    Pairing,
     Settings,
 }
 
@@ -230,6 +231,7 @@ pub struct ConfluenceApp {
     /// Which screen the central panel shows.
     screen: Screen,
     screen_state: crate::devices_screen::ScreenState,
+    pairing_state: crate::pairing_screen::ScreenState,
     /// The plugin picker, while open.
     picker: Option<crate::plugins::Picker>,
     /// Parameter values sent and not yet confirmed: (bus, param) → value.
@@ -319,6 +321,7 @@ impl ConfluenceApp {
             confirm_remove: None,
             screen: Screen::Matrix,
             screen_state: crate::devices_screen::ScreenState::default(),
+            pairing_state: crate::pairing_screen::ScreenState::default(),
             picker: None,
             param_pending: HashMap::new(),
             plugin_loading: None,
@@ -378,6 +381,11 @@ impl ConfluenceApp {
                 self.pending.failed(&edit);
                 self.on_failed(&edit, now);
                 self.notes.error(reason, now);
+            }
+            Outcome::Reply { edit, response } => {
+                if let Edit::Pairing(_) = edit {
+                    self.pairing_state.reply(*response);
+                }
             }
         }
     }
@@ -530,6 +538,7 @@ impl ConfluenceApp {
                 Screen::Devices => {
                     self.devices_screen(ui, &view);
                 }
+                Screen::Pairing => self.pairing_screen(ui, &view),
                 Screen::Settings => {}
             }
         }
@@ -556,12 +565,13 @@ impl ConfluenceApp {
         if ui.ctx().memory(|m| m.focused().is_some()) {
             return;
         }
-        let (one, two, three, zero) = ui.input(|i| {
+        let (one, two, three, four, zero) = ui.input(|i| {
             let c = i.modifiers.command;
             (
                 c && i.key_pressed(Key::Num1),
                 c && i.key_pressed(Key::Num2),
                 c && i.key_pressed(Key::Num3),
+                c && i.key_pressed(Key::Num4),
                 c && i.key_pressed(Key::Num0),
             )
         });
@@ -573,6 +583,9 @@ impl ConfluenceApp {
         }
         if two {
             self.screen = Screen::Devices;
+        }
+        if four {
+            self.screen = Screen::Pairing;
         }
         if zero {
             if let Some(state) = &self.view.state {
@@ -864,6 +877,30 @@ impl ConfluenceApp {
             match a {
                 crate::devices_screen::ScreenAction::Edit(e) => self.send(e),
                 crate::devices_screen::ScreenAction::Select(id) => self.selection = Selection::Slot(id),
+            }
+        }
+    }
+
+    /// The Pairing screen. The lists change from the other machine, so they are
+    /// asked for again once a second while it is open.
+    fn pairing_screen(&mut self, ui: &mut egui::Ui, view: &StoreView) {
+        let now = Instant::now();
+        if self.pairing_state.next_refresh.is_none_or(|t| now >= t) {
+            self.pairing_state.next_refresh = Some(now + Duration::from_secs(1));
+            if view.state.is_some() {
+                for cmd in [Command::Identity, Command::ListPairings, Command::ListPaired] {
+                    self.send(Edit::Pairing(cmd));
+                }
+            }
+        }
+        let skin = self.skin();
+        let actions = egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| crate::pairing_screen::show(ui, &skin, &mut self.pairing_state))
+            .inner;
+        for a in actions {
+            match a {
+                crate::pairing_screen::Action::Send(cmd) => self.send(Edit::Pairing(cmd)),
             }
         }
     }

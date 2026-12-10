@@ -476,6 +476,13 @@ impl NetHost {
         lock(&self.inner).identity = Some(identity);
     }
 
+    /// This engine's public key and fingerprint, if it has an identity.
+    pub fn identity(&self) -> Option<([u8; 32], String)> {
+        let g = lock(&self.inner);
+        let id = g.identity.as_ref()?;
+        Some((id.public().to_bytes(), id.fingerprint()))
+    }
+
     /// Starts a first-contact (XX) pairing with `addr`. Each side approves the
     /// other's fingerprint with [`pair_approve`](Self::pair_approve).
     pub fn pair_with(&self, addr: SocketAddr) -> Result<(), String> {

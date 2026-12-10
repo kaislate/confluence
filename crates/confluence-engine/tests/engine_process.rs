@@ -225,6 +225,11 @@ fn two_engines_pair_over_the_control_api() {
     let (puba, pubb) = (ida.public(), idb.public());
     let (fa, fb) = (fingerprint(&puba), fingerprint(&pubb));
 
+    // Each engine shows its own fingerprint and where pairing reaches it.
+    let Response::Identity(ia) = ca.call(Command::Identity).unwrap() else { panic!() };
+    assert_eq!((ia.public, ia.fingerprint.as_str()), (puba.to_bytes(), fa.as_str()));
+    assert_eq!(ia.net.as_deref(), Some(addr_a.as_str()));
+
     assert_eq!(ca.call(Command::StartPairing { address: addr_b.clone() }).unwrap(), Response::Ok);
     let Response::Pairings(rb) =
         wait_for(|| cb.call(Command::ListPairings).unwrap(), |r| matches!(r, Response::Pairings(p) if !p.is_empty()))

@@ -19,6 +19,7 @@ pub mod matrix;
 pub mod minimap;
 pub mod names;
 pub mod notify;
+pub mod pairing_screen;
 pub mod pending;
 pub mod plugins;
 pub mod prefs;
