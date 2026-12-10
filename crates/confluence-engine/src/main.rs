@@ -827,8 +827,26 @@ mod app {
             })?;
         }
         let handler = Arc::new(Control { state: Arc::downgrade(&state), shutdown: shutdown.clone() });
-        let server = listener.serve(handler)?;
+        let server = listener.serve(handler.clone())?;
         eprintln!("confluence-engine: listening on {}", pipe_path(&pipe));
+
+        // Driver reset requests are applied off the control loop: closing and
+        // opening a device can take seconds, and the loop must keep ticking.
+        let (recover_tx, recover_rx) = std::sync::mpsc::channel::<confluence_api::PosId>();
+        {
+            let handler = handler.clone();
+            std::thread::Builder::new().name("confluence-recover".into()).spawn(move || {
+                while let Ok(pos) = recover_rx.recv() {
+                    if let Response::Error(e) = handler.handle(&Command::SetEnabled { pos, on: false }) {
+                        eprintln!("confluence-engine: warning: {} could not be closed for a reset: {e}", pos.label());
+                        continue;
+                    }
+                    if let Response::Error(e) = handler.handle(&Command::SetEnabled { pos, on: true }) {
+                        eprintln!("confluence-engine: warning: {} could not be reopened: {e}", pos.label());
+                    }
+                }
+            })?;
+        }
 
         let mut ticks = 0u64;
         let (mut next_tick, mut next_meter) = (Instant::now() + TICK, Instant::now() + METER_PERIOD);
@@ -876,6 +894,11 @@ mod app {
                     devices.follow_apps(engine, &confluence_provider_wasapi::process_alive, &|name| {
                         confluence_provider_wasapi::find_process(name).ok()
                     });
+                }
+                // A driver that asked to reset: close and reopen its device,
+                // keeping its slots and routes (the master is left to a restart).
+                for pos in devices.take_recovery_requests(Instant::now()) {
+                    let _ = recover_tx.send(pos);
                 }
                 // Catches changes no command made: devices lost or back, a DAW attaching.
                 publish(&mut s);
