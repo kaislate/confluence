@@ -48,8 +48,10 @@ pub const IK: &str = "Noise_IK_25519_ChaChaPoly_SHA256";
 
 /// The same magic the static exchange uses; the version says which protocol.
 pub const MAGIC: [u8; 6] = *b"CFPAIR";
-/// Version of the Noise framing (1 is [`crate::pairing`]).
-pub const VERSION: u8 = 2;
+/// Version of the Noise framing (1 was the retired static exchange, 2 the
+/// first sealed-stream generation). Bumped whenever the sealed packet format
+/// changes, so mixed builds refuse to pair instead of streaming silence.
+pub const VERSION: u8 = 3;
 
 /// Frames one Noise message (handshake or seed) for the pairing socket.
 pub fn frame(pattern: Pattern, message: &[u8]) -> Vec<u8> {

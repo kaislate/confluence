@@ -10,6 +10,10 @@
 //! session. The receiver keeps a sliding window, so packets may arrive late or
 //! out of order, but each is accepted at most once, and a packet that fails its
 //! tag never uses up its sequence.
+//!
+//! The key id is stable for one stream direction of one session: an observer of
+//! the wire can group packets by stream (not hear them, and not learn the key).
+//! That is the cost of not trial-decrypting.
 
 use chacha20poly1305::aead::{AeadInPlace, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce, Tag};

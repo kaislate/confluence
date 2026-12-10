@@ -295,6 +295,13 @@ fn an_older_client_gets_replies_in_its_own_version() {
     let env = read_frame::<_, Envelope<Response>>(&mut f).unwrap().unwrap();
     assert_eq!((env.version, env.id), (old, 7), "the reply speaks the client's version");
     assert!(matches!(env.body, Response::Health { .. }));
+    // Hello is the negotiation command: its reply must also fit the old client.
+    let hello = Command::Hello { min_version: old, max_version: confluence_api::API_VERSION };
+    write_frame(&mut f, &Envelope { version: old, id: 9, body: hello }).unwrap();
+    let env = read_frame::<_, Envelope<Response>>(&mut f).unwrap().unwrap();
+    let Response::Welcome(w) = env.body else { panic!() };
+    assert_eq!(w.version, old, "the reply says which version it speaks");
+    assert!(w.capabilities.iter().all(|c| c.since() <= old), "only what it can decode: {:?}", w.capabilities);
     // A version outside the window is refused, not served.
     write_frame(&mut f, &Envelope { version: 1, id: 8, body: Command::Health }).unwrap();
     let env = read_frame::<_, Envelope<Response>>(&mut f).unwrap().unwrap();

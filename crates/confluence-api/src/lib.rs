@@ -43,6 +43,42 @@ pub enum Capability {
     AudioTap,
 }
 
+impl Capability {
+    /// The API version that introduced it. A client below it must not be sent
+    /// it: postcard fails the whole frame on an unknown variant, so an old
+    /// client cannot ignore what it does not know.
+    pub fn since(self) -> u16 {
+        // Exhaustive on purpose: a new capability must say when it appeared.
+        match self {
+            Capability::Meters
+            | Capability::Plugins
+            | Capability::Scenes
+            | Capability::Scripts
+            | Capability::Midi
+            | Capability::NetworkAudio => 13,
+            Capability::AudioTap => 14,
+        }
+    }
+}
+
+/// Trims a reply to what a client at `version` can decode.
+///
+/// Commands and responses are append-only, so most replies need nothing. The
+/// exceptions are enums nested inside a reply that an old client decodes as a
+/// whole: each needs an entry here, or `MIN_API_VERSION` must rise above the
+/// version that added it.
+pub fn shape(resp: Response, version: u16) -> Response {
+    match resp {
+        Response::Welcome(mut w) => {
+            w.capabilities.retain(|c| c.since() <= version);
+            // The reply says which version it actually speaks.
+            w.version = version;
+            Response::Welcome(w)
+        }
+        other => other,
+    }
+}
+
 /// What an engine says about itself when a client introduces itself.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Welcome {
@@ -1177,6 +1213,25 @@ mod tests {
         for resp in [Response::Tap(info.clone()), Response::Taps(vec![info])] {
             let b = postcard::to_allocvec(&resp).unwrap();
             assert_eq!(postcard::from_bytes::<Response>(&b).unwrap(), resp);
+        }
+    }
+
+    #[test]
+    fn a_reply_is_trimmed_to_the_clients_version() {
+        let welcome = Welcome {
+            version: API_VERSION,
+            min_version: MIN_API_VERSION,
+            max_version: API_VERSION,
+            capabilities: vec![Capability::Meters, Capability::AudioTap],
+        };
+        let Response::Welcome(old) = shape(Response::Welcome(welcome.clone()), 13) else { panic!() };
+        assert_eq!(old.version, 13, "it says which version it speaks");
+        assert_eq!(old.capabilities, [Capability::Meters], "nothing a v13 client cannot decode");
+        let Response::Welcome(now) = shape(Response::Welcome(welcome), API_VERSION) else { panic!() };
+        assert_eq!(now.capabilities.len(), 2);
+        assert_eq!(shape(Response::Ok, 13), Response::Ok, "most replies need nothing");
+        for c in [Capability::Meters, Capability::AudioTap] {
+            assert!(c.since() <= API_VERSION, "{c:?} must fit the current version");
         }
     }
 

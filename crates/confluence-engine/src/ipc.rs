@@ -269,16 +269,17 @@ fn serve(mut file: File, handler: Handler) {
                 return;
             }
             Ok(Some(env)) => {
-                let resp = handler.handle(&env.body);
                 // The reply speaks the client's version: it only asked in terms
-                // it knows, and every reply to an old command is an old shape.
+                // it knows, and shape() trims what an old client cannot decode.
+                let resp = confluence_api::shape(handler.handle(&env.body), env.version);
                 if write_frame(&mut file, &Envelope { version: env.version, id: env.id, body: resp }).is_err() {
                     return;
                 }
             }
             Err(FrameError::Version(v)) => {
                 let msg = Response::Error(format!("unsupported protocol version {v}"));
-                let _ = write_frame(&mut file, &Envelope::new(0, msg));
+                // Echo the version so the client's own reader can read the refusal.
+                let _ = write_frame(&mut file, &Envelope { version: v, id: 0, body: msg });
                 return;
             }
             Ok(None) | Err(_) => return,
@@ -299,13 +300,15 @@ fn stream(mut file: File, id: u32, version: u16, handler: Handler, meters: bool)
         let _ = write_frame(&mut file, &Envelope { version, id, body: msg });
         return;
     };
-    if write_frame(&mut file, &Envelope { version, id, body: Response::Snapshot(snapshot) }).is_err() {
+    let snapshot = confluence_api::shape(Response::Snapshot(snapshot), version);
+    if write_frame(&mut file, &Envelope { version, id, body: snapshot }).is_err() {
         return;
     }
     // The receiver ends when the publisher drops this subscriber (queue full)
     // or the engine shuts down; a write fails when the client has gone.
     while let Ok(event) = events.recv() {
-        if write_frame(&mut file, &Envelope { version, id: 0, body: Response::Event(event) }).is_err() {
+        let event = confluence_api::shape(Response::Event(event), version);
+        if write_frame(&mut file, &Envelope { version, id: 0, body: event }).is_err() {
             return;
         }
     }
