@@ -270,6 +270,49 @@ fn two_engines_pair_over_the_control_api() {
 }
 
 #[test]
+fn an_older_client_gets_replies_in_its_own_version() {
+    use std::fs::OpenOptions;
+
+    use confluence_api::{read_frame, write_frame, Envelope};
+
+    let dir = tempfile::tempdir().unwrap();
+    let journal = dir.path().join("journal.bin");
+    let pipe = format!("confluence-version-test-{}", std::process::id());
+
+    let child = spawn(&pipe, &journal);
+    // A raw connection, so the request can claim an older version than the crate.
+    // The engine may still be starting: wait for its pipe like the client does.
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    let mut f = loop {
+        match OpenOptions::new().read(true).write(true).open(confluence_client::pipe_path(&pipe)) {
+            Ok(f) => break f,
+            Err(_) if std::time::Instant::now() < until => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) => panic!("{e}"),
+        }
+    };
+    let old = confluence_api::MIN_API_VERSION;
+    write_frame(&mut f, &Envelope { version: old, id: 7, body: Command::Health }).unwrap();
+    let env = read_frame::<_, Envelope<Response>>(&mut f).unwrap().unwrap();
+    assert_eq!((env.version, env.id), (old, 7), "the reply speaks the client's version");
+    assert!(matches!(env.body, Response::Health { .. }));
+    // Hello is the negotiation command: its reply must also fit the old client.
+    let hello = Command::Hello { min_version: old, max_version: confluence_api::API_VERSION };
+    write_frame(&mut f, &Envelope { version: old, id: 9, body: hello }).unwrap();
+    let env = read_frame::<_, Envelope<Response>>(&mut f).unwrap().unwrap();
+    let Response::Welcome(w) = env.body else { panic!() };
+    assert_eq!(w.version, old, "the reply says which version it speaks");
+    assert!(w.capabilities.iter().all(|c| c.since() <= old), "only what it can decode: {:?}", w.capabilities);
+    // A version outside the window is refused, not served.
+    write_frame(&mut f, &Envelope { version: 1, id: 8, body: Command::Health }).unwrap();
+    let env = read_frame::<_, Envelope<Response>>(&mut f).unwrap().unwrap();
+    assert!(matches!(env.body, Response::Error(_)));
+    drop(f);
+    // The engine is still there for the next client.
+    let mut c = Client::connect(&pipe, Duration::from_secs(10)).unwrap();
+    shutdown(child, &mut c);
+}
+
+#[test]
 fn killed_engine_keeps_acknowledged_changes() {
     let dir = tempfile::tempdir().unwrap();
     let journal = dir.path().join("journal.bin");
