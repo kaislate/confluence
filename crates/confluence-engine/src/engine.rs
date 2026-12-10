@@ -28,8 +28,8 @@ mod midi_map;
 mod scenes;
 mod scripts;
 use crate::audio::{
-    AudioEngine, AudioMsg, BusEntry, InputEntry, LoadMeter, MeterRanges, Metering, OutputEntry, Returned, StrictEntry,
-    StrictSide, MAX_BUSES, MAX_SLOTS,
+    AudioEngine, AudioMsg, BusEntry, Delay, DelayBank, InputEntry, LoadMeter, MeterRanges, Metering, OutputEntry,
+    Returned, StrictEntry, StrictSide, MAX_BUSES, MAX_SLOTS,
 };
 use confluence_api::{meter_byte, ChannelRef, MeterFrame};
 use confluence_core::meter::{rms_coeff, MeterBank};
@@ -393,6 +393,8 @@ pub struct Engine {
     /// Read-only taps to other programs (runtime only, never journaled).
     taps: Vec<TapRecord>,
     next_tap_id: u32,
+    /// Longest compensation last sent to the audio side (0: none).
+    delay_max: usize,
 }
 
 impl Engine {
@@ -420,6 +422,7 @@ impl Engine {
             strict: Vec::with_capacity(MAX_SLOTS),
             buses: Vec::with_capacity(MAX_BUSES),
             taps: Vec::with_capacity(tap::MAX_TAPS),
+            delays: Box::default(),
             plan: plan_run,
             inbox,
             returns: returns_tx,
@@ -470,6 +473,7 @@ impl Engine {
             meter_ranges: MeterRanges::default(),
             taps: Vec::new(),
             next_tap_id: 1,
+            delay_max: 0,
         };
         (engine, audio)
     }
@@ -738,6 +742,8 @@ impl Engine {
                 self.plugins.remove(&bus);
             }
         }
+        // A plugin's latency changes every path through its bus.
+        self.plan_dirty = true;
         Ok(())
     }
 
@@ -1105,6 +1111,99 @@ impl Engine {
         self.plan.set(compile(&spans, &ids, self.cfg.max_outputs as u32));
     }
 
+    /// The latency of the plugin on `bus`, in frames.
+    fn bus_latency(&self, bus: u32) -> u32 {
+        match self.plugins.get(&bus) {
+            Some(BusPlugin::Loaded { control, .. }) => control.latency(),
+            _ => 0,
+        }
+    }
+
+    /// The latency at each bus's return: its plugin's plus the longest path
+    /// feeding it. Buses come in plan order, so upstream ones are known.
+    fn bus_chains(&self, spans: &[BusSpan], ids: &[u32]) -> std::collections::BTreeMap<u32, u32> {
+        let points: Vec<(u32, u32)> = self.matrix.points().into_iter().map(|(i, o, _)| (i, o)).collect();
+        let mut chain = std::collections::BTreeMap::new();
+        for id in ids {
+            let Some(span) = spans.iter().find(|b| b.id == *id) else { continue };
+            let upstream = points
+                .iter()
+                .filter(|(_, out)| span.sends.contains(out))
+                .filter_map(|(inp, _)| {
+                    spans.iter().filter(|u| u.returns.contains(inp)).filter_map(|u| chain.get(&u.id).copied()).max()
+                })
+                .max()
+                .unwrap_or(0);
+            chain.insert(*id, upstream + self.bus_latency(*id));
+        }
+        chain
+    }
+
+    /// What each input channel waits so parallel paths meet: a bus return waits
+    /// for the rest of the longest chain, every other channel waits for the
+    /// longest chain of all. Chained buses are best effort (a path through two
+    /// buses gathers both latencies); parallel ones line up exactly.
+    fn delay_bank(&self) -> DelayBank {
+        const MAX_COMPENSATION_S: f64 = 2.0;
+        let spans = self.bus_spans();
+        if spans.is_empty() {
+            return DelayBank::default();
+        }
+        let points: Vec<(u32, u32)> = self.matrix.points().into_iter().map(|(i, o, _)| (i, o)).collect();
+        let Ok(ids) = order(&spans, points.iter().copied()) else { return DelayBank::default() };
+        let chain = self.bus_chains(&spans, &ids);
+        let max = chain.values().copied().max().unwrap_or(0);
+        let cap = (self.cfg.sample_rate * MAX_COMPENSATION_S) as u32;
+        if max == 0 || max > cap {
+            // Too long to hold (or nothing to align): no compensation is better
+            // than a wrong one.
+            return DelayBank::default();
+        }
+        let mut lines: Vec<Option<Box<Delay>>> = (0..self.cfg.max_inputs).map(|_| None).collect();
+        let mut pre = Vec::new();
+        for s in &self.slots {
+            if s.state.inputs == 0 || matches!(s.stats, SlotStats::Bus(_)) {
+                continue;
+            }
+            for ch in s.state.first_input..s.state.first_input + s.state.inputs {
+                if let Some(line) = lines.get_mut(ch as usize) {
+                    if line.is_none() {
+                        *line = Some(Box::new(Delay::new(max as usize)));
+                        pre.push(ch);
+                    }
+                }
+            }
+        }
+        let mut post = Vec::new();
+        for b in &spans {
+            let wait = max - chain.get(&b.id).copied().unwrap_or(0);
+            if wait > 0 {
+                for ch in b.returns.start..b.returns.end {
+                    if let Some(line) = lines.get_mut(ch as usize) {
+                        *line = Some(Box::new(Delay::new(wait as usize)));
+                    }
+                }
+            }
+            post.push((b.id, b.returns.start, b.returns.end - b.returns.start));
+        }
+        DelayBank::new(lines, pre, post)
+    }
+
+    /// Hands the audio side the compensation for the current graph.
+    fn recompute_delays(&mut self) {
+        let bank = self.delay_bank();
+        let max = bank.max_frames();
+        if max == 0 && self.delay_max == 0 {
+            return; // nothing to send, nothing to clear
+        }
+        if self.to_audio.try_send(AudioMsg::SetDelays(Box::new(bank))).is_err() {
+            // Busy: the next tick (still dirty) tries again.
+            self.plan_dirty = true;
+            return;
+        }
+        self.delay_max = max;
+    }
+
     /// Reserves the channels of a slot whose device is currently missing.
     pub fn add_offline_slot(&mut self, spec: &OfflineSlotSpec) -> Result<u32, EngineError> {
         let first_input = claim_maybe(&mut self.inputs, Some(spec.first_input), spec.inputs, "input")?;
@@ -1202,6 +1301,9 @@ impl Engine {
         // normally reach the audio thread at the same block start.
         if self.plan_dirty {
             self.replan();
+            // Latency compensation follows the same graph: a new route, bus or
+            // plugin can change every path's length.
+            self.recompute_delays();
             self.plan_dirty = false;
         }
         self.plan.tick();
@@ -1293,6 +1395,7 @@ impl Engine {
                 Returned::Processor(p) => self.returned_processors.push(p),
                 Returned::MeterRanges(r) => drop(r),
                 Returned::Tap(t) => drop(t),
+                Returned::Delays(d) => drop(d),
             }
         }
     }
@@ -2047,6 +2150,27 @@ mod tests {
         e.tick();
         assert_eq!(e.take_returned_processors().len(), 1);
         assert!(e.bus_plugins().is_empty());
+    }
+
+    #[test]
+    fn a_plugins_latency_delays_the_dry_path_and_shorter_buses() {
+        let (mut e, mut a) = small();
+        e.add_soft_input(&spec("in", 2)).unwrap();
+        let bus_a = e.add_bus(&bus_at("A", 1, 8)).unwrap();
+        let bus_b = e.add_bus(&bus_at("B", 1, 10)).unwrap();
+        e.set_plugin(bus_a, Some((fake(), halves()))).unwrap(); // says 12 frames
+        e.set_plugin(bus_b, Some((fake(), halves()))).unwrap();
+        // A's return feeds B's send: B's chain is 24.
+        route(&mut e, 8, 10);
+        let bank = e.delay_bank();
+        assert_eq!(bank.max_frames(), 24, "the longest chain");
+        assert_eq!(bank.frames_at(0), 24, "the dry input waits for it");
+        assert_eq!(bank.frames_at(8), 12, "A's return waits for the rest");
+        assert_eq!(bank.frames_at(10), 0, "B's return is the longest: no wait");
+        // The tick hands it to the audio side, which applies it from the next block.
+        e.tick();
+        a.process_block(0.0);
+        assert_eq!(a.delays.max_frames(), 24);
     }
 
     #[test]

@@ -113,6 +113,8 @@ pub(crate) enum AudioMsg {
     AddTap(Box<dyn TapSide>),
     /// Stop and return the tap with this id.
     RemoveTap(u32),
+    /// Replace the delay compensation; the old one is returned.
+    SetDelays(Box<DelayBank>),
 }
 
 /// Slot state handed back to the control side (never dropped on the audio thread).
@@ -124,6 +126,7 @@ pub(crate) enum Returned {
     Processor(Box<dyn Processor>),
     MeterRanges(Box<MeterRanges>),
     Tap(Box<dyn TapSide>),
+    Delays(Box<DelayBank>),
 }
 
 /// The slot channels the audio thread meters, as (first, count) ranges.
@@ -176,6 +179,9 @@ pub struct AudioEngine {
     pub(crate) buses: Vec<Box<BusEntry>>,
     /// Read-only streams to other programs (see [`crate::tap`]).
     pub(crate) taps: Vec<Box<dyn TapSide>>,
+    /// Plugin delay compensation for the input channels (see [`DelayBank`]).
+    /// Boxed so replacing it hands the old one back without allocating here.
+    pub(crate) delays: Box<DelayBank>,
     /// The order of matrix mixing and bus processing.
     pub(crate) plan: PlanRunner,
     pub(crate) inbox: Receiver<AudioMsg>,
@@ -256,10 +262,12 @@ impl AudioEngine {
         for e in self.soft_inputs.iter_mut() {
             e.side.read(&mut self.inputs, e.first_channel, now, master_ppm);
         }
+        // PDC: the dry inputs wait for the longest bus chain before they meet it.
+        self.delays.pre(&mut self.inputs);
         self.router.begin_block();
         self.plan.begin_block();
         {
-            let Self { router, plan, buses, inputs, outputs, .. } = self;
+            let Self { router, plan, buses, inputs, outputs, delays, .. } = self;
             for step in plan.steps() {
                 match step {
                     Step::Mix(cols) => router.mix(inputs, outputs, cols.start as usize..cols.end as usize),
@@ -268,6 +276,8 @@ impl AudioEngine {
                         if let Some(b) = buses.iter_mut().find(|b| b.id == *id) {
                             b.run(outputs, inputs);
                         }
+                        // Its returns wait out the rest of the longest chain.
+                        delays.post(*id, inputs);
                     }
                 }
             }
@@ -347,6 +357,10 @@ impl AudioEngine {
                         self.give_back(Returned::MeterRanges(old));
                     }
                 }
+                AudioMsg::SetDelays(d) => {
+                    let old = std::mem::replace(&mut self.delays, d);
+                    self.give_back(Returned::Delays(old));
+                }
                 AudioMsg::AddTap(t) => {
                     if self.taps.len() < self.taps.capacity() {
                         self.taps.push(t);
@@ -405,9 +419,115 @@ impl AudioEngine {
     }
 }
 
+/// One channel's compensating delay: a ring of exactly `frames`.
+pub(crate) struct Delay {
+    buf: Box<[f32]>,
+    at: usize,
+}
+
+impl Delay {
+    pub(crate) fn new(frames: usize) -> Delay {
+        Delay { buf: vec![0.0; frames.max(1)].into_boxed_slice(), at: 0 }
+    }
+
+    fn frames(&self) -> usize {
+        self.buf.len()
+    }
+
+    fn process(&mut self, x: &mut [f32]) {
+        for v in x {
+            // What comes out is what went in `buf.len()` frames ago.
+            std::mem::swap(&mut self.buf[self.at], v);
+            self.at = (self.at + 1) % self.buf.len();
+        }
+    }
+}
+
+/// Plugin delay compensation: how long each input channel waits so that
+/// parallel paths through plugins line up. Built on the control side; the
+/// audio thread only swaps it in and runs it.
+#[derive(Default)]
+pub(crate) struct DelayBank {
+    /// By input channel; `None` where nothing is delayed.
+    lines: Vec<Option<Box<Delay>>>,
+    /// Channels delayed before the plan runs (device inputs and the like).
+    pre: Vec<u32>,
+    /// Per bus: (id, first return channel, count), delayed after it runs.
+    post: Vec<(u32, u32, u32)>,
+}
+
+impl DelayBank {
+    pub(crate) fn new(lines: Vec<Option<Box<Delay>>>, pre: Vec<u32>, post: Vec<(u32, u32, u32)>) -> DelayBank {
+        DelayBank { lines, pre, post }
+    }
+
+    /// The longest delay any channel waits, in frames (0: none).
+    pub(crate) fn max_frames(&self) -> usize {
+        self.lines.iter().flatten().map(|d| d.frames()).max().unwrap_or(0)
+    }
+
+    /// The delay one input channel waits, in frames (0: none).
+    #[cfg(test)]
+    pub(crate) fn frames_at(&self, channel: u32) -> usize {
+        self.lines.get(channel as usize).and_then(|l| l.as_ref()).map_or(0, |d| d.frames())
+    }
+
+    fn pre(&mut self, inputs: &mut PlanarBuffer) {
+        for &ch in &self.pre {
+            if let Some(Some(d)) = self.lines.get_mut(ch as usize) {
+                d.process(inputs.channel_mut(ch as usize));
+            }
+        }
+    }
+
+    fn post(&mut self, bus: u32, inputs: &mut PlanarBuffer) {
+        for &(id, first, count) in &self.post {
+            if id != bus {
+                continue;
+            }
+            for ch in first..first + count {
+                if let Some(Some(d)) = self.lines.get_mut(ch as usize) {
+                    d.process(inputs.channel_mut(ch as usize));
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_delay_line_delays_by_its_length() {
+        let mut d = Delay::new(2);
+        let mut x = [1.0, 2.0, 3.0, 4.0];
+        d.process(&mut x);
+        assert_eq!(x, [0.0, 0.0, 1.0, 2.0]);
+        let mut y = [5.0, 6.0];
+        d.process(&mut y);
+        assert_eq!(y, [3.0, 4.0], "it carries on from where it was");
+    }
+
+    #[test]
+    fn the_bank_delays_exactly_the_channels_it_names() {
+        let mut bank = DelayBank::new(
+            vec![Some(Box::new(Delay::new(2))), None, Some(Box::new(Delay::new(1)))],
+            vec![0],
+            vec![(7, 2, 1)],
+        );
+        let mut buf = PlanarBuffer::new(3, 4);
+        buf.channel_mut(0).copy_from_slice(&[1.0, 2.0, 3.0, 4.0]);
+        buf.channel_mut(1).copy_from_slice(&[1.0, 2.0, 3.0, 4.0]);
+        buf.channel_mut(2).copy_from_slice(&[1.0, 2.0, 3.0, 4.0]);
+        bank.pre(&mut buf);
+        assert_eq!(buf.channel(0), &[0.0, 0.0, 1.0, 2.0], "pre channel delayed");
+        assert_eq!(buf.channel(1), &[1.0, 2.0, 3.0, 4.0], "no line, untouched");
+        assert_eq!(buf.channel(2), &[1.0, 2.0, 3.0, 4.0], "post channel waits for its bus");
+        bank.post(7, &mut buf);
+        assert_eq!(buf.channel(2), &[0.0, 1.0, 2.0, 3.0], "post channel delayed");
+        assert_eq!(bank.max_frames(), 2);
+    }
 
     #[test]
     fn dsp_load_is_the_smoothed_busy_fraction() {
