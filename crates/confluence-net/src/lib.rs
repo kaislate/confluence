@@ -2,8 +2,10 @@
 
 pub mod discovery;
 pub mod host;
+pub mod identity;
 pub mod packet;
 pub mod receiver;
+pub mod secure;
 
 /// The UDP port engines listen on unless told otherwise.
 pub const DEFAULT_PORT: u16 = 6990;

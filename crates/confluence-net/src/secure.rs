@@ -1,0 +1,241 @@
+//! Packet protection for paired Confluence streams (spec §9.3).
+//!
+//! A sealed packet is `sequence (8 bytes, big-endian) || ciphertext || tag`,
+//! encrypted with ChaCha20-Poly1305. The nonce is the sequence in a 96-bit
+//! counter (four zero bytes, then the sequence), so one key must never seal two
+//! packets with the same sequence: a key belongs to one stream direction of one
+//! pairing session. The receiver keeps a sliding window, so packets may arrive
+//! late or out of order, but each is accepted at most once, and a packet that
+//! fails its tag never uses up its sequence.
+
+use chacha20poly1305::aead::{AeadInPlace, KeyInit};
+use chacha20poly1305::{ChaCha20Poly1305, Nonce, Tag};
+
+/// What a sealed packet adds to the plaintext: the sequence and the tag.
+pub const SEAL_OVERHEAD: usize = 8 + 16;
+
+/// How far behind the newest accepted packet a late one may still be.
+pub const REPLAY_WINDOW: u64 = 128;
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum SealError {
+    #[error("the packet is too long")]
+    TooLong,
+    #[error("the sequence is exhausted: this key must not be used again")]
+    Exhausted,
+}
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum OpenError {
+    #[error("packet too short")]
+    Short,
+    #[error("packet already seen")]
+    Replay,
+    #[error("packet failed its check")]
+    Tampered,
+}
+
+fn nonce(seq: u64) -> Nonce {
+    let mut n = [0u8; 12];
+    n[4..].copy_from_slice(&seq.to_be_bytes());
+    Nonce::from(n)
+}
+
+/// The sending half of one stream direction.
+pub struct Sealer {
+    cipher: ChaCha20Poly1305,
+    next: u64,
+}
+
+impl Sealer {
+    pub fn new(key: &[u8; 32]) -> Self {
+        Sealer { cipher: ChaCha20Poly1305::new(key.into()), next: 0 }
+    }
+
+    /// The sequence the next packet carries.
+    pub fn sequence(&self) -> u64 {
+        self.next
+    }
+
+    /// Seals `plaintext` into `out` (cleared first) and returns its length.
+    /// `out` keeps its allocation across calls.
+    pub fn seal(&mut self, plaintext: &[u8], out: &mut Vec<u8>) -> Result<usize, SealError> {
+        let seq = self.next;
+        let next = seq.checked_add(1).ok_or(SealError::Exhausted)?;
+        out.clear();
+        out.extend_from_slice(&seq.to_be_bytes());
+        out.extend_from_slice(plaintext);
+        let tag =
+            self.cipher.encrypt_in_place_detached(&nonce(seq), b"", &mut out[8..]).map_err(|_| SealError::TooLong)?;
+        out.extend_from_slice(&tag);
+        self.next = next;
+        Ok(out.len())
+    }
+}
+
+/// The receiving half of one stream direction.
+pub struct Opener {
+    cipher: ChaCha20Poly1305,
+    window: ReplayWindow,
+}
+
+impl Opener {
+    pub fn new(key: &[u8; 32]) -> Self {
+        Opener { cipher: ChaCha20Poly1305::new(key.into()), window: ReplayWindow::default() }
+    }
+
+    /// Checks and decrypts one packet.
+    pub fn open(&mut self, packet: &[u8]) -> Result<Vec<u8>, OpenError> {
+        if packet.len() < SEAL_OVERHEAD {
+            return Err(OpenError::Short);
+        }
+        let seq = u64::from_be_bytes(packet[..8].try_into().map_err(|_| OpenError::Short)?);
+        if !self.window.would_accept(seq) {
+            return Err(OpenError::Replay);
+        }
+        let body = &packet[8..];
+        let (cipher, tag) = body.split_at(body.len() - 16);
+        let mut plain = cipher.to_vec();
+        self.cipher
+            .decrypt_in_place_detached(&nonce(seq), b"", &mut plain, Tag::from_slice(tag))
+            .map_err(|_| OpenError::Tampered)?;
+        // It would accept, and opening did not touch the window.
+        self.window.accept(seq);
+        Ok(plain)
+    }
+}
+
+/// Which sequences have been accepted, as a window over the newest one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReplayWindow {
+    highest: Option<u64>,
+    /// Bit `i`: `highest - i` was accepted (only the first [`REPLAY_WINDOW`] bits).
+    bits: [u64; 2],
+}
+
+impl ReplayWindow {
+    /// True if `seq` is new and close enough to the newest one; changes nothing.
+    pub fn would_accept(&self, seq: u64) -> bool {
+        match self.highest {
+            None => true,
+            Some(h) if seq > h => true,
+            Some(h) => {
+                let back = h - seq;
+                back < REPLAY_WINDOW && !self.seen(back as usize)
+            }
+        }
+    }
+
+    /// Marks `seq` accepted (true), or refuses it as seen or too old (false).
+    pub fn accept(&mut self, seq: u64) -> bool {
+        if !self.would_accept(seq) {
+            return false;
+        }
+        match self.highest {
+            Some(h) if seq <= h => self.mark((h - seq) as usize),
+            _ => {
+                self.shift(match self.highest {
+                    Some(h) => seq - h,
+                    None => 0,
+                });
+                self.highest = Some(seq);
+                self.mark(0);
+            }
+        }
+        true
+    }
+
+    fn seen(&self, i: usize) -> bool {
+        self.bits[i / 64] >> (i % 64) & 1 == 1
+    }
+
+    fn mark(&mut self, i: usize) {
+        self.bits[i / 64] |= 1 << (i % 64);
+    }
+
+    /// Moves every bit `n` places further back (n < REPLAY_WINDOW here).
+    fn shift(&mut self, n: u64) {
+        if n == 0 {
+            return;
+        }
+        if n >= REPLAY_WINDOW {
+            self.bits = [0, 0];
+            return;
+        }
+        let n = n as u32;
+        let (lo, hi) = (self.bits[0], self.bits[1]);
+        if n >= 64 {
+            self.bits[0] = 0;
+            self.bits[1] = lo << (n - 64);
+        } else {
+            self.bits[0] = lo << n;
+            self.bits[1] = (hi << n) | (lo >> (64 - n));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEY: [u8; 32] = [7; 32];
+
+    #[test]
+    fn sealed_packets_open_in_order_and_carry_their_sequence() {
+        let (mut s, mut o) = (Sealer::new(&KEY), Opener::new(&KEY));
+        let mut out = Vec::new();
+        for i in 0..3u64 {
+            s.seal(format!("packet {i}").as_bytes(), &mut out).unwrap();
+            assert_eq!(u64::from_be_bytes(out[..8].try_into().unwrap()), i);
+            assert_eq!(o.open(&out).unwrap(), format!("packet {i}").into_bytes());
+        }
+        assert_eq!(s.sequence(), 3);
+    }
+
+    #[test]
+    fn a_changed_byte_is_refused_and_does_not_use_up_its_sequence() {
+        let (mut s, mut o) = (Sealer::new(&KEY), Opener::new(&KEY));
+        let mut out = Vec::new();
+        s.seal(b"hello", &mut out).unwrap();
+        let good = out.clone();
+        out[10] ^= 1;
+        assert_eq!(o.open(&out), Err(OpenError::Tampered));
+        assert_eq!(o.open(&good).unwrap(), b"hello", "the real packet still opens");
+        assert_eq!(o.open(&good), Err(OpenError::Replay));
+        assert_eq!(o.open(&[0; 8]), Err(OpenError::Short));
+    }
+
+    #[test]
+    fn another_key_cannot_open_it() {
+        let mut s = Sealer::new(&KEY);
+        let mut o = Opener::new(&[8; 32]);
+        let mut out = Vec::new();
+        s.seal(b"secret", &mut out).unwrap();
+        assert_eq!(o.open(&out), Err(OpenError::Tampered));
+    }
+
+    #[test]
+    fn the_window_keeps_late_packets_and_forgets_old_ones() {
+        let mut w = ReplayWindow::default();
+        assert!(w.accept(200));
+        assert!(!w.accept(200), "seen");
+        assert!(w.accept(73), "127 behind the newest: inside the window");
+        assert!(!w.accept(72), "128 behind: outside");
+        assert!(w.accept(1000), "far ahead moves the window");
+        assert!(!w.accept(73), "now far behind");
+    }
+
+    #[test]
+    fn the_window_slides_across_both_words() {
+        let mut w = ReplayWindow::default();
+        assert!(w.accept(0));
+        assert!(w.accept(64));
+        assert!(w.accept(1), "a bit moved from the second word to the first");
+        assert!(!w.accept(1));
+        assert!(w.accept(63));
+        assert!(!w.accept(0), "still remembered");
+        assert!(w.accept(u64::MAX));
+        assert!(!w.accept(u64::MAX));
+        assert!(w.accept(u64::MAX - 1));
+    }
+}
