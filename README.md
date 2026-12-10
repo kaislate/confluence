@@ -58,6 +58,16 @@ A saved device that is missing at startup keeps its channels as an OFFLINE slot,
 
 Front ends subscribe to the engine: they get a snapshot, then versioned change events and 10 Hz telemetry. `confluence-client`'s `StateStore` keeps a live local copy and reconnects by itself.
 
+### Taps
+
+A tap is a read-only copy of engine channels for another program (a visualizer, a recorder, a streamer), carried over the shared-memory protocol in `confluence-shm`:
+
+    cargo run -p confluence-cli -- tap out 0 2     # two output columns, from output 0
+    cargo run -p confluence-cli -- tap in 8 2      # two input rows, from input 8 (e.g. a bus return)
+    cargo run -p confluence-cli -- taps
+
+The client connects to the `name` in the reply, sets the stream's `client_active` while it reads, and gets interleaved f32 at the engine's rate, one engine block at a time. The engine drops a block rather than wait when the client falls behind. Taps are runtime-only: they are not saved and go away with the engine.
+
 ## VASIO (virtual ASIO for DAWs)
 
 `confluence_vasio.dll` gives DAWs eight ASIO drivers, "Confluence VASIO 1" to "8". Register it once from an **administrator** terminal (`regsvr32 /u` removes it):

@@ -2,13 +2,13 @@
 //! control and Control API command handling. Not real-time; call [`Engine::tick`]
 //! every 10–20 ms from the control thread.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use confluence_api::{
     BusRef, ClockRole, Command, LoadedPlugin, ParamState, PluginInfo, PluginStatus, PointState, Response, SlotHealth,
-    SlotState, BUS_DEVICE,
+    SlotState, TapInfo, TapSource, BUS_DEVICE,
 };
 use confluence_core::asrc::AsrcQuality;
 use confluence_core::bridge::{soft_input, soft_output, BridgeConfig, BridgeStats, InputDeviceSide, OutputDeviceSide};
@@ -20,6 +20,7 @@ use confluence_core::plan::{compile, order, plan, BusSpan, PlanController};
 use confluence_core::processor::Processor;
 
 use crate::alloc::ChannelAllocator;
+use crate::tap;
 
 mod colours;
 mod labels;
@@ -107,6 +108,15 @@ pub enum EngineError {
     NoMidiBinding(String, u8, u8),
     #[error("MIDI messages are 1 to 3 bytes")]
     MidiLength,
+    // Kept in words: thiserror reads `{...}` as a field of the variant.
+    #[error("a tap has 1 to 64 channels")]
+    TapChannels,
+    #[error("too many taps")]
+    TooManyTaps,
+    #[error("no tap with id {0}")]
+    NoSuchTap(u32),
+    #[error("tap: {0}")]
+    Tap(String),
 }
 
 /// The engine's handle on the plugin of an insert bus (its audio side runs as
@@ -312,6 +322,31 @@ struct SlotRecord {
     color_key: Option<String>,
 }
 
+/// A read-only tap as the control side knows it; the audio side holds its
+/// stream (see [`crate::tap`]).
+struct TapRecord {
+    id: u32,
+    source: TapSource,
+    first: u32,
+    channels: u32,
+    name: String,
+    /// Set by the audio side while a client is attached.
+    attached: Arc<AtomicBool>,
+}
+
+impl TapRecord {
+    fn info(&self) -> TapInfo {
+        TapInfo {
+            id: self.id,
+            source: self.source,
+            first: self.first,
+            channels: self.channels,
+            name: self.name.clone(),
+            attached: self.attached.load(Ordering::Relaxed),
+        }
+    }
+}
+
 pub struct Engine {
     cfg: EngineConfig,
     matrix: MatrixController,
@@ -355,6 +390,9 @@ pub struct Engine {
     meters_out: Arc<MeterBank>,
     /// The ranges the audio thread was last told to meter.
     meter_ranges: MeterRanges,
+    /// Read-only taps to other programs (runtime only, never journaled).
+    taps: Vec<TapRecord>,
+    next_tap_id: u32,
 }
 
 impl Engine {
@@ -381,6 +419,7 @@ impl Engine {
             soft_outputs: Vec::with_capacity(MAX_SLOTS),
             strict: Vec::with_capacity(MAX_SLOTS),
             buses: Vec::with_capacity(MAX_BUSES),
+            taps: Vec::with_capacity(tap::MAX_TAPS),
             plan: plan_run,
             inbox,
             returns: returns_tx,
@@ -429,6 +468,8 @@ impl Engine {
             meters_in,
             meters_out,
             meter_ranges: MeterRanges::default(),
+            taps: Vec::new(),
+            next_tap_id: 1,
         };
         (engine, audio)
     }
@@ -1167,20 +1208,7 @@ impl Engine {
         self.advance_morph(std::time::Instant::now());
         self.matrix.tick();
         self.send_meter_ranges();
-        while let Some(r) = self.returns.try_recv() {
-            match r {
-                Returned::Input(entry) => drop(entry),
-                Returned::Output(entry) => drop(entry),
-                Returned::Strict(entry) => drop(entry),
-                Returned::Bus(mut entry) => {
-                    if let Some(p) = entry.processor.take() {
-                        self.returned_processors.push(p);
-                    }
-                }
-                Returned::Processor(p) => self.returned_processors.push(p),
-                Returned::MeterRanges(r) => drop(r),
-            }
-        }
+        self.drain_returns();
     }
 
     /// Tells the audio thread which channels to meter, when the slots changed.
@@ -1196,6 +1224,76 @@ impl Engine {
         }
         if r != self.meter_ranges && self.to_audio.try_send(AudioMsg::SetMeterRanges(Box::new(r.clone()))).is_ok() {
             self.meter_ranges = r;
+        }
+    }
+
+    /// Opens a read-only tap on `channels` channels from `first` in `source`'s
+    /// channel space, and returns it. The caller connects to `info.name` with
+    /// the shared-memory client and sets its `client_active` while reading.
+    pub fn create_tap(&mut self, source: TapSource, first: u32, channels: u32) -> Result<TapInfo, EngineError> {
+        if !(1..=tap::MAX_TAP_CHANNELS).contains(&channels) {
+            return Err(EngineError::TapChannels);
+        }
+        let max = match source {
+            TapSource::Inputs => self.cfg.max_inputs,
+            TapSource::Outputs => self.cfg.max_outputs,
+        } as u32;
+        if first.checked_add(channels).is_none_or(|end| end > max) {
+            return Err(EngineError::OutOfRange);
+        }
+        if self.taps.len() >= tap::MAX_TAPS {
+            return Err(EngineError::TooManyTaps);
+        }
+        // A tap removed a moment ago may still hold an audio-side place.
+        self.drain_returns();
+        let id = self.next_tap_id;
+        let name = tap::stream_name();
+        let req =
+            tap::TapRequest { id, source, first: first as usize, channels: channels as usize, name: name.clone() };
+        let (side, attached) = tap::open(req, self.cfg.sample_rate, self.cfg.block).map_err(EngineError::Tap)?;
+        if self.to_audio.try_send(AudioMsg::AddTap(side)).is_err() {
+            // Dropped here, on the control side: safe to unmap.
+            return Err(EngineError::Busy);
+        }
+        self.next_tap_id = self.next_tap_id.wrapping_add(1).max(1);
+        let info =
+            TapInfo { id, source, first, channels, name: name.clone(), attached: attached.load(Ordering::Relaxed) };
+        self.taps.push(TapRecord { id, source, first, channels, name, attached });
+        Ok(info)
+    }
+
+    /// Removes tap `id`: its stream closes once the audio side has let go.
+    pub fn remove_tap(&mut self, id: u32) -> Result<(), EngineError> {
+        let Some(i) = self.taps.iter().position(|t| t.id == id) else {
+            return Err(EngineError::NoSuchTap(id));
+        };
+        self.to_audio.try_send(AudioMsg::RemoveTap(id)).map_err(|_| EngineError::Busy)?;
+        self.taps.remove(i);
+        Ok(())
+    }
+
+    /// Every tap, with whether a client is attached right now.
+    pub fn taps(&self) -> Vec<TapInfo> {
+        self.taps.iter().map(TapRecord::info).collect()
+    }
+
+    /// Takes back what the audio side returned and frees it here. Never on the
+    /// audio thread.
+    fn drain_returns(&mut self) {
+        while let Some(r) = self.returns.try_recv() {
+            match r {
+                Returned::Input(entry) => drop(entry),
+                Returned::Output(entry) => drop(entry),
+                Returned::Strict(entry) => drop(entry),
+                Returned::Bus(mut entry) => {
+                    if let Some(p) = entry.processor.take() {
+                        self.returned_processors.push(p);
+                    }
+                }
+                Returned::Processor(p) => self.returned_processors.push(p),
+                Returned::MeterRanges(r) => drop(r),
+                Returned::Tap(t) => drop(t),
+            }
         }
     }
 
@@ -1414,6 +1512,15 @@ impl Engine {
                     Err(e) => Response::Error(e.to_string()),
                 }
             }
+            Command::CreateTap { source, first, channels } => match self.create_tap(source, first, channels) {
+                Ok(t) => Response::Tap(t),
+                Err(e) => Response::Error(e.to_string()),
+            },
+            Command::RemoveTap { id } => match self.remove_tap(id) {
+                Ok(()) => Response::Ok,
+                Err(e) => Response::Error(e.to_string()),
+            },
+            Command::ListTaps => Response::Taps(self.taps()),
         }
     }
 
@@ -1629,6 +1736,38 @@ mod tests {
         let s = e.slots().into_iter().find(|s| s.id == b).unwrap();
         assert!(s.is_bus());
         assert_eq!((s.first_input, s.inputs, s.first_output, s.outputs), (8, 2, 8, 2));
+    }
+
+    /// The whole tap path: the control side publishes a shared-memory stream,
+    /// the audio thread copies the chosen channels into it, and removing it
+    /// closes the stream once the audio side has let go.
+    #[cfg(windows)]
+    #[test]
+    fn a_tap_carries_a_mix_to_its_client_and_closes_when_removed() {
+        use std::sync::atomic::Ordering;
+
+        let (mut e, mut a) = small();
+        let info = e.create_tap(TapSource::Inputs, 0, 2).unwrap();
+        assert_eq!((info.source, info.first, info.channels), (TapSource::Inputs, 0, 2));
+        assert!(!info.attached, "nobody has connected yet");
+        let client = confluence_shm::Client::connect(&info.name).unwrap().expect("the tap is published");
+        assert_eq!(client.layout().to_client_channels, 2);
+        client.header().client_active.store(1, Ordering::Release);
+        // SAFETY: `client` outlives the ends, which are dropped first.
+        let (mut reader, _writer) = unsafe { client.ends() };
+
+        block(&mut e, &mut a, 0.5, 0);
+        assert_eq!(reader.available(), a.block() as u64, "one engine block arrived");
+        let mut got = Vec::new();
+        assert!(reader.read_frames(a.block(), |ch, _f, s| got.push((ch, s))));
+        assert!(got.iter().filter(|(ch, _)| *ch == 0).all(|(_, s)| (*s - 0.5).abs() < 1e-6), "left carries the mix");
+        assert!(got.iter().filter(|(ch, _)| *ch == 1).all(|(_, s)| *s == 0.0), "right is silent");
+
+        e.remove_tap(info.id).unwrap();
+        assert!(e.taps().is_empty());
+        block(&mut e, &mut a, 0.0, 0); // the audio side lets go of the stream
+        e.tick(); // and the control side drains it
+        assert!(confluence_shm::Client::connect(&info.name).unwrap().is_none(), "the stream is closed");
     }
 
     #[test]
