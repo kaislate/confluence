@@ -1,5 +1,7 @@
 # Build output
 /target/
+# Built packages (tools/package.ps1): binaries and driver files, never committed.
+/dist/
 **/*.rs.bk
 
 # Local tooling scratch
