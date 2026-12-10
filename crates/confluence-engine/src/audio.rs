@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use confluence_core::meter::MeterBank;
 
+use crate::tap::TapSide;
 use confluence_core::bridge::{InputEngineSide, OutputEngineSide};
 use confluence_core::buffer::PlanarBuffer;
 use confluence_core::clock::{RateEstimator, DEFAULT_RATE_BANDWIDTH_HZ};
@@ -108,6 +109,10 @@ pub(crate) enum AudioMsg {
     Remove(u32),
     /// The channels to meter from now on; the previous ranges are returned.
     SetMeterRanges(Box<MeterRanges>),
+    /// A new tap to feed from now on.
+    AddTap(Box<dyn TapSide>),
+    /// Stop and return the tap with this id.
+    RemoveTap(u32),
 }
 
 /// Slot state handed back to the control side (never dropped on the audio thread).
@@ -118,6 +123,7 @@ pub(crate) enum Returned {
     Bus(Box<BusEntry>),
     Processor(Box<dyn Processor>),
     MeterRanges(Box<MeterRanges>),
+    Tap(Box<dyn TapSide>),
 }
 
 /// The slot channels the audio thread meters, as (first, count) ranges.
@@ -168,6 +174,8 @@ pub struct AudioEngine {
     pub(crate) strict: Vec<Box<StrictEntry>>,
     #[allow(clippy::vec_box)]
     pub(crate) buses: Vec<Box<BusEntry>>,
+    /// Read-only streams to other programs (see [`crate::tap`]).
+    pub(crate) taps: Vec<Box<dyn TapSide>>,
     /// The order of matrix mixing and bus processing.
     pub(crate) plan: PlanRunner,
     pub(crate) inbox: Receiver<AudioMsg>,
@@ -271,6 +279,11 @@ impl AudioEngine {
             e.side.send(&self.outputs);
         }
         self.meters.measure(&self.inputs, &self.outputs);
+        // Last: the devices already have the block, and a tap is a plain copy
+        // into its ring (dropped, never waited on, if its client is behind).
+        for t in self.taps.iter_mut() {
+            t.write(&self.inputs, &self.outputs);
+        }
         self.blocks.fetch_add(1, Ordering::Relaxed);
         let period = self.outputs.frames() as f64 / self.sample_rate;
         self.load.record(start.elapsed().as_secs_f64(), period);
@@ -332,6 +345,19 @@ impl AudioEngine {
                 AudioMsg::SetMeterRanges(r) => {
                     if let Some(old) = self.meters.ranges.replace(r) {
                         self.give_back(Returned::MeterRanges(old));
+                    }
+                }
+                AudioMsg::AddTap(t) => {
+                    if self.taps.len() < self.taps.capacity() {
+                        self.taps.push(t);
+                    } else {
+                        self.give_back(Returned::Tap(t));
+                    }
+                }
+                AudioMsg::RemoveTap(id) => {
+                    if let Some(i) = self.taps.iter().position(|t| t.id() == id) {
+                        let t = self.taps.swap_remove(i);
+                        self.give_back(Returned::Tap(t));
                     }
                 }
                 AudioMsg::Remove(id) => {

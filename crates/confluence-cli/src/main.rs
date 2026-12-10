@@ -3,7 +3,9 @@
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use confluence_api::{BusRef, Change, Command, DeviceKind, EngineStatus, Event, PosId, PositionStatus, Response};
+use confluence_api::{
+    BusRef, Change, Command, DeviceKind, EngineStatus, Event, PosId, PositionStatus, Response, TapInfo, TapSource,
+};
 
 #[derive(Parser)]
 #[command(version, about = "Control a running Confluence engine")]
@@ -166,6 +168,26 @@ enum Cmd {
     },
     /// List the custom names given to devices and channels.
     Names,
+    /// Create a tap on CHANNELS engine channels from FIRST (`in`: input rows,
+    /// device inputs and bus returns; `out`: output columns, the mix to devices).
+    Tap {
+        #[arg(value_parser = parse_tap_source)]
+        source: TapSource,
+        first: u32,
+        channels: u32,
+    },
+    /// Remove tap ID.
+    Untap { id: u32 },
+    /// List taps.
+    Taps,
+}
+
+fn parse_tap_source(s: &str) -> Result<TapSource, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "in" | "input" | "inputs" => Ok(TapSource::Inputs),
+        "out" | "output" | "outputs" => Ok(TapSource::Outputs),
+        _ => Err(format!("{s}: expected in or out")),
+    }
 }
 
 /// A channel number as typed (1-based), as an index.
@@ -326,6 +348,9 @@ impl Cmd {
                 name: if clear { None } else { text.clone() },
             },
             Cmd::Names => Command::Subscribe,
+            Cmd::Tap { source, first, channels } => Command::CreateTap { source, first, channels },
+            Cmd::Untap { id } => Command::RemoveTap { id },
+            Cmd::Taps => Command::ListTaps,
         }
     }
 }
@@ -615,7 +640,23 @@ fn render(resp: &Response) -> String {
                 w.capabilities.iter().map(|c| format!("{c:?}")).collect::<Vec<_>>().join(", ")
             }
         ),
+        Response::Tap(t) => render_tap(t),
+        Response::Taps(t) if t.is_empty() => "no taps".into(),
+        Response::Taps(t) => t.iter().map(render_tap).collect::<Vec<_>>().join("\n"),
     }
+}
+
+fn render_tap(t: &TapInfo) -> String {
+    format!(
+        "#{} {:?} {}..{} {} ({} ch){}",
+        t.id,
+        t.source,
+        t.first,
+        t.first + t.channels,
+        t.name,
+        t.channels,
+        if t.attached { " attached" } else { "" }
+    )
 }
 
 #[cfg(windows)]

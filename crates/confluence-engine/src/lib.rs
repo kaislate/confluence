@@ -21,6 +21,7 @@ pub mod positions;
 #[cfg(windows)]
 pub mod publish;
 pub mod sim;
+mod tap;
 
 #[cfg(windows)]
 pub use confluence_rt as rt;

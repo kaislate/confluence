@@ -37,6 +37,8 @@ pub enum Capability {
     Midi,
     /// RTP/UDP audio to and from other engines.
     NetworkAudio,
+    /// Read-only audio taps over shared memory (`CreateTap`).
+    AudioTap,
 }
 
 /// What an engine says about itself when a client introduces itself.
@@ -253,6 +255,21 @@ pub enum Command {
         min_version: u16,
         max_version: u16,
     },
+    /// Creates a read-only audio tap: a shared-memory stream carrying
+    /// `channels` engine channels starting at `first` (input rows or output
+    /// columns). Replies [`Response::Tap`]. Runtime only: a tap is not saved
+    /// and goes away with the engine; a client makes another when it needs one.
+    CreateTap {
+        source: TapSource,
+        first: u32,
+        channels: u32,
+    },
+    /// Removes a tap by id (its stream closes). Replies `Ok`.
+    RemoveTap {
+        id: u32,
+    },
+    /// Lists the taps. Replies [`Response::Taps`].
+    ListTaps,
 }
 
 /// One channel of a slot: an input or an output, 0-based.
@@ -693,6 +710,10 @@ pub enum Response {
     Scenes(Vec<SceneInfo>),
     /// The reply to [`Command::Hello`].
     Welcome(Welcome),
+    /// The tap just created (the reply to [`Command::CreateTap`]).
+    Tap(TapInfo),
+    /// Every tap now (the reply to [`Command::ListTaps`]).
+    Taps(Vec<TapInfo>),
 }
 
 /// Live engine numbers: in snapshots and in every telemetry event.
@@ -829,6 +850,31 @@ pub enum Event {
     Changed { version: u64, changes: Vec<Change> },
     /// Unversioned, about 10 Hz.
     Telemetry { status: EngineStatus, health: Vec<SlotHealth> },
+}
+
+/// The engine channel space a tap reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TapSource {
+    /// Input rows: device inputs and insert-bus returns.
+    Inputs,
+    /// Output columns: the mix sent to devices.
+    Outputs,
+}
+
+/// One read-only audio tap, as clients see it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TapInfo {
+    pub id: u32,
+    pub source: TapSource,
+    pub first: u32,
+    pub channels: u32,
+    /// Base name of the shared-memory stream
+    /// (`confluence_shm::Client::connect`): interleaved f32 at the engine's
+    /// rate, one block per engine block. The client sets the stream's
+    /// `client_active` while it reads; the engine writes nothing while it is 0.
+    pub name: String,
+    /// A client is attached and consuming, as of this reply.
+    pub attached: bool,
 }
 
 /// Every message on the wire carries the protocol version and a request id.
@@ -1046,6 +1092,28 @@ mod tests {
         });
         let b = postcard::to_allocvec(&welcome).unwrap();
         assert_eq!(postcard::from_bytes::<Response>(&b).unwrap(), welcome);
+    }
+
+    #[test]
+    fn tap_commands_are_appended_and_round_trip() {
+        let hello = postcard::to_allocvec(&Command::Hello { min_version: 13, max_version: 13 }).unwrap()[0];
+        let create = Command::CreateTap { source: TapSource::Outputs, first: 2, channels: 2 };
+        let b = postcard::to_allocvec(&create).unwrap();
+        assert_eq!(b[0], hello + 1, "appended: older journals still read");
+        assert_eq!(postcard::from_bytes::<Command>(&b).unwrap(), create);
+        assert!(!create.is_mutation(), "taps are runtime only, never journaled");
+        let info = TapInfo {
+            id: 1,
+            source: TapSource::Outputs,
+            first: 2,
+            channels: 2,
+            name: "confluence-tap-1-1".into(),
+            attached: false,
+        };
+        for resp in [Response::Tap(info.clone()), Response::Taps(vec![info])] {
+            let b = postcard::to_allocvec(&resp).unwrap();
+            assert_eq!(postcard::from_bytes::<Response>(&b).unwrap(), resp);
+        }
     }
 
     #[test]

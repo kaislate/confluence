@@ -19,6 +19,7 @@ clap = { version = "4", features = ["derive"] }
 confluence-client = { path = "../confluence-client" }
 confluence-net = { path = "../confluence-net" }
 confluence-plugin-host = { path = "../confluence-plugin-host" }
+confluence-shm = { path = "../confluence-shm" }
 confluence-provider-asio = { path = "../confluence-provider-asio" }
 confluence-provider-wasapi = { path = "../confluence-provider-wasapi" }
 confluence-provider-vasio = { path = "../confluence-provider-vasio" }

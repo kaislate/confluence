@@ -1010,6 +1010,7 @@ dependencies = [
  "confluence-provider-wasapi",
  "confluence-rt",
  "confluence-script",
+ "confluence-shm",
  "confluence-vasio",
  "serde",
  "serde_json",

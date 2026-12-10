@@ -112,6 +112,28 @@ fn control_journal_and_restart() {
 }
 
 #[test]
+fn taps_are_created_listed_and_removed_over_the_pipe() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = dir.path().join("journal.bin");
+    let pipe = format!("confluence-tap-test-{}", std::process::id());
+
+    let child = spawn(&pipe, &journal);
+    let mut c = Client::connect(&pipe, Duration::from_secs(10)).unwrap();
+    let Response::Tap(t) =
+        c.call(Command::CreateTap { source: confluence_api::TapSource::Outputs, first: 0, channels: 2 }).unwrap()
+    else {
+        panic!("CreateTap must be answered with the tap")
+    };
+    assert_eq!((t.id, t.source, t.first, t.channels, t.attached), (1, confluence_api::TapSource::Outputs, 0, 2, false));
+    assert!(t.name.starts_with("confluence-tap-"), "{}", t.name);
+    assert_eq!(c.call(Command::ListTaps).unwrap(), Response::Taps(vec![t.clone()]));
+    assert_eq!(c.call(Command::RemoveTap { id: t.id }).unwrap(), Response::Ok);
+    assert_eq!(c.call(Command::ListTaps).unwrap(), Response::Taps(Vec::new()));
+    assert!(matches!(c.call(Command::RemoveTap { id: t.id }).unwrap(), Response::Error(_)), "no tap any more");
+    shutdown(child, &mut c);
+}
+
+#[test]
 fn hello_reports_versions_and_capabilities() {
     let dir = tempfile::tempdir().unwrap();
     let journal = dir.path().join("journal.bin");
@@ -124,7 +146,14 @@ fn hello_reports_versions_and_capabilities() {
     };
     assert_eq!(w.version, confluence_api::API_VERSION);
     assert!(w.min_version <= w.version && w.version <= w.max_version, "{w:?}");
-    for cap in [Capability::Meters, Capability::Plugins, Capability::Scenes, Capability::Scripts, Capability::Midi] {
+    for cap in [
+        Capability::Meters,
+        Capability::Plugins,
+        Capability::Scenes,
+        Capability::Scripts,
+        Capability::Midi,
+        Capability::AudioTap,
+    ] {
         assert!(w.capabilities.contains(&cap), "{cap:?} missing: {:?}", w.capabilities);
     }
     // A client that cannot possibly share a version is refused, not ignored.
