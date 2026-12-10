@@ -68,6 +68,10 @@ A tap is a read-only copy of engine channels for another program (a visualizer, 
 
 The client connects to the `name` in the reply, sets the stream's `client_active` while it reads, and gets interleaved f32 at the engine's rate, one engine block at a time. The engine drops a block rather than wait when the client falls behind. Taps are runtime-only: they are not saved and go away with the engine.
 
+### Network audio
+
+Engines on this machine can stream to each other out of the box (`net-out` / `net-in` devices, and `peers` lists what is found). Listening is bound to `127.0.0.1` by default. To reach another machine, start the engine with `--net-bind 0.0.0.0`: traffic is unauthenticated and unencrypted until pairing lands, so do that only on a network you trust.
+
 ## VASIO (virtual ASIO for DAWs)
 
 `confluence_vasio.dll` gives DAWs eight ASIO drivers, "Confluence VASIO 1" to "8". Register it once from an **administrator** terminal (`regsvr32 /u` removes it):

@@ -84,8 +84,10 @@ mod app {
         /// Do not open MIDI devices (tests; MIDI can still be injected over the pipe).
         #[arg(long)]
         no_midi: bool,
-        /// Address network audio listens on (default: every interface).
-        #[arg(long, default_value = "0.0.0.0")]
+        /// Address network audio listens on. The default is this machine only;
+        /// pass 0.0.0.0 to reach other machines (traffic is unauthenticated and
+        /// unencrypted until pairing lands, so only on a network you trust).
+        #[arg(long, default_value = "127.0.0.1")]
         net_bind: std::net::IpAddr,
         /// UDP port for network audio (0: any free port).
         #[arg(long, default_value_t = confluence_net::DEFAULT_PORT)]
@@ -129,7 +131,9 @@ mod app {
         };
         let name =
             args.net_name.clone().or_else(|| std::env::var("COMPUTERNAME").ok()).unwrap_or_else(|| "Confluence".into());
-        let discovery: Box<dyn Discovery> = if args.no_net_discovery {
+        // A loopback-only engine is unreachable from the network: advertising it
+        // would only leak that it exists and send peers to an address they cannot use.
+        let discovery: Box<dyn Discovery> = if args.no_net_discovery || args.net_bind.is_loopback() {
             Box::new(FakeDiscovery::default())
         } else {
             match DnsSd::start(&name, host.port(), id) {
@@ -140,7 +144,16 @@ mod app {
                 }
             }
         };
-        eprintln!("confluence-engine: network audio on UDP port {} as {name}", host.port());
+        if args.net_bind.is_loopback() {
+            eprintln!("confluence-engine: network audio on UDP port {} as {name} (this machine only)", host.port());
+        } else {
+            eprintln!(
+                "confluence-engine: warning: network audio is unauthenticated and unencrypted; \
+                 anyone who can reach UDP port {} can send audio or listen in",
+                host.port()
+            );
+            eprintln!("confluence-engine: network audio on UDP port {} as {name}", host.port());
+        }
         Some(NetCtx::new(host, discovery))
     }
 
