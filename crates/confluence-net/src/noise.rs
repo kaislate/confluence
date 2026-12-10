@@ -31,18 +31,31 @@ pub const MAGIC: [u8; 6] = *b"CFPAIR";
 pub const VERSION: u8 = 2;
 
 /// Frames one Noise message (handshake or seed) for the pairing socket.
-pub fn frame(message: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(MAGIC.len() + 1 + message.len());
+pub fn frame(pattern: Pattern, message: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(MAGIC.len() + 2 + message.len());
     out.extend_from_slice(&MAGIC);
     out.push(VERSION);
+    out.push(match pattern {
+        Pattern::Xx => 1,
+        Pattern::Ik => 2,
+    });
     out.extend_from_slice(message);
     out
 }
 
-/// The Noise message inside a pairing datagram, or `None` if it is not one.
-pub fn unframe(bytes: &[u8]) -> Option<&[u8]> {
-    let header = MAGIC.len() + 1;
-    (bytes.len() > header && bytes.starts_with(&MAGIC) && bytes[MAGIC.len()] == VERSION).then(|| &bytes[header..])
+/// The pattern and Noise message inside a pairing datagram, or `None` if it
+/// is not one.
+pub fn unframe(bytes: &[u8]) -> Option<(Pattern, &[u8])> {
+    let header = MAGIC.len() + 2;
+    if bytes.len() <= header || !bytes.starts_with(&MAGIC) || bytes[MAGIC.len()] != VERSION {
+        return None;
+    }
+    let pattern = match bytes[MAGIC.len() + 1] {
+        1 => Pattern::Xx,
+        2 => Pattern::Ik,
+        _ => return None,
+    };
+    Some((pattern, &bytes[header..]))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -275,6 +288,18 @@ mod tests {
         let mut m2 = hb.write().unwrap();
         m2[5] ^= 1;
         assert!(ha.read(&m2).is_err());
+    }
+
+    #[test]
+    fn framed_messages_name_their_pattern_and_rtp_is_not_ours() {
+        for p in [Pattern::Xx, Pattern::Ik] {
+            let bytes = frame(p, b"hello");
+            assert_eq!(unframe(&bytes), Some((p, &b"hello"[..])));
+        }
+        assert_eq!(unframe(&[0x80, 0x60, 0, 1]), None, "RTP");
+        let mut bad = frame(Pattern::Xx, b"x");
+        bad[7] = 9;
+        assert_eq!(unframe(&bad), None, "unknown pattern");
     }
 
     #[test]

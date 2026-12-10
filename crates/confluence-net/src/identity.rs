@@ -119,6 +119,24 @@ pub fn fingerprint(peer: &PublicKey) -> String {
         .join(" ")
 }
 
+/// Bytes as lowercase hex (keys, tags, fingerprints).
+pub fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A 32-byte key from 64 hex digits.
+pub fn key_from_hex(s: &str) -> Option<[u8; 32]> {
+    let s = s.trim();
+    if s.len() != 64 {
+        return None;
+    }
+    let mut key = [0u8; 32];
+    for (i, b) in key.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(key)
+}
+
 /// One 32-byte key from a shared secret and a context: the transcript of who
 /// is talking to whom, in which direction. Both sides must build the same
 /// context for the same key.

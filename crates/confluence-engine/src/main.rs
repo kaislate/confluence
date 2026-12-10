@@ -831,6 +831,7 @@ mod app {
                 Err(e) => eprintln!("confluence-engine: warning: pairing is off: {e}"),
             }
             devices = devices.with_net(net);
+            warnings.extend(devices.restore_paired());
         }
         let master = match asio_master {
             Some((name, mut dev)) => {
@@ -963,6 +964,10 @@ mod app {
                 // Network streams whose engine was not found come back once it is.
                 let State { devices, engine, .. } = &mut *s;
                 devices.retry_offline_net(engine);
+                // A pairing completed on the network thread is written down here.
+                if let Some(e) = devices.sync_paired() {
+                    eprintln!("confluence-engine: warning: {e}");
+                }
                 // App captures follow their app: offline when it exits, back when it runs.
                 if ticks.is_multiple_of(FOLLOW_APPS_TICKS) {
                     devices.follow_apps(engine, &confluence_provider_wasapi::process_alive, &|name| {

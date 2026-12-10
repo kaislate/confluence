@@ -173,6 +173,57 @@ fn two_hosts_pair_once_both_sides_approve() {
     assert_eq!(b.paired_peers()[0].key, puba.to_bytes());
 }
 
+/// Pairs two hosts (both ends approve), so their streams are sealed.
+fn pair_hosts(a: &NetHost, b: &NetHost) {
+    a.set_identity(identity("pa"));
+    b.set_identity(identity("pb"));
+    let (addr_a, addr_b) = (SocketAddr::new(LOCAL, a.port()), SocketAddr::new(LOCAL, b.port()));
+    a.pair_with(addr_b).unwrap();
+    wait_for("the initiator's request", || !a.pair_requests().is_empty());
+    a.pair_approve(addr_b).unwrap();
+    wait_for("the responder's request", || !b.pair_requests().is_empty());
+    b.pair_approve(addr_a).unwrap();
+    wait_for("both paired", || !a.paired_peers().is_empty() && !b.paired_peers().is_empty());
+}
+
+#[test]
+fn paired_hosts_carry_sealed_audio() {
+    let (a, b) = (start(), start());
+    pair_hosts(&a, &b);
+    let tap = Tap::default();
+    let _rx = b.add_receiver(LOCAL, "Main", 2, 48_000, Box::new(tap.clone()));
+    let dest = SocketAddr::new(LOCAL, b.port());
+    let (mut side, _tx) = a.add_sender(SendSpec { dest, stream: "Main".into(), channels: 2, rate: 48_000 });
+    stream(&mut side, 2, 40);
+    // The receiver has an opener, so only a correctly sealed stream plays.
+    wait_for("sealed frames", || tap.0.lock().unwrap().len() >= whole(40) * 2);
+    let got = tap.0.lock().unwrap().clone();
+    assert!(got.chunks(2).all(|f| (f[0] - 0.01).abs() < 1e-6 && (f[1] - 0.02).abs() < 1e-6));
+}
+
+#[test]
+fn pinned_peers_reconnect_without_a_person() {
+    let (a, b) = (start(), start());
+    let (ida, idb) = (identity("ra"), identity("rb"));
+    let (puba, pubb) = (ida.public(), idb.public());
+    a.set_identity(ida);
+    b.set_identity(idb);
+    let (addr_a, addr_b) = (SocketAddr::new(LOCAL, a.port()), SocketAddr::new(LOCAL, b.port()));
+    // As after a restart: both remember the other's key, neither has a session.
+    a.add_paired(pubb.to_bytes(), addr_b);
+    b.add_paired(puba.to_bytes(), addr_a);
+    a.pair_reconnect(addr_b, pubb.to_bytes()).unwrap();
+    assert!(a.pair_requests().is_empty() && b.pair_requests().is_empty(), "no approval needed");
+
+    let tap = Tap::default();
+    let _rx = b.add_receiver(LOCAL, "Main", 2, 48_000, Box::new(tap.clone()));
+    let dest = SocketAddr::new(LOCAL, b.port());
+    let (mut side, _tx) = a.add_sender(SendSpec { dest, stream: "Main".into(), channels: 2, rate: 48_000 });
+    stream(&mut side, 2, 40);
+    // Only a completed reconnect gives the streams their keys.
+    wait_for("reconnected sealed frames", || tap.0.lock().unwrap().len() >= whole(40) * 2);
+}
+
 #[test]
 fn a_stream_at_another_rate_is_refused_and_counts_as_silent() {
     let (a, b) = (start(), start());
