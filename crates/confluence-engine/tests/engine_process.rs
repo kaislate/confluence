@@ -161,6 +161,104 @@ fn hello_reports_versions_and_capabilities() {
     shutdown(child, &mut c);
 }
 
+/// An engine with its own files, network port, identity and VASIO namespace,
+/// so two can run at once.
+fn spawn_own(pipe: &str, dir: &std::path::Path, tag: &str, port: u16) -> Engine {
+    let mut cmd = Process::new(env!("CARGO_BIN_EXE_confluence-engine"));
+    cmd.env(confluence_provider_vasio::NAMESPACE_VAR, format!("test-{}-{tag}", std::process::id())).env(
+        confluence_provider_vasio::config::ROOT_VAR,
+        format!(r"Software\ConfluenceTest\VASIO.{}.{tag}", std::process::id()),
+    );
+    cmd.arg("--pipe").arg(pipe);
+    cmd.arg("--journal").arg(dir.join(format!("{tag}-journal.bin")));
+    cmd.arg("--devices").arg(dir.join(format!("{tag}-devices.json")));
+    cmd.arg("--identity").arg(dir.join(format!("{tag}-identity.key")));
+    cmd.args(["--no-midi", "--no-net-discovery", "--net-bind", "127.0.0.1"]);
+    cmd.arg("--net-port").arg(port.to_string());
+    Engine(Some(cmd.spawn().unwrap()))
+}
+
+fn wait_for(mut call: impl FnMut() -> Response, ok: impl Fn(&Response) -> bool) -> Response {
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let r = call();
+        if ok(&r) {
+            return r;
+        }
+        assert!(std::time::Instant::now() < until, "timed out waiting for pairing, last: {r:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn two_engines_pair_over_the_control_api() {
+    use confluence_net::identity::{fingerprint, Identity};
+
+    let dir = tempfile::tempdir().unwrap();
+    // Held together so the two ports differ, then released for the engines.
+    let (s1, s2) =
+        (std::net::UdpSocket::bind("127.0.0.1:0").unwrap(), std::net::UdpSocket::bind("127.0.0.1:0").unwrap());
+    let (port_a, port_b) = (s1.local_addr().unwrap().port(), s2.local_addr().unwrap().port());
+    drop((s1, s2));
+    let (pipe_a, pipe_b) =
+        (format!("confluence-pair-a-{}", std::process::id()), format!("confluence-pair-b-{}", std::process::id()));
+
+    let ea = spawn_own(&pipe_a, dir.path(), "a", port_a);
+    let eb = spawn_own(&pipe_b, dir.path(), "b", port_b);
+    let mut ca = Client::connect(&pipe_a, Duration::from_secs(10)).unwrap();
+    let mut cb = Client::connect(&pipe_b, Duration::from_secs(10)).unwrap();
+    let (addr_a, addr_b) = (format!("127.0.0.1:{port_a}"), format!("127.0.0.1:{port_b}"));
+
+    // The engines write their identities as they start; wait for the files.
+    let identity_file = |path: std::path::PathBuf| {
+        let until = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(id) = Identity::load(&path).unwrap() {
+                return id;
+            }
+            assert!(std::time::Instant::now() < until, "{} never appeared", path.display());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let ida = identity_file(dir.path().join("a-identity.key"));
+    let idb = identity_file(dir.path().join("b-identity.key"));
+    let (puba, pubb) = (ida.public(), idb.public());
+    let (fa, fb) = (fingerprint(&puba), fingerprint(&pubb));
+
+    assert_eq!(ca.call(Command::StartPairing { address: addr_b.clone() }).unwrap(), Response::Ok);
+    let Response::Pairings(rb) =
+        wait_for(|| cb.call(Command::ListPairings).unwrap(), |r| matches!(r, Response::Pairings(p) if !p.is_empty()))
+    else {
+        panic!()
+    };
+    assert_eq!((rb[0].address.as_str(), rb[0].fingerprint.as_str()), (addr_a.as_str(), fa.as_str()));
+    assert_eq!(cb.call(Command::ApprovePairing { address: addr_a.clone() }).unwrap(), Response::Ok);
+
+    let Response::Pairings(ra) =
+        wait_for(|| ca.call(Command::ListPairings).unwrap(), |r| matches!(r, Response::Pairings(p) if !p.is_empty()))
+    else {
+        panic!()
+    };
+    assert_eq!((ra[0].address.as_str(), ra[0].fingerprint.as_str()), (addr_b.as_str(), fb.as_str()));
+    assert_eq!(ca.call(Command::ApprovePairing { address: addr_b.clone() }).unwrap(), Response::Ok);
+
+    let Response::Paired(pa) =
+        wait_for(|| ca.call(Command::ListPaired).unwrap(), |r| matches!(r, Response::Paired(p) if !p.is_empty()))
+    else {
+        panic!()
+    };
+    assert_eq!(pa[0].peer, pubb.to_bytes(), "a pinned b's key");
+    let Response::Paired(pb) =
+        wait_for(|| cb.call(Command::ListPaired).unwrap(), |r| matches!(r, Response::Paired(p) if !p.is_empty()))
+    else {
+        panic!()
+    };
+    assert_eq!(pb[0].peer, puba.to_bytes(), "b pinned a's key");
+
+    shutdown(ea, &mut ca);
+    shutdown(eb, &mut cb);
+}
+
 #[test]
 fn killed_engine_keeps_acknowledged_changes() {
     let dir = tempfile::tempdir().unwrap();

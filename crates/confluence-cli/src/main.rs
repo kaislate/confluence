@@ -180,6 +180,16 @@ enum Cmd {
     Untap { id: u32 },
     /// List taps.
     Taps,
+    /// Start pairing with the engine at ADDRESS (ip:port); both ends then approve.
+    Pair { address: String },
+    /// Approve the pairing with ADDRESS after comparing its fingerprint.
+    Approve { address: String },
+    /// Refuse the pairing with ADDRESS.
+    Deny { address: String },
+    /// List pairings waiting for a person.
+    Pairings,
+    /// List peers both ends approved.
+    Paired,
 }
 
 fn parse_tap_source(s: &str) -> Result<TapSource, String> {
@@ -351,6 +361,11 @@ impl Cmd {
             Cmd::Tap { source, first, channels } => Command::CreateTap { source, first, channels },
             Cmd::Untap { id } => Command::RemoveTap { id },
             Cmd::Taps => Command::ListTaps,
+            Cmd::Pair { ref address } => Command::StartPairing { address: address.clone() },
+            Cmd::Approve { ref address } => Command::ApprovePairing { address: address.clone() },
+            Cmd::Deny { ref address } => Command::DenyPairing { address: address.clone() },
+            Cmd::Pairings => Command::ListPairings,
+            Cmd::Paired => Command::ListPaired,
         }
     }
 }
@@ -643,7 +658,22 @@ fn render(resp: &Response) -> String {
         Response::Tap(t) => render_tap(t),
         Response::Taps(t) if t.is_empty() => "no taps".into(),
         Response::Taps(t) => t.iter().map(render_tap).collect::<Vec<_>>().join("\n"),
+        Response::Pairings(p) if p.is_empty() => "no pairings".into(),
+        Response::Pairings(p) => p
+            .iter()
+            .map(|r| format!("{}  {:?}  {}  peer {}", r.address, r.state, r.fingerprint, hex(&r.peer)))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Response::Paired(p) if p.is_empty() => "no paired peers".into(),
+        Response::Paired(p) => {
+            p.iter().map(|r| format!("{}  {}", hex(&r.peer), r.address)).collect::<Vec<_>>().join("\n")
+        }
     }
+}
+
+/// Bytes as lowercase hex (keys and fingerprints).
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn render_tap(t: &TapInfo) -> String {

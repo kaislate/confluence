@@ -25,6 +25,26 @@ pub const XX: &str = "Noise_XX_25519_ChaChaPoly_SHA256";
 /// Reconnect to a pinned peer.
 pub const IK: &str = "Noise_IK_25519_ChaChaPoly_SHA256";
 
+/// The same magic the static exchange uses; the version says which protocol.
+pub const MAGIC: [u8; 6] = *b"CFPAIR";
+/// Version of the Noise framing (1 is [`crate::pairing`]).
+pub const VERSION: u8 = 2;
+
+/// Frames one Noise message (handshake or seed) for the pairing socket.
+pub fn frame(message: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(MAGIC.len() + 1 + message.len());
+    out.extend_from_slice(&MAGIC);
+    out.push(VERSION);
+    out.extend_from_slice(message);
+    out
+}
+
+/// The Noise message inside a pairing datagram, or `None` if it is not one.
+pub fn unframe(bytes: &[u8]) -> Option<&[u8]> {
+    let header = MAGIC.len() + 1;
+    (bytes.len() > header && bytes.starts_with(&MAGIC) && bytes[MAGIC.len()] == VERSION).then(|| &bytes[header..])
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pattern {
     Xx,

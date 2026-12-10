@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use confluence_core::buffer::PlanarBuffer;
 use confluence_net::host::{FrameSink, NetHost, SendSpec};
+use confluence_net::identity::{fingerprint, Identity};
 
 const LOCAL: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
@@ -141,6 +142,35 @@ fn a_removed_receiver_gets_nothing_more_and_silence_is_reported() {
     std::thread::sleep(Duration::from_millis(100));
     assert_eq!(tap.0.lock().unwrap().len(), before, "removed");
     wait_for("heard instead", || !b.heard().is_empty());
+}
+
+fn identity(name: &str) -> Identity {
+    let path = std::env::temp_dir().join(format!("confluence-host-pair-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    Identity::load_or_create(&path).unwrap()
+}
+
+#[test]
+fn two_hosts_pair_once_both_sides_approve() {
+    let (a, b) = (start(), start());
+    let (ida, idb) = (identity("ha"), identity("hb"));
+    let (puba, pubb) = (ida.public(), idb.public());
+    a.set_identity(ida);
+    b.set_identity(idb);
+    let (addr_a, addr_b) = (SocketAddr::new(LOCAL, a.port()), SocketAddr::new(LOCAL, b.port()));
+
+    a.pair_with(addr_b).unwrap();
+    wait_for("the initiator's request", || !a.pair_requests().is_empty());
+    assert_eq!(a.pair_requests()[0].fingerprint, fingerprint(&pubb), "a is shown b's fingerprint");
+    a.pair_approve(addr_b).unwrap();
+
+    wait_for("the responder's request", || !b.pair_requests().is_empty());
+    assert_eq!(b.pair_requests()[0].fingerprint, fingerprint(&puba), "b is shown a's fingerprint");
+    b.pair_approve(addr_a).unwrap();
+
+    wait_for("both paired", || !a.paired_peers().is_empty() && !b.paired_peers().is_empty());
+    assert_eq!(a.paired_peers()[0].key, pubb.to_bytes(), "each keeps the other's key");
+    assert_eq!(b.paired_peers()[0].key, puba.to_bytes());
 }
 
 #[test]

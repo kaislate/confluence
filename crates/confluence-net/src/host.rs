@@ -14,8 +14,12 @@ use confluence_api::NetStats;
 use confluence_core::bridge::InputDeviceSide;
 use confluence_core::buffer::PlanarBuffer;
 use rtrb::{Consumer, Producer, RingBuffer};
+use x25519_dalek::PublicKey;
 
+use crate::identity::{fingerprint, Identity};
+use crate::noise::{self, Handshake, Keys};
 use crate::packet::{self, Format, Header};
+use crate::pairing::SessionKeys;
 use crate::receiver::{Receiver, ReceiverStats};
 
 /// A stream not heard for this long drops off the list.
@@ -29,6 +33,12 @@ const TICK: Duration = Duration::from_millis(1);
 const SOCKET_BUFFER: i32 = 1 << 20;
 /// Frames a send slot may queue before the network thread takes them.
 const SEND_RING_FRAMES: usize = 16_384;
+/// Most pairing sessions at once: an unsolicited handshake cannot grow it further.
+const MAX_PAIRINGS: usize = 16;
+/// A pairing that makes no progress for this long is dropped (a person may be slow).
+const PAIR_TIMEOUT: Duration = Duration::from_secs(120);
+/// Both ends bind their handshake to this; anything else cannot finish.
+const PAIR_PROLOGUE: &[u8] = b"confluence pairing";
 
 /// Where a receive stream's audio goes: the slot's bridge (or a test tap).
 pub trait FrameSink: Send {
@@ -97,12 +107,146 @@ struct SendEntry {
     packets: Arc<AtomicU64>,
 }
 
+/// How far a pairing session has got.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PairState {
+    /// Handshake messages going both ways.
+    Handshaking,
+    /// The handshake proved the peer's key: a person is asked about it.
+    Asking,
+    /// Approved: our seed is sent, waiting for the peer's.
+    Seeding,
+}
+
+/// A pairing session waiting for a person, as the control side sees it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PairRequest {
+    pub addr: SocketAddr,
+    /// The peer's static public key.
+    pub peer: [u8; 32],
+    /// What to compare with the other machine's screen.
+    pub fingerprint: String,
+    pub state: PairState,
+}
+
+/// A peer both ends approved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PairedPeer {
+    pub key: [u8; 32],
+    pub addr: SocketAddr,
+}
+
+/// One pairing in progress: the Noise handshake, then the seed exchange.
+struct PairSession {
+    state: PairState,
+    /// Our turn to write a handshake message.
+    my_turn: bool,
+    handshake: Option<Handshake>,
+    /// After approval: the exchange that makes the audio keys.
+    keys: Option<Keys>,
+    /// The peer approved first and its seed message is waiting.
+    peer_seed: Option<Vec<u8>>,
+    /// The peer's static key, once the handshake has carried it.
+    peer: Option<[u8; 32]>,
+    outbox: Vec<Vec<u8>>,
+    updated: Instant,
+}
+
+impl PairSession {
+    fn start(handshake: Handshake, initiated: bool) -> Self {
+        Self {
+            state: PairState::Handshaking,
+            my_turn: initiated,
+            handshake: Some(handshake),
+            keys: None,
+            peer_seed: None,
+            peer: None,
+            outbox: Vec::new(),
+            updated: Instant::now(),
+        }
+    }
+
+    /// Queues the next handshake message if it is our turn, and moves to
+    /// Asking once the handshake is finished.
+    fn pump(&mut self) -> Result<(), String> {
+        let Some(h) = self.handshake.as_mut() else { return Ok(()) };
+        if !h.is_finished() && self.my_turn {
+            let msg = h.write().map_err(|e| e.to_string())?;
+            self.outbox.push(noise::frame(&msg));
+            self.my_turn = false;
+        }
+        if h.is_finished() {
+            self.state = PairState::Asking;
+            self.peer = h.peer_static().map(|k| k.to_bytes());
+        }
+        Ok(())
+    }
+
+    /// Handles one framed message; `Some(keys)` when the exchange completes.
+    fn receive(&mut self, msg: &[u8]) -> Result<Option<SessionKeys>, String> {
+        self.updated = Instant::now();
+        match self.state {
+            PairState::Asking => {
+                // The peer approved first: keep its seed until we do.
+                self.peer_seed = Some(msg.to_vec());
+                Ok(None)
+            }
+            PairState::Seeding => {
+                let keys = self.keys.take().ok_or("no seed exchange in progress")?;
+                keys.finish(msg).map(Some).map_err(|e| e.to_string())
+            }
+            PairState::Handshaking => {
+                let h = self.handshake.as_mut().ok_or("no handshake in progress")?;
+                h.read(msg).map_err(|e| e.to_string())?;
+                self.my_turn = true;
+                self.pump()?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// The user approved: queues our seed message, and completes at once if
+    /// the peer's is already here.
+    fn approve(&mut self) -> Result<Option<SessionKeys>, String> {
+        if self.state != PairState::Asking {
+            return Err("nothing to approve".into());
+        }
+        let h = self.handshake.take().ok_or("no handshake to finish")?;
+        let seed = noise::random_seed().map_err(|e| e.to_string())?;
+        let (keys, msg) = h.exchange(seed).map_err(|e| e.to_string())?;
+        self.outbox.push(noise::frame(&msg));
+        self.keys = Some(keys);
+        self.state = PairState::Seeding;
+        match self.peer_seed.take() {
+            Some(peer) => {
+                let keys = self.keys.take().ok_or("no seed exchange in progress")?;
+                keys.finish(&peer).map(Some).map_err(|e| e.to_string())
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn request(&self, addr: SocketAddr) -> Option<PairRequest> {
+        if self.state != PairState::Asking {
+            return None;
+        }
+        let peer = self.peer?;
+        Some(PairRequest { addr, peer, fingerprint: fingerprint(&PublicKey::from(peer)), state: self.state })
+    }
+}
+
 #[derive(Default)]
 struct Inner {
     next_id: u64,
     receivers: Vec<RecvEntry>,
     senders: Vec<SendEntry>,
     heard: HashMap<(IpAddr, String), (u8, u32, Instant)>,
+    /// The engine's identity, when pairing is available.
+    identity: Option<Identity>,
+    /// Pairings in progress, by peer address.
+    pairings: HashMap<SocketAddr, PairSession>,
+    /// Peers both ends approved, by their static public key.
+    paired: HashMap<[u8; 32], PairedPeer>,
 }
 
 fn lock(m: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
@@ -254,6 +398,68 @@ impl NetHost {
         v.sort_by(|a, b| (a.from, &a.stream).cmp(&(b.from, &b.stream)));
         v
     }
+
+    /// Gives the host the engine's identity: pairing is unavailable without it.
+    pub fn set_identity(&self, identity: Identity) {
+        lock(&self.inner).identity = Some(identity);
+    }
+
+    /// Starts a first-contact (XX) pairing with `addr`. Each side approves the
+    /// other's fingerprint with [`pair_approve`](Self::pair_approve).
+    pub fn pair_with(&self, addr: SocketAddr) -> Result<(), String> {
+        let mut g = lock(&self.inner);
+        if g.pairings.contains_key(&addr) {
+            return Err(format!("{addr} is already being paired"));
+        }
+        if g.pairings.len() >= MAX_PAIRINGS {
+            return Err("too many pairings at once".into());
+        }
+        let identity = g.identity.as_ref().ok_or("this engine has no identity")?;
+        let h = Handshake::xx(identity, PAIR_PROLOGUE).map_err(|e| e.to_string())?;
+        let mut session = PairSession::start(h, true);
+        session.pump()?;
+        g.pairings.insert(addr, session);
+        Ok(())
+    }
+
+    /// Pairings waiting for a person, on either side.
+    pub fn pair_requests(&self) -> Vec<PairRequest> {
+        let g = lock(&self.inner);
+        let mut v: Vec<_> = g.pairings.iter().filter_map(|(addr, s)| s.request(*addr)).collect();
+        v.sort_by_key(|r| r.addr);
+        v
+    }
+
+    /// Approves the peer at `addr`: sends our seed. True when the exchange
+    /// completed at once (the peer had approved first).
+    pub fn pair_approve(&self, addr: SocketAddr) -> Result<bool, String> {
+        let mut g = lock(&self.inner);
+        let Some(session) = g.pairings.get_mut(&addr) else {
+            return Err(format!("no pairing with {addr}"));
+        };
+        let done = session.approve()?.is_some();
+        let peer = session.peer;
+        if done {
+            if let Some(peer) = peer {
+                g.paired.insert(peer, PairedPeer { key: peer, addr });
+            }
+            g.pairings.remove(&addr);
+        }
+        Ok(done)
+    }
+
+    /// Refuses the pairing with `addr` (true if there was one).
+    pub fn pair_deny(&self, addr: SocketAddr) -> bool {
+        lock(&self.inner).pairings.remove(&addr).is_some()
+    }
+
+    /// Peers both ends approved.
+    pub fn paired_peers(&self) -> Vec<PairedPeer> {
+        let g = lock(&self.inner);
+        let mut v: Vec<_> = g.paired.values().cloned().collect();
+        v.sort_by_key(|p| p.key);
+        v
+    }
 }
 
 impl Drop for NetHost {
@@ -398,7 +604,7 @@ fn run(socket: UdpSocket, inner: Arc<Mutex<Inner>>, stop: Arc<AtomicBool>) {
             match socket.recv_from(&mut buf) {
                 Ok((n, from)) => {
                     let now = confluence_rt::now_seconds();
-                    receive(&mut g, &buf[..n], from.ip(), now, &mut samples);
+                    receive(&mut g, &buf[..n], from, now, &mut samples);
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                 // Windows reports an ICMP "port unreachable" from an earlier send this way.
@@ -417,10 +623,26 @@ fn run(socket: UdpSocket, inner: Arc<Mutex<Inner>>, stop: Arc<AtomicBool>) {
         for s in &mut g.senders {
             send(&socket, s);
         }
+        // Pairing: what the sessions queued goes out, and stalled ones go away.
+        for (addr, session) in &mut g.pairings {
+            for msg in session.outbox.drain(..) {
+                let _ = socket.send_to(&msg, addr);
+            }
+        }
+        g.pairings.retain(|_, s| s.updated.elapsed() < PAIR_TIMEOUT);
     }
 }
 
-fn receive(g: &mut Inner, data: &[u8], from: IpAddr, now: f64, samples: &mut [f32]) {
+fn receive(g: &mut Inner, data: &[u8], from: SocketAddr, now: f64, samples: &mut [f32]) {
+    if let Some(msg) = noise::unframe(data) {
+        pairing_receive(g, msg, from);
+        return;
+    }
+    if data.starts_with(&crate::pairing::MAGIC) {
+        // The static exchange is not carried on this socket.
+        return;
+    }
+    let from = from.ip();
     let p = match packet::parse(data) {
         Ok(p) => p,
         Err(_) => {
@@ -452,6 +674,44 @@ fn receive(g: &mut Inner, data: &[u8], from: IpAddr, now: f64, samples: &mut [f3
     // A packet this stream cannot play is no sign of life.
     if s.stats.mismatched == refused {
         s.last_packet = Some(Instant::now());
+    }
+}
+
+/// One framed Noise message from `from`: advances that pairing, or answers an
+/// unsolicited Hello as the responder.
+fn pairing_receive(g: &mut Inner, msg: &[u8], from: SocketAddr) {
+    let mut handled = None;
+    if let Some(session) = g.pairings.get_mut(&from) {
+        handled = Some((session.receive(msg), session.peer));
+    }
+    if let Some((outcome, peer)) = handled {
+        match outcome {
+            Ok(Some(_keys)) => {
+                if let Some(peer) = peer {
+                    g.paired.insert(peer, PairedPeer { key: peer, addr: from });
+                }
+                g.pairings.remove(&from);
+            }
+            Ok(None) => {}
+            // A broken exchange is dropped; the people can start again.
+            Err(_) => {
+                g.pairings.remove(&from);
+            }
+        }
+        return;
+    }
+    if g.pairings.len() >= MAX_PAIRINGS {
+        return;
+    }
+    let Some(identity) = g.identity.as_ref() else { return };
+    let Ok(mut h) = Handshake::xx_responder(identity, PAIR_PROLOGUE) else { return };
+    if h.read(msg).is_err() {
+        return;
+    }
+    let mut session = PairSession::start(h, false);
+    session.my_turn = true;
+    if session.pump().is_ok() {
+        g.pairings.insert(from, session);
     }
 }
 

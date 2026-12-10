@@ -700,6 +700,11 @@ impl DeviceManager {
         self.net.as_ref().map(|n| n.discovery.peers()).unwrap_or_default()
     }
 
+    /// The network host, if network audio is on.
+    pub fn net_host(&self) -> Option<&NetHost> {
+        self.net.as_ref().map(|n| &n.host)
+    }
+
     /// Network streams that can be added: one send per engine found, one
     /// receive per stream heard (`<engine or address>/<stream>`).
     pub fn net_devices(&self) -> Vec<DeviceInfo> {
