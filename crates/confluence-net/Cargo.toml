@@ -19,6 +19,8 @@ hkdf.workspace = true
 getrandom.workspace = true
 postcard.workspace = true
 thiserror.workspace = true
+snow.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 tempfile = "3"

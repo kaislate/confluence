@@ -84,6 +84,16 @@ impl Identity {
         PublicKey::from(&self.secret)
     }
 
+    /// Runs `f` with the secret key bytes, for a handshake library that needs
+    /// them (Noise). The copy is zeroized afterwards; prefer [`agree`](Self::agree).
+    pub fn with_secret<R>(&self, f: impl FnOnce(&[u8; 32]) -> R) -> R {
+        use zeroize::Zeroize;
+        let mut bytes = self.secret.to_bytes();
+        let out = f(&bytes);
+        bytes.zeroize();
+        out
+    }
+
     /// The raw shared secret with `peer`, or `None` if it is a low-order point
     /// (which would make the secret all zeros).
     pub fn agree(&self, peer: &PublicKey) -> Option<[u8; 32]> {
