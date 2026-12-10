@@ -16,14 +16,68 @@
 use sha2::{Digest, Sha256};
 use snow::{params::NoiseParams, Builder, HandshakeState, TransportState};
 use x25519_dalek::PublicKey;
+use zeroize::Zeroize;
 
 use crate::identity::{derive_key, Identity};
-use crate::pairing::SessionKeys;
+
+/// The two directions of one paired session. The initiator's stream uses the
+/// first key to send and the second to receive; the responder the reverse.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SessionKeys {
+    pub initiator_to_responder: [u8; 32],
+    pub responder_to_initiator: [u8; 32],
+}
+
+impl std::fmt::Debug for SessionKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionKeys").finish_non_exhaustive()
+    }
+}
+
+impl Drop for SessionKeys {
+    fn drop(&mut self) {
+        self.initiator_to_responder.zeroize();
+        self.responder_to_initiator.zeroize();
+    }
+}
 
 /// First contact: both static keys inside the handshake.
 pub const XX: &str = "Noise_XX_25519_ChaChaPoly_SHA256";
 /// Reconnect to a pinned peer.
 pub const IK: &str = "Noise_IK_25519_ChaChaPoly_SHA256";
+
+/// The same magic the static exchange uses; the version says which protocol.
+pub const MAGIC: [u8; 6] = *b"CFPAIR";
+/// Version of the Noise framing (1 is [`crate::pairing`]).
+pub const VERSION: u8 = 2;
+
+/// Frames one Noise message (handshake or seed) for the pairing socket.
+pub fn frame(pattern: Pattern, message: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(MAGIC.len() + 2 + message.len());
+    out.extend_from_slice(&MAGIC);
+    out.push(VERSION);
+    out.push(match pattern {
+        Pattern::Xx => 1,
+        Pattern::Ik => 2,
+    });
+    out.extend_from_slice(message);
+    out
+}
+
+/// The pattern and Noise message inside a pairing datagram, or `None` if it
+/// is not one.
+pub fn unframe(bytes: &[u8]) -> Option<(Pattern, &[u8])> {
+    let header = MAGIC.len() + 2;
+    if bytes.len() <= header || !bytes.starts_with(&MAGIC) || bytes[MAGIC.len()] != VERSION {
+        return None;
+    }
+    let pattern = match bytes[MAGIC.len() + 1] {
+        1 => Pattern::Xx,
+        2 => Pattern::Ik,
+        _ => return None,
+    };
+    Some((pattern, &bytes[header..]))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pattern {
@@ -162,10 +216,11 @@ impl Handshake {
         if !self.state.is_handshake_finished() {
             return Err(NoiseError::NotFinished);
         }
+        let hash = self.state.get_handshake_hash().to_vec();
         let mut transport = self.state.into_transport_mode()?;
         let mut msg = [0u8; 64];
         let n = transport.write_message(&seed, &mut msg)?;
-        Ok((Keys { transport: Some(transport), seed, initiator: self.initiator }, msg[..n].to_vec()))
+        Ok((Keys { transport: Some(transport), seed, initiator: self.initiator, hash }, msg[..n].to_vec()))
     }
 }
 
@@ -174,6 +229,14 @@ pub struct Keys {
     transport: Option<TransportState>,
     seed: [u8; 32],
     initiator: bool,
+    /// The handshake hash: binds the audio keys to this exact exchange.
+    hash: Vec<u8>,
+}
+
+impl Drop for Keys {
+    fn drop(&mut self) {
+        self.seed.zeroize();
+    }
 }
 
 impl Keys {
@@ -191,6 +254,7 @@ impl Keys {
         let mut h = Sha256::new();
         h.update(a);
         h.update(b);
+        h.update(&self.hash);
         h.update(b"confluence noise audio");
         let shared: [u8; 32] = h.finalize().into();
         let k = |ctx: &[u8]| derive_key(&shared, ctx).map_err(|_| NoiseError::Derive);
@@ -255,6 +319,18 @@ mod tests {
         let mut m2 = hb.write().unwrap();
         m2[5] ^= 1;
         assert!(ha.read(&m2).is_err());
+    }
+
+    #[test]
+    fn framed_messages_name_their_pattern_and_rtp_is_not_ours() {
+        for p in [Pattern::Xx, Pattern::Ik] {
+            let bytes = frame(p, b"hello");
+            assert_eq!(unframe(&bytes), Some((p, &b"hello"[..])));
+        }
+        assert_eq!(unframe(&[0x80, 0x60, 0, 1]), None, "RTP");
+        let mut bad = frame(Pattern::Xx, b"x");
+        bad[7] = 9;
+        assert_eq!(unframe(&bad), None, "unknown pattern");
     }
 
     #[test]

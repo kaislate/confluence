@@ -32,7 +32,8 @@ mod app {
     use std::time::{Duration, Instant};
 
     use confluence_api::{
-        BusRef, Command, DeviceInfo, EngineStatus, Event, ParamState, PluginInfo, Response, SlotHealth,
+        BusRef, Command, DeviceInfo, EngineStatus, Event, PairedInfo, PairingInfo, PairingState, ParamState,
+        PluginInfo, Response, SlotHealth,
     };
     use confluence_engine::clock::InternalClock;
     use confluence_engine::devices::{start_asio_master, DeviceManager, NetCtx};
@@ -45,6 +46,7 @@ mod app {
     use confluence_engine::{Engine, EngineConfig, PluginControl, PluginParts};
     use confluence_net::discovery::{Discovery, DnsSd, FakeDiscovery};
     use confluence_net::host::NetHost;
+    use confluence_net::identity::Identity;
     use confluence_plugin_host::{PluginLink, PluginThread, Source};
     use confluence_provider_asio::AsioDevice;
 
@@ -98,6 +100,9 @@ mod app {
         /// Do not advertise this engine or look for others (tests; streams by address still work).
         #[arg(long)]
         no_net_discovery: bool,
+        /// Identity key file for pairing (default: %LOCALAPPDATA%\Confluence\identity.key).
+        #[arg(long)]
+        identity: Option<PathBuf>,
     }
 
     /// This engine's network identity: a random number kept in `path`.
@@ -428,6 +433,61 @@ mod app {
     /// How often the device list is refreshed.
     const DEVICE_SCAN: Duration = Duration::from_secs(2);
 
+    /// Commands about pairing, answered from the network host (`None`: not one
+    /// of them).
+    fn pair_command(devices: &DeviceManager, cmd: &Command) -> Option<Response> {
+        let host = || devices.net_host().ok_or_else(|| "network audio is off".to_string());
+        let addr = |a: &str| a.parse::<std::net::SocketAddr>().map_err(|e| format!("{a}: {e}"));
+        let out = match cmd {
+            Command::StartPairing { address } => {
+                addr(address).and_then(|a| host()?.pair_with(a)).map(|()| Response::Ok)
+            }
+            Command::ApprovePairing { address, peer } => {
+                addr(address).and_then(|a| host()?.pair_approve(a, *peer).map(|_| ())).map(|()| Response::Ok)
+            }
+            Command::DenyPairing { address } => addr(address)
+                .and_then(|a| if host()?.pair_deny(a) { Ok(()) } else { Err(format!("no pairing with {a}")) })
+                .map(|()| Response::Ok),
+            Command::ListPairings => host().map(|h| {
+                Response::Pairings(
+                    h.pair_requests()
+                        .into_iter()
+                        .map(|r| PairingInfo {
+                            address: r.addr.to_string(),
+                            peer: r.peer,
+                            fingerprint: r.fingerprint,
+                            state: match r.state {
+                                confluence_net::host::PairState::Handshaking => PairingState::Handshaking,
+                                confluence_net::host::PairState::Asking => PairingState::Asking,
+                                confluence_net::host::PairState::Seeding => PairingState::Seeding,
+                            },
+                        })
+                        .collect(),
+                )
+            }),
+            Command::ListPaired => host().map(|h| {
+                Response::Paired(
+                    h.paired_peers()
+                        .into_iter()
+                        .map(|p| PairedInfo { peer: p.key, address: p.addr.to_string() })
+                        .collect(),
+                )
+            }),
+            Command::Unpair { peer } => host().and_then(|h| {
+                if h.unpair(*peer) {
+                    Ok(Response::Ok)
+                } else {
+                    Err("no paired peer with that key".into())
+                }
+            }),
+            _ => return None,
+        };
+        Some(match out {
+            Ok(resp) => resp,
+            Err(e) => Response::Error(e),
+        })
+    }
+
     /// Slot health, with each device's own health added.
     fn health(s: &mut State) -> Vec<SlotHealth> {
         let mut resp = s.engine.handle(&Command::Health);
@@ -598,9 +658,12 @@ mod app {
             }
             let mut s = lock(state);
             let State { engine, devices, journal, .. } = &mut *s;
-            let mut resp = match devices.handle(engine, cmd) {
+            let mut resp = match pair_command(devices, cmd) {
                 Some(resp) => resp,
-                None => engine.handle(cmd),
+                None => match devices.handle(engine, cmd) {
+                    Some(resp) => resp,
+                    None => engine.handle(cmd),
+                },
             };
             devices.annotate(&mut resp);
             if let (Command::AddBus { .. }, Response::SlotsAdded(ids)) = (cmd, &resp) {
@@ -769,7 +832,13 @@ mod app {
         }
 
         if let Some(net) = start_net(&args, &devices_file) {
+            let identity_path = args.identity.clone().unwrap_or_else(|| data_dir().join("identity.key"));
+            match Identity::load_or_create(&identity_path) {
+                Ok(id) => net.host.set_identity(id),
+                Err(e) => eprintln!("confluence-engine: warning: pairing is off: {e}"),
+            }
             devices = devices.with_net(net);
+            warnings.extend(devices.restore_paired());
         }
         let master = match asio_master {
             Some((name, mut dev)) => {
@@ -902,6 +971,15 @@ mod app {
                 // Network streams whose engine was not found come back once it is.
                 let State { devices, engine, .. } = &mut *s;
                 devices.retry_offline_net(engine);
+                // A pairing completed on the network thread is written down here.
+                if let Some(e) = devices.sync_paired() {
+                    eprintln!("confluence-engine: warning: {e}");
+                }
+                // Peers restored from disk get their stream keys back by
+                // reconnecting (the lower key initiates, so the two ends never glare).
+                if let Some(h) = devices.net_host() {
+                    h.retry_reconnects();
+                }
                 // App captures follow their app: offline when it exits, back when it runs.
                 if ticks.is_multiple_of(FOLLOW_APPS_TICKS) {
                     devices.follow_apps(engine, &confluence_provider_wasapi::process_alive, &|name| {

@@ -180,6 +180,38 @@ enum Cmd {
     Untap { id: u32 },
     /// List taps.
     Taps,
+    /// Start pairing with the engine at ADDRESS (ip:port); both ends then approve.
+    Pair { address: String },
+    /// Approve the pairing with ADDRESS for the peer whose key is KEY (64 hex
+    /// digits, as `pairings` shows it) after comparing its fingerprint.
+    Approve {
+        address: String,
+        #[arg(value_parser = parse_key)]
+        key: [u8; 32],
+    },
+    /// Refuse the pairing with ADDRESS.
+    Deny { address: String },
+    /// List pairings waiting for a person.
+    Pairings,
+    /// List peers both ends approved.
+    Paired,
+    /// Forget a paired peer by its key (64 hex digits).
+    Unpair {
+        #[arg(value_parser = parse_key)]
+        peer: [u8; 32],
+    },
+}
+
+fn parse_key(s: &str) -> Result<[u8; 32], String> {
+    let s = s.trim();
+    if s.len() != 64 {
+        return Err(format!("{s}: expected 64 hex digits"));
+    }
+    let mut key = [0u8; 32];
+    for (i, b) in key.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).map_err(|e| format!("{s}: {e}"))?;
+    }
+    Ok(key)
 }
 
 fn parse_tap_source(s: &str) -> Result<TapSource, String> {
@@ -351,6 +383,12 @@ impl Cmd {
             Cmd::Tap { source, first, channels } => Command::CreateTap { source, first, channels },
             Cmd::Untap { id } => Command::RemoveTap { id },
             Cmd::Taps => Command::ListTaps,
+            Cmd::Pair { ref address } => Command::StartPairing { address: address.clone() },
+            Cmd::Approve { ref address, key } => Command::ApprovePairing { address: address.clone(), peer: key },
+            Cmd::Deny { ref address } => Command::DenyPairing { address: address.clone() },
+            Cmd::Pairings => Command::ListPairings,
+            Cmd::Paired => Command::ListPaired,
+            Cmd::Unpair { peer } => Command::Unpair { peer },
         }
     }
 }
@@ -643,7 +681,22 @@ fn render(resp: &Response) -> String {
         Response::Tap(t) => render_tap(t),
         Response::Taps(t) if t.is_empty() => "no taps".into(),
         Response::Taps(t) => t.iter().map(render_tap).collect::<Vec<_>>().join("\n"),
+        Response::Pairings(p) if p.is_empty() => "no pairings".into(),
+        Response::Pairings(p) => p
+            .iter()
+            .map(|r| format!("{}  {:?}  {}  peer {}", r.address, r.state, r.fingerprint, hex(&r.peer)))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Response::Paired(p) if p.is_empty() => "no paired peers".into(),
+        Response::Paired(p) => {
+            p.iter().map(|r| format!("{}  {}", hex(&r.peer), r.address)).collect::<Vec<_>>().join("\n")
+        }
     }
+}
+
+/// Bytes as lowercase hex (keys and fingerprints).
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn render_tap(t: &TapInfo) -> String {

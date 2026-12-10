@@ -5,7 +5,6 @@ pub mod host;
 pub mod identity;
 pub mod noise;
 pub mod packet;
-pub mod pairing;
 pub mod receiver;
 pub mod secure;
 

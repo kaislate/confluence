@@ -12,12 +12,12 @@ pub use positions::*;
 pub use state::diff;
 
 /// Protocol version. Bump the major part for incompatible changes.
-pub const API_VERSION: u16 = 13;
+pub const API_VERSION: u16 = 15;
 
 /// The oldest protocol this build speaks. Equal to [`API_VERSION`] while the
 /// pipe accepts exactly one version; lower it once it accepts a range (the
 /// journal already replays older ones).
-pub const MIN_API_VERSION: u16 = 13;
+pub const MIN_API_VERSION: u16 = 15;
 
 /// A feature an engine may have. A client relies on one only when the engine
 /// lists it in [`Welcome`]; unknown ones are ignored, so adding one is
@@ -270,6 +270,32 @@ pub enum Command {
     },
     /// Lists the taps. Replies [`Response::Taps`].
     ListTaps,
+    /// Starts a first-contact pairing with the engine at `address`
+    /// (`ip:port`). Both machines then approve the other's fingerprint with
+    /// [`Command::ApprovePairing`]. Replies `Ok` once the handshake is on its way.
+    StartPairing {
+        address: String,
+    },
+    /// Approves the pairing with `address` for the peer whose static key is
+    /// `peer` (as listed with its fingerprint in [`Response::Pairings`]): an
+    /// approval never carries over to another peer that appears at the same
+    /// address.
+    ApprovePairing {
+        address: String,
+        peer: [u8; 32],
+    },
+    /// Refuses the pairing with `address`.
+    DenyPairing {
+        address: String,
+    },
+    /// Lists the pairings waiting for a person. Replies [`Response::Pairings`].
+    ListPairings,
+    /// Lists the peers both ends approved. Replies [`Response::Paired`].
+    ListPaired,
+    /// Forgets a paired peer by its static public key. Replies `Ok`.
+    Unpair {
+        peer: [u8; 32],
+    },
 }
 
 /// One channel of a slot: an input or an output, 0-based.
@@ -714,6 +740,10 @@ pub enum Response {
     Tap(TapInfo),
     /// Every tap now (the reply to [`Command::ListTaps`]).
     Taps(Vec<TapInfo>),
+    /// Pairings waiting for a person (the reply to [`Command::ListPairings`]).
+    Pairings(Vec<PairingInfo>),
+    /// Peers both ends approved (the reply to [`Command::ListPaired`]).
+    Paired(Vec<PairedInfo>),
 }
 
 /// Live engine numbers: in snapshots and in every telemetry event.
@@ -875,6 +905,38 @@ pub struct TapInfo {
     pub name: String,
     /// A client is attached and consuming, as of this reply.
     pub attached: bool,
+}
+
+/// How far a pairing has got.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PairingState {
+    /// Handshake messages going both ways.
+    Handshaking,
+    /// The peer's key is known: compare the fingerprint with the other machine.
+    Asking,
+    /// Approved: the two ends are agreeing on keys.
+    Seeding,
+}
+
+/// One pairing in progress.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairingInfo {
+    /// The peer's network address (`ip:port`).
+    pub address: String,
+    /// Its static public key.
+    pub peer: [u8; 32],
+    /// What to compare with the other machine's screen.
+    pub fingerprint: String,
+    pub state: PairingState,
+}
+
+/// A peer both ends approved.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairedInfo {
+    /// Its static public key.
+    pub peer: [u8; 32],
+    /// Where it was paired (`ip:port`).
+    pub address: String,
 }
 
 /// Every message on the wire carries the protocol version and a request id.
@@ -1072,7 +1134,7 @@ mod tests {
         assert!(!c.is_mutation(), "positions persist in devices.json");
         let s = PositionStatus::Disabled;
         assert_eq!(postcard::from_bytes::<PositionStatus>(&postcard::to_allocvec(&s).unwrap()).unwrap(), s);
-        assert_eq!(API_VERSION, 13);
+        assert_eq!(API_VERSION, 15);
     }
 
     #[test]
@@ -1111,6 +1173,29 @@ mod tests {
             attached: false,
         };
         for resp in [Response::Tap(info.clone()), Response::Taps(vec![info])] {
+            let b = postcard::to_allocvec(&resp).unwrap();
+            assert_eq!(postcard::from_bytes::<Response>(&b).unwrap(), resp);
+        }
+    }
+
+    #[test]
+    fn pairing_commands_are_appended_and_round_trip() {
+        let list_taps = postcard::to_allocvec(&Command::ListTaps).unwrap()[0];
+        let start = Command::StartPairing { address: "127.0.0.1:6990".into() };
+        let b = postcard::to_allocvec(&start).unwrap();
+        assert_eq!(b[0], list_taps + 1, "appended: older journals still read");
+        assert_eq!(postcard::from_bytes::<Command>(&b).unwrap(), start);
+        assert!(!start.is_mutation(), "pairing is runtime only");
+        let info = PairingInfo {
+            address: "127.0.0.1:6990".into(),
+            peer: [1; 32],
+            fingerprint: "aaaa bbbb".into(),
+            state: PairingState::Asking,
+        };
+        for resp in [
+            Response::Pairings(vec![info.clone()]),
+            Response::Paired(vec![PairedInfo { peer: info.peer, address: info.address }]),
+        ] {
             let b = postcard::to_allocvec(&resp).unwrap();
             assert_eq!(postcard::from_bytes::<Response>(&b).unwrap(), resp);
         }

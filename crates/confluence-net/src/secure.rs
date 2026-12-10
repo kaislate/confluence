@@ -49,7 +49,13 @@ pub struct Sealer {
 
 impl Sealer {
     pub fn new(key: &[u8; 32]) -> Self {
-        Sealer { cipher: ChaCha20Poly1305::new(key.into()), next: 0 }
+        Self::with_sequence(key, 0)
+    }
+
+    /// Starts at `sequence`. A stream reopened with the same key must not
+    /// reuse a nonce, so callers give each instance a fresh random start.
+    pub fn with_sequence(key: &[u8; 32], sequence: u64) -> Self {
+        Sealer { cipher: ChaCha20Poly1305::new(key.into()), next: sequence }
     }
 
     /// The sequence the next packet carries.
@@ -86,6 +92,13 @@ impl Opener {
 
     /// Checks and decrypts one packet.
     pub fn open(&mut self, packet: &[u8]) -> Result<Vec<u8>, OpenError> {
+        let mut out = Vec::new();
+        self.open_into(packet, &mut out)?;
+        Ok(out)
+    }
+
+    /// As [`open`](Self::open), reusing `out`'s allocation.
+    pub fn open_into(&mut self, packet: &[u8], out: &mut Vec<u8>) -> Result<(), OpenError> {
         if packet.len() < SEAL_OVERHEAD {
             return Err(OpenError::Short);
         }
@@ -95,13 +108,14 @@ impl Opener {
         }
         let body = &packet[8..];
         let (cipher, tag) = body.split_at(body.len() - 16);
-        let mut plain = cipher.to_vec();
+        out.clear();
+        out.extend_from_slice(cipher);
         self.cipher
-            .decrypt_in_place_detached(&nonce(seq), b"", &mut plain, Tag::from_slice(tag))
+            .decrypt_in_place_detached(&nonce(seq), b"", out, Tag::from_slice(tag))
             .map_err(|_| OpenError::Tampered)?;
         // It would accept, and opening did not touch the window.
         self.window.accept(seq);
-        Ok(plain)
+        Ok(())
     }
 }
 

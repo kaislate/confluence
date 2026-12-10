@@ -35,7 +35,7 @@ use confluence_provider_vasio::{VasioSlot, VasioStats};
 use std::sync::Arc;
 
 use confluence_net::discovery::Discovery;
-use confluence_net::host::{NetHost, ReceiveHandle, SendHandle, SendSide, SendSpec};
+use confluence_net::host::{NetHost, PairedPeer, ReceiveHandle, SendHandle, SendSide, SendSpec};
 
 /// A device bound to slots, with the channel ranges it occupies.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -104,6 +104,23 @@ struct SavedV2 {
     positions: Vec<SavedPosition>,
     #[serde(default)]
     unplaced: Vec<Binding>,
+}
+
+/// What `peers.json` holds: the peers both ends approved.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct SavedPeers {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    peers: Vec<SavedPeer>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SavedPeer {
+    /// The peer's static public key, hex.
+    key: String,
+    /// Where it was met, `ip:port`.
+    address: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -449,6 +466,8 @@ pub struct DeviceManager {
     master_now: Option<PosId>,
     /// Filled positions switched off: their devices stay closed (spec: round 8 §5).
     off: BTreeSet<PosId>,
+    /// Peers both ends approved as last written to `peers.json`.
+    paired_saved: Vec<PairedPeer>,
     /// Positions whose driver asked for a reset: the last attempt and how many
     /// in a row (see [`DeviceManager::take_recovery_requests`]).
     recovering: BTreeMap<PosId, (Instant, u32)>,
@@ -486,6 +505,7 @@ impl DeviceManager {
             color_rekeys: Vec::new(),
             master_now: None,
             off: BTreeSet::new(),
+            paired_saved: Vec::new(),
             recovering: BTreeMap::new(),
             gave_up: BTreeSet::new(),
         }
@@ -698,6 +718,11 @@ impl DeviceManager {
     /// Other engines found on the network.
     pub fn peers(&self) -> Vec<confluence_api::Peer> {
         self.net.as_ref().map(|n| n.discovery.peers()).unwrap_or_default()
+    }
+
+    /// The network host, if network audio is on.
+    pub fn net_host(&self) -> Option<&NetHost> {
+        self.net.as_ref().map(|n| &n.host)
     }
 
     /// Network streams that can be added: one send per engine found, one
@@ -1158,6 +1183,58 @@ impl DeviceManager {
     }
 
     /// The position a device read without one belongs in.
+    /// `peers.json` next to the devices file.
+    fn peers_path(&self) -> Option<PathBuf> {
+        self.path.as_ref().map(|p| p.with_file_name("peers.json"))
+    }
+
+    /// Brings back the peers paired in an earlier run. Call after
+    /// [`with_net`](Self::with_net); returns what could not be read.
+    pub fn restore_paired(&mut self) -> Vec<String> {
+        let (Some(path), Some(net)) = (self.peers_path(), self.net.as_ref()) else { return Vec::new() };
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+            Err(e) => return vec![format!("{}: {e}", path.display())],
+        };
+        let saved: SavedPeers = match serde_json::from_str(&text) {
+            Ok(s) => s,
+            Err(e) => return vec![format!("{}: {e} (paired peers were not restored)", path.display())],
+        };
+        let mut warnings = Vec::new();
+        for p in saved.peers {
+            match (confluence_net::identity::key_from_hex(&p.key), p.address.parse()) {
+                (Some(key), Ok(addr)) => net.host.add_paired(key, addr),
+                _ => warnings.push(format!("{}: a paired peer could not be read", path.display())),
+            }
+        }
+        self.paired_saved = net.host.paired_peers();
+        warnings
+    }
+
+    /// Writes the paired peers if pairing changed them. A failure is returned
+    /// once (the file is retried on the next call), so a broken disk is not a
+    /// line every second.
+    pub fn sync_paired(&mut self) -> Option<String> {
+        let (Some(path), Some(net)) = (self.peers_path(), self.net.as_ref()) else { return None };
+        let now = net.host.paired_peers();
+        if now == self.paired_saved {
+            return None;
+        }
+        let saved = SavedPeers {
+            version: 1,
+            peers: now
+                .iter()
+                .map(|p| SavedPeer { key: confluence_net::identity::to_hex(&p.key), address: p.addr.to_string() })
+                .collect(),
+        };
+        if let Err(e) = write_peers(&path, &saved) {
+            return Some(format!("paired peers are not being saved: {e}"));
+        }
+        self.paired_saved = now;
+        None
+    }
+
     fn default_pos(&self, b: &Binding) -> Option<PosId> {
         match b.kind {
             DeviceKind::Vasio => parse_vasio(&b.name).ok().and_then(|(n, _, _)| vasio_pos(n).ok()),
@@ -2446,6 +2523,22 @@ pub fn parse_vasio(name: &str) -> Result<(u32, usize, usize), String> {
     Ok((instance, i, o))
 }
 
+/// Writes `peers.json` whole or not at all (as the devices file is).
+fn write_peers(path: &std::path::Path, saved: &SavedPeers) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(saved).map_err(|e| e.to_string())?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let tmp = path.with_extension("tmp");
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        f.write_all(json.as_bytes()).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+    }
+    replace_durably(&tmp, path).map_err(|e| e.to_string())
+}
+
 /// What an open device reports wrong with it: (device lost, driver reset
 /// requests). The requests are cumulative on one device instance; reopening
 /// it starts from zero.
@@ -2579,6 +2672,30 @@ mod tests {
         assert_eq!(parse_vasio(" 2:16x2 "), Ok((2, 16, 2)));
         assert!(parse_vasio("x").is_err());
         assert!(parse_vasio("1:8y2").is_err());
+    }
+
+    #[test]
+    fn paired_peers_come_back_from_the_next_run() {
+        use confluence_net::discovery::FakeDiscovery;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("devices.json");
+        let addr: std::net::SocketAddr = "127.0.0.1:6990".parse().unwrap();
+        let key = [3u8; 32];
+        {
+            let host = NetHost::start("127.0.0.1:0".parse().unwrap(), 1).unwrap();
+            let mut devices =
+                DeviceManager::new(Some(path.clone())).with_net(NetCtx::new(host, Box::new(FakeDiscovery::default())));
+            devices.net_host().unwrap().add_paired(key, addr);
+            assert_eq!(devices.sync_paired(), None);
+            assert!(dir.path().join("peers.json").is_file());
+            assert_eq!(devices.sync_paired(), None, "nothing new to write");
+        }
+        let host = NetHost::start("127.0.0.1:0".parse().unwrap(), 2).unwrap();
+        let mut devices =
+            DeviceManager::new(Some(path)).with_net(NetCtx::new(host, Box::new(FakeDiscovery::default())));
+        assert!(devices.restore_paired().is_empty());
+        assert_eq!(devices.net_host().unwrap().paired_peers(), [PairedPeer { key, addr }]);
     }
 
     #[test]
