@@ -10,7 +10,9 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use confluence_api::{read_envelope, write_frame, Command, Envelope, Event, FrameError, Response, State};
+use confluence_api::{
+    read_envelope_since, write_frame, Command, Envelope, Event, FrameError, Response, State, MIN_API_VERSION,
+};
 pub use confluence_client::{default_pipe_name, pipe_path};
 use windows::core::{HSTRING, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, LocalFree, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, INVALID_HANDLE_VALUE};
@@ -260,14 +262,17 @@ fn accept_loop(path: &str, first: OwnedPipe, security: UserOnlySecurity, stop: &
 
 fn serve(mut file: File, handler: Handler) {
     loop {
-        match read_envelope::<_, Command>(&mut file) {
+        // A window, not one version: a newer engine serves an older client.
+        match read_envelope_since::<_, Command>(&mut file, MIN_API_VERSION) {
             Ok(Some(env)) if matches!(env.body, Command::Subscribe | Command::SubscribeMeters) => {
-                stream(file, env.id, handler, env.body == Command::SubscribeMeters);
+                stream(file, env.id, env.version, handler, env.body == Command::SubscribeMeters);
                 return;
             }
             Ok(Some(env)) => {
                 let resp = handler.handle(&env.body);
-                if write_frame(&mut file, &Envelope::new(env.id, resp)).is_err() {
+                // The reply speaks the client's version: it only asked in terms
+                // it knows, and every reply to an old command is an old shape.
+                if write_frame(&mut file, &Envelope { version: env.version, id: env.id, body: resp }).is_err() {
                     return;
                 }
             }
@@ -282,24 +287,25 @@ fn serve(mut file: File, handler: Handler) {
 }
 
 /// Writes the snapshot, then every event, until the client or the engine goes
-/// away. After `Subscribe` nothing more is read from the connection.
-fn stream(mut file: File, id: u32, handler: Handler, meters: bool) {
+/// away, all at the subscriber's version. After `Subscribe` nothing more is
+/// read from the connection.
+fn stream(mut file: File, id: u32, version: u16, handler: Handler, meters: bool) {
     let subscription = handler.subscribe(meters);
     // A subscriber that stops reading can block a write here for good: it
     // must not keep the service (and the engine's state) alive meanwhile.
     drop(handler);
     let Some((snapshot, events)) = subscription else {
         let msg = Response::Error("subscriptions are not available".into());
-        let _ = write_frame(&mut file, &Envelope::new(id, msg));
+        let _ = write_frame(&mut file, &Envelope { version, id, body: msg });
         return;
     };
-    if write_frame(&mut file, &Envelope::new(id, Response::Snapshot(snapshot))).is_err() {
+    if write_frame(&mut file, &Envelope { version, id, body: Response::Snapshot(snapshot) }).is_err() {
         return;
     }
     // The receiver ends when the publisher drops this subscriber (queue full)
     // or the engine shuts down; a write fails when the client has gone.
     while let Ok(event) = events.recv() {
-        if write_frame(&mut file, &Envelope::new(0, Response::Event(event))).is_err() {
+        if write_frame(&mut file, &Envelope { version, id: 0, body: Response::Event(event) }).is_err() {
             return;
         }
     }

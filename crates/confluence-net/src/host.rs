@@ -788,9 +788,11 @@ fn receive(g: &mut Inner, data: &[u8], from: SocketAddr, now: f64, samples: &mut
     let paired_here = g.paired.values().any(|p| p.info.addr.ip() == ip);
     let mut opened = false;
     if paired_here {
+        // The key id in the header picks the stream's opener without decrypting.
+        let id = data.get(..8).and_then(|b| b.try_into().ok()).map(u64::from_be_bytes);
         for p in g.paired.values_mut().filter(|p| p.info.addr.ip() == ip) {
             for c in p.streams.values_mut() {
-                if c.opener.open_into(data, plain).is_ok() {
+                if Some(c.opener.key_id()) == id && c.opener.open_into(data, plain).is_ok() {
                     opened = true;
                     break;
                 }

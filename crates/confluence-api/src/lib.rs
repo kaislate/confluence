@@ -14,10 +14,12 @@ pub use state::diff;
 /// Protocol version. Bump the major part for incompatible changes.
 pub const API_VERSION: u16 = 15;
 
-/// The oldest protocol this build speaks. Equal to [`API_VERSION`] while the
-/// pipe accepts exactly one version; lower it once it accepts a range (the
-/// journal already replays older ones).
-pub const MIN_API_VERSION: u16 = 15;
+/// The oldest protocol this build speaks. The pipe serves any client in
+/// `MIN_API_VERSION..=API_VERSION` (a newer engine for an older client) and
+/// replies at the client's own version; the journal replays older ones too.
+/// A version belongs in the window only while every command it could send still
+/// gets a reply its enum can decode (commands and responses are append-only).
+pub const MIN_API_VERSION: u16 = 13;
 
 /// A feature an engine may have. A client relies on one only when the engine
 /// lists it in [`Welcome`]; unknown ones are ignored, so adding one is
