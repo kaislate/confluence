@@ -462,6 +462,9 @@ mod app {
                 self.shutdown.store(true, Ordering::SeqCst);
                 return Response::Ok;
             }
+            if let Command::Hello { min_version, max_version } = cmd {
+                return confluence_engine::handshake::welcome(*min_version, *max_version);
+            }
             let Some(state) = self.state.upgrade() else {
                 return Response::Error("the engine is shutting down".into());
             };

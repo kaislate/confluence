@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 use std::process::{Child, Command as Process, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use confluence_api::{Command, Response, SlotState};
@@ -11,11 +12,50 @@ use confluence_client::Client;
 use egui_kittest::kittest::Queryable;
 use egui_kittest::Harness;
 
+/// The workspace root (this crate is `crates/confluence-app`).
+fn workspace_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// `target/debug`: where cargo puts the engine and the test plugin, next to
+/// this test's `deps` folder. Honors a custom `CARGO_TARGET_DIR` because it is
+/// read from the running executable's own path.
+fn debug_dir() -> PathBuf {
+    std::env::current_exe().unwrap().parent().and_then(|d| d.parent()).unwrap().to_path_buf()
+}
+
+/// Builds the engine and the CLAP test plugin when they are missing, so a
+/// fresh `cargo test --workspace` works without a separate
+/// `cargo build --workspace` first. Runs once per test process; cargo's own
+/// target-dir lock serialises the (sequential) test binaries.
+fn ensure_binaries() {
+    static ONCE: OnceLock<()> = OnceLock::new();
+    ONCE.get_or_init(|| {
+        let dir = debug_dir();
+        if dir.join("confluence-engine.exe").is_file() && dir.join("confluence_test_plugin.dll").is_file() {
+            return;
+        }
+        let cargo = std::env::var_os("CARGO").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("cargo"));
+        let out = Process::new(cargo)
+            .args(["build", "-p", "confluence-engine", "-p", "confluence-test-plugin"])
+            .current_dir(workspace_root())
+            .output();
+        match out {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => panic!(
+                "building the engine and test plugin failed:\n{}",
+                String::from_utf8_lossy(&o.stderr)
+            ),
+            Err(e) => panic!("cannot run cargo to build the engine and test plugin ({e}): build with `cargo build --workspace` first"),
+        }
+    });
+}
+
 /// `target/debug/confluence-engine.exe`, next to this test's `deps` folder.
 pub fn engine_exe() -> PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    let path = exe.parent().and_then(|d| d.parent()).unwrap().join("confluence-engine.exe");
-    assert!(path.is_file(), "{} is missing: run `cargo build -p confluence-engine` first", path.display());
+    ensure_binaries();
+    let path = debug_dir().join("confluence-engine.exe");
+    assert!(path.is_file(), "{} is missing after building the workspace", path.display());
     path
 }
 
@@ -60,10 +100,11 @@ impl EngineDir {
         d
     }
 
-    /// Puts the test plugin file (`cargo build --workspace` builds it) in the plugin folder.
+    /// Puts the test plugin file (built on demand) in the plugin folder.
     pub fn add_test_plugin(&self) {
-        let dll = engine_exe().parent().unwrap().join("confluence_test_plugin.dll");
-        assert!(dll.is_file(), "{} is missing: run `cargo build --workspace` first", dll.display());
+        ensure_binaries();
+        let dll = debug_dir().join("confluence_test_plugin.dll");
+        assert!(dll.is_file(), "{} is missing after building the workspace", dll.display());
         std::fs::copy(dll, self.clap_dir().join("ConfluenceTest.clap")).unwrap();
     }
 }

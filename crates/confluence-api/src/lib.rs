@@ -12,7 +12,44 @@ pub use positions::*;
 pub use state::diff;
 
 /// Protocol version. Bump the major part for incompatible changes.
-pub const API_VERSION: u16 = 12;
+pub const API_VERSION: u16 = 13;
+
+/// The oldest protocol this build speaks. Equal to [`API_VERSION`] while the
+/// pipe accepts exactly one version; lower it once it accepts a range (the
+/// journal already replays older ones).
+pub const MIN_API_VERSION: u16 = 13;
+
+/// A feature an engine may have. A client relies on one only when the engine
+/// lists it in [`Welcome`]; unknown ones are ignored, so adding one is
+/// compatible.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum Capability {
+    /// Live meters (`SubscribeMeters`).
+    Meters,
+    /// CLAP plugin hosting on insert buses.
+    Plugins,
+    /// Scenes: save, morph and recall.
+    Scenes,
+    /// Luau scripts.
+    Scripts,
+    /// MIDI inputs, learn and bindings.
+    Midi,
+    /// RTP/UDP audio to and from other engines.
+    NetworkAudio,
+}
+
+/// What an engine says about itself when a client introduces itself.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Welcome {
+    /// The protocol version this reply is written in.
+    pub version: u16,
+    /// The protocol versions this engine speaks.
+    pub min_version: u16,
+    pub max_version: u16,
+    /// What it can do beyond the base protocol, in no particular order.
+    pub capabilities: Vec<Capability>,
+}
 
 /// Largest accepted frame, guarding against corrupt or hostile length prefixes.
 pub const MAX_FRAME_BYTES: u32 = 1 << 20;
@@ -208,6 +245,13 @@ pub enum Command {
     SetEnabled {
         pos: PosId,
         on: bool,
+    },
+    /// Introduces the client: the protocol versions it speaks. Replies
+    /// [`Response::Welcome`]. Optional - a client that never sends it works as
+    /// before - but it is how a client learns what this engine can do.
+    Hello {
+        min_version: u16,
+        max_version: u16,
     },
 }
 
@@ -646,6 +690,8 @@ pub enum Response {
     },
     Plugins(Vec<PluginInfo>),
     Scenes(Vec<SceneInfo>),
+    /// The reply to [`Command::Hello`].
+    Welcome(Welcome),
 }
 
 /// Live engine numbers: in snapshots and in every telemetry event.
@@ -979,7 +1025,26 @@ mod tests {
         assert!(!c.is_mutation(), "positions persist in devices.json");
         let s = PositionStatus::Disabled;
         assert_eq!(postcard::from_bytes::<PositionStatus>(&postcard::to_allocvec(&s).unwrap()).unwrap(), s);
-        assert_eq!(API_VERSION, 12);
+        assert_eq!(API_VERSION, 13);
+    }
+
+    #[test]
+    fn hello_is_appended_and_a_welcome_round_trips() {
+        let enabled =
+            postcard::to_allocvec(&Command::SetEnabled { pos: "win-out:3".parse().unwrap(), on: false }).unwrap()[0];
+        let hello = Command::Hello { min_version: 12, max_version: 13 };
+        let bytes = postcard::to_allocvec(&hello).unwrap();
+        assert_eq!(bytes[0], enabled + 1, "appended: older journals still read");
+        assert_eq!(postcard::from_bytes::<Command>(&bytes).unwrap(), hello);
+        assert!(!hello.is_mutation(), "an introduction changes nothing");
+        let welcome = Response::Welcome(Welcome {
+            version: API_VERSION,
+            min_version: MIN_API_VERSION,
+            max_version: API_VERSION,
+            capabilities: vec![Capability::Meters, Capability::Plugins],
+        });
+        let b = postcard::to_allocvec(&welcome).unwrap();
+        assert_eq!(postcard::from_bytes::<Response>(&b).unwrap(), welcome);
     }
 
     #[test]

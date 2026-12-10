@@ -8,6 +8,7 @@ pub mod clock;
 #[cfg(windows)]
 pub mod devices;
 pub mod engine;
+pub mod handshake;
 #[cfg(windows)]
 pub mod ipc;
 pub mod journal;

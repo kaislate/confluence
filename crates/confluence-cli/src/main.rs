@@ -604,6 +604,17 @@ fn render(resp: &Response) -> String {
         }
         Response::Event(e) => format!("{e:?}"),
         Response::Status(s) => render_status(s),
+        Response::Welcome(w) => format!(
+            "engine API {} (speaks {}..{})  capabilities: {}",
+            w.version,
+            w.min_version,
+            w.max_version,
+            if w.capabilities.is_empty() {
+                "none".into()
+            } else {
+                w.capabilities.iter().map(|c| format!("{c:?}")).collect::<Vec<_>>().join(", ")
+            }
+        ),
     }
 }
 
