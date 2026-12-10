@@ -1465,7 +1465,8 @@ impl Engine {
             | Command::ApprovePairing { .. }
             | Command::DenyPairing { .. }
             | Command::ListPairings
-            | Command::ListPaired => Response::Error("pairing is handled by the engine process".into()),
+            | Command::ListPaired
+            | Command::Unpair { .. } => Response::Error("pairing is handled by the engine process".into()),
             Command::SubscribeMeters => Response::Error("subscriptions are served by the engine process".into()),
             Command::SetSlotLabel { id, channel, ref name } => match self.label_key(id, channel) {
                 Some(key) => self.labels.set(&key, name.as_deref()).map_or_else(Response::Error, |()| Response::Ok),

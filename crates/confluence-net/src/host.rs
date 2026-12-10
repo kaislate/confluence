@@ -17,9 +17,8 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use x25519_dalek::PublicKey;
 
 use crate::identity::{fingerprint, Identity};
-use crate::noise::{self, Handshake, Keys};
+use crate::noise::{self, Handshake, Keys, SessionKeys};
 use crate::packet::{self, Format, Header};
-use crate::pairing::SessionKeys;
 use crate::receiver::{Receiver, ReceiverStats};
 use crate::secure::{Opener, Sealer};
 
@@ -38,6 +37,8 @@ const SEND_RING_FRAMES: usize = 16_384;
 const MAX_PAIRINGS: usize = 16;
 /// A pairing that makes no progress for this long is dropped (a person may be slow).
 const PAIR_TIMEOUT: Duration = Duration::from_secs(120);
+/// A keyless reconnect that makes no progress is retried after this long.
+const RECONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Both ends bind their handshake to this; anything else cannot finish.
 const PAIR_PROLOGUE: &[u8] = b"confluence pairing";
 
@@ -93,8 +94,6 @@ struct RecvEntry {
     receiver: Receiver,
     sink: Box<dyn FrameSink>,
     shared: Arc<Mutex<RecvShared>>,
-    /// Set when the sender is a paired peer: its packets are sealed.
-    opener: Option<Opener>,
 }
 
 struct SendEntry {
@@ -108,8 +107,8 @@ struct SendEntry {
     part: Vec<f32>,
     datagram: Vec<u8>,
     packets: Arc<AtomicU64>,
-    /// Set when the destination is a paired peer: its packets are sealed.
-    sealer: Option<Sealer>,
+    /// Blocks not sent because the peer is paired but has no keys yet.
+    blocked: Arc<AtomicU64>,
     sealed: Vec<u8>,
 }
 
@@ -257,6 +256,14 @@ impl PairSession {
     }
 }
 
+/// One stream's cipher state, kept for the session: a stream that is closed
+/// and reopened continues its sequence and its replay window instead of
+/// starting a nonce (or a window) over.
+struct StreamCrypto {
+    sealer: Sealer,
+    opener: Opener,
+}
+
 /// A peer both ends approved, and this session's keys once a handshake has
 /// run since the engine started.
 struct PairedEntry {
@@ -264,6 +271,29 @@ struct PairedEntry {
     keys: Option<SessionKeys>,
     /// We started the pairing: our outgoing stream uses the first key.
     initiator: bool,
+    /// Per stream, by the stream's name.
+    streams: HashMap<String, StreamCrypto>,
+}
+
+impl PairedEntry {
+    /// The crypto for `stream`, made from the session keys on first use.
+    /// `None` while there are no keys (the streams stay silent).
+    fn stream(&mut self, stream: &str) -> Option<&mut StreamCrypto> {
+        if !self.streams.contains_key(stream) {
+            let keys = self.keys.as_ref()?;
+            let (out, inp) = if self.initiator {
+                (&keys.initiator_to_responder, &keys.responder_to_initiator)
+            } else {
+                (&keys.responder_to_initiator, &keys.initiator_to_responder)
+            };
+            let ctx = format!("stream {stream}");
+            let out = crate::identity::derive_key(out, ctx.as_bytes()).ok()?;
+            let inp = crate::identity::derive_key(inp, ctx.as_bytes()).ok()?;
+            self.streams
+                .insert(stream.to_string(), StreamCrypto { sealer: Sealer::new(&out), opener: Opener::new(&inp) });
+        }
+        self.streams.get_mut(stream)
+    }
 }
 
 #[derive(Default)]
@@ -282,47 +312,6 @@ struct Inner {
 
 fn lock(m: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
     m.lock().unwrap_or_else(|p| p.into_inner())
-}
-
-/// The key for one stream to a paired peer, derived from the session key so
-/// no two streams share a nonce space. `outgoing`: we send; otherwise receive.
-fn stream_key(paired: &HashMap<[u8; 32], PairedEntry>, ip: IpAddr, stream: &str, outgoing: bool) -> Option<[u8; 32]> {
-    let p = paired.values().find(|p| p.info.addr.ip() == ip)?;
-    let keys = p.keys.as_ref()?;
-    let base = match (outgoing, p.initiator) {
-        (true, true) | (false, false) => &keys.initiator_to_responder,
-        (true, false) | (false, true) => &keys.responder_to_initiator,
-    };
-    crate::identity::derive_key(base, format!("stream {stream}").as_bytes()).ok()
-}
-
-/// A fresh nonce start for a stream: a reopened stream may share its key with
-/// the one before it.
-fn random_sequence() -> u64 {
-    static FALLBACK: AtomicU64 = AtomicU64::new(1);
-    let mut b = [0u8; 8];
-    match getrandom::fill(&mut b) {
-        Ok(()) => u64::from_le_bytes(b),
-        Err(_) => FALLBACK.fetch_add(1, Ordering::Relaxed) << 32,
-    }
-}
-
-/// Gives a send stream its sealer if its destination is a paired peer.
-fn seal_sender(paired: &HashMap<[u8; 32], PairedEntry>, s: &mut SendEntry) {
-    if s.sealer.is_none() {
-        if let Some(k) = stream_key(paired, s.spec.dest.ip(), &s.spec.stream, true) {
-            s.sealer = Some(Sealer::with_sequence(&k, random_sequence()));
-        }
-    }
-}
-
-/// Gives a receive stream its opener if its source is a paired peer.
-fn seal_receiver(paired: &HashMap<[u8; 32], PairedEntry>, r: &mut RecvEntry) {
-    if r.opener.is_none() {
-        if let Some(k) = stream_key(paired, r.from, &r.stream, false) {
-            r.opener = Some(Opener::new(&k));
-        }
-    }
 }
 
 /// FNV-1a: the stream's RTP SSRC, from the engine id and stream name.
@@ -415,7 +404,10 @@ impl NetHost {
         let mut g = lock(&self.inner);
         g.next_id += 1;
         let id = g.next_id;
-        let opener = stream_key(&g.paired, from, stream, false).map(|k| Opener::new(&k));
+        // A paired peer's stream gets its cipher state (kept across reopens).
+        if let Some(p) = g.paired.values_mut().find(|p| p.info.addr.ip() == from) {
+            let _ = p.stream(stream);
+        }
         g.receivers.push(RecvEntry {
             id,
             from,
@@ -423,7 +415,6 @@ impl NetHost {
             receiver: Receiver::new(channels, rate),
             sink,
             shared: shared.clone(),
-            opener,
         });
         ReceiveHandle { id, inner: self.inner.clone(), shared }
     }
@@ -433,13 +424,16 @@ impl NetHost {
         let channels = spec.channels.max(1);
         let (audio_in, audio) = RingBuffer::new(SEND_RING_FRAMES * channels);
         let dropped = Arc::new(AtomicU64::new(0));
+        let blocked = Arc::new(AtomicU64::new(0));
         let packets = Arc::new(AtomicU64::new(0));
         let mut g = lock(&self.inner);
         g.next_id += 1;
         let id = g.next_id;
         let frames = (spec.rate / 1000).max(1) as usize;
-        let sealer = stream_key(&g.paired, spec.dest.ip(), &spec.stream, true)
-            .map(|k| Sealer::with_sequence(&k, random_sequence()));
+        // A paired peer's stream gets its cipher state (kept across reopens).
+        if let Some(p) = g.paired.values_mut().find(|p| p.info.addr.ip() == spec.dest.ip()) {
+            let _ = p.stream(&spec.stream);
+        }
         g.senders.push(SendEntry {
             id,
             ssrc: ssrc(self.engine_id, &spec.stream),
@@ -451,12 +445,12 @@ impl NetHost {
             part: Vec::with_capacity(frames * channels),
             datagram: Vec::with_capacity(packet::MAX_DATAGRAM),
             packets: packets.clone(),
-            sealer,
+            blocked: blocked.clone(),
             sealed: Vec::with_capacity(packet::MAX_DATAGRAM + crate::secure::SEAL_OVERHEAD),
         });
         let side =
             SendSide { audio: audio_in, channels, scratch: vec![0.0; 8192 * channels], dropped: dropped.clone() };
-        (side, SendHandle { id, inner: self.inner.clone(), packets, dropped })
+        (side, SendHandle { id, inner: self.inner.clone(), packets, dropped, blocked })
     }
 
     /// Streams heard in the last few seconds, added or not.
@@ -509,6 +503,11 @@ impl NetHost {
             return Ok(());
         }
         let identity = g.identity.as_ref().ok_or("this engine has no identity")?;
+        // Both ends starting at once would make both handshakes fail: the
+        // lower static key initiates, the other answers.
+        if identity.public().as_bytes() >= &peer {
+            return Ok(());
+        }
         let h = Handshake::ik(identity, &PublicKey::from(peer), PAIR_PROLOGUE).map_err(|e| e.to_string())?;
         let mut session = PairSession::start(h, true, true);
         let _ = session.pump()?;
@@ -524,13 +523,17 @@ impl NetHost {
         v
     }
 
-    /// Approves the peer at `addr`: sends our seed. True when the exchange
-    /// completed at once (the peer had approved first).
-    pub fn pair_approve(&self, addr: SocketAddr) -> Result<bool, String> {
+    /// Approves the peer at `addr` whose key is `peer` (as shown with its
+    /// fingerprint): sends our seed. True when the exchange completed at once
+    /// (the peer had approved first).
+    pub fn pair_approve(&self, addr: SocketAddr, peer: [u8; 32]) -> Result<bool, String> {
         let mut g = lock(&self.inner);
         let Some(session) = g.pairings.get_mut(&addr) else {
             return Err(format!("no pairing with {addr}"));
         };
+        if session.peer != Some(peer) {
+            return Err(format!("{addr} is not the peer whose fingerprint was approved"));
+        }
         let keys = session.approve()?;
         let (peer, initiator) = (session.peer, session.initiator);
         let done = keys.is_some();
@@ -549,6 +552,25 @@ impl NetHost {
         lock(&self.inner).pairings.remove(&addr).is_some()
     }
 
+    /// Forgets a paired peer (true if there was one). Its streams go back to
+    /// being unpaired.
+    pub fn unpair(&self, peer: [u8; 32]) -> bool {
+        lock(&self.inner).paired.remove(&peer).is_some()
+    }
+
+    /// Starts a reconnect to every paired peer that has no keys yet and no
+    /// handshake running. The engine calls it periodically; the lower key
+    /// initiates, so two engines never glare.
+    pub fn retry_reconnects(&self) {
+        let pending: Vec<(SocketAddr, [u8; 32])> = {
+            let g = lock(&self.inner);
+            g.paired.values().filter(|p| p.keys.is_none()).map(|p| (p.info.addr, p.info.key)).collect()
+        };
+        for (addr, peer) in pending {
+            let _ = self.pair_reconnect(addr, peer);
+        }
+    }
+
     /// Peers both ends approved.
     pub fn paired_peers(&self) -> Vec<PairedPeer> {
         let g = lock(&self.inner);
@@ -560,9 +582,10 @@ impl NetHost {
     /// Remembers a peer both ends approved (e.g. read from disk at startup).
     /// Its stream keys come from the next handshake.
     pub fn add_paired(&self, key: [u8; 32], addr: SocketAddr) {
-        lock(&self.inner)
-            .paired
-            .insert(key, PairedEntry { info: PairedPeer { key, addr }, keys: None, initiator: false });
+        lock(&self.inner).paired.insert(
+            key,
+            PairedEntry { info: PairedPeer { key, addr }, keys: None, initiator: false, streams: HashMap::new() },
+        );
     }
 }
 
@@ -634,6 +657,7 @@ pub struct SendHandle {
     inner: Arc<Mutex<Inner>>,
     packets: Arc<AtomicU64>,
     dropped: Arc<AtomicU64>,
+    blocked: Arc<AtomicU64>,
 }
 
 impl SendHandle {
@@ -643,6 +667,11 @@ impl SendHandle {
     /// Blocks the network thread could not keep up with.
     pub fn dropped(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
+    }
+    /// Blocks not sent because the peer is paired but its keys are not ready:
+    /// silence by policy, never plaintext.
+    pub fn blocked(&self) -> u64 {
+        self.blocked.load(Ordering::Relaxed)
     }
 }
 
@@ -725,8 +754,11 @@ fn run(socket: UdpSocket, inner: Arc<Mutex<Inner>>, stop: Arc<AtomicBool>) {
                 r.sink.restart_clock();
             }
         }
-        for s in &mut g.senders {
-            send(&socket, s);
+        {
+            let Inner { senders, paired, .. } = &mut *g;
+            for s in senders {
+                send(&socket, s, paired);
+            }
         }
         // Pairing: what the sessions queued goes out, and stalled ones go away.
         for (addr, session) in &mut g.pairings {
@@ -734,7 +766,10 @@ fn run(socket: UdpSocket, inner: Arc<Mutex<Inner>>, stop: Arc<AtomicBool>) {
                 let _ = socket.send_to(&msg, addr);
             }
         }
-        g.pairings.retain(|_, s| !(s.done && s.outbox.is_empty()) && s.updated.elapsed() < PAIR_TIMEOUT);
+        g.pairings.retain(|_, s| {
+            let timeout = if s.auto { RECONNECT_TIMEOUT } else { PAIR_TIMEOUT };
+            !(s.done && s.outbox.is_empty()) && s.updated.elapsed() < timeout
+        });
     }
 }
 
@@ -743,28 +778,33 @@ fn receive(g: &mut Inner, data: &[u8], from: SocketAddr, now: f64, samples: &mut
         pairing_receive(g, pattern, msg, from);
         return;
     }
-    if data.starts_with(&crate::pairing::MAGIC) {
-        // The static exchange is not carried on this socket.
+    if data.starts_with(&noise::MAGIC) {
+        // A pairing packet of a version this build does not speak.
         return;
     }
     let ip = from.ip();
-    // A paired peer speaks only sealed packets: try its openers first, and
-    // never fall back to plaintext for it (that would be a downgrade).
-    let (mut sealed, mut opened) = (false, false);
-    for r in g.receivers.iter_mut().filter(|r| r.from == ip) {
-        if let Some(o) = r.opener.as_mut() {
-            sealed = true;
-            if o.open_into(data, plain).is_ok() {
-                opened = true;
+    // A paired peer speaks only sealed packets: never fall back to plaintext
+    // for it, even before its keys arrive (that would be a downgrade).
+    let paired_here = g.paired.values().any(|p| p.info.addr.ip() == ip);
+    let mut opened = false;
+    if paired_here {
+        for p in g.paired.values_mut().filter(|p| p.info.addr.ip() == ip) {
+            for c in p.streams.values_mut() {
+                if c.opener.open_into(data, plain).is_ok() {
+                    opened = true;
+                    break;
+                }
+            }
+            if opened {
                 break;
             }
         }
-    }
-    if sealed && !opened {
-        for r in g.receivers.iter().filter(|r| r.from == ip && r.opener.is_some()) {
-            r.shared.lock().unwrap_or_else(|p| p.into_inner()).malformed += 1;
+        if !opened {
+            for r in g.receivers.iter().filter(|r| r.from == ip) {
+                r.shared.lock().unwrap_or_else(|p| p.into_inner()).malformed += 1;
+            }
+            return;
         }
-        return;
     }
     let data = if opened { &plain[..] } else { data };
     let from = ip;
@@ -804,12 +844,27 @@ fn receive(g: &mut Inner, data: &[u8], from: SocketAddr, now: f64, samples: &mut
 
 /// Records a finished pairing and hands its keys to the streams.
 fn pair_complete(g: &mut Inner, from: SocketAddr, peer: [u8; 32], initiator: bool, keys: SessionKeys) {
-    g.paired.insert(peer, PairedEntry { info: PairedPeer { key: peer, addr: from }, keys: Some(keys), initiator });
+    // One peer per address: a stale record there would keep streams keyless.
+    g.paired.retain(|k, p| *k == peer || p.info.addr.ip() != from.ip());
+    // New keys, so the streams' cipher state starts over (a nonce is never reused).
+    g.paired.insert(
+        peer,
+        PairedEntry {
+            info: PairedPeer { key: peer, addr: from },
+            keys: Some(keys),
+            initiator,
+            streams: HashMap::new(),
+        },
+    );
     for s in &mut g.senders {
-        seal_sender(&g.paired, s);
+        if let Some(p) = g.paired.values_mut().find(|p| p.info.addr.ip() == s.spec.dest.ip()) {
+            let _ = p.stream(&s.spec.stream);
+        }
     }
     for r in &mut g.receivers {
-        seal_receiver(&g.paired, r);
+        if let Some(p) = g.paired.values_mut().find(|p| p.info.addr.ip() == r.from) {
+            let _ = p.stream(&r.stream);
+        }
     }
 }
 
@@ -879,7 +934,11 @@ fn pairing_receive(g: &mut Inner, pattern: noise::Pattern, msg: &[u8], from: Soc
     }
 }
 
-fn send(socket: &UdpSocket, s: &mut SendEntry) {
+fn send(socket: &UdpSocket, s: &mut SendEntry, paired: &mut HashMap<[u8; 32], PairedEntry>) {
+    static ONCE: AtomicBool = AtomicBool::new(true);
+    if ONCE.swap(false, Ordering::Relaxed) {
+        eprintln!("DBG send called: stream={} slots={} need={}", s.spec.stream, s.audio.slots(), s.block.len());
+    }
     let c = s.spec.channels.max(1);
     let frames = s.block.len() / c;
     while s.audio.slots() >= s.block.len() {
@@ -906,9 +965,19 @@ fn send(socket: &UdpSocket, s: &mut SendEntry) {
                 stream: s.spec.stream.clone(),
             };
             packet::build(&h, &s.part, &mut s.datagram);
-            let sent = match s.sealer.as_mut() {
-                Some(sealer) => {
-                    sealer.seal(&s.datagram, &mut s.sealed).is_ok() && socket.send_to(&s.sealed, s.spec.dest).is_ok()
+            let paired_here = paired.values().any(|p| p.info.addr.ip() == s.spec.dest.ip());
+            let crypto = paired
+                .values_mut()
+                .find(|p| p.info.addr.ip() == s.spec.dest.ip())
+                .and_then(|p| p.stream(&s.spec.stream));
+            let sent = match crypto {
+                Some(c) => {
+                    c.sealer.seal(&s.datagram, &mut s.sealed).is_ok() && socket.send_to(&s.sealed, s.spec.dest).is_ok()
+                }
+                None if paired_here => {
+                    // Paired but keyless: silence, never plaintext.
+                    s.blocked.fetch_add(1, Ordering::Relaxed);
+                    false
                 }
                 None => socket.send_to(&s.datagram, s.spec.dest).is_ok(),
             };
@@ -926,26 +995,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_streams_two_ends_derive_the_same_key_and_the_directions_differ() {
-        let ip = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+    fn a_streams_two_ends_seal_and_open_each_other() {
         let addr: SocketAddr = "127.0.0.1:6990".parse().unwrap();
         let keys = SessionKeys { initiator_to_responder: [1; 32], responder_to_initiator: [2; 32] };
-        let a = HashMap::from([(
-            [3u8; 32],
-            PairedEntry { info: PairedPeer { key: [3; 32], addr }, keys: Some(keys.clone()), initiator: true },
-        )]);
-        let b = HashMap::from([(
-            [4u8; 32],
-            PairedEntry { info: PairedPeer { key: [4; 32], addr }, keys: Some(keys), initiator: false },
-        )]);
-        let a_out = stream_key(&a, ip, "Main", true).unwrap();
-        let b_in = stream_key(&b, ip, "Main", false).unwrap();
-        assert_eq!(a_out, b_in, "what a sends is what b opens");
-        let b_out = stream_key(&b, ip, "Main", true).unwrap();
-        let a_in = stream_key(&a, ip, "Main", false).unwrap();
-        assert_eq!(b_out, a_in);
-        assert_ne!(a_out, b_out, "the directions never share a key");
-        assert_ne!(a_out, stream_key(&a, ip, "Other", true).unwrap(), "streams never share one");
-        assert_eq!(stream_key(&a, ip, "Main", true), Some(a_out), "deterministic");
+        let entry = |initiator, key| PairedEntry {
+            info: PairedPeer { key, addr },
+            keys: Some(keys.clone()),
+            initiator,
+            streams: HashMap::new(),
+        };
+        let (mut a, mut b) = (entry(true, [3; 32]), entry(false, [4; 32]));
+        let (mut sealed, mut plain) = (Vec::new(), Vec::new());
+
+        a.stream("Main").unwrap().sealer.seal(b"a says", &mut sealed).unwrap();
+        b.stream("Main").unwrap().opener.open_into(&sealed, &mut plain).unwrap();
+        assert_eq!(plain, b"a says");
+        assert!(b.stream("Other").unwrap().opener.open_into(&sealed, &mut plain).is_err(), "streams never share a key");
+        // The receiver keeps its window across calls, so the next sequence opens too.
+        a.stream("Main").unwrap().sealer.seal(b"again", &mut sealed).unwrap();
+        b.stream("Main").unwrap().opener.open_into(&sealed, &mut plain).unwrap();
+        assert_eq!(plain, b"again");
+        // The other direction uses the other key.
+        b.stream("Main").unwrap().sealer.seal(b"b says", &mut sealed).unwrap();
+        a.stream("Main").unwrap().opener.open_into(&sealed, &mut plain).unwrap();
+        assert_eq!(plain, b"b says");
     }
 }

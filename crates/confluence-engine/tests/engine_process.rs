@@ -232,7 +232,10 @@ fn two_engines_pair_over_the_control_api() {
         panic!()
     };
     assert_eq!((rb[0].address.as_str(), rb[0].fingerprint.as_str()), (addr_a.as_str(), fa.as_str()));
-    assert_eq!(cb.call(Command::ApprovePairing { address: addr_a.clone() }).unwrap(), Response::Ok);
+    assert_eq!(
+        cb.call(Command::ApprovePairing { address: addr_a.clone(), peer: puba.to_bytes() }).unwrap(),
+        Response::Ok
+    );
 
     let Response::Pairings(ra) =
         wait_for(|| ca.call(Command::ListPairings).unwrap(), |r| matches!(r, Response::Pairings(p) if !p.is_empty()))
@@ -240,7 +243,10 @@ fn two_engines_pair_over_the_control_api() {
         panic!()
     };
     assert_eq!((ra[0].address.as_str(), ra[0].fingerprint.as_str()), (addr_b.as_str(), fb.as_str()));
-    assert_eq!(ca.call(Command::ApprovePairing { address: addr_b.clone() }).unwrap(), Response::Ok);
+    assert_eq!(
+        ca.call(Command::ApprovePairing { address: addr_b.clone(), peer: pubb.to_bytes() }).unwrap(),
+        Response::Ok
+    );
 
     let Response::Paired(pa) =
         wait_for(|| ca.call(Command::ListPaired).unwrap(), |r| matches!(r, Response::Paired(p) if !p.is_empty()))
@@ -254,6 +260,10 @@ fn two_engines_pair_over_the_control_api() {
         panic!()
     };
     assert_eq!(pb[0].peer, puba.to_bytes(), "b pinned a's key");
+
+    // Unpairing forgets it on this end.
+    assert_eq!(ca.call(Command::Unpair { peer: pubb.to_bytes() }).unwrap(), Response::Ok);
+    assert_eq!(ca.call(Command::ListPaired).unwrap(), Response::Paired(Vec::new()));
 
     shutdown(ea, &mut ca);
     shutdown(eb, &mut cb);

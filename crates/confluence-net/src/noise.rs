@@ -16,9 +16,30 @@
 use sha2::{Digest, Sha256};
 use snow::{params::NoiseParams, Builder, HandshakeState, TransportState};
 use x25519_dalek::PublicKey;
+use zeroize::Zeroize;
 
 use crate::identity::{derive_key, Identity};
-use crate::pairing::SessionKeys;
+
+/// The two directions of one paired session. The initiator's stream uses the
+/// first key to send and the second to receive; the responder the reverse.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SessionKeys {
+    pub initiator_to_responder: [u8; 32],
+    pub responder_to_initiator: [u8; 32],
+}
+
+impl std::fmt::Debug for SessionKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionKeys").finish_non_exhaustive()
+    }
+}
+
+impl Drop for SessionKeys {
+    fn drop(&mut self) {
+        self.initiator_to_responder.zeroize();
+        self.responder_to_initiator.zeroize();
+    }
+}
 
 /// First contact: both static keys inside the handshake.
 pub const XX: &str = "Noise_XX_25519_ChaChaPoly_SHA256";
@@ -195,10 +216,11 @@ impl Handshake {
         if !self.state.is_handshake_finished() {
             return Err(NoiseError::NotFinished);
         }
+        let hash = self.state.get_handshake_hash().to_vec();
         let mut transport = self.state.into_transport_mode()?;
         let mut msg = [0u8; 64];
         let n = transport.write_message(&seed, &mut msg)?;
-        Ok((Keys { transport: Some(transport), seed, initiator: self.initiator }, msg[..n].to_vec()))
+        Ok((Keys { transport: Some(transport), seed, initiator: self.initiator, hash }, msg[..n].to_vec()))
     }
 }
 
@@ -207,6 +229,14 @@ pub struct Keys {
     transport: Option<TransportState>,
     seed: [u8; 32],
     initiator: bool,
+    /// The handshake hash: binds the audio keys to this exact exchange.
+    hash: Vec<u8>,
+}
+
+impl Drop for Keys {
+    fn drop(&mut self) {
+        self.seed.zeroize();
+    }
 }
 
 impl Keys {
@@ -224,6 +254,7 @@ impl Keys {
         let mut h = Sha256::new();
         h.update(a);
         h.update(b);
+        h.update(&self.hash);
         h.update(b"confluence noise audio");
         let shared: [u8; 32] = h.finalize().into();
         let k = |ctx: &[u8]| derive_key(&shared, ctx).map_err(|_| NoiseError::Derive);

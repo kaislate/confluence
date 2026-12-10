@@ -442,8 +442,8 @@ mod app {
             Command::StartPairing { address } => {
                 addr(address).and_then(|a| host()?.pair_with(a)).map(|()| Response::Ok)
             }
-            Command::ApprovePairing { address } => {
-                addr(address).and_then(|a| host()?.pair_approve(a).map(|_| ())).map(|()| Response::Ok)
+            Command::ApprovePairing { address, peer } => {
+                addr(address).and_then(|a| host()?.pair_approve(a, *peer).map(|_| ())).map(|()| Response::Ok)
             }
             Command::DenyPairing { address } => addr(address)
                 .and_then(|a| if host()?.pair_deny(a) { Ok(()) } else { Err(format!("no pairing with {a}")) })
@@ -472,6 +472,13 @@ mod app {
                         .map(|p| PairedInfo { peer: p.key, address: p.addr.to_string() })
                         .collect(),
                 )
+            }),
+            Command::Unpair { peer } => host().and_then(|h| {
+                if h.unpair(*peer) {
+                    Ok(Response::Ok)
+                } else {
+                    Err("no paired peer with that key".into())
+                }
             }),
             _ => return None,
         };
@@ -967,6 +974,11 @@ mod app {
                 // A pairing completed on the network thread is written down here.
                 if let Some(e) = devices.sync_paired() {
                     eprintln!("confluence-engine: warning: {e}");
+                }
+                // Peers restored from disk get their stream keys back by
+                // reconnecting (the lower key initiates, so the two ends never glare).
+                if let Some(h) = devices.net_host() {
+                    h.retry_reconnects();
                 }
                 // App captures follow their app: offline when it exits, back when it runs.
                 if ticks.is_multiple_of(FOLLOW_APPS_TICKS) {

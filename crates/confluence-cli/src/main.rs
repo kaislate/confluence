@@ -182,14 +182,36 @@ enum Cmd {
     Taps,
     /// Start pairing with the engine at ADDRESS (ip:port); both ends then approve.
     Pair { address: String },
-    /// Approve the pairing with ADDRESS after comparing its fingerprint.
-    Approve { address: String },
+    /// Approve the pairing with ADDRESS for the peer whose key is KEY (64 hex
+    /// digits, as `pairings` shows it) after comparing its fingerprint.
+    Approve {
+        address: String,
+        #[arg(value_parser = parse_key)]
+        key: [u8; 32],
+    },
     /// Refuse the pairing with ADDRESS.
     Deny { address: String },
     /// List pairings waiting for a person.
     Pairings,
     /// List peers both ends approved.
     Paired,
+    /// Forget a paired peer by its key (64 hex digits).
+    Unpair {
+        #[arg(value_parser = parse_key)]
+        peer: [u8; 32],
+    },
+}
+
+fn parse_key(s: &str) -> Result<[u8; 32], String> {
+    let s = s.trim();
+    if s.len() != 64 {
+        return Err(format!("{s}: expected 64 hex digits"));
+    }
+    let mut key = [0u8; 32];
+    for (i, b) in key.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).map_err(|e| format!("{s}: {e}"))?;
+    }
+    Ok(key)
 }
 
 fn parse_tap_source(s: &str) -> Result<TapSource, String> {
@@ -362,10 +384,11 @@ impl Cmd {
             Cmd::Untap { id } => Command::RemoveTap { id },
             Cmd::Taps => Command::ListTaps,
             Cmd::Pair { ref address } => Command::StartPairing { address: address.clone() },
-            Cmd::Approve { ref address } => Command::ApprovePairing { address: address.clone() },
+            Cmd::Approve { ref address, key } => Command::ApprovePairing { address: address.clone(), peer: key },
             Cmd::Deny { ref address } => Command::DenyPairing { address: address.clone() },
             Cmd::Pairings => Command::ListPairings,
             Cmd::Paired => Command::ListPaired,
+            Cmd::Unpair { peer } => Command::Unpair { peer },
         }
     }
 }

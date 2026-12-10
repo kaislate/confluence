@@ -12,12 +12,12 @@ pub use positions::*;
 pub use state::diff;
 
 /// Protocol version. Bump the major part for incompatible changes.
-pub const API_VERSION: u16 = 14;
+pub const API_VERSION: u16 = 15;
 
 /// The oldest protocol this build speaks. Equal to [`API_VERSION`] while the
 /// pipe accepts exactly one version; lower it once it accepts a range (the
 /// journal already replays older ones).
-pub const MIN_API_VERSION: u16 = 14;
+pub const MIN_API_VERSION: u16 = 15;
 
 /// A feature an engine may have. A client relies on one only when the engine
 /// lists it in [`Welcome`]; unknown ones are ignored, so adding one is
@@ -276,10 +276,13 @@ pub enum Command {
     StartPairing {
         address: String,
     },
-    /// Approves the pairing with `address` (its fingerprint is in
-    /// [`Response::Pairings`]).
+    /// Approves the pairing with `address` for the peer whose static key is
+    /// `peer` (as listed with its fingerprint in [`Response::Pairings`]): an
+    /// approval never carries over to another peer that appears at the same
+    /// address.
     ApprovePairing {
         address: String,
+        peer: [u8; 32],
     },
     /// Refuses the pairing with `address`.
     DenyPairing {
@@ -289,6 +292,10 @@ pub enum Command {
     ListPairings,
     /// Lists the peers both ends approved. Replies [`Response::Paired`].
     ListPaired,
+    /// Forgets a paired peer by its static public key. Replies `Ok`.
+    Unpair {
+        peer: [u8; 32],
+    },
 }
 
 /// One channel of a slot: an input or an output, 0-based.
@@ -1127,7 +1134,7 @@ mod tests {
         assert!(!c.is_mutation(), "positions persist in devices.json");
         let s = PositionStatus::Disabled;
         assert_eq!(postcard::from_bytes::<PositionStatus>(&postcard::to_allocvec(&s).unwrap()).unwrap(), s);
-        assert_eq!(API_VERSION, 14);
+        assert_eq!(API_VERSION, 15);
     }
 
     #[test]
