@@ -24,22 +24,43 @@ fn debug_dir() -> PathBuf {
     std::env::current_exe().unwrap().parent().and_then(|d| d.parent()).unwrap().to_path_buf()
 }
 
-/// Builds the engine and the CLAP test plugin when they are missing, so a
-/// fresh `cargo test --workspace` works without a separate
-/// `cargo build --workspace` first. Runs once per test process; cargo's own
+/// Builds the engine and the CLAP test plugin, so a fresh `cargo test
+/// --workspace` works without a separate `cargo build --workspace` first - and
+/// so a stale `confluence-engine.exe` (built before an API change) is never
+/// used by a newer test binary. Runs once per test process; cargo's own
 /// target-dir lock serialises the (sequential) test binaries.
 fn ensure_binaries() {
     static ONCE: OnceLock<()> = OnceLock::new();
     ONCE.get_or_init(|| {
-        let dir = debug_dir();
-        if dir.join("confluence-engine.exe").is_file() && dir.join("confluence_test_plugin.dll").is_file() {
-            return;
-        }
         let cargo = std::env::var_os("CARGO").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("cargo"));
-        let out = Process::new(cargo)
-            .args(["build", "-p", "confluence-engine", "-p", "confluence-test-plugin"])
-            .current_dir(workspace_root())
-            .output();
+        // The same profile as this test binary: under `cargo test --release`,
+        // building debug artifacts would leave the very staleness this avoids.
+        let mut build: Vec<String> =
+            ["build", "-p", "confluence-engine", "-p", "confluence-test-plugin"].iter().map(|s| s.to_string()).collect();
+        let dir = debug_dir();
+        if dir.file_name().is_some_and(|n| n == "release") {
+            build.push("--release".into());
+        }
+        // ...and the same target, when one was given: target/<triple>/<profile>.
+        let mut at = dir.as_path();
+        while let Some(parent) = at.parent() {
+            if parent.file_name().is_some_and(|n| n == "target") {
+                if at != dir {
+                    if let Some(triple) = at.file_name().and_then(|n| n.to_str()) {
+                        build.push("--target".into());
+                        build.push(triple.to_string());
+                    }
+                }
+                break;
+            }
+            at = parent;
+        }
+        // Extra arguments (features, say) for a developer who needs them: no
+        // crate here has a feature that changes the engine binary today.
+        if let Some(extra) = std::env::var_os("CONFLUENCE_TEST_BUILD_ARGS") {
+            build.extend(extra.to_string_lossy().split_whitespace().map(str::to_string));
+        }
+        let out = Process::new(cargo).args(build).current_dir(workspace_root()).output();
         match out {
             Ok(o) if o.status.success() => {}
             Ok(o) => panic!(
@@ -79,6 +100,9 @@ impl EngineDir {
             self.dir.path().join("journal.bin").display().to_string(),
             "--devices".into(),
             self.dir.path().join("devices.json").display().to_string(),
+            // Never the user's own identity key.
+            "--identity".into(),
+            self.dir.path().join("identity.key").display().to_string(),
             // Never the user's own plugins: only what a test puts in this folder.
             "--clap-path".into(),
             self.clap_dir().display().to_string(),

@@ -12,7 +12,7 @@ pub use positions::*;
 pub use state::diff;
 
 /// Protocol version. Bump the major part for incompatible changes.
-pub const API_VERSION: u16 = 15;
+pub const API_VERSION: u16 = 17;
 
 /// The oldest protocol this build speaks. The pipe serves any client in
 /// `MIN_API_VERSION..=API_VERSION` (a newer engine for an older client) and
@@ -333,6 +333,14 @@ pub enum Command {
     /// Forgets a paired peer by its static public key. Replies `Ok`.
     Unpair {
         peer: [u8; 32],
+    },
+    /// This engine's own identity and where pairing reaches it. Replies
+    /// [`Response::Identity`].
+    Identity,
+    /// Answers first-contact pairing requests for `seconds` (0 closes it;
+    /// otherwise 5 to 600). Reconnects to paired peers never need it.
+    OpenPairingWindow {
+        seconds: u32,
     },
 }
 
@@ -782,6 +790,8 @@ pub enum Response {
     Pairings(Vec<PairingInfo>),
     /// Peers both ends approved (the reply to [`Command::ListPaired`]).
     Paired(Vec<PairedInfo>),
+    /// This engine's own identity (the reply to [`Command::Identity`]).
+    Identity(IdentityInfo),
 }
 
 /// Live engine numbers: in snapshots and in every telemetry event.
@@ -973,8 +983,22 @@ pub struct PairingInfo {
 pub struct PairedInfo {
     /// Its static public key.
     pub peer: [u8; 32],
+    /// Its fingerprint, as the other machine shows it.
+    pub fingerprint: String,
     /// Where it was paired (`ip:port`).
     pub address: String,
+}
+
+/// This engine's identity, for a pairing screen: what to show next to the
+/// peer's fingerprint, and where to reach it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityInfo {
+    /// Its static public key.
+    pub public: [u8; 32],
+    /// What the other machine's screen must show the same of.
+    pub fingerprint: String,
+    /// `ip:port` pairing reaches it at (`None`: network audio is off).
+    pub net: Option<String>,
 }
 
 /// Every message on the wire carries the protocol version and a request id.
@@ -1172,7 +1196,7 @@ mod tests {
         assert!(!c.is_mutation(), "positions persist in devices.json");
         let s = PositionStatus::Disabled;
         assert_eq!(postcard::from_bytes::<PositionStatus>(&postcard::to_allocvec(&s).unwrap()).unwrap(), s);
-        assert_eq!(API_VERSION, 15);
+        assert_eq!(API_VERSION, 17);
     }
 
     #[test]
@@ -1251,7 +1275,11 @@ mod tests {
         };
         for resp in [
             Response::Pairings(vec![info.clone()]),
-            Response::Paired(vec![PairedInfo { peer: info.peer, address: info.address }]),
+            Response::Paired(vec![PairedInfo {
+                peer: info.peer,
+                fingerprint: info.fingerprint.clone(),
+                address: info.address,
+            }]),
         ] {
             let b = postcard::to_allocvec(&resp).unwrap();
             assert_eq!(postcard::from_bytes::<Response>(&b).unwrap(), resp);

@@ -195,6 +195,8 @@ mod app {
         device_list: Arc<Mutex<Vec<DeviceInfo>>>,
         /// The master clock's binding, for status.
         master: String,
+        /// Where network audio listens (`ip:port`), for pairing.
+        net_addr: Option<String>,
         /// Owns every plugin instance (CLAP main-thread calls happen there).
         plugin_thread: PluginThread,
         /// Finds CLAP plugins in the background.
@@ -435,7 +437,7 @@ mod app {
 
     /// Commands about pairing, answered from the network host (`None`: not one
     /// of them).
-    fn pair_command(devices: &DeviceManager, cmd: &Command) -> Option<Response> {
+    fn pair_command(devices: &DeviceManager, cmd: &Command, net_addr: &Option<String>) -> Option<Response> {
         let host = || devices.net_host().ok_or_else(|| "network audio is off".to_string());
         let addr = |a: &str| a.parse::<std::net::SocketAddr>().map_err(|e| format!("{a}: {e}"));
         let out = match cmd {
@@ -469,7 +471,7 @@ mod app {
                 Response::Paired(
                     h.paired_peers()
                         .into_iter()
-                        .map(|p| PairedInfo { peer: p.key, address: p.addr.to_string() })
+                        .map(|p| PairedInfo { peer: p.key, fingerprint: p.fingerprint(), address: p.addr.to_string() })
                         .collect(),
                 )
             }),
@@ -479,6 +481,15 @@ mod app {
                 } else {
                     Err("no paired peer with that key".into())
                 }
+            }),
+            Command::OpenPairingWindow { seconds } => {
+                host().and_then(|h| h.open_pairing_window(*seconds)).map(|()| Response::Ok)
+            }
+            Command::Identity => host().and_then(|h| match h.identity() {
+                Some((public, fingerprint)) => {
+                    Ok(Response::Identity(confluence_api::IdentityInfo { public, fingerprint, net: net_addr.clone() }))
+                }
+                None => Err("this engine has no identity".into()),
             }),
             _ => return None,
         };
@@ -657,8 +668,8 @@ mod app {
                 _ => {}
             }
             let mut s = lock(state);
-            let State { engine, devices, journal, .. } = &mut *s;
-            let mut resp = match pair_command(devices, cmd) {
+            let State { engine, devices, journal, net_addr, .. } = &mut *s;
+            let mut resp = match pair_command(devices, cmd, net_addr) {
                 Some(resp) => resp,
                 None => match devices.handle(engine, cmd) {
                     Some(resp) => resp,
@@ -831,7 +842,9 @@ mod app {
             journal.compact(&state_commands(&mut engine))?;
         }
 
+        let mut net_addr = None;
         if let Some(net) = start_net(&args, &devices_file) {
+            net_addr = Some(std::net::SocketAddr::new(args.net_bind, net.host.port()).to_string());
             let identity_path = args.identity.clone().unwrap_or_else(|| data_dir().join("identity.key"));
             match Identity::load_or_create(&identity_path) {
                 Ok(id) => net.host.set_identity(id),
@@ -886,6 +899,7 @@ mod app {
             publisher,
             device_list: device_list.clone(),
             master: master_arg.clone(),
+            net_addr,
             plugin_thread,
             scanner,
             exe,

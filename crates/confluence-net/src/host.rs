@@ -41,6 +41,12 @@ const PAIR_TIMEOUT: Duration = Duration::from_secs(120);
 const RECONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Both ends bind their handshake to this; anything else cannot finish.
 const PAIR_PROLOGUE: &[u8] = b"confluence pairing";
+/// One address may start a first-contact handshake this often at most.
+const HELLO_INTERVAL: Duration = Duration::from_secs(2);
+/// An address's last attempt is forgotten after this long.
+const HELLO_FORGET: Duration = Duration::from_secs(60);
+/// How often an unanswered pairing message is sent again.
+const RESEND: Duration = Duration::from_millis(1000);
 
 /// Where a receive stream's audio goes: the slot's bridge (or a test tap).
 pub trait FrameSink: Send {
@@ -141,6 +147,13 @@ pub struct PairedPeer {
     pub addr: SocketAddr,
 }
 
+impl PairedPeer {
+    /// What the peer's own screen shows as its fingerprint.
+    pub fn fingerprint(&self) -> String {
+        fingerprint(&PublicKey::from(self.key))
+    }
+}
+
 /// One pairing in progress: the Noise handshake, then the seed exchange.
 struct PairSession {
     state: PairState,
@@ -161,6 +174,12 @@ struct PairSession {
     peer: Option<[u8; 32]>,
     outbox: Vec<Vec<u8>>,
     updated: Instant,
+    /// The last message sent, and when to send it again if nothing answers:
+    /// UDP loses datagrams and a pairing must not stall on one.
+    last_out: Option<Vec<u8>>,
+    resend_at: Option<Instant>,
+    /// The last message taken in, so its retransmission is not read twice.
+    last_in: Option<Vec<u8>>,
 }
 
 impl PairSession {
@@ -177,6 +196,29 @@ impl PairSession {
             peer: None,
             outbox: Vec::new(),
             updated: Instant::now(),
+            last_out: None,
+            resend_at: None,
+            last_in: None,
+        }
+    }
+
+    /// Queues `msg` and remembers it to send again if the peer stays quiet.
+    fn queue(&mut self, msg: Vec<u8>) {
+        self.last_out = Some(msg.clone());
+        self.resend_at = Some(Instant::now() + RESEND);
+        self.outbox.push(msg);
+    }
+
+    /// Sends the last message again when nothing has come back.
+    fn resend(&mut self, now: Instant) {
+        if self.done {
+            return;
+        }
+        if let (Some(at), Some(last)) = (self.resend_at, &self.last_out) {
+            if now >= at {
+                self.outbox.push(last.clone());
+                self.resend_at = Some(now + RESEND);
+            }
         }
     }
 
@@ -184,15 +226,19 @@ impl PairSession {
     /// once the handshake is finished, and completes at once when no person is
     /// needed (a reconnect).
     fn pump(&mut self) -> Result<Option<SessionKeys>, String> {
+        let mut written = None;
         let finished = {
             let Some(h) = self.handshake.as_mut() else { return Ok(None) };
             if !h.is_finished() && self.my_turn {
                 let msg = h.write().map_err(|e| e.to_string())?;
-                self.outbox.push(noise::frame(h.pattern(), &msg));
+                written = Some(noise::frame(h.pattern(), &msg));
                 self.my_turn = false;
             }
             h.is_finished()
         };
+        if let Some(msg) = written {
+            self.queue(msg);
+        }
         if finished {
             self.state = PairState::Asking;
             self.peer = self.handshake.as_ref().and_then(|h| h.peer_static()).map(|k| k.to_bytes());
@@ -206,10 +252,23 @@ impl PairSession {
     /// Handles one framed message; `Some(keys)` when the exchange completes.
     fn receive(&mut self, msg: &[u8]) -> Result<Option<SessionKeys>, String> {
         self.updated = Instant::now();
+        if self.last_in.as_deref() == Some(msg) {
+            // The peer missed our last message and repeated its own: repeat ours.
+            if let Some(last) = self.last_out.clone() {
+                self.outbox.push(last);
+                self.resend_at = Some(Instant::now() + RESEND);
+            }
+            return Ok(None);
+        }
+        self.last_in = Some(msg.to_vec());
         match self.state {
             PairState::Asking => {
-                // The peer approved first: keep its seed until we do.
-                self.peer_seed = Some(msg.to_vec());
+                // Only a seed is expected now (32 bytes and a tag); an older
+                // handshake message repeated by a retransmit is not one.
+                if msg.len() == 48 {
+                    // The peer approved first: keep its seed until we do.
+                    self.peer_seed = Some(msg.to_vec());
+                }
                 Ok(None)
             }
             PairState::Seeding => {
@@ -235,7 +294,7 @@ impl PairSession {
         let pattern = h.pattern();
         let seed = noise::random_seed().map_err(|e| e.to_string())?;
         let (keys, msg) = h.exchange(seed).map_err(|e| e.to_string())?;
-        self.outbox.push(noise::frame(pattern, &msg));
+        self.queue(noise::frame(pattern, &msg));
         self.keys = Some(keys);
         self.state = PairState::Seeding;
         match self.peer_seed.take() {
@@ -296,6 +355,20 @@ impl PairedEntry {
     }
 }
 
+/// The paired peer a stream at `addr` belongs to: the exact address first
+/// (two engines can share one IP), then the only peer on that IP. Ambiguous
+/// is refused rather than guessed - the wrong key is silence, not a downgrade.
+fn peer_at(paired: &mut HashMap<[u8; 32], PairedEntry>, addr: SocketAddr) -> Option<&mut PairedEntry> {
+    if paired.values().any(|p| p.info.addr == addr) {
+        return paired.values_mut().find(|p| p.info.addr == addr);
+    }
+    if paired.values().filter(|p| p.info.addr.ip() == addr.ip()).count() == 1 {
+        paired.values_mut().find(|p| p.info.addr.ip() == addr.ip())
+    } else {
+        None
+    }
+}
+
 #[derive(Default)]
 struct Inner {
     next_id: u64,
@@ -308,6 +381,18 @@ struct Inner {
     pairings: HashMap<SocketAddr, PairSession>,
     /// Peers both ends approved, by their static public key.
     paired: HashMap<[u8; 32], PairedEntry>,
+    /// Until when unsolicited first-contact handshakes are answered at all
+    /// (pairing is something a person opens, not something that just listens).
+    pairing_until: Option<Instant>,
+    /// When each address last started one, for the rate limit.
+    hello_at: HashMap<IpAddr, Instant>,
+}
+
+/// True if a first-contact Hello from a source may be answered now: a window
+/// is open and that source has not just tried. A flood then costs one reply
+/// per address per [`HELLO_INTERVAL`], and only while someone is pairing.
+fn may_accept_hello(open_until: Option<Instant>, last: Option<Instant>, now: Instant) -> bool {
+    open_until.is_some_and(|t| now < t) && last.is_none_or(|t| now.saturating_duration_since(t) >= HELLO_INTERVAL)
 }
 
 fn lock(m: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
@@ -431,7 +516,7 @@ impl NetHost {
         let id = g.next_id;
         let frames = (spec.rate / 1000).max(1) as usize;
         // A paired peer's stream gets its cipher state (kept across reopens).
-        if let Some(p) = g.paired.values_mut().find(|p| p.info.addr.ip() == spec.dest.ip()) {
+        if let Some(p) = peer_at(&mut g.paired, spec.dest) {
             let _ = p.stream(&spec.stream);
         }
         g.senders.push(SendEntry {
@@ -474,6 +559,29 @@ impl NetHost {
     /// Gives the host the engine's identity: pairing is unavailable without it.
     pub fn set_identity(&self, identity: Identity) {
         lock(&self.inner).identity = Some(identity);
+    }
+
+    /// Answers first-contact pairing requests for `seconds` (0 closes the
+    /// window). Reconnects to already paired peers never need it.
+    pub fn open_pairing_window(&self, seconds: u32) -> Result<(), String> {
+        if seconds > 0 && !(5..=600).contains(&seconds) {
+            return Err("a pairing window is 5 to 600 seconds (0 closes it)".into());
+        }
+        let mut g = lock(&self.inner);
+        g.pairing_until = (seconds > 0).then(|| Instant::now() + Duration::from_secs(seconds.into()));
+        Ok(())
+    }
+
+    /// Whether first-contact pairing is being answered right now.
+    pub fn pairing_window_open(&self) -> bool {
+        lock(&self.inner).pairing_until.is_some_and(|t| Instant::now() < t)
+    }
+
+    /// This engine's public key and fingerprint, if it has an identity.
+    pub fn identity(&self) -> Option<([u8; 32], String)> {
+        let g = lock(&self.inner);
+        let id = g.identity.as_ref()?;
+        Some((id.public().to_bytes(), id.fingerprint()))
     }
 
     /// Starts a first-contact (XX) pairing with `addr`. Each side approves the
@@ -760,8 +868,10 @@ fn run(socket: UdpSocket, inner: Arc<Mutex<Inner>>, stop: Arc<AtomicBool>) {
                 send(&socket, s, paired);
             }
         }
-        // Pairing: what the sessions queued goes out, and stalled ones go away.
+        // Pairing: repeat what was not answered, send what the sessions queued,
+        // and forget the stalled ones.
         for (addr, session) in &mut g.pairings {
+            session.resend(Instant::now());
             for msg in session.outbox.drain(..) {
                 let _ = socket.send_to(&msg, addr);
             }
@@ -770,6 +880,7 @@ fn run(socket: UdpSocket, inner: Arc<Mutex<Inner>>, stop: Arc<AtomicBool>) {
             let timeout = if s.auto { RECONNECT_TIMEOUT } else { PAIR_TIMEOUT };
             !(s.done && s.outbox.is_empty()) && s.updated.elapsed() < timeout
         });
+        g.hello_at.retain(|_, t| t.elapsed() < HELLO_FORGET);
     }
 }
 
@@ -859,7 +970,7 @@ fn pair_complete(g: &mut Inner, from: SocketAddr, peer: [u8; 32], initiator: boo
         },
     );
     for s in &mut g.senders {
-        if let Some(p) = g.paired.values_mut().find(|p| p.info.addr.ip() == s.spec.dest.ip()) {
+        if let Some(p) = peer_at(&mut g.paired, s.spec.dest) {
             let _ = p.stream(&s.spec.stream);
         }
     }
@@ -901,6 +1012,16 @@ fn pairing_receive(g: &mut Inner, pattern: noise::Pattern, msg: &[u8], from: Soc
     }
     if g.pairings.len() >= MAX_PAIRINGS {
         return;
+    }
+    if pattern == noise::Pattern::Xx {
+        // First contact is answered only while a person has pairing open,
+        // and one address at a time: an unauthenticated flood must not do
+        // X25519 work on the network thread or fill the session table.
+        let now = Instant::now();
+        if !may_accept_hello(g.pairing_until, g.hello_at.get(&from.ip()).copied(), now) {
+            return;
+        }
+        g.hello_at.insert(from.ip(), now);
     }
     let Some(identity) = g.identity.as_ref() else { return };
     let (mut h, auto) = match pattern {
@@ -968,10 +1089,7 @@ fn send(socket: &UdpSocket, s: &mut SendEntry, paired: &mut HashMap<[u8; 32], Pa
             };
             packet::build(&h, &s.part, &mut s.datagram);
             let paired_here = paired.values().any(|p| p.info.addr.ip() == s.spec.dest.ip());
-            let crypto = paired
-                .values_mut()
-                .find(|p| p.info.addr.ip() == s.spec.dest.ip())
-                .and_then(|p| p.stream(&s.spec.stream));
+            let crypto = peer_at(paired, s.spec.dest).and_then(|p| p.stream(&s.spec.stream));
             let sent = match crypto {
                 Some(c) => {
                     c.sealer.seal(&s.datagram, &mut s.sealed).is_ok() && socket.send_to(&s.sealed, s.spec.dest).is_ok()
@@ -995,6 +1113,59 @@ fn send(socket: &UdpSocket, s: &mut SendEntry, paired: &mut HashMap<[u8; 32], Pa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lost_message_is_sent_again_and_a_repeat_is_not_read_twice() {
+        let id = |n: &str| {
+            let path = std::env::temp_dir().join(format!("confluence-resend-{n}-{}", std::process::id()));
+            let _ = std::fs::remove_file(&path);
+            Identity::load_or_create(&path).unwrap()
+        };
+        let (a, b) = (id("a"), id("b"));
+        let mut sa = PairSession::start(Handshake::xx(&a, PAIR_PROLOGUE).unwrap(), true, false);
+        let mut sb = PairSession::start(Handshake::xx_responder(&b, PAIR_PROLOGUE).unwrap(), false, false);
+        let _ = sa.pump().unwrap();
+        let framed = sa.outbox.remove(0);
+        let m1 = noise::unframe(&framed).unwrap().1.to_vec();
+        // Lost: nothing comes back, so it goes again.
+        sa.resend(Instant::now() + RESEND);
+        assert_eq!(sa.outbox.pop(), Some(framed), "the same message again");
+        // The responder reads it once; the repeat gets its answer again, not a re-read.
+        assert_eq!(sb.receive(&m1).unwrap(), None);
+        let m2 = sb.outbox.pop().unwrap();
+        assert_eq!(sb.receive(&m1).unwrap(), None);
+        assert_eq!(sb.outbox.pop(), Some(m2), "it repeats its own answer");
+    }
+
+    #[test]
+    fn a_first_contact_needs_an_open_window_and_a_quiet_source() {
+        let now = Instant::now();
+        let open = Some(now + Duration::from_secs(60));
+        assert!(!may_accept_hello(None, None, now), "no window, no answer");
+        assert!(!may_accept_hello(Some(now - Duration::from_secs(1)), None, now), "expired");
+        assert!(may_accept_hello(open, None, now));
+        assert!(!may_accept_hello(open, Some(now - Duration::from_millis(500)), now), "just tried");
+        assert!(may_accept_hello(open, Some(now - HELLO_INTERVAL), now), "after the interval");
+    }
+
+    #[test]
+    fn a_sender_finds_its_peer_by_address_before_ip() {
+        let entry = |port: u16, key: [u8; 32]| PairedEntry {
+            info: PairedPeer { key, addr: format!("127.0.0.1:{port}").parse().unwrap() },
+            keys: None,
+            initiator: false,
+            streams: HashMap::new(),
+        };
+        let mut paired = HashMap::from([([1u8; 32], entry(7001, [1; 32])), ([2u8; 32], entry(7002, [2; 32]))]);
+        let at = |p: &mut HashMap<[u8; 32], PairedEntry>, a: &str| peer_at(p, a.parse().unwrap()).map(|p| p.info.key);
+        assert_eq!(at(&mut paired, "127.0.0.1:7002"), Some([2; 32]), "the exact address wins");
+        // One peer on an IP: any port there is it.
+        paired.remove(&[2u8; 32]);
+        assert_eq!(at(&mut paired, "127.0.0.1:5555"), Some([1; 32]));
+        // Two peers, neither at that port: refuse rather than guess.
+        paired.insert([2u8; 32], entry(7002, [2; 32]));
+        assert_eq!(at(&mut paired, "127.0.0.1:5555"), None);
+    }
 
     #[test]
     fn a_streams_two_ends_seal_and_open_each_other() {

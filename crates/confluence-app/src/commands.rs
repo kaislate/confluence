@@ -127,6 +127,8 @@ pub enum Edit {
         channel: Option<confluence_api::ChannelRef>,
         name: Option<String>,
     },
+    /// A pairing query or action: its answer comes back as `Outcome::Reply`.
+    Pairing(confluence_api::Command),
 }
 
 /// What a merged, rate-limited edit is about.
@@ -185,6 +187,7 @@ impl Edit {
             Edit::SetSlotLabel { id, channel, name } => {
                 Command::SetSlotLabel { id: *id, channel: *channel, name: name.clone() }
             }
+            Edit::Pairing(c) => c.clone(),
         }
     }
 
@@ -226,6 +229,12 @@ pub enum Outcome {
     Failed {
         edit: Edit,
         reason: String,
+    },
+    /// A query's answer: the edit and what the engine replied (pairing lists,
+    /// identity). It changes no engine state. Boxed: a snapshot dwarfs an edit.
+    Reply {
+        edit: Edit,
+        response: Box<Response>,
     },
 }
 
@@ -451,7 +460,14 @@ fn send(caller: &mut Option<Caller>, pipe: &str, edit: Edit, timeout: Duration) 
     let outcome = match result {
         Ok(Response::Applied { version }) => Outcome::Done { edit, version: Some(version), ids: Vec::new() },
         Ok(Response::Added { ids, version }) => Outcome::Done { edit, version: Some(version), ids },
+        // Pairing answers (a refusal too) go back to the screen they came from,
+        // not to the toast rail: the screen polls, so a toast would repeat.
+        Ok(Response::Error(reason)) if matches!(edit, Edit::Pairing(_)) => {
+            Outcome::Reply { edit, response: Box::new(Response::Error(reason)) }
+        }
         Ok(Response::Error(reason)) => Outcome::Failed { edit, reason },
+        // Pairing queries bring data back rather than a state change.
+        Ok(response) if matches!(edit, Edit::Pairing(_)) => Outcome::Reply { edit, response: Box::new(response) },
         Ok(_) => Outcome::Done { edit, version: None, ids: Vec::new() },
         Err(Failure::Lost(reason)) => Outcome::Failed { edit, reason },
         Err(Failure::Hung) => return (Outcome::Failed { edit, reason: NOT_RESPONDING.into() }, true),

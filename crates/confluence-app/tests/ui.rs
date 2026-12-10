@@ -694,6 +694,41 @@ fn the_skin_is_chosen_in_settings() {
 }
 
 #[test]
+fn the_pairing_screen_shows_this_engines_fingerprint() {
+    let d = EngineDir::new("pair");
+    let _engine = Engine::spawn(&d);
+    let mut h = harness(app_for(&d));
+    pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+    h.get_by_label("Pairing").click();
+    // The engine reports its identity over the same pipe the screen uses.
+    let mut c = client(&d);
+    let Response::Identity(info) = c.call(Command::Identity).unwrap() else { panic!() };
+    pump_until(&mut h, "the fingerprint", LONG, |h| h.query_by_label(&info.fingerprint).is_some());
+    c.call(Command::Shutdown).unwrap();
+}
+
+#[test]
+fn a_pairing_request_from_another_engine_appears_without_user_input() {
+    let (da, db) = (EngineDir::new("peer-a"), EngineDir::new("peer-b"));
+    let _ea = Engine::spawn(&da);
+    let _eb = Engine::spawn(&db);
+    let (mut ca, mut cb) = (client(&da), client(&db));
+    let Response::Identity(ia) = ca.call(Command::Identity).unwrap() else { panic!() };
+    let Response::Identity(ib) = cb.call(Command::Identity).unwrap() else { panic!() };
+    // b starts pairing with a (a answers first contact while its window is
+    // open); a's screen must show it on its own.
+    ca.call(Command::OpenPairingWindow { seconds: 60 }).unwrap();
+    cb.call(Command::StartPairing { address: ia.net.unwrap() }).unwrap();
+
+    let mut h = harness(app_for(&da));
+    pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+    h.get_by_label("Pairing").click();
+    pump_until(&mut h, "the request card", LONG, |h| h.query_by_label(&ib.fingerprint).is_some());
+    ca.call(Command::Shutdown).unwrap();
+    cb.call(Command::Shutdown).unwrap();
+}
+
+#[test]
 fn the_devices_screen_shows_positions_and_vasio_a_is_on() {
     let d = EngineDir::new("screen");
     let _engine = Engine::spawn(&d);
