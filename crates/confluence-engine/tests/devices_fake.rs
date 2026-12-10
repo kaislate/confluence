@@ -6,7 +6,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use confluence_api::{Command, DeviceKind, Response};
 use confluence_engine::clock::InternalClock;
@@ -156,6 +156,54 @@ fn bindings_persist_and_missing_devices_keep_their_channels() {
     // Removing the offline slot through the Control API frees its channels.
     assert_eq!(devices.handle(&mut engine, &Command::RemoveSlot { id: offline.id }), Some(Response::Ok));
     assert_eq!(hardware(&devices), 1);
+}
+
+#[test]
+fn a_driver_reset_is_cleared_by_closing_and_reopening_the_device() {
+    let _budget = driver_budget();
+    let probe = Arc::new(FakeProbe::default());
+    let first_open = Arc::new(AtomicBool::new(true));
+    let open: AsioOpener = {
+        let (probe, first_open) = (probe.clone(), first_open.clone());
+        Box::new(move |name: &str| {
+            let mut cfg = FakeConfig::new(name);
+            cfg.probe = probe.clone();
+            // The fake asks for a reset once; the reopened instance is healthy.
+            if first_open.swap(false, Ordering::SeqCst) {
+                cfg.reset_after = Some(20);
+            }
+            AsioDevice::open(DriverSource::Fake(cfg))
+        })
+    };
+    let (mut engine, audio) = Engine::new(EngineConfig::new(48_000.0, 256));
+    let mut devices = DeviceManager::new(None).with_asio_opener(open);
+    devices.add(&mut engine, DeviceKind::Asio, "fake:reset").unwrap();
+    let slots = engine.slots();
+    let inp = slots.iter().find(|s| s.inputs > 0).unwrap().first_input;
+    let out = slots.iter().find(|s| s.outputs > 0).unwrap().first_output;
+    route(&mut engine, inp, out);
+    let clock = InternalClock::start(audio, 48_000.0).unwrap();
+
+    let mut asked = Vec::new();
+    for _ in 0..500 {
+        std::thread::sleep(Duration::from_millis(10));
+        engine.tick();
+        asked = devices.take_recovery_requests(Instant::now());
+        if !asked.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(asked.len(), 1, "the fake driver asked to reset");
+    let pos = asked[0];
+
+    // The recipe the engine's recovery thread runs: close (routes stay), reopen.
+    devices.set_enabled(&mut engine, pos, false).unwrap();
+    devices.set_enabled(&mut engine, pos, true).unwrap();
+
+    assert!(engine.slots().iter().all(|s| s.online), "back online: {:?}", engine.slots());
+    assert_eq!(points(&mut engine), vec![(inp, out)], "the route survived the reset");
+    assert!(devices.take_recovery_requests(Instant::now()).is_empty(), "the reopened driver is healthy");
+    clock.stop();
 }
 
 #[test]

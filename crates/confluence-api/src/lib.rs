@@ -494,8 +494,9 @@ pub struct SlotHealth {
     pub device_lost: bool,
     /// Callbacks whose handler faulted (the outputs were silenced instead).
     pub device_faults: u64,
-    /// Reset, resync and rate-change requests from the driver. The engine does
-    /// not re-open devices yet: re-add the device to apply them.
+    /// Reset, resync and rate-change requests from the driver. A soft device is
+    /// closed and reopened automatically, keeping its slots and routes; the
+    /// master clock needs an engine restart.
     pub driver_requests: u64,
     /// For a slot served to another program (VASIO, VAIO): whether one is attached.
     /// `None` for slots where this does not apply.

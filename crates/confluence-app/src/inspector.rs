@@ -365,7 +365,7 @@ fn slot_panel(
             ui.label(RichText::new(format!("Device faults {}", h.device_faults)).color(error));
         }
         if h.driver_requests > 0 {
-            ui.label(RichText::new(format!("{} driver requests (re-add the device)", h.driver_requests)).color(warn));
+            ui.label(RichText::new(format!("{} driver requests (reopening)", h.driver_requests)).color(warn));
         }
     }
     ui.separator();

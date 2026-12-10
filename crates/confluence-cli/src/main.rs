@@ -573,7 +573,7 @@ fn render(resp: &Response) -> String {
                     line.push_str(&format!("  {}", h.idle_note.as_deref().unwrap_or("nothing attached")));
                 }
                 if h.driver_requests > 0 {
-                    line.push_str(&format!("  {} driver requests (re-add the device)", h.driver_requests));
+                    line.push_str(&format!("  {} driver requests", h.driver_requests));
                 }
                 if let Some(n) = h.net {
                     line.push_str(&format!(

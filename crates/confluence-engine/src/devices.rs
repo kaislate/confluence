@@ -449,6 +449,12 @@ pub struct DeviceManager {
     master_now: Option<PosId>,
     /// Filled positions switched off: their devices stay closed (spec: round 8 §5).
     off: BTreeSet<PosId>,
+    /// Positions whose driver asked for a reset: the last attempt and how many
+    /// in a row (see [`DeviceManager::take_recovery_requests`]).
+    recovering: BTreeMap<PosId, (Instant, u32)>,
+    /// Positions left alone after too many resets in a row; named in notices
+    /// until a manual change clears them.
+    gave_up: BTreeSet<PosId>,
 }
 
 impl DeviceManager {
@@ -480,6 +486,8 @@ impl DeviceManager {
             color_rekeys: Vec::new(),
             master_now: None,
             off: BTreeSet::new(),
+            recovering: BTreeMap::new(),
+            gave_up: BTreeSet::new(),
         }
     }
 
@@ -1573,6 +1581,76 @@ impl DeviceManager {
                 None => "device changes are not being saved".into(),
             });
         }
+        for pos in &self.gave_up {
+            out.push(format!("{} keeps asking to reset: switch it off and on in Devices", pos.label()));
+        }
+        if let Some((_, hl)) = &self.master_health {
+            let n = hl.reset_requests.load(Ordering::Relaxed)
+                + hl.resync_requests.load(Ordering::Relaxed)
+                + hl.rate_changes.load(Ordering::Relaxed);
+            if n > 0 {
+                out.push("the master clock driver asked to reset: restart the engine".into());
+            }
+        }
+        out
+    }
+
+    /// How long after one attempt another driver request from the same
+    /// position is acted on.
+    const RECOVERY_COOLDOWN: Duration = Duration::from_secs(5);
+    /// Attempts in a row before a position is left alone (and named in notices).
+    const MAX_RECOVERIES: u32 = 3;
+
+    /// Positions whose driver asked to reset/resync/change rate, or whose
+    /// device was lost, and that should now be closed and reopened (keeping
+    /// their slots and routes). Each attempt is marked: one per
+    /// [`RECOVERY_COOLDOWN`], and after [`MAX_RECOVERIES`] in a row the
+    /// position is given up on until a person changes it.
+    ///
+    /// The master is never returned: its callback drives the engine, so it is
+    /// restarted with the engine instead (see notices).
+    pub fn take_recovery_requests(&mut self, now: Instant) -> Vec<PosId> {
+        let mut trouble = Vec::new();
+        let mut healthy = Vec::new();
+        for b in &self.bound {
+            let Some(pos) = b.pos else { continue };
+            if self.off.contains(&pos) || self.master_now == Some(pos) || b.handles.is_empty() {
+                continue;
+            }
+            if self.reserved.iter().any(|(_, _, p)| *p == pos) || b.slots.iter().any(|id| self.attaching.contains(id)) {
+                continue;
+            }
+            let (lost, requests) = bound_trouble(b);
+            if lost || requests > 0 {
+                trouble.push(pos);
+            } else {
+                healthy.push(pos);
+            }
+        }
+        // A device that has been fine for a cooldown is no longer on its last try.
+        for pos in healthy {
+            if self.recovering.get(&pos).is_some_and(|(t, _)| now.duration_since(*t) >= Self::RECOVERY_COOLDOWN) {
+                self.recovering.remove(&pos);
+                self.gave_up.remove(&pos);
+            }
+        }
+        let mut out = Vec::new();
+        for pos in trouble {
+            if self.gave_up.contains(&pos) {
+                continue;
+            }
+            let e = self.recovering.entry(pos).or_insert((now, 0));
+            if e.1 > 0 && now.duration_since(e.0) < Self::RECOVERY_COOLDOWN {
+                continue;
+            }
+            e.0 = now;
+            e.1 += 1;
+            if e.1 > Self::MAX_RECOVERIES {
+                self.gave_up.insert(pos);
+                continue;
+            }
+            out.push(pos);
+        }
         out
     }
 
@@ -1590,21 +1668,12 @@ impl DeviceManager {
             }
         }
         for b in &self.bound {
-            let (mut lost, mut faults, mut requests, mut net) = (false, 0, 0, None);
+            let (mut lost, requests) = bound_trouble(b);
+            let (mut faults, mut net) = (0, None);
             for h in &b.handles {
                 match h {
-                    Handle::Asio(dev) => {
-                        let hl = dev.health();
-                        faults += hl.faults.load(Ordering::Relaxed);
-                        requests += hl.reset_requests.load(Ordering::Relaxed)
-                            + hl.resync_requests.load(Ordering::Relaxed)
-                            + hl.rate_changes.load(Ordering::Relaxed);
-                    }
-                    Handle::Wasapi(stream) => {
-                        let hl = stream.health();
-                        lost |= hl.lost.load(Ordering::Relaxed);
-                        faults += hl.faults.load(Ordering::Relaxed);
-                    }
+                    Handle::Asio(dev) => faults += dev.health().faults.load(Ordering::Relaxed),
+                    Handle::Wasapi(stream) => faults += stream.health().faults.load(Ordering::Relaxed),
                     Handle::NetReceive(r) => {
                         let st = r.stats();
                         lost |= st.silent_ms > NET_SILENT_MS;
@@ -2377,6 +2446,26 @@ pub fn parse_vasio(name: &str) -> Result<(u32, usize, usize), String> {
     Ok((instance, i, o))
 }
 
+/// What an open device reports wrong with it: (device lost, driver reset
+/// requests). The requests are cumulative on one device instance; reopening
+/// it starts from zero.
+fn bound_trouble(b: &Bound) -> (bool, u64) {
+    let (mut lost, mut requests) = (false, 0);
+    for h in &b.handles {
+        match h {
+            Handle::Asio(dev) => {
+                let hl = dev.health();
+                requests += hl.reset_requests.load(Ordering::Relaxed)
+                    + hl.resync_requests.load(Ordering::Relaxed)
+                    + hl.rate_changes.load(Ordering::Relaxed);
+            }
+            Handle::Wasapi(stream) => lost |= stream.health().lost.load(Ordering::Relaxed),
+            _ => {}
+        }
+    }
+    (lost, requests)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2490,5 +2579,36 @@ mod tests {
         assert_eq!(parse_vasio(" 2:16x2 "), Ok((2, 16, 2)));
         assert!(parse_vasio("x").is_err());
         assert!(parse_vasio("1:8y2").is_err());
+    }
+
+    #[test]
+    fn driver_reset_requests_are_taken_once_per_cooldown_then_given_up_on() {
+        use confluence_provider_asio::fake::FakeConfig;
+        use confluence_provider_asio::{AsioDevice, DriverSource};
+
+        let opener: AsioOpener = Box::new(|name: &str| AsioDevice::open(DriverSource::Fake(FakeConfig::new(name))));
+        let (mut engine, _audio) = Engine::new(EngineConfig::new(48_000.0, 256));
+        let mut devices = DeviceManager::new(None).with_asio_opener(opener);
+        devices.add(&mut engine, DeviceKind::Asio, "fake:recover").unwrap();
+        let pos = devices.bound.iter().find(|b| !b.handles.is_empty()).and_then(|b| b.pos).unwrap();
+        {
+            let Handle::Asio(dev) = &devices.bound.iter().find(|b| !b.handles.is_empty()).unwrap().handles[0] else {
+                panic!("ASIO device expected")
+            };
+            dev.health().reset_requests.fetch_add(1, Ordering::Relaxed);
+        }
+        let t = Instant::now();
+        assert_eq!(devices.take_recovery_requests(t), [pos], "the request is taken");
+        assert!(devices.take_recovery_requests(t + Duration::from_secs(1)).is_empty(), "cooldown");
+        assert_eq!(devices.take_recovery_requests(t + Duration::from_secs(6)), [pos], "second attempt");
+        assert_eq!(devices.take_recovery_requests(t + Duration::from_secs(12)), [pos], "third attempt");
+        assert!(devices.take_recovery_requests(t + Duration::from_secs(18)).is_empty(), "given up");
+        assert!(devices.notices().iter().any(|n| n.contains("keeps asking")), "{:?}", devices.notices());
+        // A person switching it off and on gives it a healthy device instance;
+        // after the cooldown the give-up is forgotten.
+        devices.set_enabled(&mut engine, pos, false).unwrap();
+        devices.set_enabled(&mut engine, pos, true).unwrap();
+        assert!(devices.take_recovery_requests(t + Duration::from_secs(30)).is_empty());
+        assert!(devices.notices().iter().all(|n| !n.contains("keeps asking")), "{:?}", devices.notices());
     }
 }
