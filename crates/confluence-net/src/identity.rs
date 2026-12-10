@@ -1,0 +1,169 @@
+//! The engine's long-term identity (spec §9.3): an X25519 key kept in a file,
+//! its public key, and the short fingerprint people compare out loud.
+//!
+//! The key file is 32 raw bytes. It is written with `create_new`, so two
+//! engines starting together agree on one key instead of overwriting each
+//! other, and it lives in the user's own data directory - never in a
+//! repository. The matching public key is what peers pin after pairing.
+
+use std::io::Write;
+use std::path::Path;
+
+use hkdf::Hkdf;
+use sha2::{Digest, Sha256};
+use x25519_dalek::{PublicKey, StaticSecret};
+
+#[derive(Debug, thiserror::Error)]
+pub enum IdentityError {
+    #[error("{path}: {source}")]
+    Io {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("{path}: expected 32 bytes of key, found {found}")]
+    Size { path: String, found: usize },
+    #[error("{path}: another process created it and it cannot be read")]
+    Race { path: String },
+    #[error("no randomness: {0}")]
+    Randomness(String),
+    #[error("key derivation failed")]
+    Derive,
+}
+
+fn io_error(path: &Path, source: std::io::Error) -> IdentityError {
+    IdentityError::Io { path: path.display().to_string(), source }
+}
+
+/// This engine's long-term key. The secret is zeroized on drop.
+pub struct Identity {
+    secret: StaticSecret,
+}
+
+impl Identity {
+    /// Reads the key at `path`, or makes one and writes it first.
+    pub fn load_or_create(path: &Path) -> Result<Self, IdentityError> {
+        if let Some(id) = Self::load(path)? {
+            return Ok(id);
+        }
+        let mut bytes = [0u8; 32];
+        getrandom::fill(&mut bytes).map_err(|e| IdentityError::Randomness(e.to_string()))?;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| io_error(path, e))?;
+        }
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
+            Ok(mut f) => {
+                f.write_all(&bytes).map_err(|e| io_error(path, e))?;
+                f.sync_all().map_err(|e| io_error(path, e))?;
+                Ok(Self { secret: StaticSecret::from(bytes) })
+            }
+            // Another process won the race: use what it wrote.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                Self::load(path)?.ok_or_else(|| IdentityError::Race { path: path.display().to_string() })
+            }
+            Err(e) => Err(io_error(path, e)),
+        }
+    }
+
+    /// The key at `path`, if there is one. A file of the wrong size is an error,
+    /// never silently replaced: it may be a key someone else still trusts.
+    pub fn load(path: &Path) -> Result<Option<Self>, IdentityError> {
+        match std::fs::read(path) {
+            Ok(bytes) if bytes.len() == 32 => {
+                let mut key = [0u8; 32];
+                key.copy_from_slice(&bytes);
+                Ok(Some(Self { secret: StaticSecret::from(key) }))
+            }
+            Ok(bytes) => Err(IdentityError::Size { path: path.display().to_string(), found: bytes.len() }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(io_error(path, e)),
+        }
+    }
+
+    pub fn public(&self) -> PublicKey {
+        PublicKey::from(&self.secret)
+    }
+
+    /// The raw shared secret with `peer`, or `None` if it is a low-order point
+    /// (which would make the secret all zeros).
+    pub fn agree(&self, peer: &PublicKey) -> Option<[u8; 32]> {
+        let shared = self.secret.diffie_hellman(peer);
+        shared.was_contributory().then(|| shared.to_bytes())
+    }
+
+    /// What people compare out loud (see [`fingerprint`]).
+    pub fn fingerprint(&self) -> String {
+        fingerprint(&self.public())
+    }
+}
+
+/// Eight groups of four hex digits from the first 128 bits of SHA-256 of the
+/// public key: short enough to read, long enough that a different key cannot
+/// collide by accident.
+pub fn fingerprint(peer: &PublicKey) -> String {
+    let digest = Sha256::digest(peer.as_bytes());
+    digest[..16]
+        .chunks(2)
+        .map(|c| c.iter().map(|b| format!("{b:02x}")).collect::<String>())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// One 32-byte key from a shared secret and a context: the transcript of who
+/// is talking to whom, in which direction. Both sides must build the same
+/// context for the same key.
+pub fn derive_key(shared: &[u8; 32], context: &[u8]) -> Result<[u8; 32], IdentityError> {
+    let hk = Hkdf::<Sha256>::new(Some(b"confluence-pairing"), shared);
+    let mut key = [0u8; 32];
+    hk.expand(context, &mut key).map_err(|_| IdentityError::Derive)?;
+    Ok(key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_key_is_made_once_and_comes_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("identity.key");
+        let a = Identity::load_or_create(&path).unwrap();
+        let b = Identity::load_or_create(&path).unwrap();
+        assert_eq!(a.public(), b.public(), "the same file is the same identity");
+        assert_eq!(a.fingerprint(), b.fingerprint());
+        assert_eq!(std::fs::read(&path).unwrap().len(), 32);
+    }
+
+    #[test]
+    fn a_damaged_key_file_is_an_error_not_a_new_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("identity.key");
+        std::fs::write(&path, [1, 2, 3]).unwrap();
+        assert!(matches!(Identity::load(&path), Err(IdentityError::Size { found: 3, .. })));
+        assert!(Identity::load_or_create(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), [1, 2, 3], "left for its owner to inspect");
+    }
+
+    #[test]
+    fn two_identities_agree_on_one_secret_and_look_different() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = Identity::load_or_create(&dir.path().join("a")).unwrap();
+        let b = Identity::load_or_create(&dir.path().join("b")).unwrap();
+        let ab = a.agree(&b.public()).unwrap();
+        let ba = b.agree(&a.public()).unwrap();
+        assert_eq!(ab, ba, "both ends derive the same secret");
+        assert_ne!(a.fingerprint(), b.fingerprint());
+        assert_eq!(a.fingerprint().len(), 8 * 4 + 7, "eight groups of four");
+        // A low-order point gives no usable secret.
+        assert_eq!(a.agree(&PublicKey::from([0u8; 32])), None);
+    }
+
+    #[test]
+    fn a_context_makes_a_different_key() {
+        let shared = [9u8; 32];
+        let one = derive_key(&shared, b"a to b").unwrap();
+        let two = derive_key(&shared, b"b to a").unwrap();
+        assert_ne!(one, two, "directions never share a key");
+        assert_eq!(one, derive_key(&shared, b"a to b").unwrap(), "deterministic");
+    }
+}
