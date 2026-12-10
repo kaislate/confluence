@@ -141,6 +141,13 @@ pub struct PairedPeer {
     pub addr: SocketAddr,
 }
 
+impl PairedPeer {
+    /// What the peer's own screen shows as its fingerprint.
+    pub fn fingerprint(&self) -> String {
+        fingerprint(&PublicKey::from(self.key))
+    }
+}
+
 /// One pairing in progress: the Noise handshake, then the seed exchange.
 struct PairSession {
     state: PairState,

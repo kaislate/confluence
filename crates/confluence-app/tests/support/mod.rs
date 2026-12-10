@@ -33,10 +33,13 @@ fn ensure_binaries() {
     static ONCE: OnceLock<()> = OnceLock::new();
     ONCE.get_or_init(|| {
         let cargo = std::env::var_os("CARGO").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("cargo"));
-        let out = Process::new(cargo)
-            .args(["build", "-p", "confluence-engine", "-p", "confluence-test-plugin"])
-            .current_dir(workspace_root())
-            .output();
+        // The same profile as this test binary: under `cargo test --release`,
+        // building debug artifacts would leave the very staleness this avoids.
+        let mut build = vec!["build", "-p", "confluence-engine", "-p", "confluence-test-plugin"];
+        if debug_dir().file_name().is_some_and(|n| n == "release") {
+            build.push("--release");
+        }
+        let out = Process::new(cargo).args(build).current_dir(workspace_root()).output();
         match out {
             Ok(o) if o.status.success() => {}
             Ok(o) => panic!(

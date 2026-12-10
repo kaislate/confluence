@@ -700,18 +700,11 @@ fn the_pairing_screen_shows_this_engines_fingerprint() {
     let mut h = harness(app_for(&d));
     pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
     h.get_by_label("Pairing").click();
-    // The engine writes its identity as it starts; the screen asks for it.
-    let path = d.dir.path().join("identity.key");
-    let until = std::time::Instant::now() + LONG;
-    let fingerprint = loop {
-        if let Some(id) = confluence_net::identity::Identity::load(&path).unwrap() {
-            break id.fingerprint();
-        }
-        assert!(std::time::Instant::now() < until, "the engine never wrote its identity");
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    pump_until(&mut h, "the fingerprint", LONG, |h| h.query_by_label(&fingerprint).is_some());
-    client(&d).call(Command::Shutdown).unwrap();
+    // The engine reports its identity over the same pipe the screen uses.
+    let mut c = client(&d);
+    let Response::Identity(info) = c.call(Command::Identity).unwrap() else { panic!() };
+    pump_until(&mut h, "the fingerprint", LONG, |h| h.query_by_label(&info.fingerprint).is_some());
+    c.call(Command::Shutdown).unwrap();
 }
 
 #[test]

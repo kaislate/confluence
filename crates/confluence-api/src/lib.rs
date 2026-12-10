@@ -978,6 +978,8 @@ pub struct PairingInfo {
 pub struct PairedInfo {
     /// Its static public key.
     pub peer: [u8; 32],
+    /// Its fingerprint, as the other machine shows it.
+    pub fingerprint: String,
     /// Where it was paired (`ip:port`).
     pub address: String,
 }
@@ -1268,7 +1270,11 @@ mod tests {
         };
         for resp in [
             Response::Pairings(vec![info.clone()]),
-            Response::Paired(vec![PairedInfo { peer: info.peer, address: info.address }]),
+            Response::Paired(vec![PairedInfo {
+                peer: info.peer,
+                fingerprint: info.fingerprint.clone(),
+                address: info.address,
+            }]),
         ] {
             let b = postcard::to_allocvec(&resp).unwrap();
             assert_eq!(postcard::from_bytes::<Response>(&b).unwrap(), resp);

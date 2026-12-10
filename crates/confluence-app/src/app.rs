@@ -380,7 +380,13 @@ impl ConfluenceApp {
             Outcome::Failed { edit, reason } => {
                 self.pending.failed(&edit);
                 self.on_failed(&edit, now);
-                self.notes.error(reason, now);
+                if matches!(&edit, Edit::Pairing(_)) {
+                    // On the screen, not a toast: the screen would repeat it.
+                    self.pairing_state.outstanding = self.pairing_state.outstanding.saturating_sub(1);
+                    self.pairing_state.error = Some(reason);
+                } else {
+                    self.notes.error(reason, now);
+                }
             }
             Outcome::Reply { edit, response } => {
                 if let Edit::Pairing(_) = edit {
@@ -885,13 +891,20 @@ impl ConfluenceApp {
     /// asked for again once a second while it is open.
     fn pairing_screen(&mut self, ui: &mut egui::Ui, view: &StoreView) {
         let now = Instant::now();
-        if self.pairing_state.next_refresh.is_none_or(|t| now >= t) {
-            self.pairing_state.next_refresh = Some(now + Duration::from_secs(1));
+        // One poll at a time, and slower once the engine has refused: its
+        // answers wake us, so the screen never needs a forever repaint.
+        if self.pairing_state.outstanding == 0 && self.pairing_state.next_refresh.is_none_or(|t| now >= t) {
+            let wait = if self.pairing_state.error.is_some() { Duration::from_secs(5) } else { Duration::from_secs(1) };
+            self.pairing_state.next_refresh = Some(now + wait);
             if view.state.is_some() {
                 for cmd in [Command::Identity, Command::ListPairings, Command::ListPaired] {
+                    self.pairing_state.outstanding += 1;
                     self.send(Edit::Pairing(cmd));
                 }
             }
+        }
+        if let Some(t) = self.pairing_state.next_refresh {
+            ui.ctx().request_repaint_after(t.saturating_duration_since(now));
         }
         let skin = self.skin();
         let actions = egui::CentralPanel::default()
@@ -900,8 +913,13 @@ impl ConfluenceApp {
             .inner;
         for a in actions {
             match a {
-                crate::pairing_screen::Action::Send(cmd) => self.send(Edit::Pairing(cmd)),
+                crate::pairing_screen::Action::Send(cmd) => {
+                    self.pairing_state.outstanding += 1;
+                    self.send(Edit::Pairing(cmd));
+                }
             }
+            // The lists just changed: ask again at once.
+            self.pairing_state.next_refresh = None;
         }
     }
 

@@ -228,7 +228,9 @@ fn two_engines_pair_over_the_control_api() {
     // Each engine shows its own fingerprint and where pairing reaches it.
     let Response::Identity(ia) = ca.call(Command::Identity).unwrap() else { panic!() };
     assert_eq!((ia.public, ia.fingerprint.as_str()), (puba.to_bytes(), fa.as_str()));
-    assert_eq!(ia.net.as_deref(), Some(addr_a.as_str()));
+    // A real address, not just the string the test would build the same way.
+    let net: std::net::SocketAddr = ia.net.as_deref().unwrap().parse().unwrap();
+    assert_eq!(net, std::net::SocketAddr::from(([127, 0, 0, 1], port_a)));
 
     assert_eq!(ca.call(Command::StartPairing { address: addr_b.clone() }).unwrap(), Response::Ok);
     let Response::Pairings(rb) =

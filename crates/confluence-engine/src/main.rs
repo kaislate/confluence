@@ -471,7 +471,7 @@ mod app {
                 Response::Paired(
                     h.paired_peers()
                         .into_iter()
-                        .map(|p| PairedInfo { peer: p.key, address: p.addr.to_string() })
+                        .map(|p| PairedInfo { peer: p.key, fingerprint: p.fingerprint(), address: p.addr.to_string() })
                         .collect(),
                 )
             }),
@@ -841,7 +841,7 @@ mod app {
 
         let mut net_addr = None;
         if let Some(net) = start_net(&args, &devices_file) {
-            net_addr = Some(format!("{}:{}", args.net_bind, net.host.port()));
+            net_addr = Some(std::net::SocketAddr::new(args.net_bind, net.host.port()).to_string());
             let identity_path = args.identity.clone().unwrap_or_else(|| data_dir().join("identity.key"));
             match Identity::load_or_create(&identity_path) {
                 Ok(id) => net.host.set_identity(id),

@@ -460,6 +460,11 @@ fn send(caller: &mut Option<Caller>, pipe: &str, edit: Edit, timeout: Duration) 
     let outcome = match result {
         Ok(Response::Applied { version }) => Outcome::Done { edit, version: Some(version), ids: Vec::new() },
         Ok(Response::Added { ids, version }) => Outcome::Done { edit, version: Some(version), ids },
+        // Pairing answers (a refusal too) go back to the screen they came from,
+        // not to the toast rail: the screen polls, so a toast would repeat.
+        Ok(Response::Error(reason)) if matches!(edit, Edit::Pairing(_)) => {
+            Outcome::Reply { edit, response: Box::new(Response::Error(reason)) }
+        }
         Ok(Response::Error(reason)) => Outcome::Failed { edit, reason },
         // Pairing queries bring data back rather than a state change.
         Ok(response) if matches!(edit, Edit::Pairing(_)) => Outcome::Reply { edit, response: Box::new(response) },
