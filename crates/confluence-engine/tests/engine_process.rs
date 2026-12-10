@@ -5,7 +5,7 @@
 use std::process::{Child, Command as Process};
 use std::time::Duration;
 
-use confluence_api::{Command, PointState, Response};
+use confluence_api::{Capability, Command, PointState, Response};
 use confluence_client::Client;
 
 /// A running engine process, killed if the test ends (or fails) without
@@ -108,6 +108,27 @@ fn control_journal_and_restart() {
         points,
         Response::Points(vec![PointState { input: 2, output: 3, gain_db: -12.0, mute: false, invert: true }])
     );
+    shutdown(child, &mut c);
+}
+
+#[test]
+fn hello_reports_versions_and_capabilities() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = dir.path().join("journal.bin");
+    let pipe = format!("confluence-hello-test-{}", std::process::id());
+
+    let child = spawn(&pipe, &journal);
+    let mut c = Client::connect(&pipe, Duration::from_secs(10)).unwrap();
+    let Response::Welcome(w) = c.call(Command::Hello { min_version: 1, max_version: u16::MAX }).unwrap() else {
+        panic!("Hello must be answered with a Welcome")
+    };
+    assert_eq!(w.version, confluence_api::API_VERSION);
+    assert!(w.min_version <= w.version && w.version <= w.max_version, "{w:?}");
+    for cap in [Capability::Meters, Capability::Plugins, Capability::Scenes, Capability::Scripts, Capability::Midi] {
+        assert!(w.capabilities.contains(&cap), "{cap:?} missing: {:?}", w.capabilities);
+    }
+    // A client that cannot possibly share a version is refused, not ignored.
+    assert!(matches!(c.call(Command::Hello { min_version: 1000, max_version: 2000 }).unwrap(), Response::Error(_)));
     shutdown(child, &mut c);
 }
 
