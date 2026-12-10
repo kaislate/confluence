@@ -715,7 +715,9 @@ fn a_pairing_request_from_another_engine_appears_without_user_input() {
     let (mut ca, mut cb) = (client(&da), client(&db));
     let Response::Identity(ia) = ca.call(Command::Identity).unwrap() else { panic!() };
     let Response::Identity(ib) = cb.call(Command::Identity).unwrap() else { panic!() };
-    // b starts pairing with a; a's screen must show it on its own.
+    // b starts pairing with a (a answers first contact while its window is
+    // open); a's screen must show it on its own.
+    ca.call(Command::OpenPairingWindow { seconds: 60 }).unwrap();
     cb.call(Command::StartPairing { address: ia.net.unwrap() }).unwrap();
 
     let mut h = harness(app_for(&da));

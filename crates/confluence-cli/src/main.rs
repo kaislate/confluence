@@ -202,6 +202,8 @@ enum Cmd {
     },
     /// Show this engine's own fingerprint and where pairing reaches it.
     Identity,
+    /// Answer first-contact pairing requests for SECONDS (default 120; 0 closes).
+    PairWindow { seconds: Option<u32> },
 }
 
 fn parse_key(s: &str) -> Result<[u8; 32], String> {
@@ -392,6 +394,7 @@ impl Cmd {
             Cmd::Paired => Command::ListPaired,
             Cmd::Unpair { peer } => Command::Unpair { peer },
             Cmd::Identity => Command::Identity,
+            Cmd::PairWindow { seconds } => Command::OpenPairingWindow { seconds: seconds.unwrap_or(120) },
         }
     }
 }

@@ -232,6 +232,9 @@ fn two_engines_pair_over_the_control_api() {
     let net: std::net::SocketAddr = ia.net.as_deref().unwrap().parse().unwrap();
     assert_eq!(net, std::net::SocketAddr::from(([127, 0, 0, 1], port_a)));
 
+    // The receiving side answers first contact only while its window is open.
+    assert_eq!(cb.call(Command::OpenPairingWindow { seconds: 60 }).unwrap(), Response::Ok);
+    assert!(matches!(ca.call(Command::OpenPairingWindow { seconds: 1 }).unwrap(), Response::Error(_)));
     assert_eq!(ca.call(Command::StartPairing { address: addr_b.clone() }).unwrap(), Response::Ok);
     let Response::Pairings(rb) =
         wait_for(|| cb.call(Command::ListPairings).unwrap(), |r| matches!(r, Response::Pairings(p) if !p.is_empty()))

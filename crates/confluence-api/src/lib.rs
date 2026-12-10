@@ -12,7 +12,7 @@ pub use positions::*;
 pub use state::diff;
 
 /// Protocol version. Bump the major part for incompatible changes.
-pub const API_VERSION: u16 = 16;
+pub const API_VERSION: u16 = 17;
 
 /// The oldest protocol this build speaks. The pipe serves any client in
 /// `MIN_API_VERSION..=API_VERSION` (a newer engine for an older client) and
@@ -337,6 +337,11 @@ pub enum Command {
     /// This engine's own identity and where pairing reaches it. Replies
     /// [`Response::Identity`].
     Identity,
+    /// Answers first-contact pairing requests for `seconds` (0 closes it;
+    /// otherwise 5 to 600). Reconnects to paired peers never need it.
+    OpenPairingWindow {
+        seconds: u32,
+    },
 }
 
 /// One channel of a slot: an input or an output, 0-based.
@@ -1191,7 +1196,7 @@ mod tests {
         assert!(!c.is_mutation(), "positions persist in devices.json");
         let s = PositionStatus::Disabled;
         assert_eq!(postcard::from_bytes::<PositionStatus>(&postcard::to_allocvec(&s).unwrap()).unwrap(), s);
-        assert_eq!(API_VERSION, 16);
+        assert_eq!(API_VERSION, 17);
     }
 
     #[test]

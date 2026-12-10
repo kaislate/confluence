@@ -482,6 +482,9 @@ mod app {
                     Err("no paired peer with that key".into())
                 }
             }),
+            Command::OpenPairingWindow { seconds } => {
+                host().and_then(|h| h.open_pairing_window(*seconds)).map(|()| Response::Ok)
+            }
             Command::Identity => host().and_then(|h| match h.identity() {
                 Some((public, fingerprint)) => {
                     Ok(Response::Identity(confluence_api::IdentityInfo { public, fingerprint, net: net_addr.clone() }))

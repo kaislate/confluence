@@ -4,7 +4,7 @@
 //! The lists change from the other machine, so the screen asks the engine
 //! again once a second while it is open (see `ConfluenceApp::pairing_screen`).
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use confluence_api::{Command, IdentityInfo, PairedInfo, PairingInfo, PairingState, Peer, Response};
 use eframe::egui::{self, RichText, TextEdit, Vec2};
@@ -33,6 +33,8 @@ pub struct ScreenState {
     pub outstanding: usize,
     /// A peer whose approval was clicked, until the reply comes back.
     pub busy: Option<[u8; 32]>,
+    /// Until when this window asked the engine to answer first contact.
+    pub window_until: Option<Instant>,
     /// The engine's last refusal, until something succeeds.
     pub error: Option<String>,
 }
@@ -151,6 +153,24 @@ pub fn show(ui: &mut egui::Ui, skin: &GearSkin, st: &mut ScreenState, peers: &[P
         if let Some(e) = &st.error {
             ui.label(RichText::new(e).size(11.0).color(RED));
         }
+    });
+
+    card(&mut ui, skin, |ui| {
+        title(ui, skin, "RECEIVE A PAIRING");
+        ui.horizontal(|ui| {
+            if paint::pill_labeled(ui, "Open for 2 minutes", "Open pairing for two minutes", skin).clicked() {
+                st.window_until = Some(Instant::now() + Duration::from_secs(120));
+                actions.push(Action::Send(Command::OpenPairingWindow { seconds: 120 }));
+            }
+            let text = match st.window_until.filter(|t| *t > Instant::now()) {
+                Some(t) => format!("open for {} s", (t - Instant::now()).as_secs()),
+                None => "closed: other engines' requests are ignored".into(),
+            };
+            ui.label(RichText::new(text).size(10.0).color(skin.ink));
+        });
+        ui.label(
+            RichText::new("a pairing is only started while you are here to approve it").size(10.0).color(skin.ink),
+        );
     });
 
     if !peers.is_empty() {

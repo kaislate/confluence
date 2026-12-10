@@ -159,6 +159,8 @@ fn two_hosts_pair_once_both_sides_approve() {
     b.set_identity(idb);
     let (addr_a, addr_b) = (SocketAddr::new(LOCAL, a.port()), SocketAddr::new(LOCAL, b.port()));
 
+    // First contact is answered only while the receiving side has it open.
+    b.open_pairing_window(60).unwrap();
     a.pair_with(addr_b).unwrap();
     wait_for("the initiator's request", || !a.pair_requests().is_empty());
     assert_eq!(a.pair_requests()[0].fingerprint, fingerprint(&pubb), "a is shown b's fingerprint");
@@ -181,12 +183,24 @@ fn pair_hosts(a: &NetHost, b: &NetHost) {
     a.set_identity(ida);
     b.set_identity(idb);
     let (addr_a, addr_b) = (SocketAddr::new(LOCAL, a.port()), SocketAddr::new(LOCAL, b.port()));
+    b.open_pairing_window(60).unwrap();
     a.pair_with(addr_b).unwrap();
     wait_for("the initiator's request", || !a.pair_requests().is_empty());
     a.pair_approve(addr_b, pubb.to_bytes()).unwrap();
     wait_for("the responder's request", || !b.pair_requests().is_empty());
     b.pair_approve(addr_a, puba.to_bytes()).unwrap();
     wait_for("both paired", || !a.paired_peers().is_empty() && !b.paired_peers().is_empty());
+}
+
+#[test]
+fn a_first_contact_without_an_open_window_is_ignored() {
+    let (a, b) = (start(), start());
+    a.set_identity(identity("wa"));
+    b.set_identity(identity("wb"));
+    a.pair_with(SocketAddr::new(LOCAL, b.port())).unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(a.pair_requests().is_empty() && b.pair_requests().is_empty(), "nobody opened a window");
+    assert!(!b.pairing_window_open());
 }
 
 #[test]
