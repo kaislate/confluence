@@ -4,7 +4,8 @@ version = "0.1.0"
 edition.workspace = true
 # Client-facing: a proprietary program links this without the engine's GPL.
 license = "MIT OR Apache-2.0"
-rust-version.workspace = true
+# The engine needs 1.95; the client surface builds on 1.94 (what apps embed).
+rust-version = "1.94"
 
 [dependencies]
 thiserror.workspace = true
