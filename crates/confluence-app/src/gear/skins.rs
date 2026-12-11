@@ -1,6 +1,8 @@
-//! The gear finishes: graphite (the default), silver, and candy (each device
-//! moulded in its own colour). Panel values from the design study's mockup;
-//! the ground, bed and accent tokens from the design review.
+//! The gear finishes: graphite (the default), silver, candy (each device
+//! moulded in its own colour) and broadcast (warm ivory panels, oxblood
+//! legends, amber phosphor - the look of pin-matrix and broadcast gear, not a
+//! dark-neon app). Panel values from the design study's mockup; the ground,
+//! bed and accent tokens from the design review.
 
 use eframe::egui::Color32;
 use serde::{Deserialize, Serialize};
@@ -11,11 +13,12 @@ pub enum Finish {
     Graphite,
     Silver,
     Candy,
+    Broadcast,
 }
 
 impl Finish {
-    pub fn all() -> [Finish; 3] {
-        [Finish::Graphite, Finish::Silver, Finish::Candy]
+    pub fn all() -> [Finish; 4] {
+        [Finish::Graphite, Finish::Silver, Finish::Candy, Finish::Broadcast]
     }
 
     pub fn name(self) -> &'static str {
@@ -23,6 +26,7 @@ impl Finish {
             Finish::Graphite => "Graphite",
             Finish::Silver => "Silver",
             Finish::Candy => "Candy",
+            Finish::Broadcast => "Broadcast",
         }
     }
 
@@ -245,6 +249,32 @@ impl GearSkin {
                 glass: 0.08,
             },
             Finish::Candy => GearSkin::moulded(CANDY_DEFAULT),
+            // Warm ivory silk-screen, oxblood legends, amber phosphor: the
+            // palette of pin-matrix and broadcast hardware rather than a dark
+            // neon interface. The floor machinery keeps it legible like Silver.
+            Finish::Broadcast => GearSkin {
+                finish,
+                p1: hex(0xdcd6c6),
+                p2: hex(0xd0c9b7),
+                p3: hex(0xc1b9a5),
+                ink: hex(0x2b2a23),
+                oled: OLED_AMBER,
+                light_k: 0.62,
+                shade_k: 0.68,
+                hl: 0.07,
+                sh: 0.42,
+                band: false,
+                mould: false,
+                ground: hex(0xb4ad9c),
+                ground_ink: hex(0x24231d),
+                bed: hex(0xa39c8b),
+                well: hex(0xaba493),
+                accent: hex(0xa8432f),
+                grain: 0.045,
+                grain_light: false,
+                etch: 0.5,
+                glass: 0.55,
+            },
         }
     }
 
