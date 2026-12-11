@@ -1,6 +1,11 @@
 //! The control half of the engine: slot registry, channel allocation, matrix
 //! control and Control API command handling. Not real-time; call [`Engine::tick`]
 //! every 10–20 ms from the control thread.
+//!
+//! Plugin delay compensation lines parallel paths up by delaying dry inputs and
+//! bus returns to the longest chain. Parallel buses line up exactly; chained
+//! buses are best effort, because a shorter path into a shared bus cannot be
+//! separated from the longest one feeding it.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -1149,8 +1154,10 @@ impl Engine {
 
     /// What each input channel waits so parallel paths meet: a bus return waits
     /// for the rest of the longest chain, every other channel waits for the
-    /// longest chain of all. Chained buses are best effort (a path through two
-    /// buses gathers both latencies); parallel ones line up exactly.
+    /// longest chain of all. The audio side applies this after every bus has
+    /// run and before the dry mix, so sends are tapped undelayed. Chained buses
+    /// are best effort (a shorter path into a shared bus is not separated from
+    /// the longest one); parallel paths line up exactly.
     fn delay_bank(&self) -> DelayBank {
         const MAX_COMPENSATION_S: f64 = 2.0;
         let spans = self.bus_spans();
@@ -1189,10 +1196,10 @@ impl Engine {
                 for ch in b.returns.start..b.returns.end {
                     if let Some(line) = lines.get_mut(ch as usize) {
                         *line = Some(Box::new(Delay::new(wait as usize)));
+                        post.push(ch);
                     }
                 }
             }
-            post.push((b.id, b.returns.start, b.returns.end - b.returns.start));
         }
         DelayBank::new(lines, pre, post)
     }
@@ -1604,6 +1611,7 @@ impl Engine {
             Command::Subscribe | Command::Status => {
                 Response::Error("subscriptions and status are served by the engine process".into())
             }
+            Command::Latency => Response::Latency { frames: self.delay_max as u32 },
             Command::Shutdown => Response::Ok,
             Command::Hello { min_version, max_version } => crate::handshake::welcome(min_version, max_version),
             Command::SetScript { .. } | Command::DeleteScript { .. } => self.script_command(cmd),
@@ -2191,6 +2199,7 @@ mod tests {
     struct FakePlugin {
         gain: f64,
         state: Arc<Mutex<Vec<u8>>>,
+        latency: u32,
     }
 
     impl PluginControl for FakePlugin {
@@ -2204,7 +2213,7 @@ mod tests {
             }
         }
         fn latency(&self) -> u32 {
-            12
+            self.latency
         }
         fn params(&self) -> Vec<ParamState> {
             vec![ParamState {
@@ -2240,7 +2249,11 @@ mod tests {
     }
 
     fn fake() -> Box<dyn PluginControl> {
-        Box::new(FakePlugin { gain: 0.0, state: Arc::new(Mutex::new(Vec::new())) })
+        fake_latency(12)
+    }
+
+    fn fake_latency(frames: u32) -> Box<dyn PluginControl> {
+        Box::new(FakePlugin { gain: 0.0, state: Arc::new(Mutex::new(Vec::new())), latency: frames })
     }
 
     fn halves() -> Box<dyn Processor> {
@@ -2292,6 +2305,112 @@ mod tests {
         e.tick();
         a.process_block(0.0);
         assert_eq!(a.delays.max_frames(), 24);
+        assert_eq!(e.handle(&Command::Latency), Response::Latency { frames: 24 }, "a client can read it back");
+    }
+
+    /// A processor that really delays its bus by `frames`, like a plugin that
+    /// reports the latency it actually has.
+    struct Delaying {
+        lines: Vec<std::collections::VecDeque<f32>>,
+    }
+
+    impl Delaying {
+        fn new(channels: usize, frames: usize) -> Self {
+            Self { lines: (0..channels).map(|_| std::collections::VecDeque::from(vec![0.0; frames])).collect() }
+        }
+    }
+
+    impl Processor for Delaying {
+        fn process(&mut self, mut io: BusIo<'_>) -> Result<(), ProcessError> {
+            io.passthrough();
+            for c in 0..io.channels() {
+                let line = &mut self.lines[c];
+                for x in io.ret(c) {
+                    line.push_back(*x);
+                    *x = line.pop_front().unwrap_or(0.0);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// PDC heard, not just computed: a plugin that really delays its bus by N
+    /// frames, with the same input also routed dry to the same output, must
+    /// come out as one impulse at N (the two paths summed), not two peaks N apart.
+    #[test]
+    fn a_delaying_plugin_and_the_dry_path_line_up_at_the_output() {
+        const N: usize = 5;
+        let (mut e, mut a) = small();
+        // An offline slot reserves input 0 so the dry path is a device input;
+        // its channels are written directly, with no device side to overwrite them.
+        e.add_offline_slot(&OfflineSlotSpec {
+            name: "in".into(),
+            device: String::new(),
+            role: ClockRole::Soft,
+            first_input: 0,
+            inputs: 1,
+            first_output: 0,
+            outputs: 0,
+        })
+        .unwrap();
+        let bus = e.add_bus(&bus_at("Delay", 1, 8)).unwrap();
+        e.set_plugin(bus, Some((fake_latency(N as u32), Box::new(Delaying::new(1, N))))).unwrap();
+        route(&mut e, 0, 0); // dry
+        route(&mut e, 0, 8); // into the bus
+        route(&mut e, 8, 0); // and back to the same output
+
+        // The 10 ms route ramps must settle before an impulse means anything.
+        for _ in 0..40 {
+            block(&mut e, &mut a, 0.0, 0);
+        }
+        let mut out = Vec::new();
+        for b in 0..4 {
+            e.tick();
+            a.inputs_mut().channel_mut(0).fill(0.0);
+            if b == 0 {
+                a.inputs_mut().channel_mut(0)[0] = 1.0;
+            }
+            a.process_block(0.0);
+            out.extend_from_slice(a.outputs().channel(0));
+        }
+        let peaks: Vec<(usize, f32)> = out.iter().copied().enumerate().filter(|(_, x)| x.abs() > 1e-6).collect();
+        assert_eq!(peaks.len(), 1, "one event, not two: {peaks:?}");
+        assert_eq!(peaks[0].0, N, "at the plugin's latency");
+        assert!((peaks[0].1 - 2.0).abs() < 1e-6, "both paths, summed: {}", peaks[0].1);
+    }
+
+    /// Taking the plugin off the bus removes the compensation with it: the
+    /// bank empties and the dry path stops being delayed.
+    #[test]
+    fn unloading_the_plugin_clears_the_compensation() {
+        const N: usize = 5;
+        let (mut e, mut a) = small();
+        e.add_offline_slot(&OfflineSlotSpec {
+            name: "in".into(),
+            device: String::new(),
+            role: ClockRole::Soft,
+            first_input: 0,
+            inputs: 1,
+            first_output: 0,
+            outputs: 0,
+        })
+        .unwrap();
+        let bus = e.add_bus(&bus_at("Delay", 1, 8)).unwrap();
+        e.set_plugin(bus, Some((fake_latency(N as u32), Box::new(Delaying::new(1, N))))).unwrap();
+        route(&mut e, 0, 0);
+        route(&mut e, 0, 8);
+        route(&mut e, 8, 0);
+        e.tick();
+        a.process_block(0.0);
+        assert_eq!(e.delay_bank().frames_at(0), N, "the dry path waits for the plugin");
+        assert_eq!(e.handle(&Command::Latency), Response::Latency { frames: N as u32 });
+        assert_eq!(a.delays.frames_at(0), N);
+        e.set_plugin(bus, None).unwrap();
+        e.tick();
+        a.process_block(0.0);
+        assert_eq!(e.delay_bank().max_frames(), 0, "nothing left to line up");
+        assert_eq!(e.handle(&Command::Latency), Response::Latency { frames: 0 });
+        assert_eq!(a.delays.max_frames(), 0, "the dry path is no longer delayed");
     }
 
     #[test]
@@ -2396,7 +2515,7 @@ mod tests {
     }
 
     fn stale(state: Option<Vec<u8>>) -> Box<dyn PluginControl> {
-        Box::new(StaleState(FakePlugin { gain: 0.0, state: Arc::new(Mutex::new(Vec::new())) }, state))
+        Box::new(StaleState(FakePlugin { gain: 0.0, state: Arc::new(Mutex::new(Vec::new())), latency: 12 }, state))
     }
 
     #[test]
@@ -2496,7 +2615,7 @@ mod tests {
         let b = e.add_bus(&bus_at("Vocal FX", 1, 8)).unwrap();
         let titles = Arc::new(Mutex::new(Vec::new()));
         let plugin = WithEditor {
-            inner: FakePlugin { gain: 0.0, state: Arc::new(Mutex::new(Vec::new())) },
+            inner: FakePlugin { gain: 0.0, state: Arc::new(Mutex::new(Vec::new())), latency: 12 },
             open: false,
             titles: titles.clone(),
             edited: vec![(1, -12.0)],
@@ -2551,7 +2670,8 @@ mod tests {
         let (mut e, _a) = small();
         let b = e.add_bus(&bus_at("FX", 1, 8)).unwrap();
         let feed = Arc::new(Mutex::new(Vec::new()));
-        let plugin = Editing(FakePlugin { gain: 0.0, state: Arc::new(Mutex::new(Vec::new())) }, feed.clone());
+        let plugin =
+            Editing(FakePlugin { gain: 0.0, state: Arc::new(Mutex::new(Vec::new())), latency: 12 }, feed.clone());
         e.set_plugin(b, Some((Box::new(plugin), halves()))).unwrap();
         let t0 = std::time::Instant::now();
         let at = |ms: u64| t0 + Duration::from_millis(ms);
@@ -2813,7 +2933,7 @@ mod tests {
         let refuse = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let feed = Arc::new(Mutex::new(Vec::new()));
         let c = Counting {
-            inner: FakePlugin { gain: 0.0, state: Arc::new(Mutex::new(Vec::new())) },
+            inner: FakePlugin { gain: 0.0, state: Arc::new(Mutex::new(Vec::new())), latency: 12 },
             sets: sets.clone(),
             refuse: refuse.clone(),
             feed: feed.clone(),

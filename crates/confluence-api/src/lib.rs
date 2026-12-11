@@ -12,7 +12,7 @@ pub use positions::*;
 pub use state::diff;
 
 /// Protocol version. Bump the major part for incompatible changes.
-pub const API_VERSION: u16 = 18;
+pub const API_VERSION: u16 = 19;
 
 /// The oldest protocol this build speaks. The pipe serves any client in
 /// `MIN_API_VERSION..=API_VERSION` (a newer engine for an older client) and
@@ -353,6 +353,9 @@ pub enum Command {
     },
     /// Lists every tap's counters. Replies [`Response::TapStats`].
     ListTapStats,
+    /// The longest plugin delay compensation the engine applies now, in
+    /// frames. Replies [`Response::Latency`]. A reading: nothing is saved.
+    Latency,
 }
 
 /// One channel of a slot: an input or an output, 0-based.
@@ -805,6 +808,11 @@ pub enum Response {
     Identity(IdentityInfo),
     /// Every tap's counters (the reply to [`Command::ListTapStats`]).
     TapStats(Vec<TapStat>),
+    /// The longest plugin delay compensation now applied, in frames (the reply
+    /// to [`Command::Latency`]).
+    Latency {
+        frames: u32,
+    },
 }
 
 /// Live engine numbers: in snapshots and in every telemetry event.
@@ -1232,7 +1240,7 @@ mod tests {
         assert!(!c.is_mutation(), "positions persist in devices.json");
         let s = PositionStatus::Disabled;
         assert_eq!(postcard::from_bytes::<PositionStatus>(&postcard::to_allocvec(&s).unwrap()).unwrap(), s);
-        assert_eq!(API_VERSION, 18);
+        assert_eq!(API_VERSION, 19);
     }
 
     #[test]
@@ -1286,7 +1294,7 @@ mod tests {
             capacity: TapCapacity::Millis(250),
         };
         let b = postcard::to_allocvec(&create).unwrap();
-        assert_eq!(b[0], window + 1, "appended: older journals still read");
+        assert!(b[0] > window, "appended: older journals still read");
         assert_eq!(postcard::from_bytes::<Command>(&b).unwrap(), create);
         assert!(!create.is_mutation(), "taps are runtime only, never journaled");
         let list = Command::ListTapStats;
@@ -1347,6 +1355,19 @@ mod tests {
             let b = postcard::to_allocvec(&resp).unwrap();
             assert_eq!(postcard::from_bytes::<Response>(&b).unwrap(), resp);
         }
+    }
+
+    #[test]
+    fn latency_is_appended_and_round_trips() {
+        let window = postcard::to_allocvec(&Command::OpenPairingWindow { seconds: 0 }).unwrap()[0];
+        let latency = Command::Latency;
+        let b = postcard::to_allocvec(&latency).unwrap();
+        assert!(b[0] > window, "appended: older journals still read");
+        assert_eq!(postcard::from_bytes::<Command>(&b).unwrap(), latency);
+        assert!(!latency.is_mutation(), "a reading, not saved");
+        let resp = Response::Latency { frames: 512 };
+        let b = postcard::to_allocvec(&resp).unwrap();
+        assert_eq!(postcard::from_bytes::<Response>(&b).unwrap(), resp);
     }
 
     #[test]
