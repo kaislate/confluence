@@ -367,6 +367,24 @@ fn an_older_client_gets_replies_in_its_own_version() {
 }
 
 #[test]
+fn a_master_that_is_not_connected_falls_back_to_the_internal_clock() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = dir.path().join("journal.bin");
+    let pipe = format!("confluence-master-away-test-{}", std::process::id());
+
+    // An ASIO master that cannot open (unplugged, driver not running) used to
+    // stop the whole engine at startup. It must run on the internal clock.
+    let mut cmd = engine_command(&pipe, &journal);
+    cmd.arg("--clap-path").arg(no_plugins(&journal));
+    cmd.args(["--master", "asio:No Such ASIO Driver"]);
+    let child = Engine(Some(cmd.spawn().unwrap()));
+    let mut c = Client::connect(&pipe, Duration::from_secs(10)).unwrap();
+    let Response::Status(st) = c.call(Command::Status).unwrap() else { panic!() };
+    assert_eq!(st.master, "internal", "the internal clock runs while the master is away");
+    shutdown(child, &mut c);
+}
+
+#[test]
 fn killed_engine_keeps_acknowledged_changes() {
     let dir = tempfile::tempdir().unwrap();
     let journal = dir.path().join("journal.bin");

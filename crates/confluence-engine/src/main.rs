@@ -806,14 +806,28 @@ mod app {
         // The saved devices name the master, if no --master does.
         let devices_file = args.devices.clone().unwrap_or_else(|| data_dir().join("devices.json"));
         let (mut devices, mut warnings) = DeviceManager::open_file(devices_file.clone());
-        let master_arg = args
+        let mut master_arg = args
             .master
             .clone()
             .or_else(|| devices.saved_master_name().map(|n| format!("asio:{n}")))
             .unwrap_or_else(|| "internal".into());
         // An ASIO master fixes the engine's rate and block: open it first.
-        let asio_master = match master_arg.strip_prefix("asio:") {
-            Some(name) => Some((name.to_string(), AsioDevice::open_installed(name)?)),
+        // A master that is away (unplugged, its driver not running) must not
+        // keep the engine from starting: its position stays saved and offline,
+        // and the internal clock runs until it is back.
+        let wanted = master_arg.clone();
+        let asio_master = match wanted.strip_prefix("asio:") {
+            Some(name) => match AsioDevice::open_installed(name) {
+                Ok(dev) => Some((name.to_string(), dev)),
+                Err(e) => {
+                    eprintln!(
+                        "confluence-engine: warning: master '{name}' is not available ({e}); \
+                         running on the internal clock"
+                    );
+                    master_arg = "internal".into();
+                    None
+                }
+            },
             None if master_arg == "internal" => None,
             None => return Err(format!("unknown master '{master_arg}': use internal or asio:<name>").into()),
         };
