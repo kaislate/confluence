@@ -1,0 +1,7 @@
+finish Broadcast
+ground #aca493 #17160f
+panel #dcd6c6 #d0c9b7 #c1b9a5
+ink #2b2a23 bed #9a9281 well #8f8776
+accent #73251a on_accent #ffffff
+oled #ffcf5a
+text 0.55 #1f1f1a / 0.55 #13120c

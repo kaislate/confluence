@@ -991,20 +991,32 @@ fn channel_label(
         let (list, first) = if input { (&m.inputs, m.first_input) } else { (&m.outputs, m.first_output) };
         if let Some(lv) = (band.first_channel + k).checked_sub(first).and_then(|i| list.get(i as usize)) {
             let f = level_fraction(lv[0]);
-            if f > 0.0 {
-                let colour = paint::alpha(skin.accent, 0.25 + 0.75 * f);
-                let bar = if input {
+            // A ladder, not a bar: every rung has a seat, and a lit one is a
+            // step (never a fainter copy of the one below, which vanished on a
+            // light finish). Studio gear counts in lit steps.
+            const LADDER: usize = 6;
+            let span = if input { hit.width() } else { hit.height() } / LADDER as f32;
+            for i in 0..LADDER {
+                let seg = if input {
                     Rect::from_min_max(
-                        Pos2::new(hit.left(), hit.bottom() - 2.0),
-                        Pos2::new(hit.left() + hit.width() * f, hit.bottom()),
+                        Pos2::new(hit.left() + i as f32 * span + 0.5, hit.bottom() - 2.0),
+                        Pos2::new(hit.left() + (i + 1) as f32 * span - 0.5, hit.bottom()),
                     )
                 } else {
                     Rect::from_min_max(
-                        Pos2::new(hit.right() - 2.0, hit.bottom() - hit.height() * f),
-                        Pos2::new(hit.right(), hit.bottom()),
+                        Pos2::new(hit.right() - 2.0, hit.bottom() - (i + 1) as f32 * span + 0.5),
+                        Pos2::new(hit.right(), hit.bottom() - i as f32 * span - 0.5),
                     )
                 };
-                ui.painter().rect_filled(bar, egui::CornerRadius::ZERO, colour);
+                let colour = if (i + 1) as f32 / LADDER as f32 <= f {
+                    // The accent clears the mark floor on ground and bed.
+                    skin.accent
+                } else {
+                    // The seat: an unlit rung still reads, so silence and a
+                    // dead channel look different.
+                    paint::alpha(skin.ground_ink, 0.14)
+                };
+                ui.painter().rect_filled(seg, egui::CornerRadius::ZERO, colour);
             }
         }
     }
