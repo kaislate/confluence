@@ -308,7 +308,7 @@ pub fn engine_cluster(
     paint::oled_line(ui.painter(), oled.shrink2(Vec2::new(0.0, 1.0)), s, &readout(st), 20.0, s.oled);
     ui.add_space(8.0);
     // DSP: a small horizontal meter.
-    let (dr, dsp) = ui.allocate_exact_size(Vec2::new(64.0, 18.0), Sense::hover());
+    let (dr, dsp) = ui.allocate_exact_size(Vec2::new(66.0, 18.0), Sense::hover());
     let label = format!("DSP {:.0}%", st.dsp_load * 100.0);
     dsp.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, &label));
     dsp.on_hover_text(&label);
@@ -319,13 +319,15 @@ pub fn engine_cluster(
         "DSP",
         s,
         s.ground_ink,
-        9.5,
+        10.0,
         true,
         0.1,
-        0.6,
+        0.7,
     );
-    let bar = Rect::from_min_size(Pos2::new(dr.left() + 26.0, dr.center().y - 4.0), Vec2::new(dr.width() - 26.0, 8.0));
-    ui.painter().rect_filled(bar, egui::CornerRadius::same(2), s.bed);
+    let bar = Rect::from_min_size(Pos2::new(dr.left() + 28.0, dr.center().y - 4.0), Vec2::new(dr.width() - 28.0, 8.0));
+    // A slot cut into the rail: on a light finish the bed alone would not show.
+    let slot = if s.light() { crate::gear::skins::shift(s.bed, -0.22) } else { s.bed };
+    ui.painter().rect_filled(bar, egui::CornerRadius::same(2), slot);
     let load = motion.decay(Id::new("rail-dsp"), st.dsp_load.clamp(0.0, 1.0), 0.25);
     let fill = Rect::from_min_size(bar.min, Vec2::new(bar.width() * load, bar.height()));
     ui.painter().rect_filled(fill, egui::CornerRadius::same(2), dsp_warn.unwrap_or(GREEN));
@@ -344,7 +346,7 @@ pub fn engine_cluster(
         10.0,
         true,
         0.08,
-        if xrun_flash { 1.0 } else { 0.6 },
+        if xrun_flash { 1.0 } else { 0.7 },
     );
 }
 

@@ -694,9 +694,10 @@ impl ConfluenceApp {
                     }
                     ui.add_space(10.0);
                     ui.spacing_mut().item_spacing.x = 6.0;
+                    // Latching toggles, not tabs: the lit accent stays with the
+                    // current screen, the one primary thing on the rail.
                     for (open, label) in [(scripts, "Scripts…"), (inspector, "Inspector")] {
-                        let resp = paint::pill_lit(ui, label, label, *open, &skin);
-                        resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, *open, label));
+                        let resp = paint::pill_latched(ui, label, label, *open, &skin);
                         if resp.clicked() {
                             *open = !*open;
                         }

@@ -26,8 +26,6 @@ const TWO_COLUMNS: f32 = 1100.0;
 const PANE_PAD: f32 = 16.0;
 /// The Names pane's height (two switches and a preview).
 const NAMES_H: f32 = 222.0;
-/// The chosen tile's outline.
-const GOLD: Color32 = Color32::from_rgb(0xf3, 0xc2, 0x4f);
 
 fn section_id() -> Id {
     Id::new("settings-section")
@@ -57,7 +55,7 @@ pub fn screen(
             p.rect_filled(
                 Rect::from_min_size(r.min + Vec2::new(0.0, 6.0), Vec2::new(3.0, r.height() - 12.0)),
                 egui::CornerRadius::same(2),
-                GOLD,
+                skin.accent,
             );
         } else if resp.hovered() {
             p.rect_filled(r, egui::CornerRadius::same(9), paint::alpha(skin.ground_ink, 0.04));
@@ -185,7 +183,7 @@ fn pane_at(ui: &egui::Ui, r: Rect, title: &str, sub: &str, skin: &GearSkin) {
         Align2::LEFT_CENTER,
         sub,
         paint::font(ui.ctx(), "label", 12.0),
-        paint::alpha(skin.ground_ink, 0.6),
+        skin.text(skin.ground_ink, 0.6),
     );
 }
 
@@ -194,21 +192,23 @@ fn tile(ui: &mut egui::Ui, r: Rect, id: Id, label: &str, selected: bool, skin: &
     let resp = ui.interact(r, id, Sense::click());
     resp.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, selected, label));
     let p = ui.painter();
+    // A well a step into the pane (dark on any finish would be a hole in a light one).
+    let depth = if skin.light() { 0.07 } else { 0.16 };
     p.rect_filled(
         r,
         egui::CornerRadius::same(12),
-        paint::alpha(Color32::BLACK, if resp.hovered() { 0.22 } else { 0.16 }),
+        paint::alpha(Color32::BLACK, if resp.hovered() { depth + 0.06 } else { depth }),
     );
     if selected {
-        p.rect_stroke(r, egui::CornerRadius::same(12), egui::Stroke::new(2.0, GOLD), egui::StrokeKind::Inside);
+        p.rect_stroke(r, egui::CornerRadius::same(12), egui::Stroke::new(2.0, skin.accent), egui::StrokeKind::Inside);
     }
-    let ink = paint::alpha(skin.ground_ink, if selected { 1.0 } else { 0.78 });
+    let ink = skin.text(skin.ground_ink, if selected { 1.0 } else { 0.78 });
     let f = paint::font(ui.ctx(), "label-bold", 12.5);
     p.text(Pos2::new(r.left() + 10.0, r.bottom() - 14.0), Align2::LEFT_CENTER, label, f, ink);
     if selected {
         // A check mark, drawn (the UI font has no glyph for it).
         let c = Pos2::new(r.right() - 18.0, r.bottom() - 14.0);
-        let stroke = egui::Stroke::new(2.0, GOLD);
+        let stroke = egui::Stroke::new(2.0, skin.accent);
         p.line_segment([c + Vec2::new(-5.0, 0.0), c + Vec2::new(-1.5, 3.5)], stroke);
         p.line_segment([c + Vec2::new(-1.5, 3.5), c + Vec2::new(5.0, -4.0)], stroke);
     }
@@ -295,7 +295,7 @@ fn meter_tiles(ui: &mut egui::Ui, pane: Rect, look: &mut MeterLook, skin: &GearS
         ui.new_child(egui::UiBuilder::new().max_rect(row).layout(egui::Layout::left_to_right(egui::Align::Center)));
     child.spacing_mut().item_spacing.x = 6.0;
     let label = |ui: &mut egui::Ui, text: &str| {
-        ui.label(egui::RichText::new(text).color(paint::alpha(skin.ground_ink, 0.7)));
+        ui.label(egui::RichText::new(text).color(skin.text(skin.ground_ink, 0.7)));
     };
     label(&mut child, "Peak line");
     if paint::pill_lit(&mut child, "Single line", "Single line", !look.double_peak, skin).clicked() {
@@ -343,7 +343,7 @@ fn names_pane(ui: &mut egui::Ui, r: Rect, prefs: &mut ViewPrefs, skin: &GearSkin
         Align2::LEFT_CENTER,
         "VASIO A",
         paint::font(ui.ctx(), "label-bold", 10.0),
-        paint::alpha(ink, 0.7),
+        skin.text(ink, 0.7),
     );
     p.text(
         card.min + Vec2::new(10.0, 28.0),
@@ -358,7 +358,7 @@ fn names_pane(ui: &mut egui::Ui, r: Rect, prefs: &mut ViewPrefs, skin: &GearSkin
             Align2::LEFT_CENTER,
             "Confluence VASIO A",
             paint::font(ui.ctx(), "label", 10.5),
-            paint::alpha(ink, 0.55),
+            skin.text(ink, 0.55),
         );
     }
 }
@@ -374,6 +374,6 @@ fn motion_pane(ui: &mut egui::Ui, r: Rect, reduce: &mut bool, skin: &GearSkin) {
     let span = track.width() - 36.0;
     let x = if *reduce { span } else { span * (0.5 + 0.5 * (t * 2.0).sin()) };
     let c = Pos2::new(track.left() + 18.0 + x, track.center().y);
-    p.circle_filled(c, 9.0, paint::alpha(GOLD, 0.25));
-    p.circle_filled(c, 7.0, GOLD);
+    p.circle_filled(c, 9.0, paint::alpha(skin.accent, 0.25));
+    p.circle_filled(c, 7.0, skin.accent);
 }

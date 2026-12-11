@@ -7,11 +7,38 @@ use std::collections::VecDeque;
 use confluence_client::{HealthSample, StoreView, HISTORY_LEN};
 use eframe::egui::{self, Button, Color32, DragValue, RichText, Slider};
 
+use crate::gear::desk;
+
 use crate::commands::Edit;
 use crate::graph::{plot, Series};
 use crate::matrix::{point_label, range_label, Selection};
 use crate::skin::Look;
 use crate::theme::{fader_db, fader_pos, GAIN_MAX_DB, GAIN_MIN_DB};
+
+/// The figures on the gain fader's scale (dB).
+pub const FADER_MARKS: [(f32, &str); 6] = [
+    (-60.0, "\u{2212}60"),
+    (-40.0, "\u{2212}40"),
+    (-20.0, "\u{2212}20"),
+    (-10.0, "\u{2212}10"),
+    (0.0, "0"),
+    (12.0, "+12"),
+];
+
+/// The two ends of what is inspected, one under the other. The OLED above
+/// carries the title; these are the plain words (the arrow glyph is not in
+/// every face), in body type so they do not compete with it.
+fn ends(ui: &mut egui::Ui, from: &str, to: &str) {
+    ui.label(RichText::new(format!("From {from}")).strong());
+    if !to.is_empty() {
+        ui.label(RichText::new(format!("To {to}")).strong());
+    }
+}
+
+/// A quiet line of explanation.
+fn note(ui: &mut egui::Ui, text: &str) {
+    ui.label(RichText::new(text).weak());
+}
 
 pub enum Action {
     Edit(Edit),
@@ -127,10 +154,10 @@ fn block_routes(state: &State, (i0, i1): (u32, u32), (o0, o1): (u32, u32)) -> Ve
 
 /// A folded cell: both ends, the routes behind it, and a way to unfold it.
 fn block_panel(ui: &mut egui::Ui, state: &State, inputs: (u32, u32), outputs: (u32, u32), actions: &mut Vec<Action>) {
-    ui.heading(format!("From {}", range_label(&state.slots, true, inputs)));
-    ui.heading(format!("To {}", range_label(&state.slots, false, outputs)));
+    ends(ui, &range_label(&state.slots, true, inputs), &range_label(&state.slots, false, outputs));
     let routes = block_routes(state, inputs, outputs);
-    ui.label(if routes.len() == 1 { "1 route".to_string() } else { format!("{} routes", routes.len()) });
+    let count = if routes.len() == 1 { "1 route".to_string() } else { format!("{} routes", routes.len()) };
+    desk::section(ui, &count);
     for p in &routes {
         ui.label(
             format!("{} \u{b7} {:+.1} dB", point_label(&state.slots, p.input, p.output), p.gain_db).replace("+-", "-"),
@@ -170,7 +197,7 @@ fn summary(ui: &mut egui::Ui, look: &Look, state: &State) {
     if !state.notices.is_empty() {
         ui.add_space(8.0);
     }
-    ui.label(RichText::new("Click a cell or a slot header to inspect it.").weak());
+    note(ui, "Click a cell or a slot header to inspect it.");
 }
 
 fn point_panel(
@@ -181,24 +208,39 @@ fn point_panel(
     point: Option<PointState>,
     actions: &mut Vec<Action>,
 ) {
-    // "From … / To …": the arrow glyph is not in every face.
     let label = point_label(&state.slots, input, output);
     let (from, to) = label.split_once(" \u{2192} ").unwrap_or((label.as_str(), ""));
-    ui.heading(format!("From {from}"));
-    if !to.is_empty() {
-        ui.heading(format!("To {to}"));
-    }
+    ends(ui, from, to);
     let set =
         |gain_db: f32, mute: bool, invert: bool| Action::Edit(Edit::SetPoint { input, output, gain_db, mute, invert });
     match point {
         Some(p) => {
-            // The slider moves a fader position (fine steps near 0 dB, see
+            desk::section(ui, "Gain");
+            // The fader moves a position (fine steps near 0 dB, see
             // `fader_db`); the number field shows and edits the real gain, so
-            // the slider's range never overwrites a gain outside it.
+            // the fader's range never overwrites a gain outside it.
             let mut pos = fader_pos(p.gain_db);
             let mut typed = p.gain_db;
-            let slider = ui.add(Slider::new(&mut pos, 0.0..=1.0).text("Gain (dB)").show_value(false));
-            let field = ui.add(DragValue::new(&mut typed).range(GAIN_MIN_DB..=GAIN_MAX_DB).speed(0.1).suffix(" dB"));
+            let marks = FADER_MARKS.map(|(db, text)| (fader_pos(db), text));
+            let slider = desk::fader(ui, &mut pos, "Gain (dB)", &marks);
+            let mut toggled = None;
+            let field = ui
+                .horizontal(|ui| {
+                    let field = ui.add_sized(
+                        [84.0, crate::gear::paint::PILL_H],
+                        DragValue::new(&mut typed).range(GAIN_MIN_DB..=GAIN_MAX_DB).speed(0.1).suffix(" dB"),
+                    );
+                    // Mute cuts in the fault colour, phase lights in the accent.
+                    let cut = ui.visuals().error_fg_color;
+                    if desk::latch(ui, "Mute", p.mute, Some(cut)).clicked() {
+                        toggled = Some(set(p.gain_db, !p.mute, p.invert));
+                    }
+                    if desk::latch(ui, "Invert", p.invert, None).on_hover_text("Invert the phase").clicked() {
+                        toggled = Some(set(p.gain_db, p.mute, !p.invert));
+                    }
+                    field
+                })
+                .inner;
             let gain = if field.changed() {
                 typed
             } else if slider.changed() {
@@ -209,20 +251,15 @@ fn point_panel(
             if gain != p.gain_db {
                 actions.push(set(gain, p.mute, p.invert));
             }
-            let (mut mute, mut invert) = (p.mute, p.invert);
-            if ui.checkbox(&mut mute, "Mute").changed() {
-                actions.push(set(p.gain_db, mute, p.invert));
-            }
-            if ui.checkbox(&mut invert, "Invert").changed() {
-                actions.push(set(p.gain_db, p.mute, invert));
-            }
+            actions.extend(toggled);
+            midi_section(ui, state, input, output, actions);
+            desk::section(ui, "Route");
             if ui.button("Remove route").clicked() {
                 actions.push(Action::Edit(Edit::RemovePoint { input, output }));
             }
-            midi_section(ui, state, input, output, actions);
         }
         None => {
-            ui.label("No route");
+            note(ui, "No route");
             if ui.button("Route at 0 dB").clicked() {
                 actions.push(set(0.0, false, false));
             }
@@ -232,8 +269,7 @@ fn point_panel(
 
 /// The route's MIDI controls: bindings (with Forget) and MIDI Learn.
 fn midi_section(ui: &mut egui::Ui, state: &State, input: u32, output: u32, actions: &mut Vec<Action>) {
-    ui.separator();
-    ui.label(RichText::new("MIDI").strong());
+    desk::section(ui, "MIDI");
     for b in state.midi_bindings.iter().filter(|b| (b.input, b.output) == (input, output)) {
         ui.horizontal(|ui| {
             ui.label(format!("CC {} · ch {} · {}", b.cc, b.channel, b.device));
@@ -255,7 +291,7 @@ fn midi_section(ui: &mut egui::Ui, state: &State, input: u32, output: u32, actio
         actions.push(Action::Edit(Edit::LearnMidi { input, output }));
     }
     if state.midi_inputs.is_empty() {
-        ui.label(RichText::new("No MIDI inputs found").weak());
+        note(ui, "No MIDI inputs found");
     }
 }
 
@@ -276,23 +312,26 @@ fn slot_panel(
         ui.label("Slot removed");
         return;
     };
-    ui.heading(&slot.name);
+    ui.label(RichText::new(&slot.name).strong());
     if slot.is_bus() {
         bus_panel(ui, view, state, slot, look, plugin_ui, actions);
         return;
     }
-    ui.label(format!("Device: {}", if slot.device.is_empty() { "—" } else { slot.device.as_str() }));
-    ui.label(format!("Role: {:?}", slot.role));
+    note(ui, &format!("Device: {}", if slot.device.is_empty() { "—" } else { slot.device.as_str() }));
+    note(ui, &format!("Role: {:?}", slot.role));
     if slot.online {
-        ui.label("Online");
+        note(ui, "Online");
     } else {
         ui.label(RichText::new("OFFLINE").color(warn).strong());
     }
-    ui.label(format!(
-        "in {} · out {}",
-        range_text(slot.first_input, slot.inputs),
-        range_text(slot.first_output, slot.outputs)
-    ));
+    note(
+        ui,
+        &format!(
+            "in {} · out {}",
+            range_text(slot.first_input, slot.inputs),
+            range_text(slot.first_output, slot.outputs)
+        ),
+    );
     if let Some(h) = view.health.iter().find(|h| h.id == id) {
         if h.device_lost {
             ui.label(RichText::new("Device lost: its channels are silent until it returns").color(error).strong());
@@ -301,8 +340,7 @@ fn slot_panel(
             ui.label(h.idle_note.as_deref().unwrap_or("nothing attached"));
         }
         if let Some(n) = h.net {
-            ui.separator();
-            ui.label(RichText::new("Network").strong());
+            desk::section(ui, "Network");
             ui.label(format!("Packets {} · lost {} · late {} · reordered {}", n.packets, n.lost, n.late, n.reordered));
             if n.malformed > 0 {
                 ui.label(format!("{} unreadable packets dropped", n.malformed));
@@ -323,8 +361,7 @@ fn slot_panel(
                 ui.label(RichText::new(s).color(warn));
             }
         }
-        ui.separator();
-        ui.label(RichText::new("Clock health").strong());
+        desk::section(ui, "Clock health");
         let samples = history;
         let bridged = samples.is_some_and(|r| r.iter().flatten().any(|s| s.target > 0.0));
         match (slot.role, bridged, samples) {
@@ -368,9 +405,8 @@ fn slot_panel(
             ui.label(RichText::new(format!("{} driver requests (reopening)", h.driver_requests)).color(warn));
         }
     }
-    ui.separator();
     colour_row(ui, look, slot, actions);
-    ui.separator();
+    desk::section(ui, "Slot");
     if ui.add(Button::new("Remove slot…")).clicked() {
         actions.push(Action::RemoveSlot(id));
     }
@@ -380,14 +416,19 @@ fn slot_panel(
 /// colour, or back to the default.
 fn colour_row(ui: &mut egui::Ui, look: &Look, slot: &SlotState, actions: &mut Vec<Action>) {
     let id = slot.id;
-    ui.label(RichText::new("Colour").strong());
+    desk::section(ui, "Colour");
     ui.horizontal_wrapped(|ui| {
         for c in &look.skin.slot_colors {
             let rgb = [c.r(), c.g(), c.b()];
             let name = format!("Colour #{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]);
             let chosen = slot.color == Some(rgb);
-            let swatch = Button::new("").fill(*c).min_size(egui::vec2(18.0, 18.0)).selected(chosen);
+            let swatch = Button::new("").fill(*c).min_size(egui::vec2(20.0, 20.0)).corner_radius(10);
             let r = ui.add(swatch).on_hover_text(&name);
+            if chosen {
+                // The chosen swatch wears a ring in the text colour.
+                let ring = egui::Stroke::new(2.0, ui.visuals().text_color());
+                ui.painter().circle_stroke(r.rect.center(), r.rect.width() / 2.0 + 2.0, ring);
+            }
             r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &name));
             if r.clicked() {
                 actions.push(Action::Edit(Edit::SetSlotColor { id, color: Some(rgb) }));
@@ -414,13 +455,16 @@ fn bus_panel(
     actions: &mut Vec<Action>,
 ) {
     let (warn, error) = (look.skin.colors.warn, look.skin.colors.error);
-    ui.label(format!("Insert bus · {} channels", slot.inputs));
-    ui.label(format!(
-        "sends {} · returns {}",
-        range_text(slot.first_output, slot.outputs),
-        range_text(slot.first_input, slot.inputs)
-    ));
-    ui.separator();
+    note(ui, &format!("Insert bus · {} channels", slot.inputs));
+    note(
+        ui,
+        &format!(
+            "sends {} · returns {}",
+            range_text(slot.first_output, slot.outputs),
+            range_text(slot.first_input, slot.inputs)
+        ),
+    );
+    desk::section(ui, "Plugin");
     let bus = slot.id;
     match state.bus_plugins.iter().find(|p| p.bus == bus) {
         _ if plugin_ui.loading == Some(bus) => {
@@ -508,9 +552,8 @@ fn bus_panel(
             ui.label(RichText::new(format!("Processing faults {}", h.device_faults)).color(error));
         }
     }
-    ui.separator();
     colour_row(ui, look, slot, actions);
-    ui.separator();
+    desk::section(ui, "Slot");
     if ui.add(Button::new("Remove slot…")).clicked() {
         actions.push(Action::RemoveSlot(bus));
     }

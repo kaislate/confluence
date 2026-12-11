@@ -299,7 +299,7 @@ fn upward(p: &egui::Painter, bottom: Pos2, text: &str, base: &GearSkin, room: f3
     let mut size = 10.5;
     let mk = |size: f32| {
         let f = paint::font(&p.ctx().clone(), "label-bold", size);
-        p.layout_no_wrap(text.to_string(), f, paint::alpha(base.ground_ink, 0.72))
+        p.layout_no_wrap(text.to_string(), f, base.text(base.ground_ink, 0.72))
     };
     let mut g = mk(size);
     while g.size().x > room && size > 7.0 {
@@ -308,7 +308,7 @@ fn upward(p: &egui::Painter, bottom: Pos2, text: &str, base: &GearSkin, room: f3
     }
     let h = g.size().y;
     let pos = Pos2::new(bottom.x - h / 2.0, bottom.y);
-    p.add(TextShape::new(pos, g, paint::alpha(base.ground_ink, 0.72)).with_angle(-std::f32::consts::FRAC_PI_2));
+    p.add(TextShape::new(pos, g, base.text(base.ground_ink, 0.72)).with_angle(-std::f32::consts::FRAC_PI_2));
 }
 
 /// A collapsed section: one band, its name and how many positions are in use.
@@ -334,7 +334,7 @@ fn collapsed(ui: &mut egui::Ui, r: Rect, sec: &SectionView, base: &GearSkin, pre
         Align2::LEFT_CENTER,
         &text,
         paint::font(ui.ctx(), "label-bold", 11.0),
-        paint::alpha(base.ground_ink, 0.75),
+        base.text(base.ground_ink, 0.75),
         r.width() - 28.0,
     );
     let what = format!("{} section: collapsed", sec.bay.title());
@@ -344,6 +344,9 @@ fn collapsed(ui: &mut egui::Ui, r: Rect, sec: &SectionView, base: &GearSkin, pre
         prefs.layout.section_sizes.insert(sec.bay.title().to_string(), SectionSize::Full);
     }
 }
+
+/// The size status pills are lettered at.
+pub const MINI_PILL_SIZE: f32 = 9.5;
 
 /// A small status pill at `at` (its left centre); clickable when `accessible` is given.
 #[allow(clippy::too_many_arguments)]
@@ -357,9 +360,9 @@ fn mini_pill(
     id: Id,
     accessible: Option<&str>,
 ) -> (Rect, bool) {
-    let f = paint::font(ui.ctx(), "label-bold", 8.5);
+    let f = paint::font(ui.ctx(), "label-bold", MINI_PILL_SIZE);
     let g = p.layout_no_wrap(text.to_string(), f, ink);
-    let r = Rect::from_min_size(Pos2::new(at.x, at.y - 7.0), Vec2::new(g.size().x + 10.0, 14.0));
+    let r = Rect::from_min_size(Pos2::new(at.x, at.y - 7.5), Vec2::new(g.size().x + 10.0, 15.0));
     let mut clicked = false;
     let mut hover = false;
     if let Some(what) = accessible {
@@ -501,14 +504,14 @@ fn tray(
     } else {
         // Pills only where they fit before the meter window.
         if p.master && x + 52.0 <= m.left() + info_w {
-            let gold = Color32::from_rgb(0xf3, 0xc2, 0x4f);
+            // The master clock wears the accent, with ink that reads on it.
             let (pr, _) = mini_pill(
                 ui,
                 &painter,
                 Pos2::new(x, row1),
                 "MASTER",
-                gold,
-                Color32::from_rgb(0x2a, 0x1e, 0x00),
+                skin.accent,
+                skin.on_accent(),
                 id.with("m"),
                 None,
             );
@@ -518,8 +521,9 @@ fn tray(
             let text = format!("{outs}\u{d7}{ins}");
             // Only where it fits before the meter window.
             if x + 12.0 + 6.5 * text.chars().count() as f32 <= m.left() + info_w {
-                let fill = Color32::from_rgb(0x2e, 0x30, 0x35);
-                mini_pill(ui, &painter, Pos2::new(x, row1), &text, fill, skin.ink, id.with("shape"), None);
+                // A well in the panel, lettered in the ink that reads on it.
+                let fill = skin.well;
+                mini_pill(ui, &painter, Pos2::new(x, row1), &text, fill, skins::ink_on(fill), id.with("shape"), None);
             }
         }
     }
@@ -544,7 +548,7 @@ fn tray(
             Align2::LEFT_CENTER,
             "Switched off",
             font,
-            paint::alpha(skin.ink, 0.5),
+            skin.text(skin.ink, 0.5),
             room,
         );
     } else if renaming {
@@ -598,7 +602,7 @@ fn tray(
             Align2::LEFT_CENTER,
             &sub,
             paint::font(ui.ctx(), "label", 10.0),
-            paint::alpha(skin.ink, 0.55),
+            skin.text(skin.ink, 0.55),
             info_w - 4.0,
         );
     }
@@ -689,7 +693,7 @@ fn empty_slot(
             tag,
             base,
             ink,
-            9.5,
+            10.0,
             true,
             0.1,
             0.45 + 0.4 * hover,
@@ -709,7 +713,7 @@ fn empty_slot(
         return;
     }
     for c in [r.left_top() + Vec2::new(7.0, 7.0), r.right_bottom() - Vec2::new(7.0, 7.0)] {
-        screw(p, c);
+        screw(p, c, base);
     }
     paint::etched_text(
         p,
@@ -718,33 +722,46 @@ fn empty_slot(
         tag,
         base,
         ink,
-        9.5,
+        10.0,
         true,
         0.1,
         0.5 + 0.4 * hover,
     );
     let _ = ui;
-    paint::etched_text(
-        p,
-        Pos2::new(r.left() + 16.0, r.bottom() - 14.0),
-        Align2::LEFT_CENTER,
-        "Click to choose",
-        base,
-        ink,
-        9.5,
-        false,
-        0.0,
-        0.32 + 0.45 * hover,
-    );
+    // At rest a blank says only where it is and that it takes a device (a
+    // plus); the words come up under the pointer. A rack of blanks then
+    // reads as empty space, not as twenty captions.
+    let plus = Pos2::new(r.right() - 16.0, r.top() + 14.0);
+    let arm = 3.5;
+    let stroke = Stroke::new(1.25, base.text(ink, 0.5 + 0.4 * hover));
+    p.line_segment([plus - Vec2::new(arm, 0.0), plus + Vec2::new(arm, 0.0)], stroke);
+    p.line_segment([plus - Vec2::new(0.0, arm), plus + Vec2::new(0.0, arm)], stroke);
+    if hover > 0.02 {
+        let mut words = p.clone();
+        words.multiply_opacity(hover);
+        paint::etched_text(
+            &words,
+            Pos2::new(r.left() + 16.0, r.bottom() - 14.0),
+            Align2::LEFT_CENTER,
+            "Click to choose",
+            base,
+            ink,
+            10.0,
+            false,
+            0.0,
+            0.8,
+        );
+    }
 }
 
-/// A small slotted screw head.
-fn screw(p: &egui::Painter, c: Pos2) {
-    p.circle_filled(c + Vec2::new(0.0, 0.8), 3.2, Color32::from_black_alpha(120));
-    p.circle_filled(c, 3.0, Color32::from_gray(78));
-    p.circle_filled(c - Vec2::new(0.8, 0.9), 1.4, Color32::from_white_alpha(40));
+/// A small slotted screw head, in the finish's own metal.
+fn screw(p: &egui::Painter, c: Pos2, base: &GearSkin) {
+    let head = skins::shift(base.p2, if base.light() { -0.18 } else { 0.16 });
+    p.circle_filled(c + Vec2::new(0.0, 0.8), 3.2, Color32::from_black_alpha(if base.light() { 70 } else { 120 }));
+    p.circle_filled(c, 3.0, head);
+    p.circle_filled(c - Vec2::new(0.8, 0.9), 1.4, Color32::from_white_alpha(if base.light() { 110 } else { 40 }));
     let d = Vec2::new(2.1, -1.2);
-    p.line_segment([c - d, c + d], Stroke::new(0.9, Color32::from_gray(30)));
+    p.line_segment([c - d, c + d], Stroke::new(0.9, skins::shift(head, -0.6)));
 }
 
 /// The strip's text field while the device is being renamed.

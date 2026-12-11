@@ -147,11 +147,52 @@ pub fn luminance(c: Color32) -> f32 {
 
 /// Black or white, whichever reads better on `c`.
 pub fn ink_on(c: Color32) -> Color32 {
-    if luminance(c) > 0.36 {
-        hex(0x1c1d21)
+    let dark = hex(0x1c1d21);
+    if contrast(dark, c) >= contrast(Color32::WHITE, c) {
+        dark
     } else {
         Color32::WHITE
     }
+}
+
+/// The WCAG contrast ratio of two opaque colours (1..21).
+pub fn contrast(a: Color32, b: Color32) -> f32 {
+    let (la, lb) = (luminance(a), luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+/// The contrast floor for text: 4.5 : 1, the WCAG AA figure for body text.
+/// Everything the app letters is small (9 to 13 px), so one floor serves.
+pub const TEXT_FLOOR: f32 = 4.5;
+/// The floor for marks that are not text (pins, rules, rings): 3 : 1.
+pub const MARK_FLOOR: f32 = 3.0;
+
+/// `ink` laid over `surface` at strength `k` (0..1), as the opaque colour seen.
+pub fn over(surface: Color32, ink: Color32, k: f32) -> Color32 {
+    let k = k.clamp(0.0, 1.0) * ink.a() as f32 / 255.0;
+    // `ink` is premultiplied: undo it before mixing.
+    let un = |v: u8| if ink.a() == 0 { 0.0 } else { v as f32 * 255.0 / ink.a() as f32 };
+    let f = |s: u8, i: u8| (s as f32 + (un(i) - s as f32) * k).round().clamp(0.0, 255.0) as u8;
+    Color32::from_rgb(f(surface.r(), ink.r()), f(surface.g(), ink.g()), f(surface.b(), ink.b()))
+}
+
+/// The least strength (0..1) at which `ink` over `surface` surely reaches
+/// `floor` contrast; 1 when even the full ink does not.
+pub fn floor_strength(surface: Color32, ink: Color32, floor: f32) -> f32 {
+    if contrast(over(surface, ink, 1.0), surface) < floor {
+        return 1.0;
+    }
+    let (mut lo, mut hi) = (0.0f32, 1.0f32);
+    for _ in 0..8 {
+        let mid = (lo + hi) / 2.0;
+        if contrast(over(surface, ink, mid), surface) >= floor {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    // A step and a half of 8-bit alpha over, so rounding cannot land under.
+    (hi + 1.5 / 255.0).min(1.0)
 }
 
 impl GearSkin {
@@ -185,7 +226,7 @@ impl GearSkin {
                 p1: hex(0xcaccce),
                 p2: hex(0xbbbdbf),
                 p3: hex(0xaeafb1),
-                ink: hex(0x3a3c40),
+                ink: hex(0x25272b),
                 oled: OLED_AMBER,
                 light_k: 0.62,
                 shade_k: 0.68,
@@ -194,7 +235,7 @@ impl GearSkin {
                 band: false,
                 mould: false,
                 ground: hex(0xa7a9ad),
-                ground_ink: hex(0x303236),
+                ground_ink: hex(0x1d1f23),
                 bed: hex(0x9c9ea1),
                 well: hex(0xa2a4a7),
                 accent: hex(0x2f6fd6),
@@ -214,7 +255,7 @@ impl GearSkin {
             p1: shift(color, 0.25),
             p2: color,
             p3: shift(color, -0.25),
-            ink: shift(color, -0.72),
+            ink: shift(color, -0.86),
             oled: OLED_AMBER,
             light_k: 0.62,
             shade_k: 0.68,
@@ -261,6 +302,39 @@ impl GearSkin {
     pub fn light(&self) -> bool {
         luminance(self.ground) > 0.3
     }
+
+    /// The surface `ink` is lettered on: the panel for the panel's own ink,
+    /// the ground for everything else (its ink, the accent, status colours).
+    /// On a light finish the ground counts as its bed, the darkest it gets,
+    /// so a floor met here holds in the recesses too (on a dark finish the
+    /// bed is darker than the ground, which only helps light ink).
+    pub fn surface_of(&self, ink: Color32) -> Color32 {
+        if ink == self.ink && self.ink != self.ground_ink {
+            self.p2
+        } else if self.light() {
+            self.bed
+        } else {
+            self.ground
+        }
+    }
+
+    /// The strength text in `ink` is drawn at when `k` (0..1) is asked for:
+    /// `k`, raised to the least strength that keeps [`TEXT_FLOOR`] against
+    /// the surface it is on. Emphasis stays a matter of degree; nothing
+    /// drops below the floor on any finish.
+    pub fn text_strength(&self, ink: Color32, k: f32) -> f32 {
+        k.clamp(0.0, 1.0).max(floor_strength(self.surface_of(ink), ink, TEXT_FLOOR))
+    }
+
+    /// `ink` at the strength [`text_strength`](Self::text_strength) gives.
+    pub fn text(&self, ink: Color32, k: f32) -> Color32 {
+        ink.gamma_multiply(self.text_strength(ink, k))
+    }
+
+    /// Ink for an accent-filled control.
+    pub fn on_accent(&self) -> Color32 {
+        ink_on(self.accent)
+    }
 }
 
 #[cfg(test)]
@@ -302,6 +376,60 @@ mod tests {
         assert_eq!(ink_on(Color32::from_rgb(0xe6, 0xc8, 0x4a)), hex(0x1c1d21), "dark on yellow");
         assert_eq!(ink_on(Color32::from_rgb(0x2f, 0x6f, 0xd6)), Color32::WHITE, "white on blue");
         assert!((luminance(Color32::WHITE) - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn contrast_is_the_wcag_ratio() {
+        assert!((contrast(Color32::WHITE, Color32::BLACK) - 21.0).abs() < 1e-3);
+        assert!((contrast(Color32::BLACK, Color32::WHITE) - 21.0).abs() < 1e-3, "symmetric");
+        assert!((contrast(hex(0x777777), Color32::WHITE) - 4.48).abs() < 0.02);
+        assert_eq!(over(Color32::BLACK, Color32::WHITE, 0.5), Color32::from_gray(128));
+        assert_eq!(
+            over(Color32::BLACK, Color32::WHITE.gamma_multiply(0.5), 1.0),
+            over(Color32::BLACK, Color32::WHITE, 0.5)
+        );
+    }
+
+    /// Every finish letters its ground and its panels at or above the text
+    /// floor, however faint the emphasis asked for.
+    #[test]
+    fn small_text_keeps_the_contrast_floor_on_every_finish() {
+        for f in Finish::all() {
+            let mut skins = vec![GearSkin::preset(f)];
+            if f == Finish::Candy {
+                skins.extend(DEVICE_PALETTE.iter().map(|c| GearSkin::moulded(*c)));
+            }
+            for s in skins {
+                for (ink, surface, what) in [(s.ground_ink, s.ground, "ground"), (s.ink, s.p2, "panel")] {
+                    assert!(contrast(ink, surface) >= 5.0, "{f:?} {what}: full ink is {}", contrast(ink, surface));
+                    for k in [0.0, 0.3, 0.45, 0.6, 1.0] {
+                        let seen = over(surface, ink, s.text_strength(ink, k));
+                        let c = contrast(seen, surface);
+                        assert!(c >= TEXT_FLOOR - 0.05, "{f:?} {what} at {k}: {c}");
+                    }
+                }
+                // The ground's ink holds on the bed too (the matrix, recesses).
+                let on_bed = contrast(over(s.bed, s.ground_ink, s.text_strength(s.ground_ink, 0.0)), s.bed);
+                assert!(on_bed >= TEXT_FLOOR - 0.05, "{f:?} bed: {on_bed}");
+            }
+        }
+    }
+
+    #[test]
+    fn emphasis_above_the_floor_is_kept_as_asked() {
+        let s = GearSkin::preset(Finish::Graphite);
+        assert_eq!(s.text_strength(s.ground_ink, 0.9), 0.9);
+        let floor = s.text_strength(s.ground_ink, 0.0);
+        assert!(floor > 0.3 && floor < 0.7, "graphite keeps room for hierarchy: {floor}");
+        assert!(s.text_strength(s.ground_ink, 0.2) == floor, "a faint request is raised to the floor");
+    }
+
+    #[test]
+    fn the_accent_carries_readable_ink() {
+        for f in Finish::all() {
+            let s = GearSkin::preset(f);
+            assert!(contrast(s.on_accent(), s.accent) >= TEXT_FLOOR, "{f:?}");
+        }
     }
 
     #[test]

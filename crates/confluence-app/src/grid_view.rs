@@ -1,7 +1,11 @@
 //! Drawing the matrix in the gear language: a recessed bed of pins, routed
-//! crosspoints raised in their input band's colour with a gain badge, a
-//! crosshair on the hovered row and column, and the device bands as colour
-//! rails around the bed. Only visible cells are drawn; each is an
+//! crosspoints raised in their input band's colour with a gain badge, and
+//! the device bands as colour rails around the bed. Three states read
+//! apart: the hovered row and column carry a neutral crosshair, the
+//! selection an accent sight line from its two names to its cell (and a
+//! ring), and the channels that carry a route are lettered stronger and
+//! pipped in their device's colour, so the live part of a large matrix
+//! shows before any cell is read. Only visible cells are drawn; each is an
 //! accessibility node labelled `‹slot› in n → ‹slot› out m`.
 
 use std::collections::HashSet;
@@ -29,6 +33,12 @@ pub const HEADER_H: f32 = 128.0;
 pub const BADGE_FROM: f32 = 20.0;
 /// Below this gain a route is a hollow ring rather than a darker square.
 pub const RING_BELOW_DB: f32 = -40.0;
+/// The size channel names are lettered at in the margins.
+pub const NAME_SIZE: f32 = 10.5;
+/// The hovered row and column's tint (the ground's ink at this strength).
+pub const HOVER_ALPHA: f32 = 0.06;
+/// The selection's sight line (the accent at this strength).
+pub const SIGHT_ALPHA: f32 = 0.13;
 
 #[derive(Default)]
 pub struct GridActions {
@@ -156,6 +166,55 @@ pub fn routed_side(cell: f32, scale: f32) -> f32 {
     ((cell - 6.0).max(cell * 0.6)).max(6.0) * scale
 }
 
+/// How strongly a channel's name is lettered: full under the pointer or the
+/// selection, strong while it carries a route, quiet otherwise (the skin
+/// raises quiet to its contrast floor).
+pub fn name_strength(lit: bool, routed: bool) -> f32 {
+    if lit {
+        1.0
+    } else if routed {
+        0.86
+    } else {
+        0.5
+    }
+}
+
+/// How a routed crosspoint is painted.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RouteFace {
+    /// The square's colour, as seen (opaque).
+    pub fill: Color32,
+    /// Ink for the badge and marks on it: black or white, whichever reads.
+    pub mark: Color32,
+    /// The edge under a mark, so it shows on any fill.
+    pub outline: Color32,
+    /// Too quiet to be a square: a ring, with the bed showing through.
+    pub hollow: bool,
+}
+
+/// The face of a route in a band of `colour` on a bed of `bed`: brighter
+/// with gain, greyed and sunk toward the bed while muted (it passes
+/// nothing), and faded when `dim` (its device is away, or the engine is).
+/// The mark ink is picked against the colour actually painted, so a badge
+/// stays readable on a dark, quiet route as on a bright one.
+pub fn route_face(colour: Color32, bed: Color32, gain_db: f32, mute: bool, dim: bool) -> RouteFace {
+    let mut fill = theme::scale(colour, theme::gain_brightness(gain_db));
+    if mute {
+        fill = paint::mix(skins::desaturate(fill, 0.8), bed, 0.45);
+    }
+    if dim {
+        fill = skins::over(bed, fill, 0.5);
+    }
+    let fill = Color32::from_rgb(fill.r(), fill.g(), fill.b());
+    let mark = if skins::contrast(Color32::BLACK, fill) >= skins::contrast(Color32::WHITE, fill) {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
+    };
+    let outline = if mark == Color32::WHITE { Color32::from_black_alpha(160) } else { Color32::from_white_alpha(160) };
+    RouteFace { fill, mark, outline, hollow: gain_db < RING_BELOW_DB }
+}
+
 /// The band's colour on screen (offline bands go grey).
 fn band_colour(look: &Look, skin: &GearSkin, band: &Band) -> Color32 {
     if band.online {
@@ -189,6 +248,16 @@ pub fn show(
     let selected_block = match *selection {
         Selection::Block { inputs, outputs } => Some((inputs, outputs)),
         _ => None,
+    };
+    let selected_slot = match *selection {
+        Selection::Slot(id) => Some(id),
+        _ => None,
+    };
+    // The channels that carry a route: their names are lettered stronger.
+    let used_in: HashSet<u32> = routes.iter().map(|p| p.0).collect();
+    let used_out: HashSet<u32> = routes.iter().map(|p| p.1).collect();
+    let band_used = |band: &Band, used: &HashSet<u32>| {
+        (band.first_channel..band.first_channel + band.channels).any(|c| used.contains(&c))
     };
     let (ctrl, fine) = ui.input(|i| (i.modifiers.ctrl, i.modifiers.shift));
     if ctrl && ui.ui_contains_pointer() {
@@ -231,12 +300,20 @@ pub fn show(
             let strip = Rect::from_min_size(Pos2::new(x, grid.top()), Vec2::new(SEP, gh));
             bed.rect_filled(strip, 0.0, paint::alpha(band_colour(look, skin, b), 0.10));
         }
-        // The crosshair: the hovered (else selected) row and column, tinted.
-        let focus = gs.hover.or_else(|| crate::matrix::selection_cell(layout, selection));
-        if let Some((r, c)) = focus {
+        // The selection's sight line: from its two names to its cell, in
+        // the accent. It stays while the pointer is elsewhere.
+        let chosen = crate::matrix::selection_cell(layout, selection);
+        if let Some((r, c)) = chosen {
+            let (x, y) = (origin.x + layout.cols.pos(c), origin.y + layout.rows.pos(r));
+            let tint = paint::alpha(skin.accent, SIGHT_ALPHA);
+            bed.rect_filled(Rect::from_min_max(Pos2::new(grid.left(), y), Pos2::new(x + cell, y + cell)), 0.0, tint);
+            bed.rect_filled(Rect::from_min_max(Pos2::new(x, grid.top()), Pos2::new(x + cell, y)), 0.0, tint);
+        }
+        // The crosshair: the hovered row and column, in the ground's ink.
+        if let Some((r, c)) = gs.hover {
             let ty = motion.tween(Id::new("cross-row"), layout.rows.pos(r), Curve::Enter, 0.09);
             let tx = motion.tween(Id::new("cross-col"), layout.cols.pos(c), Curve::Enter, 0.09);
-            let tint = paint::alpha(skin.ground_ink, 0.06);
+            let tint = paint::alpha(skin.ground_ink, HOVER_ALPHA);
             bed.rect_filled(Rect::from_min_size(Pos2::new(grid.left(), origin.y + ty), Vec2::new(gw, cell)), 0.0, tint);
             bed.rect_filled(Rect::from_min_size(Pos2::new(origin.x + tx, grid.top()), Vec2::new(cell, gh)), 0.0, tint);
         }
@@ -247,7 +324,8 @@ pub fn show(
             let row_colour = row_band.map(|b| band_colour(look, skin, b)).unwrap_or(ink);
             for c in cols.clone() {
                 if layout.folded(r, c) {
-                    let at = Folded { origin, cell_area, colour: row_colour, ink, selected: selected_block };
+                    let at =
+                        Folded { origin, cell_area, colour: row_colour, bed: skin.bed, ink, selected: selected_block };
                     folded_cell(ui, &bed, layout, (r, c), &at, routes, skin, &mut hover_now, &mut actions);
                     continue;
                 }
@@ -266,7 +344,8 @@ pub fn show(
                 // Read-only (no engine): a click still selects, to inspect the cell.
                 let sense = if editable { Sense::click_and_drag() } else { Sense::click() };
                 let resp = ui.interact(hit, Id::new(("cell", p)), sense);
-                resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, editable, label()));
+                let is_selected = selected == Some(p);
+                resp.widget_info(|| WidgetInfo::selected(WidgetType::Button, editable, is_selected, label()));
                 let (cur, pending) = lookup(p);
                 let online = row_band.is_some_and(|b| b.online) && layout.cols.at(c).is_some_and(|(b, _)| b.online);
                 let dim = !online || !editable;
@@ -298,14 +377,10 @@ pub fn show(
                 if skinned {
                     look.paint_cell(ui.painter(), rect, cur.as_ref(), pending, selected == Some(p), dim);
                 } else {
-                    cell_face(&bed, rect, cur.as_ref(), pending, blink, dim, scale, row_colour, ink, &badge_font);
-                    if selected == Some(p) {
-                        bed.rect_stroke(
-                            rect.shrink(0.5),
-                            egui::CornerRadius::same(5),
-                            Stroke::new(2.0, skin.accent),
-                            StrokeKind::Inside,
-                        );
+                    let face = Face { colour: row_colour, bed: skin.bed, ink, dim, scale, blink, pending };
+                    cell_face(&bed, rect, cur.as_ref(), &face, &badge_font);
+                    if is_selected {
+                        paint::selection_ring(&bed, rect, skin, ink);
                     }
                 }
                 let resp = resp.on_hover_ui(|ui| {
@@ -391,10 +466,10 @@ pub fn show(
         let lp = ui.painter_at(left);
         tp.rect_filled(top, 0.0, skin.ground);
         lp.rect_filled(left, 0.0, skin.ground);
-        let number_font = paint::font(ui.ctx(), "label", 10.0);
+        let number_font = paint::font(ui.ctx(), "label", NAME_SIZE);
         let name_font = paint::font(ui.ctx(), "label-bold", 13.0);
-        let focus_col = focus.map(|(_, c)| c);
-        let focus_row = focus.map(|(r, _)| r);
+        let (hover_row, hover_col) = (gs.hover.map(|(r, _)| r), gs.hover.map(|(_, c)| c));
+        let (chosen_row, chosen_col) = (chosen.map(|(r, _)| r), chosen.map(|(_, c)| c));
 
         // The outputs: each device's strip with its name reading upward, then
         // its channels' numbers and names, also reading upward.
@@ -409,6 +484,9 @@ pub fn show(
                     look.paint_band(&painter, strip.shrink2(Vec2::new(1.0, 0.0)), colour);
                 } else {
                     paint::raised(&painter, strip.shrink2(Vec2::new(1.0, 0.0)), colour, 4.0);
+                }
+                if selected_slot == Some(band.slot) {
+                    selected_strip(&painter, strip.shrink2(Vec2::new(1.0, 0.0)), skin);
                 }
                 rotated(
                     &painter,
@@ -435,7 +513,25 @@ pub fn show(
                 let idx = band.start + k as usize;
                 let x = origin.x + layout.cols.pos(idx) + cell / 2.0;
                 if x > top.min.x && x < top.max.x {
-                    let lit = focus_col == Some(idx);
+                    let is_chosen = chosen_col == Some(idx);
+                    let lit = hover_col == Some(idx) || is_chosen;
+                    let routed = if band.folded {
+                        band_used(band, &used_out)
+                    } else {
+                        used_out.contains(&(band.first_channel + k))
+                    };
+                    // At the bed's edge: the selection's accent bar, else a
+                    // pip in the device's colour while the channel is routed.
+                    if is_chosen {
+                        let bar = Rect::from_min_max(
+                            Pos2::new(x - cell / 2.0 + 2.0, top.max.y - 5.5),
+                            Pos2::new(x + cell / 2.0 - 2.0, top.max.y - 3.0),
+                        );
+                        tp.rect_filled(bar, 1.0, skin.accent);
+                    } else if routed {
+                        let pip = Rect::from_center_size(Pos2::new(x, top.max.y - 4.25), Vec2::splat(2.5));
+                        tp.rect_filled(pip, 0.5, colour);
+                    }
                     let text = if band.folded {
                         folded_text(
                             ui,
@@ -449,16 +545,16 @@ pub fn show(
                             Pos2::new(x + cell / 2.0, top.max.y - 2.0),
                         );
                         let at = Rect::from_min_size(Pos2::new(x - 10.0, top.max.y - 28.0), Vec2::new(200.0, 22.0));
-                        channel_label(ui, hit.intersect(top), at, band, k, false, editable, gs);
+                        channel_label(ui, hit.intersect(top), at, band, k, false, editable, is_chosen, gs);
                         channel_text(band, k, if band.bus { "send" } else { "out" })
                     };
                     rotated(
                         &tp,
-                        Pos2::new(x, top.max.y - 6.0),
+                        Pos2::new(x, top.max.y - 8.0),
                         &text,
                         number_font.clone(),
-                        paint::alpha(ink, if lit { 1.0 } else { 0.6 }),
-                        HEADER_H - 12.0,
+                        skin.text(ink, name_strength(lit, routed)),
+                        HEADER_H - 14.0,
                     );
                 }
             }
@@ -477,6 +573,9 @@ pub fn show(
                     look.paint_band(&painter, strip.shrink2(Vec2::new(0.0, 1.0)), colour);
                 } else {
                     paint::raised(&painter, strip.shrink2(Vec2::new(0.0, 1.0)), colour, 4.0);
+                }
+                if selected_slot == Some(band.slot) {
+                    selected_strip(&painter, strip.shrink2(Vec2::new(0.0, 1.0)), skin);
                 }
                 paint::truncated(
                     &painter,
@@ -500,7 +599,23 @@ pub fn show(
                 let idx = band.start + k as usize;
                 let y = origin.y + layout.rows.pos(idx) + cell / 2.0;
                 if y > left.min.y && y < left.max.y {
-                    let lit = focus_row == Some(idx);
+                    let is_chosen = chosen_row == Some(idx);
+                    let lit = hover_row == Some(idx) || is_chosen;
+                    let routed = if band.folded {
+                        band_used(band, &used_in)
+                    } else {
+                        used_in.contains(&(band.first_channel + k))
+                    };
+                    if is_chosen {
+                        let bar = Rect::from_min_max(
+                            Pos2::new(left.max.x - 5.5, y - cell / 2.0 + 2.0),
+                            Pos2::new(left.max.x - 3.0, y + cell / 2.0 - 2.0),
+                        );
+                        lp.rect_filled(bar, 1.0, skin.accent);
+                    } else if routed {
+                        let pip = Rect::from_center_size(Pos2::new(left.max.x - 4.25, y), Vec2::splat(2.5));
+                        lp.rect_filled(pip, 0.5, colour);
+                    }
                     let text = if band.folded {
                         let r = Rect::from_center_size(Pos2::new(left.center().x, y), Vec2::new(HEADER_W - 16.0, cell));
                         folded_text(ui, r.intersect(left), band)
@@ -513,17 +628,17 @@ pub fn show(
                             Pos2::new(left.min.x + 6.0, y - 11.0),
                             Vec2::new(HEADER_W - 10.0, 22.0),
                         );
-                        channel_label(ui, hit.intersect(left), at, band, k, true, editable, gs);
+                        channel_label(ui, hit.intersect(left), at, band, k, true, editable, is_chosen, gs);
                         channel_text(band, k, if band.bus { "return" } else { "in" })
                     };
                     paint::truncated(
                         &lp,
-                        Pos2::new(left.max.x - 8.0, y),
+                        Pos2::new(left.max.x - 9.0, y),
                         Align2::RIGHT_CENTER,
                         &text,
                         number_font.clone(),
-                        paint::alpha(ink, if lit { 1.0 } else { 0.6 }),
-                        HEADER_W - 16.0,
+                        skin.text(ink, name_strength(lit, routed)),
+                        HEADER_W - 17.0,
                     );
                 }
             }
@@ -693,6 +808,8 @@ struct Folded {
     cell_area: Rect,
     /// Its row band's colour.
     colour: Color32,
+    /// The bed's colour (a faded block mixes toward it).
+    bed: Color32,
     ink: Color32,
     /// The selected block, if any: (inputs, outputs).
     selected: Option<((u32, u32), (u32, u32))>,
@@ -729,7 +846,7 @@ fn folded_cell(
     }
     let cov = coverage(ins, outs, |i, o| routes.contains(&(i, o)));
     let online = layout.rows.at(r).is_some_and(|(b, _)| b.online) && layout.cols.at(c).is_some_and(|(b, _)| b.online);
-    let fill = if online { at.colour } else { paint::alpha(at.colour, 0.5) };
+    let fill = if online { at.colour } else { skins::over(at.bed, at.colour, 0.5) };
     let centre = rect.center();
     match cov {
         Coverage::None => paint::pin(bed, centre, at.ink, 0.12),
@@ -744,12 +861,7 @@ fn folded_cell(
         }
     }
     if at.selected == Some(key) {
-        bed.rect_stroke(
-            rect.shrink(0.5),
-            egui::CornerRadius::same(5),
-            Stroke::new(2.0, skin.accent),
-            StrokeKind::Inside,
-        );
+        paint::selection_ring(bed, rect, skin, at.ink);
     }
     let word = match cov {
         Coverage::None => "not routed",
@@ -830,6 +942,7 @@ fn channel_label(
     k: u32,
     input: bool,
     editable: bool,
+    chosen: bool,
     gs: &mut GridState,
 ) {
     if !hit.is_positive() {
@@ -843,7 +956,8 @@ fn channel_label(
     };
     let what = format!("{} {word} {}", band.name, k + 1);
     let resp = ui.interact(hit, Id::new(("channel-name", input, band.slot, k)), Sense::click());
-    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, editable, &what));
+    // Selected while the selection sits on this channel's line.
+    resp.widget_info(|| WidgetInfo::selected(WidgetType::Button, editable, chosen, &what));
     if !editable {
         return;
     }
@@ -999,57 +1113,70 @@ fn layout_has_routes(layout: &GridLayout, lookup: &dyn Fn((u32, u32)) -> (Option
         .any(|r| (0..layout.cols.len).any(|c| layout.point(r, c).is_some_and(|p| lookup(p).0.is_some())))
 }
 
-/// One crosspoint's face: a pin, or a raised square with its marks.
-#[allow(clippy::too_many_arguments)]
-fn cell_face(
-    p: &egui::Painter,
-    rect: Rect,
-    cur: Option<&PointState>,
-    pending: bool,
-    blink: bool,
-    dim: bool,
-    scale: f32,
+/// The accent outline of a selected device's strip.
+fn selected_strip(p: &egui::Painter, r: Rect, skin: &GearSkin) {
+    p.rect_stroke(r.expand(1.0), egui::CornerRadius::same(5), Stroke::new(2.0, skin.accent), StrokeKind::Outside);
+}
+
+/// What a crosspoint is drawn with.
+struct Face {
+    /// Its row band's colour.
     colour: Color32,
+    bed: Color32,
+    /// The bed's ink.
     ink: Color32,
-    badge_font: &FontId,
-) {
+    dim: bool,
+    /// Its motion (1 at rest).
+    scale: f32,
+    blink: bool,
+    pending: bool,
+}
+
+/// One crosspoint's face: a pin, or a raised square with its marks.
+fn cell_face(p: &egui::Painter, rect: Rect, cur: Option<&PointState>, f: &Face, badge_font: &FontId) {
     let c = rect.center();
+    let ink = f.ink;
     let Some(pt) = cur else {
-        paint::pin(p, c, ink, if dim { 0.06 } else { 0.12 });
-        if pending {
-            p.circle_stroke(c, 3.0, Stroke::new(1.0, paint::alpha(ink, if blink { 0.8 } else { 0.3 })));
+        paint::pin(p, c, ink, if f.dim { 0.08 } else { 0.16 });
+        if f.pending {
+            p.circle_stroke(c, 3.0, Stroke::new(1.0, paint::alpha(ink, if f.blink { 0.8 } else { 0.3 })));
         }
         return;
     };
     let cell = rect.width();
-    let side = routed_side(cell, scale);
+    let side = routed_side(cell, f.scale);
     let r = Rect::from_center_size(c, Vec2::splat(side));
     let radius = (side * 0.25).clamp(2.0, 4.0);
-    let fill = theme::scale(colour, theme::gain_brightness(pt.gain_db));
-    let fill = if dim { paint::alpha(fill, 0.5) } else { fill };
-    if pt.gain_db < RING_BELOW_DB {
-        p.rect_stroke(r, egui::CornerRadius::same(radius as u8), Stroke::new(2.0, fill), StrokeKind::Inside);
+    let face = route_face(f.colour, f.bed, pt.gain_db, pt.mute, f.dim);
+    if face.hollow {
+        p.rect_stroke(r, egui::CornerRadius::same(radius as u8), Stroke::new(2.0, face.fill), StrokeKind::Inside);
+    } else if pt.mute {
+        // A muted route lies flat: no bevel, no reflection.
+        p.rect_filled(r, egui::CornerRadius::same(radius as u8), face.fill);
     } else {
-        paint::raised(p, r, fill, radius);
+        paint::raised(p, r, face.fill, radius);
     }
-    let mark = skins::ink_on(colour);
-    let outline = if mark == Color32::WHITE { Color32::from_black_alpha(160) } else { Color32::from_white_alpha(160) };
+    // A ring shows the bed through it: its marks take the bed's ink.
+    let (mark, outline) = if face.hollow {
+        let on_dark = skins::luminance(f.bed) < 0.3;
+        (ink, if on_dark { Color32::from_black_alpha(160) } else { Color32::from_white_alpha(160) })
+    } else {
+        (face.mark, face.outline)
+    };
     if pt.mute {
         let slash = [r.left_bottom() + Vec2::new(2.0, -2.0), r.right_top() + Vec2::new(-2.0, 2.0)];
         p.line_segment(slash, Stroke::new(3.0, outline));
         p.line_segment(slash, Stroke::new(1.5, mark));
     }
-    if pending {
+    if f.pending {
         for k in [-1.0, 1.0] {
-            p.circle_filled(c + Vec2::new(k * 2.5, 0.0), 1.5, paint::alpha(mark, if blink { 1.0 } else { 0.35 }));
+            p.circle_filled(c + Vec2::new(k * 2.5, 0.0), 1.5, paint::alpha(mark, if f.blink { 1.0 } else { 0.35 }));
         }
         return;
     }
     if cell >= BADGE_FROM && !pt.mute {
         let text = badge_text(pt.gain_db);
-        // A hollow ring shows the bed through it: its badge takes the bed's ink.
-        let badge_ink = if pt.gain_db < RING_BELOW_DB { ink } else { mark };
-        p.text(c + Vec2::new(0.0, 0.5), Align2::CENTER_CENTER, text, badge_font.clone(), badge_ink);
+        p.text(c + Vec2::new(0.0, 0.5), Align2::CENTER_CENTER, text, badge_font.clone(), mark);
     }
     if pt.invert {
         let corner = r.right_top() + Vec2::new(-4.0, 4.0);
@@ -1152,6 +1279,72 @@ mod tests {
         assert_eq!(badge_text(-6.0), "\u{2212}6");
         assert_eq!(badge_text(2.6), "+3");
         assert_eq!(badge_text(f32::NAN), "0");
+    }
+
+    /// The gain badge is read at 9.5 px: whatever the device colour, the
+    /// gain, a mute or a faded device, its ink keeps the text floor.
+    #[test]
+    fn a_badge_reads_on_every_route_face() {
+        let beds = skins::Finish::all().map(|f| GearSkin::preset(f).bed);
+        for colour in skins::DEVICE_PALETTE {
+            for bed in beds {
+                for db in [-100.0, -60.0, -41.0, -40.0, -24.0, -6.0, 0.0, 12.0, 24.0] {
+                    for (mute, dim) in [(false, false), (true, false), (false, true), (true, true)] {
+                        let f = route_face(colour, bed, db, mute, dim);
+                        let c = skins::contrast(f.mark, f.fill);
+                        assert!(c >= skins::TEXT_FLOOR, "{colour:?} on {bed:?} at {db} dB mute {mute} dim {dim}: {c}");
+                        assert_eq!(f.fill.a(), 255, "the fill is what is seen");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_muted_route_recedes_and_a_live_one_stands_out() {
+        let s = GearSkin::preset(skins::Finish::Graphite);
+        let colour = skins::DEVICE_PALETTE[0];
+        let live = route_face(colour, s.bed, 0.0, false, false);
+        let muted = route_face(colour, s.bed, 0.0, true, false);
+        let sat = |c: Color32| c.r().max(c.g()).max(c.b()) - c.r().min(c.g()).min(c.b());
+        assert!(sat(muted.fill) < sat(live.fill) / 3, "greyed: {:?} vs {:?}", muted.fill, live.fill);
+        assert!(skins::contrast(muted.fill, s.bed) < skins::contrast(live.fill, s.bed), "sunk toward the bed");
+        assert!(skins::contrast(muted.fill, s.bed) >= 1.5, "but still a square on the bed");
+        assert!(route_face(colour, s.bed, -48.0, false, false).hollow, "very quiet: a ring");
+        assert!(!live.hollow);
+        let (quiet, loud) =
+            (route_face(colour, s.bed, -30.0, false, false), route_face(colour, s.bed, 6.0, false, false));
+        assert!(skins::luminance(loud.fill) > skins::luminance(quiet.fill), "louder is brighter");
+    }
+
+    #[test]
+    fn routed_channels_are_lettered_stronger_than_idle_ones() {
+        assert!(name_strength(true, false) > name_strength(false, true));
+        assert!(name_strength(false, true) > name_strength(false, false));
+        // The quiet names still meet the floor on every finish, and the
+        // routed ones stay visibly above them.
+        for f in skins::Finish::all() {
+            let s = GearSkin::preset(f);
+            let surface = s.surface_of(s.ground_ink);
+            let at =
+                |k: f32| skins::contrast(skins::over(surface, s.ground_ink, s.text_strength(s.ground_ink, k)), surface);
+            assert!(at(name_strength(false, false)) >= skins::TEXT_FLOOR - 0.05, "{f:?}");
+            assert!(at(name_strength(true, false)) > at(name_strength(false, false)) + 0.5, "{f:?}");
+        }
+        const { assert!(NAME_SIZE >= 10.0) };
+    }
+
+    /// The selection and the hover are told apart by hue, not only strength.
+    #[test]
+    fn the_sight_line_is_the_accent_and_the_crosshair_is_neutral() {
+        const { assert!(SIGHT_ALPHA > HOVER_ALPHA) };
+        for f in skins::Finish::all() {
+            let s = GearSkin::preset(f);
+            let sight = skins::over(s.bed, s.accent, SIGHT_ALPHA);
+            let hover = skins::over(s.bed, s.ground_ink, HOVER_ALPHA);
+            assert_ne!(sight, hover, "{f:?}");
+            assert!(skins::contrast(sight, s.bed) < 1.6, "{f:?}: a tint, not a bar");
+        }
     }
 
     #[test]
