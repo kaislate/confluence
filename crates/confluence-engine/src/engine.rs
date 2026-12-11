@@ -1613,6 +1613,7 @@ impl Engine {
             }
             Command::Latency => Response::Latency { frames: self.delay_max as u32 },
             Command::Shutdown => Response::Ok,
+            Command::RestartEngine => Response::Ok,
             Command::Hello { min_version, max_version } => crate::handshake::welcome(min_version, max_version),
             Command::SetScript { .. } | Command::DeleteScript { .. } => self.script_command(cmd),
             Command::FillPosition { .. }

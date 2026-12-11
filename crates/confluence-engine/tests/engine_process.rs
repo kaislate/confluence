@@ -112,6 +112,35 @@ fn control_journal_and_restart() {
 }
 
 #[test]
+fn a_restart_request_saves_the_state_and_exits_with_the_restart_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = dir.path().join("journal.bin");
+    let pipe = format!("confluence-restart-test-{}", std::process::id());
+
+    let engine = spawn(&pipe, &journal);
+    let mut c = Client::connect(&pipe, Duration::from_secs(10)).unwrap();
+    let set = Command::SetPoint { input: 1, output: 2, gain_db: -6.0, mute: false, invert: false };
+    assert!(matches!(c.call(set).unwrap(), Response::Applied { .. }));
+    assert_eq!(c.call(Command::RestartEngine).unwrap(), Response::Ok);
+    let mut engine = engine;
+    let status = engine.0.take().unwrap().wait().unwrap();
+    assert_eq!(
+        status.code(),
+        Some(i32::from(confluence_api::RESTART_EXIT_CODE)),
+        "the exit code says it may be started again"
+    );
+
+    // It stopped cleanly: the next engine replays what was saved.
+    let child = spawn(&pipe, &journal);
+    let mut c = Client::connect(&pipe, Duration::from_secs(10)).unwrap();
+    assert_eq!(
+        c.call(Command::ListPoints).unwrap(),
+        Response::Points(vec![PointState { input: 1, output: 2, gain_db: -6.0, mute: false, invert: false }])
+    );
+    shutdown(child, &mut c);
+}
+
+#[test]
 fn taps_are_created_listed_and_removed_over_the_pipe() {
     let dir = tempfile::tempdir().unwrap();
     let journal = dir.path().join("journal.bin");

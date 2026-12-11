@@ -402,7 +402,19 @@ fn slot_panel(
             ui.label(RichText::new(format!("Device faults {}", h.device_faults)).color(error));
         }
         if h.driver_requests > 0 {
-            ui.label(RichText::new(format!("{} driver requests (reopening)", h.driver_requests)).color(warn));
+            if slot.role == ClockRole::Master {
+                // Its callback drives the engine: reopening it in place would
+                // destroy the audio side, so the engine restarts instead.
+                ui.label(
+                    RichText::new(format!("{} driver requests: the master clock must be restarted", h.driver_requests))
+                        .color(warn),
+                );
+                if ui.add(Button::new("Restart engine…")).clicked() {
+                    actions.push(Action::Edit(Edit::RestartEngine));
+                }
+            } else {
+                ui.label(RichText::new(format!("{} driver requests (reopening)", h.driver_requests)).color(warn));
+            }
         }
     }
     colour_row(ui, look, slot, actions);

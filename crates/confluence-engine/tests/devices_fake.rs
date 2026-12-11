@@ -541,6 +541,10 @@ fn the_masters_driver_requests_show_in_health() {
     let Response::Health { slots, .. } = resp else { panic!() };
     let h = slots.iter().find(|h| h.id == id).unwrap();
     assert!(h.driver_requests >= 1, "the master's own driver requests are visible: {h:?}");
+    // Its callback drives the engine: it is never closed and reopened in place,
+    // and the notice says what recovers it instead.
+    assert!(devices.take_recovery_requests(Instant::now()).is_empty(), "the master is not reopened in place");
+    assert!(devices.notices().iter().any(|n| n.contains("master") && n.contains("restart")), "{:?}", devices.notices());
     master.stop();
 }
 

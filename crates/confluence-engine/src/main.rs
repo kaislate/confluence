@@ -9,7 +9,7 @@ fn main() -> std::process::ExitCode {
         return app::scan(&args);
     }
     match app::run(args) {
-        Ok(()) => std::process::ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(e) => {
             eprintln!("confluence-engine: {e}");
             std::process::ExitCode::FAILURE
@@ -538,11 +538,22 @@ mod app {
     struct Control {
         state: Weak<Mutex<State>>,
         shutdown: Arc<AtomicBool>,
+        /// Set with `shutdown` by `RestartEngine`: the process exits with
+        /// `confluence_api::RESTART_EXIT_CODE` so a supervisor starts it again.
+        restart: Arc<AtomicBool>,
     }
 
     impl Service for Control {
         fn handle(&self, cmd: &Command) -> Response {
             if *cmd == Command::Shutdown {
+                self.shutdown.store(true, Ordering::SeqCst);
+                return Response::Ok;
+            }
+            if *cmd == Command::RestartEngine {
+                // Answered before it stops: the state is saved on the way out
+                // (the same clean shutdown), then the distinct code says why.
+                eprintln!("confluence-engine: restart asked for; saving and stopping");
+                self.restart.store(true, Ordering::SeqCst);
                 self.shutdown.store(true, Ordering::SeqCst);
                 return Response::Ok;
             }
@@ -781,7 +792,7 @@ mod app {
         out
     }
 
-    pub fn run(args: Args) -> Result<(), Box<dyn Error>> {
+    pub fn run(args: Args) -> Result<std::process::ExitCode, Box<dyn Error>> {
         if let Err(e) = disable_power_throttling() {
             eprintln!("confluence-engine: warning: could not disable power throttling: {e}");
         }
@@ -906,6 +917,7 @@ mod app {
             midi: (!args.no_midi).then(|| MidiHub::new(Box::new(WinmmProvider))),
         }));
         let shutdown = Arc::new(AtomicBool::new(false));
+        let restart = Arc::new(AtomicBool::new(false));
         {
             let stop = shutdown.clone();
             std::thread::Builder::new().name("confluence-device-scan".into()).spawn(move || {
@@ -922,7 +934,8 @@ mod app {
                 }
             })?;
         }
-        let handler = Arc::new(Control { state: Arc::downgrade(&state), shutdown: shutdown.clone() });
+        let handler =
+            Arc::new(Control { state: Arc::downgrade(&state), shutdown: shutdown.clone(), restart: restart.clone() });
         let server = listener.serve(handler.clone())?;
         eprintln!("confluence-engine: listening on {}", pipe_path(&pipe));
 
@@ -1064,6 +1077,12 @@ mod app {
             }
             Master::Asio(mut dev) => dev.stop(),
         }
-        Ok(())
+        // Everything is saved and released: say why the process ended so a
+        // supervisor (the GUI's launcher) can start it again.
+        Ok(if restart.load(Ordering::SeqCst) {
+            std::process::ExitCode::from(confluence_api::RESTART_EXIT_CODE)
+        } else {
+            std::process::ExitCode::SUCCESS
+        })
     }
 }

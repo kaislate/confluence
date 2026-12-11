@@ -1,5 +1,7 @@
 //! Starting the engine from the window: `confluence-engine.exe` from the GUI's
-//! own folder, detached, so it keeps running when the window closes.
+//! own folder, detached, so it keeps running when the window closes. The
+//! launcher also watches it for its whole life: an engine that exits to
+//! restart (after a master clock driver reset) is started again.
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -33,6 +35,15 @@ pub struct Launcher {
     args: Vec<String>,
     pressed: Option<Instant>,
     started: Option<(Child, Instant)>,
+}
+
+/// Why the engine process the launcher started ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EngineExit {
+    /// It stopped right after starting (or could not be watched): a problem to show.
+    Early(String),
+    /// It was asked to restart: its state is saved, start it again.
+    Restart,
 }
 
 impl Launcher {
@@ -95,23 +106,30 @@ impl Launcher {
         self.started.as_ref().map(|(child, _)| child.id())
     }
 
-    /// A message if the engine just started has already exited; call each frame.
-    pub fn poll(&mut self, now: Instant) -> Option<String> {
-        let (child, at) = self.started.as_mut()?;
-        match child.try_wait() {
+    /// What became of the engine started last, if it ended; call each frame.
+    /// The child is watched for its whole life: an engine restarted cleanly
+    /// (after a master clock reset) exits long after `EARLY_EXIT` and must
+    /// still be noticed, so the launcher can start it again.
+    pub fn poll(&mut self, now: Instant) -> Option<EngineExit> {
+        let (watched, at) = {
+            let (child, at) = self.started.as_mut()?;
+            (child.try_wait().map_err(|e| e.to_string()), *at)
+        };
+        match watched {
+            Ok(None) => None,
             Ok(Some(status)) => {
                 self.started = None;
-                Some(format!("the engine stopped right after starting ({status})"))
-            }
-            Ok(None) if now.saturating_duration_since(*at) >= EARLY_EXIT => {
-                // Running: stop watching. Dropping a `Child` does not stop it.
-                self.started = None;
+                if status.code() == Some(i32::from(confluence_api::RESTART_EXIT_CODE)) {
+                    return Some(EngineExit::Restart);
+                }
+                if now.saturating_duration_since(at) < EARLY_EXIT {
+                    return Some(EngineExit::Early(format!("the engine stopped right after starting ({status})")));
+                }
                 None
             }
-            Ok(None) => None,
             Err(e) => {
                 self.started = None;
-                Some(format!("cannot watch the engine: {e}"))
+                Some(EngineExit::Early(format!("cannot watch the engine: {e}")))
             }
         }
     }
@@ -159,12 +177,30 @@ mod tests {
         l.start(Instant::now()).unwrap();
         let start = Instant::now();
         let msg = loop {
-            if let Some(m) = l.poll(Instant::now()) {
-                break m;
+            if let Some(exit) = l.poll(Instant::now()) {
+                break exit;
             }
             assert!(start.elapsed() < Duration::from_secs(3), "no report");
             std::thread::sleep(Duration::from_millis(20));
         };
+        let EngineExit::Early(msg) = msg else { panic!("not an early exit: {msg:?}") };
         assert!(msg.contains('3'), "{msg}");
+    }
+
+    #[test]
+    fn an_engine_that_exits_to_restart_is_known() {
+        let cmd = PathBuf::from(r"C:\Windows\System32\cmd.exe");
+        let code = confluence_api::RESTART_EXIT_CODE.to_string();
+        let mut l = Launcher::new(cmd, vec!["/c".into(), "exit".into(), code]);
+        l.start(Instant::now()).unwrap();
+        let start = Instant::now();
+        let exit = loop {
+            if let Some(exit) = l.poll(Instant::now()) {
+                break exit;
+            }
+            assert!(start.elapsed() < Duration::from_secs(3), "no report");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(exit, EngineExit::Restart, "a restart is not an error");
     }
 }

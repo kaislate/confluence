@@ -9,12 +9,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use confluence_api::{Command, PointState};
+use confluence_api::{ClockRole, Command, PointState, SlotHealth, SlotState};
 use confluence_client::{ConnState, StateStore, StoreView, Update};
 use eframe::egui::{self, Align, Align2, Id, Key, Layout, Pos2, Rect, Vec2};
 
 use crate::commands::{Edit, Outcome, Worker};
-use crate::engine_launch::Launcher;
+use crate::engine_launch::{EngineExit, Launcher};
 use crate::gear::motion::Motion;
 use crate::gear::paint;
 use crate::gear::skins::{Finish, GearSkin};
@@ -38,6 +38,9 @@ const OFFER_START_AFTER: Duration = Duration::from_secs(3);
 const CLICK_DIST: f32 = 3.0;
 /// The xrun count flashes for this long after it rises.
 const XRUN_FLASH: Duration = Duration::from_secs(1);
+/// After a restart is asked for, the engine's controls say so for this long
+/// instead of offering to start a second engine.
+const RESTART_WAIT: Duration = Duration::from_secs(15);
 
 pub struct AppConfig {
     pub pipe: String,
@@ -59,6 +62,13 @@ pub fn badge(conn: &ConnState, last_event: Option<Instant>, now: Instant) -> Str
         }
         ConnState::Live => "Live".into(),
     }
+}
+
+/// The master clock slot's driver requests (reset, resync, rate change) as
+/// last reported, or 0 when there is no master slot or no health yet.
+pub fn master_driver_requests(slots: &[SlotState], health: &[SlotHealth]) -> u64 {
+    let masters: Vec<u32> = slots.iter().filter(|s| s.role == ClockRole::Master).map(|s| s.id).collect();
+    health.iter().filter(|h| masters.contains(&h.id)).map(|h| h.driver_requests).sum()
 }
 
 /// What the window says when it cannot open at all (a release build has no
@@ -205,6 +215,13 @@ pub enum Screen {
     Settings,
 }
 
+/// What the strip under the rail offers, if anything.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BannerAction {
+    Start,
+    Restart,
+}
+
 pub struct ConfluenceApp {
     store: StateStore,
     worker: Worker,
@@ -218,6 +235,8 @@ pub struct ConfluenceApp {
     cell: f32,
     pub inspector_open: bool,
     xruns: (u64, Option<Instant>),
+    /// When a restart was asked for: its controls wait while it happens.
+    restart_at: Option<Instant>,
     /// The store's snapshot count last handled (see `fresh_snapshot`).
     snapshots_seen: u64,
     /// Whether live health graphs are on screen (telemetry repaints at full rate).
@@ -313,6 +332,7 @@ impl ConfluenceApp {
             cell: Look::builtin().skin.cell,
             inspector_open: true,
             xruns: (0, None),
+            restart_at: None,
             snapshots_seen: 0,
             graphs_live,
             meters_live,
@@ -446,6 +466,10 @@ impl ConfluenceApp {
             let what = pos.map_or("the internal clock".to_string(), |p| p.label());
             self.notes.info(format!("The master clock will be {what} from the next start"), now);
         }
+        if let Edit::RestartEngine = edit {
+            self.restart_at = Some(now);
+            self.notes.info("Restarting the engine…".to_string(), now);
+        }
     }
 
     fn on_failed(&mut self, edit: &Edit, _now: Instant) {
@@ -492,8 +516,22 @@ impl ConfluenceApp {
         for o in self.worker.outcomes() {
             self.on_outcome(o, now);
         }
-        if let Some(msg) = self.launcher.poll(now) {
-            self.notes.error(msg, now);
+        match self.launcher.poll(now) {
+            Some(EngineExit::Early(msg)) => self.notes.error(msg, now),
+            Some(EngineExit::Restart) => {
+                // The engine saved its state and stopped for a restart: bring it back.
+                if let Err(e) = self.launcher.start(now) {
+                    self.notes.error(e, now);
+                }
+            }
+            None => {}
+        }
+        // An engine live well after a restart was asked for is back (or never
+        // left): stop saying it is restarting.
+        if let Some(t) = self.restart_at {
+            if self.live() && now.saturating_duration_since(t) >= Duration::from_secs(2) {
+                self.restart_at = None;
+            }
         }
         let view = self.view.clone();
         if fresh_snapshot(&mut self.snapshots_seen, view.snapshots) {
@@ -713,25 +751,35 @@ impl ConfluenceApp {
         self.banner(ui, view, now);
     }
 
-    /// A thin strip under the rail while the engine is away or quiet.
+    /// A thin strip under the rail while the engine is away or quiet, or while
+    /// its master clock driver asks to be reset.
     fn banner(&mut self, ui: &mut egui::Ui, view: &StoreView, now: Instant) {
         let skin = self.skin();
-        let (text, offer_start) = match view.conn {
-            ConnState::Connecting if view.state.is_some() => ("Engine not running".to_string(), true),
+        let restarting = self.restart_at.is_some_and(|t| now.saturating_duration_since(t) < RESTART_WAIT);
+        let master_requests = view.state.as_ref().map_or(0, |s| master_driver_requests(&s.slots, &view.health));
+        let (text, action) = match view.conn {
+            ConnState::Connecting if restarting => ("Restarting the engine…", None),
+            ConnState::Connecting if view.state.is_some() => ("Engine not running", Some(BannerAction::Start)),
             ConnState::Connecting => return, // the powered-off face says it
-            ConnState::Reconnecting { since } => {
-                ("Reconnecting…".to_string(), now.saturating_duration_since(since) >= OFFER_START_AFTER)
-            }
+            ConnState::Reconnecting { .. } if restarting => ("Restarting the engine…", None),
+            ConnState::Reconnecting { since } => (
+                "Reconnecting…",
+                (now.saturating_duration_since(since) >= OFFER_START_AFTER).then_some(BannerAction::Start),
+            ),
+            ConnState::Live if restarting => ("Restarting the engine…", None),
             ConnState::Live => {
                 if view.last_event.is_some_and(|t| now.saturating_duration_since(t) >= QUIET) {
-                    ("Engine not responding".to_string(), false)
+                    ("Engine not responding", None)
+                } else if master_requests > 0 {
+                    // Its callback drives the engine: it cannot be reopened in place.
+                    ("Master clock driver asked to reset", Some(BannerAction::Restart))
                 } else {
                     return;
                 }
             }
         };
         let ready = self.launcher.ready(now);
-        let mut start = false;
+        let mut clicked = None;
         egui::Panel::top("banner").frame(egui::Frame::NONE).exact_size(30.0).show_separator_line(false).show(
             ui,
             |ui| {
@@ -742,12 +790,12 @@ impl ConfluenceApp {
                 let mut row =
                     ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)));
                 let (tr, label) = row.allocate_exact_size(Vec2::new(170.0, 24.0), egui::Sense::hover());
-                label.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &text));
+                label.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, text));
                 paint::etched_text(
                     row.painter(),
                     tr.left_center(),
                     Align2::LEFT_CENTER,
-                    &text,
+                    text,
                     &skin,
                     crate::gear::skins::AMBER,
                     11.5,
@@ -755,19 +803,28 @@ impl ConfluenceApp {
                     0.04,
                     1.0,
                 );
-                if offer_start {
-                    start = row
-                        .add_enabled_ui(ready, |ui| paint::pill_labeled(ui, "Start engine", "Start engine", &skin))
-                        .inner
-                        .clicked()
-                        && ready;
+                if let Some(action) = action {
+                    let label = match action {
+                        BannerAction::Start => "Start engine",
+                        BannerAction::Restart => "Restart engine",
+                    };
+                    let pressed =
+                        row.add_enabled_ui(ready, |ui| paint::pill_labeled(ui, label, label, &skin)).inner.clicked()
+                            && ready;
+                    if pressed {
+                        clicked = Some(action);
+                    }
                 }
             },
         );
-        if start {
-            if let Err(e) = self.launcher.start(now) {
-                self.notes.error(e, now);
+        match clicked {
+            Some(BannerAction::Start) => {
+                if let Err(e) = self.launcher.start(now) {
+                    self.notes.error(e, now);
+                }
             }
+            Some(BannerAction::Restart) => self.send(Edit::RestartEngine),
+            None => {}
         }
     }
 
@@ -1372,6 +1429,50 @@ mod tests {
         assert_eq!(rack_panel_width(1920.0), 320.0);
         assert_eq!(rack_panel_width(520.0), 220.0);
         assert!((rack_panel_width(1200.0) - 264.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn master_driver_requests_count_only_the_master_slot() {
+        let slot = |id: u32, role: ClockRole| SlotState {
+            id,
+            name: format!("s{id}"),
+            device: "asio:x".into(),
+            role,
+            online: true,
+            first_input: 0,
+            inputs: 2,
+            first_output: 0,
+            outputs: 2,
+            color: None,
+            input_names: Vec::new(),
+            output_names: Vec::new(),
+            label: None,
+            input_labels: Vec::new(),
+            output_labels: Vec::new(),
+        };
+        let health = |id: u32, requests: u64| SlotHealth {
+            id,
+            underruns: 0,
+            overruns: 0,
+            fill_frames: 0.0,
+            target_frames: 0.0,
+            device_ppm: 0.0,
+            correction_ppm: 0.0,
+            device_lost: false,
+            device_faults: 0,
+            driver_requests: requests,
+            attached: None,
+            idle_note: None,
+            net: None,
+        };
+        let slots = [slot(1, ClockRole::Soft), slot(2, ClockRole::Master)];
+        assert_eq!(
+            master_driver_requests(&slots, &[health(1, 9), health(2, 0)]),
+            0,
+            "a soft device's requests are handled by reopening it"
+        );
+        assert_eq!(master_driver_requests(&slots, &[health(1, 0), health(2, 2)]), 2);
+        assert_eq!(master_driver_requests(&slots, &[]), 0, "no health yet");
     }
 
     #[test]
