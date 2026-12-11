@@ -2,6 +2,6 @@ finish Silver
 ground #a7a9ad #1d1f23
 panel #caccce #bbbdbf #aeafb1
 ink #25272b bed #9c9ea1 well #a2a4a7
-accent #2f6fd6 on_accent #ffffff
+accent #1e4a92 on_accent #ffffff
 oled #ffcf5a
 text 0.55 #1c1e21 / 0.55 #18191d

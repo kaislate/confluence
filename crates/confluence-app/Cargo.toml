@@ -36,7 +36,9 @@ windows = { version = "0.62", features = [
 ] }
 
 [dev-dependencies]
-egui_kittest = "0.36"
+# snapshot + wgpu render the desk to PNGs (tests/shots.rs): a visual record,
+# run on a workstation with a GPU, not in CI.
+egui_kittest = { version = "0.36", features = ["snapshot", "wgpu"] }
 tempfile = "3"
 confluence-provider-vasio = { path = "../confluence-provider-vasio" }
 confluence-engine = { path = "../confluence-engine" }

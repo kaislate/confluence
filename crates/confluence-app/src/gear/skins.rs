@@ -242,7 +242,8 @@ impl GearSkin {
                 ground_ink: hex(0x1d1f23),
                 bed: hex(0x9c9ea1),
                 well: hex(0xa2a4a7),
-                accent: hex(0x2f6fd6),
+                // Dark enough to read as a mark on the ground and the bed (3:1).
+                accent: hex(0x1e4a92),
                 grain: 0.03,
                 grain_light: false,
                 etch: 0.55,
@@ -261,19 +262,23 @@ impl GearSkin {
                 oled: OLED_AMBER,
                 light_k: 0.62,
                 shade_k: 0.68,
-                hl: 0.07,
-                sh: 0.42,
-                band: false,
+                hl: 0.22,
+                sh: 0.40,
+                band: true,
                 mould: false,
-                ground: hex(0xb4ad9c),
-                ground_ink: hex(0x24231d),
-                bed: hex(0xa39c8b),
-                well: hex(0xaba493),
-                accent: hex(0xa8432f),
+                // Two-tone like a real rack: a darker desk, an ivory panel.
+                // The bed stays light enough that full ink on it still clears
+                // the floor with room above it for emphasis.
+                ground: hex(0xaca493),
+                ground_ink: hex(0x17160f),
+                bed: hex(0x9a9281),
+                well: hex(0x8f8776),
+                // Deep oxblood: dark enough to read as a mark on the bed (3:1).
+                accent: hex(0x73251a),
                 grain: 0.045,
                 grain_light: false,
                 etch: 0.5,
-                glass: 0.55,
+                glass: 0.16,
             },
         }
     }
@@ -452,6 +457,20 @@ mod tests {
         let floor = s.text_strength(s.ground_ink, 0.0);
         assert!(floor > 0.3 && floor < 0.7, "graphite keeps room for hierarchy: {floor}");
         assert!(s.text_strength(s.ground_ink, 0.2) == floor, "a faint request is raised to the floor");
+    }
+
+    /// A selection ring or lit tab is a MARK, not text: it must clear the
+    /// mark floor on the surfaces it is drawn on. Silver's blue and the first
+    /// Broadcast oxblood did not, which is why this exists.
+    #[test]
+    fn the_accent_reads_as_a_mark_on_every_surface() {
+        for f in Finish::all() {
+            let s = GearSkin::preset(f);
+            for (surface, what) in [(s.ground, "ground"), (s.bed, "bed")] {
+                let c = contrast(s.accent, surface);
+                assert!(c >= MARK_FLOOR, "{f:?} {what}: the accent is {c} : 1");
+            }
+        }
     }
 
     #[test]
