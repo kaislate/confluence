@@ -465,7 +465,8 @@ mod tests {
                 std::fs::write(&path, &got).unwrap();
                 continue;
             }
-            let want = std::fs::read_to_string(&path).unwrap_or_default();
+            // Checked out with the platform's line endings; the golden is LF.
+            let want = std::fs::read_to_string(&path).unwrap_or_default().replace("\r\n", "\n");
             assert_eq!(
                 got,
                 want,

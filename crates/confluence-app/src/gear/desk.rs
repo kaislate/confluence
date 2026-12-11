@@ -65,6 +65,12 @@ pub fn latch(ui: &mut Ui, label: &str, on: bool, tone: Option<Color32>) -> Respo
     resp
 }
 
+/// A one-line text field in the desk's metrics (the pill's height and radius,
+/// the app's type). `hint` shows while it is empty.
+pub fn field(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> Response {
+    ui.add(egui::TextEdit::singleline(text).hint_text(hint).desired_width(width))
+}
+
 /// A fader across the available width with a scale under it: `pos` is the
 /// travel (0..1), `marks` the scale's figures as (travel, text).
 /// Announced as a slider labelled `label`.
@@ -163,6 +169,20 @@ mod tests {
         let node = h.get_by_label("Gain (dB)");
         assert_eq!(node.accesskit_node().role(), Role::Slider);
         assert!(node.rect().width() > 240.0, "the fader takes the row: {:?}", node.rect());
+    }
+
+    #[test]
+    fn a_field_is_a_text_input_of_the_asked_width() {
+        use eframe::egui::accesskit::Role;
+        let mut h = Harness::new_ui_state(
+            |ui, text: &mut String| {
+                field(ui, text, "Filter apps", 180.0);
+            },
+            String::new(),
+        );
+        h.run();
+        let node = h.get_by_role(Role::TextInput);
+        assert!((node.rect().width() - 180.0).abs() < 20.0, "{:?}", node.rect());
     }
 
     #[test]
