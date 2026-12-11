@@ -12,6 +12,7 @@ use confluence_api::{
 use eframe::egui::{self, Align, Align2, Color32, Id, Key, Pos2, Rect, Sense, TextEdit, Vec2, WidgetInfo, WidgetType};
 
 use crate::commands::Edit;
+use crate::gear::desk;
 use crate::gear::motion::{Curve, Motion, ENTER};
 use crate::gear::oled_meter::{Chan, Group};
 use crate::gear::paint;
@@ -665,7 +666,7 @@ const APP_LIST_H: f32 = 330.0;
 fn app_list(ui: &mut egui::Ui, st: &mut ScreenState, advanced: bool, skin: &GearSkin) -> Option<String> {
     let procs = st.apps.get_or_insert_with(crate::running_apps::AppLister::open).latest();
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
-    ui.add(TextEdit::singleline(&mut st.app_filter).hint_text("Filter apps\u{2026}").desired_width(f32::INFINITY));
+    desk::field(ui, &mut st.app_filter, "Filter apps\u{2026}", f32::INFINITY);
     // Confluence itself is never a capture target.
     let own: Vec<u32> = procs
         .iter()
@@ -676,8 +677,7 @@ fn app_list(ui: &mut egui::Ui, st: &mut ScreenState, advanced: bool, skin: &Gear
     let (playing, other) = crate::running_apps::rows(&procs, &st.app_filter, advanced, &own);
     let mut chosen = None;
     let heading = |ui: &mut egui::Ui, text: &str| {
-        ui.add_space(4.0);
-        ui.label(egui::RichText::new(text).size(10.0).strong().color(skin.text(skin.ink, 0.55)));
+        desk::section(ui, text);
     };
     // A fixed height: the popover keeps its size (and place) while the list loads.
     let (list, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), APP_LIST_H), Sense::hover());
@@ -931,9 +931,7 @@ fn picker(
                     }
                     PosGroup::NetOut => {
                         ui.horizontal(|ui| {
-                            ui.add(
-                                TextEdit::singleline(&mut st.net_stream).hint_text("stream name").desired_width(120.0),
-                            );
+                            desk::field(ui, &mut st.net_stream, "stream name", 120.0);
                             ui.add(egui::DragValue::new(&mut st.net_channels).range(1..=64).suffix(" ch"));
                         });
                         let stream = st.net_stream.trim().to_string();
@@ -951,11 +949,7 @@ fn picker(
                             }
                         }
                         ui.horizontal(|ui| {
-                            ui.add(
-                                TextEdit::singleline(&mut st.net_address)
-                                    .hint_text("Address (ip:port)")
-                                    .desired_width(150.0),
-                            );
+                            desk::field(ui, &mut st.net_address, "Address (ip:port)", 150.0);
                             let to = st.net_address.trim().to_string();
                             let ok = !to.is_empty() && !stream.is_empty();
                             let b = ui
@@ -969,9 +963,7 @@ fn picker(
                     g => {
                         let all: Vec<&DeviceInfo> = devices.iter().filter(|d| kinds(g).contains(&d.kind)).collect();
                         if all.len() > 6 {
-                            let search = ui.add(
-                                TextEdit::singleline(&mut st.search).hint_text("Search").desired_width(f32::INFINITY),
-                            );
+                            let search = desk::field(ui, &mut st.search, "Search", f32::INFINITY);
                             if st.picker_opened == st.frame {
                                 search.request_focus();
                             }
