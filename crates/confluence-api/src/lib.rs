@@ -12,7 +12,7 @@ pub use positions::*;
 pub use state::diff;
 
 /// Protocol version. Bump the major part for incompatible changes.
-pub const API_VERSION: u16 = 17;
+pub const API_VERSION: u16 = 18;
 
 /// The oldest protocol this build speaks. The pipe serves any client in
 /// `MIN_API_VERSION..=API_VERSION` (a newer engine for an older client) and
@@ -342,6 +342,17 @@ pub enum Command {
     OpenPairingWindow {
         seconds: u32,
     },
+    /// Creates a read-only audio tap like [`Command::CreateTap`], with its ring
+    /// sized by `capacity` (clamped to at least one engine block and at most a
+    /// few seconds). Replies [`Response::Tap`]. Runtime only, like `CreateTap`.
+    CreateTapSized {
+        source: TapSource,
+        first: u32,
+        channels: u32,
+        capacity: TapCapacity,
+    },
+    /// Lists every tap's counters. Replies [`Response::TapStats`].
+    ListTapStats,
 }
 
 /// One channel of a slot: an input or an output, 0-based.
@@ -792,6 +803,8 @@ pub enum Response {
     Paired(Vec<PairedInfo>),
     /// This engine's own identity (the reply to [`Command::Identity`]).
     Identity(IdentityInfo),
+    /// Every tap's counters (the reply to [`Command::ListTapStats`]).
+    TapStats(Vec<TapStat>),
 }
 
 /// Live engine numbers: in snapshots and in every telemetry event.
@@ -953,6 +966,29 @@ pub struct TapInfo {
     pub name: String,
     /// A client is attached and consuming, as of this reply.
     pub attached: bool,
+}
+
+/// How much audio a tap's ring holds, as its creator asks for it. The engine
+/// clamps it to whole engine blocks: at least one, at most a few seconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TapCapacity {
+    /// Frames at the engine's rate.
+    Frames(u32),
+    /// Milliseconds at the engine's rate.
+    Millis(u32),
+}
+
+/// One tap's counters, as clients see them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TapStat {
+    pub id: u32,
+    /// Frames the ring holds, after the engine's clamp: how far a client may
+    /// fall behind before blocks are dropped.
+    pub capacity_frames: u32,
+    /// Engine blocks dropped because the ring was full: the client did not
+    /// read them in time. Blocks skipped while no client is attached do not
+    /// count.
+    pub dropped: u64,
 }
 
 /// How far a pairing has got.
@@ -1196,7 +1232,7 @@ mod tests {
         assert!(!c.is_mutation(), "positions persist in devices.json");
         let s = PositionStatus::Disabled;
         assert_eq!(postcard::from_bytes::<PositionStatus>(&postcard::to_allocvec(&s).unwrap()).unwrap(), s);
-        assert_eq!(API_VERSION, 17);
+        assert_eq!(API_VERSION, 18);
     }
 
     #[test]
@@ -1238,6 +1274,33 @@ mod tests {
             let b = postcard::to_allocvec(&resp).unwrap();
             assert_eq!(postcard::from_bytes::<Response>(&b).unwrap(), resp);
         }
+    }
+
+    #[test]
+    fn tap_sizing_and_stats_are_appended_and_round_trip() {
+        let window = postcard::to_allocvec(&Command::OpenPairingWindow { seconds: 0 }).unwrap()[0];
+        let create = Command::CreateTapSized {
+            source: TapSource::Inputs,
+            first: 1,
+            channels: 2,
+            capacity: TapCapacity::Millis(250),
+        };
+        let b = postcard::to_allocvec(&create).unwrap();
+        assert_eq!(b[0], window + 1, "appended: older journals still read");
+        assert_eq!(postcard::from_bytes::<Command>(&b).unwrap(), create);
+        assert!(!create.is_mutation(), "taps are runtime only, never journaled");
+        let list = Command::ListTapStats;
+        let b = postcard::to_allocvec(&list).unwrap();
+        assert_eq!(b[0], window + 2, "appended after CreateTapSized");
+        assert_eq!(postcard::from_bytes::<Command>(&b).unwrap(), list);
+        assert!(!list.is_mutation(), "counting reads nothing");
+
+        let stat = TapStat { id: 1, capacity_frames: 256, dropped: 3 };
+        let stats = Response::TapStats(vec![stat]);
+        let b = postcard::to_allocvec(&stats).unwrap();
+        assert_eq!(postcard::from_bytes::<Response>(&b).unwrap(), stats);
+        let identity = Response::Identity(IdentityInfo { public: [0; 32], fingerprint: String::new(), net: None });
+        assert_eq!(b[0], postcard::to_allocvec(&identity).unwrap()[0] + 1, "appended after Identity");
     }
 
     #[test]

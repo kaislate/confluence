@@ -4,7 +4,8 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use confluence_api::{
-    BusRef, Change, Command, DeviceKind, EngineStatus, Event, PosId, PositionStatus, Response, TapInfo, TapSource,
+    BusRef, Change, Command, DeviceKind, EngineStatus, Event, PosId, PositionStatus, Response, TapCapacity, TapInfo,
+    TapSource,
 };
 
 #[derive(Parser)]
@@ -175,11 +176,19 @@ enum Cmd {
         source: TapSource,
         first: u32,
         channels: u32,
+        /// Ring size in frames (default: 4 engine blocks; at most a few seconds).
+        #[arg(long, conflicts_with = "ms")]
+        frames: Option<u32>,
+        /// Ring size in milliseconds (default: 4 engine blocks; at most a few seconds).
+        #[arg(long)]
+        ms: Option<u32>,
     },
     /// Remove tap ID.
     Untap { id: u32 },
     /// List taps.
     Taps,
+    /// Show each tap's ring size and how many blocks it dropped.
+    TapStats,
     /// Start pairing with the engine at ADDRESS (ip:port); both ends then approve.
     Pair { address: String },
     /// Approve the pairing with ADDRESS for the peer whose key is KEY (64 hex
@@ -384,9 +393,15 @@ impl Cmd {
                 name: if clear { None } else { text.clone() },
             },
             Cmd::Names => Command::Subscribe,
-            Cmd::Tap { source, first, channels } => Command::CreateTap { source, first, channels },
+            Cmd::Tap { source, first, channels, frames, ms } => {
+                match frames.map(TapCapacity::Frames).or(ms.map(TapCapacity::Millis)) {
+                    Some(capacity) => Command::CreateTapSized { source, first, channels, capacity },
+                    None => Command::CreateTap { source, first, channels },
+                }
+            }
             Cmd::Untap { id } => Command::RemoveTap { id },
             Cmd::Taps => Command::ListTaps,
+            Cmd::TapStats => Command::ListTapStats,
             Cmd::Pair { ref address } => Command::StartPairing { address: address.clone() },
             Cmd::Approve { ref address, key } => Command::ApprovePairing { address: address.clone(), peer: key },
             Cmd::Deny { ref address } => Command::DenyPairing { address: address.clone() },
@@ -687,6 +702,12 @@ fn render(resp: &Response) -> String {
         Response::Tap(t) => render_tap(t),
         Response::Taps(t) if t.is_empty() => "no taps".into(),
         Response::Taps(t) => t.iter().map(render_tap).collect::<Vec<_>>().join("\n"),
+        Response::TapStats(s) if s.is_empty() => "no taps".into(),
+        Response::TapStats(s) => s
+            .iter()
+            .map(|t| format!("#{} {} frames, {} blocks dropped", t.id, t.capacity_frames, t.dropped))
+            .collect::<Vec<_>>()
+            .join("\n"),
         Response::Pairings(p) if p.is_empty() => "no pairings".into(),
         Response::Pairings(p) => p
             .iter()

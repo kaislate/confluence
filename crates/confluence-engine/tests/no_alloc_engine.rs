@@ -4,7 +4,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use assert_no_alloc::{assert_no_alloc, AllocDisabler};
-use confluence_api::Command;
+use confluence_api::{Command, TapSource};
 use confluence_core::asrc::AsrcQuality;
 use confluence_engine::{BusSpec, Engine, EngineConfig, SoftSlotSpec};
 
@@ -67,6 +67,32 @@ fn bus_blocks_do_not_allocate() {
             audio.process_block(n as f64 * 0.005);
         }
     });
+}
+
+/// A tap's block path: an atomic bump and a ring copy, dropped (never waited
+/// on) when the client is behind.
+#[cfg(windows)]
+#[test]
+fn tap_blocks_do_not_allocate() {
+    use std::sync::atomic::Ordering;
+
+    let mut cfg = EngineConfig::new(48_000.0, 256);
+    cfg.max_inputs = 16;
+    cfg.max_outputs = 16;
+    let (mut engine, mut audio) = Engine::new(cfg);
+    // One block of ring: every block after the first is dropped on the audio thread.
+    let info = engine.create_tap_sized(TapSource::Inputs, 0, 2, confluence_api::TapCapacity::Frames(256)).unwrap();
+    let client = confluence_shm::Client::connect(&info.name).unwrap().unwrap();
+    client.header().client_active.store(1, Ordering::Release);
+    // SAFETY: `client` outlives the ends, which are dropped first.
+    let (_reader, _writer) = unsafe { client.ends() };
+    engine.tick(); // the AddTap message is pending
+    assert_no_alloc(|| {
+        for n in 0..8 {
+            audio.process_block(n as f64 * 0.005);
+        }
+    });
+    assert!(engine.tap_stats()[0].dropped >= 7, "the full ring counted every later block");
 }
 
 #[test]

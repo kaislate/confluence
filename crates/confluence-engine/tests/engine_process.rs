@@ -130,6 +130,21 @@ fn taps_are_created_listed_and_removed_over_the_pipe() {
     assert_eq!(c.call(Command::RemoveTap { id: t.id }).unwrap(), Response::Ok);
     assert_eq!(c.call(Command::ListTaps).unwrap(), Response::Taps(Vec::new()));
     assert!(matches!(c.call(Command::RemoveTap { id: t.id }).unwrap(), Response::Error(_)), "no tap any more");
+
+    // A tap with a chosen ring reports it (and no drops yet).
+    let sized = Command::CreateTapSized {
+        source: confluence_api::TapSource::Outputs,
+        first: 0,
+        channels: 2,
+        capacity: confluence_api::TapCapacity::Millis(50),
+    };
+    let Response::Tap(sized) = c.call(sized).unwrap() else { panic!("CreateTapSized must be answered with the tap") };
+    let Response::TapStats(stats) = c.call(Command::ListTapStats).unwrap() else { panic!("stats") };
+    assert_eq!(stats.len(), 1);
+    assert_eq!(stats[0].id, sized.id);
+    assert!(stats[0].capacity_frames > 0, "{stats:?}");
+    assert_eq!(stats[0].dropped, 0);
+    assert_eq!(c.call(Command::RemoveTap { id: sized.id }).unwrap(), Response::Ok);
     shutdown(child, &mut c);
 }
 
