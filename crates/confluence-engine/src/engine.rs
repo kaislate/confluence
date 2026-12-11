@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use confluence_api::{
     BusRef, ClockRole, Command, LoadedPlugin, ParamState, PluginInfo, PluginStatus, PointState, Response, SlotHealth,
-    SlotState, TapInfo, TapSource, BUS_DEVICE,
+    SlotState, TapCapacity, TapInfo, TapSource, TapStat, BUS_DEVICE,
 };
 use confluence_core::asrc::AsrcQuality;
 use confluence_core::bridge::{soft_input, soft_output, BridgeConfig, BridgeStats, InputDeviceSide, OutputDeviceSide};
@@ -330,8 +330,12 @@ struct TapRecord {
     first: u32,
     channels: u32,
     name: String,
+    /// Frames the ring holds.
+    capacity_frames: u32,
     /// Set by the audio side while a client is attached.
     attached: Arc<AtomicBool>,
+    /// Counted by the audio side when the ring is full.
+    dropped: Arc<AtomicU64>,
 }
 
 impl TapRecord {
@@ -344,6 +348,10 @@ impl TapRecord {
             name: self.name.clone(),
             attached: self.attached.load(Ordering::Relaxed),
         }
+    }
+
+    fn stat(&self) -> TapStat {
+        TapStat { id: self.id, capacity_frames: self.capacity_frames, dropped: self.dropped.load(Ordering::Relaxed) }
     }
 }
 
@@ -1333,6 +1341,19 @@ impl Engine {
     /// channel space, and returns it. The caller connects to `info.name` with
     /// the shared-memory client and sets its `client_active` while reading.
     pub fn create_tap(&mut self, source: TapSource, first: u32, channels: u32) -> Result<TapInfo, EngineError> {
+        let frames = u32::try_from(tap::DEFAULT_RING_BLOCKS.saturating_mul(self.cfg.block)).unwrap_or(u32::MAX);
+        self.create_tap_sized(source, first, channels, TapCapacity::Frames(frames))
+    }
+
+    /// As [`Engine::create_tap`], with the ring sized by `capacity` (clamped to
+    /// whole engine blocks, at least one and at most a couple of seconds).
+    pub fn create_tap_sized(
+        &mut self,
+        source: TapSource,
+        first: u32,
+        channels: u32,
+        capacity: TapCapacity,
+    ) -> Result<TapInfo, EngineError> {
         if !(1..=tap::MAX_TAP_CHANNELS).contains(&channels) {
             return Err(EngineError::TapChannels);
         }
@@ -1350,17 +1371,39 @@ impl Engine {
         self.drain_returns();
         let id = self.next_tap_id;
         let name = tap::stream_name();
-        let req =
-            tap::TapRequest { id, source, first: first as usize, channels: channels as usize, name: name.clone() };
-        let (side, attached) = tap::open(req, self.cfg.sample_rate, self.cfg.block).map_err(EngineError::Tap)?;
+        let capacity_frames = tap::ring_frames(capacity, self.cfg.sample_rate, self.cfg.block);
+        let req = tap::TapRequest {
+            id,
+            source,
+            first: first as usize,
+            channels: channels as usize,
+            name: name.clone(),
+            capacity_frames,
+        };
+        let (side, shared) = tap::open(req, self.cfg.sample_rate, self.cfg.block).map_err(EngineError::Tap)?;
         if self.to_audio.try_send(AudioMsg::AddTap(side)).is_err() {
             // Dropped here, on the control side: safe to unmap.
             return Err(EngineError::Busy);
         }
         self.next_tap_id = self.next_tap_id.wrapping_add(1).max(1);
-        let info =
-            TapInfo { id, source, first, channels, name: name.clone(), attached: attached.load(Ordering::Relaxed) };
-        self.taps.push(TapRecord { id, source, first, channels, name, attached });
+        let info = TapInfo {
+            id,
+            source,
+            first,
+            channels,
+            name: name.clone(),
+            attached: shared.attached.load(Ordering::Relaxed),
+        };
+        self.taps.push(TapRecord {
+            id,
+            source,
+            first,
+            channels,
+            name,
+            capacity_frames,
+            attached: shared.attached,
+            dropped: shared.dropped,
+        });
         Ok(info)
     }
 
@@ -1377,6 +1420,11 @@ impl Engine {
     /// Every tap, with whether a client is attached right now.
     pub fn taps(&self) -> Vec<TapInfo> {
         self.taps.iter().map(TapRecord::info).collect()
+    }
+
+    /// Every tap's ring size and dropped-block count.
+    pub fn tap_stats(&self) -> Vec<TapStat> {
+        self.taps.iter().map(TapRecord::stat).collect()
     }
 
     /// Takes back what the audio side returned and frees it here. Never on the
@@ -1632,6 +1680,13 @@ impl Engine {
                 Err(e) => Response::Error(e.to_string()),
             },
             Command::ListTaps => Response::Taps(self.taps()),
+            Command::CreateTapSized { source, first, channels, capacity } => {
+                match self.create_tap_sized(source, first, channels, capacity) {
+                    Ok(t) => Response::Tap(t),
+                    Err(e) => Response::Error(e.to_string()),
+                }
+            }
+            Command::ListTapStats => Response::TapStats(self.tap_stats()),
         }
     }
 
@@ -1879,6 +1934,72 @@ mod tests {
         block(&mut e, &mut a, 0.0, 0); // the audio side lets go of the stream
         e.tick(); // and the control side drains it
         assert!(confluence_shm::Client::connect(&info.name).unwrap().is_none(), "the stream is closed");
+    }
+
+    /// A client that stops reading makes its tap drop blocks (counted, never
+    /// waited on); once it reads again the ring takes new blocks.
+    #[cfg(windows)]
+    #[test]
+    fn a_slow_tap_client_drops_blocks_and_catches_up() {
+        use std::sync::atomic::Ordering;
+
+        let (mut e, mut a) = small();
+        let frames = a.block() as u32;
+        let info = e.create_tap_sized(TapSource::Inputs, 0, 1, TapCapacity::Frames(frames)).unwrap();
+        assert_eq!(e.tap_stats()[0].capacity_frames, frames, "one block is the floor");
+        let client = confluence_shm::Client::connect(&info.name).unwrap().expect("the tap is published");
+        client.header().client_active.store(1, Ordering::Release);
+        // SAFETY: `client` outlives the reader, which is dropped first.
+        let (mut reader, _writer) = unsafe { client.ends() };
+
+        // Six blocks with nobody reading: one fits, five are dropped.
+        for _ in 0..6 {
+            block(&mut e, &mut a, 0.25, 0);
+        }
+        assert_eq!(e.tap_stats()[0].dropped, 5);
+
+        // Catch up: the ring kept the first block, and then takes new ones.
+        assert_eq!(reader.available(), u64::from(frames));
+        assert!(reader.read_frames(frames as usize, |_, _, _| {}));
+        block(&mut e, &mut a, 0.5, 0);
+        assert_eq!(reader.available(), u64::from(frames), "the ring took a new block");
+        assert_eq!(e.tap_stats()[0].dropped, 5, "no drop while the client reads");
+    }
+
+    /// The ring's size is the creator's choice, clamped to sane bounds, and a
+    /// bigger one drops less when the client falls behind.
+    #[cfg(windows)]
+    #[test]
+    fn a_bigger_tap_ring_drops_less() {
+        use std::sync::atomic::Ordering;
+
+        let (mut e, mut a) = small();
+        let frames = a.block() as u32;
+        let small_tap = e.create_tap_sized(TapSource::Inputs, 0, 1, TapCapacity::Frames(frames)).unwrap();
+        let big_tap = e.create_tap_sized(TapSource::Inputs, 0, 1, TapCapacity::Millis(100)).unwrap();
+        // Clamped at both ends: zero is one block, u32::MAX ms is a couple of seconds.
+        let floor = e.create_tap_sized(TapSource::Inputs, 0, 1, TapCapacity::Millis(0)).unwrap();
+        let ceiling = e.create_tap_sized(TapSource::Inputs, 0, 1, TapCapacity::Millis(u32::MAX)).unwrap();
+        let capacities = e.tap_stats();
+        let capacity = |id| capacities.iter().find(|s| s.id == id).unwrap().capacity_frames;
+        assert_eq!(capacity(small_tap.id), frames);
+        assert_eq!(capacity(big_tap.id), 4800, "100 ms at 48 kHz, in whole blocks");
+        assert_eq!(capacity(floor.id), frames);
+        assert_eq!(capacity(ceiling.id), 96_000, "two seconds at 48 kHz");
+
+        let mut clients = Vec::new();
+        for info in [&small_tap, &big_tap] {
+            let client = confluence_shm::Client::connect(&info.name).unwrap().expect("the tap is published");
+            client.header().client_active.store(1, Ordering::Release);
+            clients.push(client);
+        }
+        for _ in 0..6 {
+            block(&mut e, &mut a, 0.25, 0);
+        }
+        let stats = e.tap_stats();
+        let dropped = |id| stats.iter().find(|s| s.id == id).unwrap().dropped;
+        assert_eq!(dropped(small_tap.id), 5);
+        assert_eq!(dropped(big_tap.id), 0, "the bigger ring held every block");
     }
 
     #[test]
