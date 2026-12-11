@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use confluence_api::{Command, DeviceKind, Response};
 use eframe::egui::accesskit::Role;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use support::*;
 
 const LONG: Duration = Duration::from_secs(15);
@@ -451,7 +451,6 @@ fn an_insert_bus_is_added_routed_and_cannot_loop() {
 #[test]
 fn a_plugin_is_loaded_from_the_picker_and_its_gain_set() {
     use eframe::egui::accesskit::{Action as AkAction, ActionData, ActionRequest};
-    use egui_kittest::kittest::NodeT;
     let d = EngineDir::new("plugin");
     d.add_test_plugin();
     let _engine = Engine::spawn(&d);
@@ -1613,4 +1612,108 @@ fn sections_are_shown_and_hidden_from_settings() {
     assert!(h.query_by_label("Apps section: full").is_none(), "Apps is hidden");
     assert!(h.query_by_label_contains("APP 1 \u{b7} ").is_none());
     client(&d).call(Command::Shutdown).unwrap();
+}
+
+/// The rail's hierarchy: the current screen is the one lit choice, and the
+/// Inspector and Scripts toggles latch (they report on/off) without being tabs.
+#[test]
+fn the_rails_toggles_latch_and_the_current_screen_is_the_selected_tab() {
+    use eframe::egui::accesskit::Toggled;
+    let d = EngineDir::new("latch");
+    let _engine = Engine::spawn(&d);
+    let mut h = harness(app_for(&d));
+    pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+    let toggled = |h: &egui_kittest::Harness<'static, confluence_app::app::ConfluenceApp>, label: &str| {
+        h.get_by_label(label).accesskit_node().toggled()
+    };
+    assert_eq!(toggled(&h, "Matrix"), Some(Toggled::True), "the current screen");
+    assert_eq!(toggled(&h, "Devices"), Some(Toggled::False));
+    assert_eq!(toggled(&h, "Inspector"), Some(Toggled::True), "open by default");
+    assert_eq!(toggled(&h, "Scripts\u{2026}"), Some(Toggled::False));
+    h.get_by_label("Inspector").click();
+    settle(&mut h);
+    assert!(!h.state().inspector_open);
+    assert_eq!(toggled(&h, "Inspector"), Some(Toggled::False));
+    assert_eq!(toggled(&h, "Matrix"), Some(Toggled::True), "closing a panel changes no screen");
+    h.get_by_label("Inspector").click();
+    settle(&mut h);
+    assert!(h.state().inspector_open);
+    client(&d).call(Command::Shutdown).unwrap();
+}
+
+/// The selection is stated, not only drawn: the selected crosspoint and the
+/// two channel names its sight line runs from report it, and nothing else does.
+#[test]
+fn a_selected_crosspoint_and_its_two_channels_report_the_selection() {
+    use eframe::egui::accesskit::Toggled;
+    let d = EngineDir::new("sight");
+    let _engine = Engine::spawn(&d);
+    let mut c = client(&d);
+    add_vasio(&mut c, 1);
+    let mut h = harness(app_for(&d));
+    let cell = "VASIO A in 2 \u{2192} VASIO A out 1";
+    pump_until(&mut h, "the grid", LONG, |h| h.query_by_role_and_label(Role::Button, cell).is_some());
+    let toggled = |h: &egui_kittest::Harness<'static, confluence_app::app::ConfluenceApp>, label: &str| {
+        h.get_by_role_and_label(Role::Button, label).accesskit_node().toggled()
+    };
+    assert_eq!(toggled(&h, cell), Some(Toggled::False));
+    assert_eq!(toggled(&h, "VASIO A in 2"), Some(Toggled::False));
+    h.get_by_role_and_label(Role::Button, cell).click();
+    settle(&mut h);
+    assert_eq!(toggled(&h, cell), Some(Toggled::True));
+    assert_eq!(toggled(&h, "VASIO A in 2"), Some(Toggled::True), "its input's name");
+    assert_eq!(toggled(&h, "VASIO A out 1"), Some(Toggled::True), "its output's name");
+    assert_eq!(toggled(&h, "VASIO A in 1"), Some(Toggled::False));
+    assert_eq!(toggled(&h, "VASIO A out 2"), Some(Toggled::False));
+    assert_eq!(toggled(&h, "VASIO A in 1 \u{2192} VASIO A out 1"), Some(Toggled::False));
+    // Esc clears it everywhere.
+    h.key_press(eframe::egui::Key::Escape);
+    settle(&mut h);
+    assert_eq!(toggled(&h, cell), Some(Toggled::False));
+    assert_eq!(toggled(&h, "VASIO A in 2"), Some(Toggled::False));
+    c.call(Command::Shutdown).unwrap();
+}
+
+/// The inspector's route controls are a fader and two latches: the fader
+/// sets the gain along its taper, and Invert latches the phase.
+#[test]
+fn the_inspectors_fader_and_latches_edit_the_route() {
+    use eframe::egui::accesskit::{Action as AkAction, ActionData, ActionRequest, Toggled};
+    let d = EngineDir::new("fader");
+    let _engine = Engine::spawn(&d);
+    let mut c = client(&d);
+    let (i, o) = add_vasio(&mut c, 1);
+    c.call(Command::SetPoint { input: i, output: o, gain_db: -20.0, mute: false, invert: false }).unwrap();
+    let mut h = harness(app_for(&d));
+    let cell = "VASIO A in 1 \u{2192} VASIO A out 1";
+    pump_until(&mut h, "the routed cell", LONG, |h| {
+        h.state().point(i, o).is_some() && h.query_by_role_and_label(Role::Button, cell).is_some()
+    });
+    h.get_by_role_and_label(Role::Button, cell).click();
+    pump_until(&mut h, "the fader", LONG, |h| h.query_by_label("Gain (dB)").is_some());
+    settle(&mut h);
+    let fader = h.get_by_label("Gain (dB)");
+    assert_eq!(fader.accesskit_node().role(), Role::Slider);
+    assert!(fader.rect().width() > 150.0, "the fader runs the panel's width: {:?}", fader.rect());
+    assert_eq!(h.get_by_label("Invert").accesskit_node().toggled(), Some(Toggled::False));
+    // Unity, by the fader's own taper.
+    let (target_node, target_tree) = fader.accesskit_node().locate();
+    h.event(eframe::egui::Event::AccessKitActionRequest(ActionRequest {
+        action: AkAction::SetValue,
+        target_node,
+        target_tree,
+        data: Some(ActionData::NumericValue(f64::from(confluence_app::theme::fader_pos(0.0)))),
+    }));
+    let point = |c: &mut confluence_client::Client| match c.call(Command::ListPoints).unwrap() {
+        Response::Points(p) => p.into_iter().find(|p| (p.input, p.output) == (i, o)),
+        other => panic!("{other:?}"),
+    };
+    pump_until(&mut h, "0 dB in the engine", LONG, |_| point(&mut c).is_some_and(|p| p.gain_db.abs() < 0.11));
+    settle(&mut h);
+    h.get_by_label("Invert").click();
+    pump_until(&mut h, "inverted in the engine", LONG, |_| point(&mut c).is_some_and(|p| p.invert && !p.mute));
+    pump_until(&mut h, "the latch lit", LONG, |h| {
+        h.get_by_label("Invert").accesskit_node().toggled() == Some(Toggled::True)
+    });
+    c.call(Command::Shutdown).unwrap();
 }

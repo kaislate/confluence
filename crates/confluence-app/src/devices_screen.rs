@@ -677,7 +677,7 @@ fn app_list(ui: &mut egui::Ui, st: &mut ScreenState, advanced: bool, skin: &Gear
     let mut chosen = None;
     let heading = |ui: &mut egui::Ui, text: &str| {
         ui.add_space(4.0);
-        ui.label(egui::RichText::new(text).size(10.0).strong().color(paint::alpha(skin.ink, 0.55)));
+        ui.label(egui::RichText::new(text).size(10.0).strong().color(skin.text(skin.ink, 0.55)));
     };
     // A fixed height: the popover keeps its size (and place) while the list loads.
     let (list, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), APP_LIST_H), Sense::hover());
@@ -687,7 +687,7 @@ fn app_list(ui: &mut egui::Ui, st: &mut ScreenState, advanced: bool, skin: &Gear
         ui,
         |ui| {
             if procs.is_empty() {
-                ui.label(egui::RichText::new("Looking for apps\u{2026}").color(paint::alpha(skin.ink, 0.6)));
+                ui.label(egui::RichText::new("Looking for apps\u{2026}").color(skin.text(skin.ink, 0.6)));
             }
             if !playing.is_empty() {
                 heading(ui, "PLAYING AUDIO");
@@ -706,7 +706,7 @@ fn app_list(ui: &mut egui::Ui, st: &mut ScreenState, advanced: bool, skin: &Gear
                 }
             }
             if !procs.is_empty() && playing.is_empty() && other.is_empty() {
-                ui.label(egui::RichText::new("No apps match").color(paint::alpha(skin.ink, 0.6)));
+                ui.label(egui::RichText::new("No apps match").color(skin.text(skin.ink, 0.6)));
             }
         },
     );
@@ -766,7 +766,7 @@ fn app_row(
         Align2::LEFT_TOP,
         &sub,
         paint::font(&ctx, "label", 10.5),
-        paint::alpha(skin.ink, 0.6),
+        skin.text(skin.ink, 0.6),
         text_w,
     );
     if r.audio {
@@ -821,7 +821,7 @@ fn device_row(
         Align2::LEFT_TOP,
         &sub,
         paint::font(&ctx, "label", 10.5),
-        paint::alpha(skin.ink, 0.6),
+        skin.text(skin.ink, 0.6),
         w - 20.0,
     );
     let resp = if enabled { resp } else { resp.on_hover_text("in use by another position") };
@@ -900,7 +900,7 @@ fn picker(
                                 egui::Label::new(
                                     egui::RichText::new(format!("{arrow} {label}"))
                                         .size(11.5)
-                                        .color(paint::alpha(skin.ink, 0.7)),
+                                        .color(skin.text(skin.ink, 0.7)),
                                 )
                                 .sense(Sense::click()),
                             );

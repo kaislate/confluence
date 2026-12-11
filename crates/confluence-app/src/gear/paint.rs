@@ -525,9 +525,12 @@ pub fn switch(ui: &mut Ui, r: Rect, on: &mut bool, label: &str, sub: &str, s: &G
     let p = ui.painter();
     let k = ui.ctx().animate_bool_with_time(resp.id.with("knob"), state, 0.15);
     let track = Rect::from_min_size(Pos2::new(r.left(), r.center().y - 12.0), Vec2::new(46.0, 24.0));
-    let gold = Color32::from_rgb(0xf3, 0xc2, 0x4f);
-    p.rect_filled(track, CornerRadius::same(12), Color32::from_rgb(0x16, 0x17, 0x1a));
-    p.rect_filled(track, CornerRadius::same(12), alpha(Color32::from_rgb(0x5a, 0x42, 0x10), k));
+    // The track is a well in the finish; on, it fills with the accent, and
+    // the cap (the same machined cap on every finish) slides across.
+    let well = if s.light() { super::skins::shift(s.bed, -0.45) } else { super::skins::shift(s.bed, -0.25) };
+    p.rect_filled(track, CornerRadius::same(12), well);
+    p.rect_filled(track, CornerRadius::same(12), alpha(s.accent, 0.85 * k));
+    inset(p, track, 12.0, 5.0, 0.35, 0.0);
     p.rect_stroke(
         track,
         CornerRadius::same(12),
@@ -535,26 +538,23 @@ pub fn switch(ui: &mut Ui, r: Rect, on: &mut bool, label: &str, sub: &str, s: &G
         egui::StrokeKind::Inside,
     );
     let c = Pos2::new(track.left() + 12.0 + 22.0 * k, track.center().y);
-    if k > 0.01 {
-        p.circle_filled(c, 12.0, alpha(gold, 0.25 * k));
-    }
-    let knob = Color32::from_rgb(0xc8, 0xc8, 0xcc).lerp_to_gamma(gold, k);
-    p.circle_filled(c, 9.0, knob);
-    p.circle_filled(c - Vec2::new(0.0, 2.0), 5.0, alpha(Color32::WHITE, 0.25));
+    p.circle_filled(c + Vec2::new(0.0, 1.0), 9.5, alpha(Color32::BLACK, 0.35));
+    p.circle_filled(c, 9.0, Color32::from_rgb(0xd6, 0xd6, 0xda));
+    p.circle_filled(c - Vec2::new(0.0, 2.0), 5.0, alpha(Color32::WHITE, 0.35));
     let ink = s.ground_ink;
     p.text(
         Pos2::new(track.right() + 12.0, r.center().y - 8.0),
         Align2::LEFT_CENTER,
         label,
         font(ui.ctx(), "label-bold", 13.0),
-        alpha(ink, if resp.hovered() { 1.0 } else { 0.92 }),
+        s.text(ink, if resp.hovered() { 1.0 } else { 0.92 }),
     );
     p.text(
         Pos2::new(track.right() + 12.0, r.center().y + 9.0),
         Align2::LEFT_CENTER,
         sub,
         font(ui.ctx(), "label", 11.5),
-        alpha(ink, 0.58),
+        s.text(ink, 0.62),
     );
     resp
 }
@@ -562,6 +562,46 @@ pub fn switch(ui: &mut Ui, r: Rect, on: &mut bool, label: &str, sub: &str, s: &G
 /// A pill that is lit (filled with the accent) while `lit`: tabs, scenes.
 pub fn pill_lit(ui: &mut Ui, label: &str, accessible: &str, lit: bool, s: &GearSkin) -> Response {
     pill_full(ui, label, accessible, s, lit, None)
+}
+
+/// A latching pill (a panel that is open, an option that is on): the body
+/// stays glass and a pip in the accent lights at its left while `on`. The
+/// filled accent is kept for the one choice among several ([`pill_lit`]),
+/// so a latched toggle never reads as the current screen.
+pub fn pill_latched(ui: &mut Ui, label: &str, accessible: &str, on: bool, s: &GearSkin) -> Response {
+    let compact = ui.ctx().data(|d| d.get_temp::<bool>(compact_id())).unwrap_or(false);
+    let (size, pad, h) = if compact { (11.0, 12.0, PILL_H - 4.0) } else { (12.0, 18.0, PILL_H) };
+    let f = font(ui.ctx(), "label-bold", size);
+    // Laid out without a colour, so the ink given when it is painted applies.
+    let galley = ui.painter().layout_no_wrap(label.to_string(), f, Color32::PLACEHOLDER);
+    const PIP: f32 = 11.0;
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(galley.size().x + pad + PIP, h), Sense::click());
+    let enabled = ui.is_enabled();
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, enabled, on, accessible));
+    if !ui.is_rect_visible(r) {
+        return resp;
+    }
+    let p = ui.painter();
+    let pressed = ui.ctx().animate_value_with_time(
+        resp.id.with("press"),
+        if resp.is_pointer_button_down_on() { 1.0 } else { 0.0 },
+        0.08,
+    );
+    let hover = ui.ctx().animate_value_with_time(resp.id.with("hover"), if resp.hovered() { 1.0 } else { 0.0 }, 0.12);
+    let lit = ui.ctx().animate_bool_with_time(resp.id.with("latch"), on, 0.12);
+    let r = r.translate(Vec2::new(0.0, pressed));
+    pill_body(p, r, s, pressed.max(0.5 * lit), false);
+    let pip = Pos2::new(r.left() + pad / 2.0 + 3.0, r.center().y);
+    p.circle_filled(pip, 3.5, alpha(Color32::BLACK, 0.55));
+    if lit > 0.01 {
+        p.circle_filled(pip, 6.0, alpha(s.accent, 0.22 * lit));
+        p.circle_filled(pip, 2.75, alpha(s.accent, lit));
+    } else {
+        p.circle_filled(pip, 2.0, alpha(s.ink, 0.22));
+    }
+    let ink = if !enabled { alpha(s.ink, 0.4) } else { s.text(s.ink, 0.72 + 0.2 * lit + 0.08 * hover) };
+    p.galley(Pos2::new(pip.x + PIP - 2.0, r.center().y - galley.size().y / 2.0), galley, ink);
+    resp
 }
 
 /// A pill `tint`ed in a colour (the ✓ / ✕ of an in-place confirmation).
@@ -587,7 +627,9 @@ fn pill_full(ui: &mut Ui, label: &str, accessible: &str, s: &GearSkin, lit: bool
     let compact = ui.ctx().data(|d| d.get_temp::<bool>(compact_id())).unwrap_or(false);
     let (size, pad, h) = if compact { (11.0, 12.0, PILL_H - 4.0) } else { (12.0, 18.0, PILL_H) };
     let f = font(ui.ctx(), "label-bold", size);
-    let galley = ui.painter().layout_no_wrap(label.to_string(), f.clone(), s.ink);
+    // Laid out without a colour, so the ink given when it is painted applies
+    // (a lit pill's ink is the one that reads on the accent).
+    let galley = ui.painter().layout_no_wrap(label.to_string(), f.clone(), Color32::PLACEHOLDER);
     let size = Vec2::new(galley.size().x + pad, h);
     let (r, resp) = ui.allocate_exact_size(size, Sense::click());
     let enabled = ui.is_enabled();
@@ -608,11 +650,11 @@ fn pill_full(ui: &mut Ui, label: &str, accessible: &str, s: &GearSkin, lit: bool
         p.rect_filled(r, CornerRadius::same((PILL_H / 2.0) as u8), alpha(t, 0.35));
     }
     let ink = if lit {
-        super::skins::ink_on(s.accent)
+        s.on_accent()
     } else if !enabled {
         alpha(s.ink, 0.4)
     } else {
-        alpha(s.ink, 0.82 + 0.18 * hover)
+        s.text(s.ink, 0.82 + 0.18 * hover)
     };
     p.galley(r.center() - galley.size() / 2.0, galley, ink);
     resp
@@ -703,7 +745,12 @@ pub fn etched_text(
 ) -> Rect {
     let ctx = p.ctx();
     let f = font(ctx, if bold { "label-bold" } else { "label" }, size);
-    let light = Color32::from_white_alpha((s.etch * 255.0) as u8);
+    // The emphasis asked for, never below the finish's contrast floor.
+    let colour = s.text(ink, ink_alpha);
+    // The light copy below: full on display sizes, faint under small text
+    // (a ghost a pixel down costs 9 px letters their counters).
+    let etch = s.etch * ((size - 8.0) / 5.0).clamp(0.25, 1.0);
+    let light = Color32::from_white_alpha((etch * 255.0) as u8);
     let job = |color: Color32| {
         let mut job = LayoutJob::default();
         job.append(
@@ -714,12 +761,12 @@ pub fn etched_text(
         job
     };
     let below = p.layout_job(job(light));
-    let main = p.layout_job(job(alpha(ink, ink_alpha)));
+    let main = p.layout_job(job(colour));
     let rect = align.anchor_size(pos, main.size());
     if !s.light() || s.etch > 0.2 {
         p.galley(rect.min + Vec2::new(0.0, 1.0), below, light);
     }
-    p.galley(rect.min, main.clone(), alpha(ink, ink_alpha));
+    p.galley(rect.min, main.clone(), colour);
     rect
 }
 
@@ -944,6 +991,15 @@ pub fn meter(p: &Painter, r: Rect, level_db: f32, hold_db: f32, vertical: bool) 
     }
 }
 
+/// The ring round a selected crosspoint: the accent, with a hairline in
+/// `ink` outside it so it shows against a route of the accent's own hue.
+pub fn selection_ring(p: &Painter, r: Rect, s: &GearSkin, ink: Color32) {
+    let cr = CornerRadius::same(5);
+    let r = r.shrink(0.5);
+    p.rect_stroke(r, cr, Stroke::new(1.0, alpha(ink, 0.9)), StrokeKind::Outside);
+    p.rect_stroke(r, cr, Stroke::new(2.0, s.accent), StrokeKind::Inside);
+}
+
 /// An empty crosspoint: a small dot.
 pub fn pin(p: &Painter, center: Pos2, ink: Color32, k: f32) {
     p.circle_filled(center, 1.2, alpha(ink, k));
@@ -1038,6 +1094,102 @@ mod tests {
         assert_eq!(meter_frac(0.0), 1.0);
         assert_eq!(meter_frac(f32::NEG_INFINITY), 0.0);
         assert!((meter_frac(-30.0) - 0.5).abs() < 1e-6);
+    }
+
+    /// The shapes one frame of `add` paints.
+    fn shapes_of(add: impl FnMut(&mut Ui)) -> Vec<Shape> {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(Default::default(), add);
+        out.textures_delta.clear(); // a frame's texture changes must be handled
+        out.shapes.into_iter().map(|c| c.shape).collect()
+    }
+
+    fn filled_with(shapes: &[Shape], colour: Color32, min_width: f32) -> bool {
+        shapes.iter().any(|s| matches!(s, Shape::Rect(r) if r.fill == colour && r.rect.width() >= min_width))
+    }
+
+    fn text_inks(shapes: &[Shape]) -> Vec<Color32> {
+        shapes
+            .iter()
+            .filter_map(|s| match s {
+                Shape::Text(t) => Some(t.fallback_color),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A lit pill is the accent with the ink that reads on it; an unlit one
+    /// is lettered in the panel's ink. (The label used to keep the panel's
+    /// ink when lit: light on gold.)
+    #[test]
+    fn a_lit_pill_is_lettered_in_the_ink_that_reads_on_the_accent() {
+        for f in super::super::skins::Finish::all() {
+            let s = GearSkin::preset(f);
+            let lit = shapes_of(|ui| {
+                pill_lit(ui, "Matrix", "Matrix", true, &s);
+            });
+            assert!(filled_with(&lit, s.accent, 20.0), "{f:?}: filled with the accent");
+            assert_eq!(text_inks(&lit), [s.on_accent()], "{f:?}");
+            let unlit = shapes_of(|ui| {
+                pill_lit(ui, "Matrix", "Matrix", false, &s);
+            });
+            assert!(!filled_with(&unlit, s.accent, 20.0), "{f:?}");
+            let ink = text_inks(&unlit)[0];
+            assert_ne!(ink, Color32::PLACEHOLDER);
+            let seen = super::super::skins::over(s.p2, ink, 1.0);
+            assert!(super::super::skins::contrast(seen, s.p2) >= super::super::skins::TEXT_FLOOR - 0.05, "{f:?}");
+        }
+    }
+
+    /// A latched toggle (Inspector, Scripts) never takes the tab's fill:
+    /// on or off its body is glass, and only a pip lights.
+    #[test]
+    fn a_latched_pill_lights_a_pip_not_its_body() {
+        let s = GearSkin::preset(super::super::skins::Finish::Graphite);
+        for on in [false, true] {
+            let shapes = shapes_of(|ui| {
+                pill_latched(ui, "Inspector", "Inspector", on, &s);
+            });
+            assert!(!filled_with(&shapes, s.accent, 8.0), "on {on}: no accent body");
+            let pip = shapes.iter().any(|sh| matches!(sh, Shape::Circle(c) if c.fill == s.accent));
+            assert_eq!(pip, on, "the pip is lit only while on");
+        }
+    }
+
+    /// Etched text asked for fainter than the floor is drawn at the floor.
+    #[test]
+    fn etched_text_is_never_fainter_than_the_floor() {
+        use super::super::skins::{contrast, over, Finish, TEXT_FLOOR};
+        for f in Finish::all() {
+            let s = GearSkin::preset(f);
+            let shapes = shapes_of(|ui| {
+                etched_text(
+                    ui.painter(),
+                    Pos2::new(10.0, 10.0),
+                    Align2::LEFT_TOP,
+                    "ASIO 1",
+                    &s,
+                    s.ground_ink,
+                    9.5,
+                    true,
+                    0.1,
+                    0.2,
+                );
+            });
+            // The last text shape is the ink (the light copy, if any, is under it).
+            let ink = shapes
+                .iter()
+                .rev()
+                .find_map(|sh| match sh {
+                    Shape::Text(t) => Some(t.galley.job.sections[0].format.color),
+                    _ => None,
+                })
+                .unwrap();
+            for surface in [s.ground, s.bed] {
+                let c = contrast(over(surface, ink, 1.0), surface);
+                assert!(c >= TEXT_FLOOR - 0.05, "{f:?} on {surface:?}: {c}");
+            }
+        }
     }
 
     /// A long device name is cut with an ellipsis, not clipped mid-glyph.
