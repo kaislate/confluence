@@ -513,7 +513,10 @@ impl ConfluenceApp {
         let graphs = self.inspector_open && matches!(self.selection, Selection::Slot(_));
         self.graphs_live.store(graphs, Ordering::Relaxed);
         // Meters are on screen on the Devices screen and in the popped-out bridge.
-        self.meters_live.store(self.screen == Screen::Devices || self.prefs.bridge.popped, Ordering::Relaxed);
+        self.meters_live.store(
+            matches!(self.screen, Screen::Devices | Screen::Matrix) || self.prefs.bridge.popped,
+            Ordering::Relaxed,
+        );
         shell::edge_resize(&ctx);
         self.rail(ui, &view, now);
         self.scene_rail(ui, &view);
@@ -1151,6 +1154,7 @@ impl ConfluenceApp {
                 &fresh,
                 &self.routes_seen,
                 editable,
+                view.meters.as_ref(),
             );
             if let Some(z) = actions.zoom {
                 self.cell = z.clamp(crate::matrix::CELL_MIN, crate::matrix::CELL_MAX);

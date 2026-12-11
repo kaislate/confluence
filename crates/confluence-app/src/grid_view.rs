@@ -10,7 +10,7 @@
 
 use std::collections::HashSet;
 
-use confluence_api::PointState;
+use confluence_api::{byte_db, MeterFrame, PointState};
 use eframe::egui::{
     self, Align2, Color32, FontId, Id, Pos2, Rect, ScrollArea, Sense, Stroke, StrokeKind, Vec2, WidgetInfo, WidgetType,
 };
@@ -239,6 +239,7 @@ pub fn show(
     fresh: &HashSet<(u32, u32)>,
     routes: &HashSet<(u32, u32)>,
     editable: bool,
+    meters: Option<&MeterFrame>,
 ) -> GridActions {
     let mut actions = GridActions::default();
     let selected = match *selection {
@@ -545,7 +546,19 @@ pub fn show(
                             Pos2::new(x + cell / 2.0, top.max.y - 2.0),
                         );
                         let at = Rect::from_min_size(Pos2::new(x - 10.0, top.max.y - 28.0), Vec2::new(200.0, 22.0));
-                        channel_label(ui, hit.intersect(top), at, band, k, false, editable, is_chosen, gs);
+                        channel_label(
+                            ui,
+                            hit.intersect(top),
+                            at,
+                            band,
+                            k,
+                            false,
+                            editable,
+                            is_chosen,
+                            gs,
+                            skin,
+                            meters,
+                        );
                         channel_text(band, k, if band.bus { "send" } else { "out" })
                     };
                     rotated(
@@ -628,7 +641,19 @@ pub fn show(
                             Pos2::new(left.min.x + 6.0, y - 11.0),
                             Vec2::new(HEADER_W - 10.0, 22.0),
                         );
-                        channel_label(ui, hit.intersect(left), at, band, k, true, editable, is_chosen, gs);
+                        channel_label(
+                            ui,
+                            hit.intersect(left),
+                            at,
+                            band,
+                            k,
+                            true,
+                            editable,
+                            is_chosen,
+                            gs,
+                            skin,
+                            meters,
+                        );
                         channel_text(band, k, if band.bus { "return" } else { "in" })
                     };
                     paint::truncated(
@@ -944,6 +969,8 @@ fn channel_label(
     editable: bool,
     chosen: bool,
     gs: &mut GridState,
+    skin: &GearSkin,
+    meters: Option<&MeterFrame>,
 ) {
     if !hit.is_positive() {
         return;
@@ -958,6 +985,29 @@ fn channel_label(
     let resp = ui.interact(hit, Id::new(("channel-name", input, band.slot, k)), Sense::click());
     // Selected while the selection sits on this channel's line.
     resp.widget_info(|| WidgetInfo::selected(WidgetType::Button, editable, chosen, &what));
+    // Live signal presence: a level line along the header's inner edge, so the
+    // matrix comes alive where audio flows. It shows whatever the edit rights.
+    if let Some(m) = meters {
+        let (list, first) = if input { (&m.inputs, m.first_input) } else { (&m.outputs, m.first_output) };
+        if let Some(lv) = (band.first_channel + k).checked_sub(first).and_then(|i| list.get(i as usize)) {
+            let f = level_fraction(lv[0]);
+            if f > 0.0 {
+                let colour = paint::alpha(skin.accent, 0.25 + 0.75 * f);
+                let bar = if input {
+                    Rect::from_min_max(
+                        Pos2::new(hit.left(), hit.bottom() - 2.0),
+                        Pos2::new(hit.left() + hit.width() * f, hit.bottom()),
+                    )
+                } else {
+                    Rect::from_min_max(
+                        Pos2::new(hit.right() - 2.0, hit.bottom() - hit.height() * f),
+                        Pos2::new(hit.right(), hit.bottom()),
+                    )
+                };
+                ui.painter().rect_filled(bar, egui::CornerRadius::ZERO, colour);
+            }
+        }
+    }
     if !editable {
         return;
     }
@@ -1089,6 +1139,15 @@ fn band_name(band: &Band) -> String {
 
 /// A channel's margin text: its number and name ("3  Front L"), the custom
 /// name first, else the device's; "in 3" when it has neither.
+/// A meter byte as 0..1 for a presence bar: silence below -60 dB, full at 0.
+pub fn level_fraction(byte: u8) -> f32 {
+    let db = byte_db(byte);
+    if !db.is_finite() {
+        return 0.0;
+    }
+    ((db + 60.0) / 60.0).clamp(0.0, 1.0)
+}
+
 pub fn channel_text(band: &Band, k: u32, word: &str) -> String {
     let named = band
         .channel_labels
@@ -1207,6 +1266,15 @@ fn rotated(p: &egui::Painter, bottom: Pos2, text: &str, font: FontId, colour: Co
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_meter_byte_reads_as_presence() {
+        use super::level_fraction;
+        assert_eq!(level_fraction(0), 0.0, "silence");
+        assert!(level_fraction(255) > 0.99, "0 dBFS is nearly full (the byte scale ends at -0.375)");
+        let half = level_fraction(confluence_api::meter_byte(-30.0));
+        assert!((half - 0.5).abs() < 0.02, "{half}");
+    }
+
     use super::*;
     use eframe::egui::MouseWheelUnit;
 
