@@ -157,6 +157,8 @@ impl PairedPeer {
 /// One pairing in progress: the Noise handshake, then the seed exchange.
 struct PairSession {
     state: PairState,
+    /// Which Noise pattern this is (matters for telling a first message apart).
+    pattern: noise::Pattern,
     /// Our turn to write a handshake message.
     my_turn: bool,
     /// We started it: our outgoing stream uses the initiator key.
@@ -186,6 +188,7 @@ impl PairSession {
     fn start(handshake: Handshake, initiator: bool, auto: bool) -> Self {
         Self {
             state: PairState::Handshaking,
+            pattern: handshake.pattern(),
             my_turn: initiator,
             initiator,
             auto,
@@ -247,6 +250,19 @@ impl PairSession {
             }
         }
         Ok(None)
+    }
+
+    /// True when this is the peer's first message while we are an initiator
+    /// that has sent ours and heard nothing: both ends started at once. For XX
+    /// the first message is the bare ephemeral key (32 bytes); every later one
+    /// carries ciphertext and is longer.
+    fn is_glare(&self, msg: &[u8]) -> bool {
+        self.pattern == noise::Pattern::Xx
+            && self.initiator
+            && self.state == PairState::Handshaking
+            && !self.my_turn
+            && self.last_in.is_none()
+            && msg.len() == 32
     }
 
     /// Handles one framed message; `Some(keys)` when the exchange completes.
@@ -371,6 +387,8 @@ fn peer_at(paired: &mut HashMap<[u8; 32], PairedEntry>, addr: SocketAddr) -> Opt
 
 #[derive(Default)]
 struct Inner {
+    /// The socket's own port: the tie-break when both ends start a pairing.
+    local_port: u16,
     next_id: u64,
     receivers: Vec<RecvEntry>,
     senders: Vec<SendEntry>,
@@ -451,7 +469,7 @@ impl NetHost {
         }
         let query = socket.try_clone()?;
         let port = socket.local_addr()?.port();
-        let inner = Arc::new(Mutex::new(Inner::default()));
+        let inner = Arc::new(Mutex::new(Inner { local_port: port, ..Inner::default() }));
         let stop = Arc::new(AtomicBool::new(false));
         let (i, s) = (inner.clone(), stop.clone());
         let thread = std::thread::Builder::new().name("confluence-net".into()).spawn(move || run(socket, i, s))?;
@@ -985,11 +1003,24 @@ fn pair_complete(g: &mut Inner, from: SocketAddr, peer: [u8; 32], initiator: boo
 /// unsolicited message as the responder.
 fn pairing_receive(g: &mut Inner, pattern: noise::Pattern, msg: &[u8], from: SocketAddr) {
     let mut handled = None;
+    let mut answered_glare = false;
     if let Some(session) = g.pairings.get_mut(&from) {
         if session.done {
             return;
         }
-        handled = Some((session.receive(msg), session.peer, session.initiator));
+        if session.is_glare(msg) {
+            // Both ends pressed Pair at once. The lower port keeps initiating
+            // (and ignores this message, which is the peer's first); the higher
+            // one drops its attempt and answers instead, so exactly one
+            // handshake survives.
+            if g.local_port < from.port() {
+                return;
+            }
+            g.pairings.remove(&from);
+            answered_glare = true;
+        } else {
+            handled = Some((session.receive(msg), session.peer, session.initiator));
+        }
     }
     if let Some((outcome, peer, initiator)) = handled {
         match outcome {
@@ -1013,10 +1044,11 @@ fn pairing_receive(g: &mut Inner, pattern: noise::Pattern, msg: &[u8], from: Soc
     if g.pairings.len() >= MAX_PAIRINGS {
         return;
     }
-    if pattern == noise::Pattern::Xx {
+    if pattern == noise::Pattern::Xx && !answered_glare {
         // First contact is answered only while a person has pairing open,
         // and one address at a time: an unauthenticated flood must not do
         // X25519 work on the network thread or fill the session table.
+        // Glare is already a pairing this person started, so it is exempt.
         let now = Instant::now();
         if !may_accept_hello(g.pairing_until, g.hello_at.get(&from.ip()).copied(), now) {
             return;

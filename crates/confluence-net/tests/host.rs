@@ -193,6 +193,24 @@ fn pair_hosts(a: &NetHost, b: &NetHost) {
 }
 
 #[test]
+fn both_ends_starting_at_once_still_pair() {
+    let (a, b) = (start(), start());
+    let (ida, idb) = (identity("ga"), identity("gb"));
+    let (puba, pubb) = (ida.public(), idb.public());
+    a.set_identity(ida);
+    b.set_identity(idb);
+    let (addr_a, addr_b) = (SocketAddr::new(LOCAL, a.port()), SocketAddr::new(LOCAL, b.port()));
+    // Both press Pair at once, with no pairing window open: the glare
+    // tie-break (the lower port initiates) must still bring both to Asking.
+    a.pair_with(addr_b).unwrap();
+    b.pair_with(addr_a).unwrap();
+    wait_for("both requests", || !a.pair_requests().is_empty() && !b.pair_requests().is_empty());
+    a.pair_approve(addr_b, pubb.to_bytes()).unwrap();
+    b.pair_approve(addr_a, puba.to_bytes()).unwrap();
+    wait_for("both paired", || !a.paired_peers().is_empty() && !b.paired_peers().is_empty());
+}
+
+#[test]
 fn a_first_contact_without_an_open_window_is_ignored() {
     let (a, b) = (start(), start());
     a.set_identity(identity("wa"));
