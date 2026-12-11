@@ -110,6 +110,8 @@ enum Cmd {
     },
     /// Show the engine's master clock, rate, block, DSP load and xruns.
     Status,
+    /// Show the plugin delay compensation now applied, in frames.
+    Latency,
     /// Follow every change to routes, slots and devices live, with a status line each second.
     Watch,
     /// List the fixed positions (VASIO A-H, ASIO 1-8, ...) and what each holds.
@@ -364,6 +366,7 @@ impl Cmd {
             Cmd::HideEditor { bus } => Command::HideEditor { bus: BusRef::Id(bus) },
             Cmd::SetParam { bus, param, value } => Command::SetParam { bus: BusRef::Id(bus), param, value },
             Cmd::Status => Command::Status,
+            Cmd::Latency => Command::Latency,
             Cmd::Watch | Cmd::Positions => Command::Subscribe,
             Cmd::Fill { pos, kind, ref name } => Command::FillPosition { pos, kind: kind.into(), name: name.clone() },
             Cmd::Clear { pos } => Command::ClearPosition { pos },
@@ -703,6 +706,7 @@ fn render(resp: &Response) -> String {
             hex(&i.public),
             i.net.as_deref().unwrap_or("off")
         ),
+        Response::Latency { frames } => format!("{frames} frames"),
     }
 }
 
@@ -1049,6 +1053,9 @@ v7  slot #3 removed"
         assert!(matches!(cli.command, Cmd::Watch));
         let cli = Cli::try_parse_from(["confluence-cli", "status"]).unwrap();
         assert_eq!(cli.command.to_command(), Command::Status);
+        let cli = Cli::try_parse_from(["confluence-cli", "latency"]).unwrap();
+        assert_eq!(cli.command.to_command(), Command::Latency);
+        assert_eq!(render(&Response::Latency { frames: 512 }), "512 frames");
     }
 
     #[test]

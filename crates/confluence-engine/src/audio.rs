@@ -262,13 +262,20 @@ impl AudioEngine {
         for e in self.soft_inputs.iter_mut() {
             e.side.read(&mut self.inputs, e.first_channel, now, master_ppm);
         }
-        // PDC: the dry inputs wait for the longest bus chain before they meet it.
-        self.delays.pre(&mut self.inputs);
         self.router.begin_block();
         self.plan.begin_block();
         {
             let Self { router, plan, buses, inputs, outputs, delays, .. } = self;
-            for step in plan.steps() {
+            let steps = plan.steps();
+            // The plan mixes every bus send and runs every bus before the dry
+            // mix, so PDC goes in at that boundary: sends are tapped undelayed
+            // and the dry paths (device inputs and bus returns) wait for the
+            // longest chain before they meet it.
+            let after_buses = steps.iter().rposition(|s| matches!(s, Step::Bus(_))).map_or(0, |i| i + 1);
+            for (i, step) in steps.iter().enumerate() {
+                if i == after_buses {
+                    delays.apply(inputs);
+                }
                 match step {
                     Step::Mix(cols) => router.mix(inputs, outputs, cols.start as usize..cols.end as usize),
                     Step::Bus(id) => {
@@ -276,10 +283,11 @@ impl AudioEngine {
                         if let Some(b) = buses.iter_mut().find(|b| b.id == *id) {
                             b.run(outputs, inputs);
                         }
-                        // Its returns wait out the rest of the longest chain.
-                        delays.post(*id, inputs);
                     }
                 }
+            }
+            if after_buses == steps.len() {
+                delays.apply(inputs);
             }
         }
         for e in self.soft_outputs.iter_mut() {
@@ -450,14 +458,14 @@ impl Delay {
 pub(crate) struct DelayBank {
     /// By input channel; `None` where nothing is delayed.
     lines: Vec<Option<Box<Delay>>>,
-    /// Channels delayed before the plan runs (device inputs and the like).
+    /// Channels delayed before the dry mix: device inputs, by the longest chain.
     pre: Vec<u32>,
-    /// Per bus: (id, first return channel, count), delayed after it runs.
-    post: Vec<(u32, u32, u32)>,
+    /// Bus return channels delayed before the dry mix, by the rest of the chain.
+    post: Vec<u32>,
 }
 
 impl DelayBank {
-    pub(crate) fn new(lines: Vec<Option<Box<Delay>>>, pre: Vec<u32>, post: Vec<(u32, u32, u32)>) -> DelayBank {
+    pub(crate) fn new(lines: Vec<Option<Box<Delay>>>, pre: Vec<u32>, post: Vec<u32>) -> DelayBank {
         DelayBank { lines, pre, post }
     }
 
@@ -472,23 +480,14 @@ impl DelayBank {
         self.lines.get(channel as usize).and_then(|l| l.as_ref()).map_or(0, |d| d.frames())
     }
 
-    fn pre(&mut self, inputs: &mut PlanarBuffer) {
-        for &ch in &self.pre {
+    /// Delays the channels this bank names, once per block. The audio thread
+    /// calls it after every bus has run and before the dry mix: sends are
+    /// tapped undelayed, so a path through a bus carries only that bus's own
+    /// latency, and the dry path waits for the longest chain.
+    pub(crate) fn apply(&mut self, inputs: &mut PlanarBuffer) {
+        for &ch in self.pre.iter().chain(&self.post) {
             if let Some(Some(d)) = self.lines.get_mut(ch as usize) {
                 d.process(inputs.channel_mut(ch as usize));
-            }
-        }
-    }
-
-    fn post(&mut self, bus: u32, inputs: &mut PlanarBuffer) {
-        for &(id, first, count) in &self.post {
-            if id != bus {
-                continue;
-            }
-            for ch in first..first + count {
-                if let Some(Some(d)) = self.lines.get_mut(ch as usize) {
-                    d.process(inputs.channel_mut(ch as usize));
-                }
             }
         }
     }
@@ -511,20 +510,15 @@ mod tests {
 
     #[test]
     fn the_bank_delays_exactly_the_channels_it_names() {
-        let mut bank = DelayBank::new(
-            vec![Some(Box::new(Delay::new(2))), None, Some(Box::new(Delay::new(1)))],
-            vec![0],
-            vec![(7, 2, 1)],
-        );
+        let mut bank =
+            DelayBank::new(vec![Some(Box::new(Delay::new(2))), None, Some(Box::new(Delay::new(1)))], vec![0], vec![2]);
         let mut buf = PlanarBuffer::new(3, 4);
         buf.channel_mut(0).copy_from_slice(&[1.0, 2.0, 3.0, 4.0]);
         buf.channel_mut(1).copy_from_slice(&[1.0, 2.0, 3.0, 4.0]);
         buf.channel_mut(2).copy_from_slice(&[1.0, 2.0, 3.0, 4.0]);
-        bank.pre(&mut buf);
+        bank.apply(&mut buf);
         assert_eq!(buf.channel(0), &[0.0, 0.0, 1.0, 2.0], "pre channel delayed");
         assert_eq!(buf.channel(1), &[1.0, 2.0, 3.0, 4.0], "no line, untouched");
-        assert_eq!(buf.channel(2), &[1.0, 2.0, 3.0, 4.0], "post channel waits for its bus");
-        bank.post(7, &mut buf);
         assert_eq!(buf.channel(2), &[0.0, 1.0, 2.0, 3.0], "post channel delayed");
         assert_eq!(bank.max_frames(), 2);
     }
