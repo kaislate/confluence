@@ -1,0 +1,7 @@
+finish Candy
+ground #efe9e4 #3d3d42
+panel #7babec #4f8fe6 #3b6bad
+ink #0b1420 bed #d8d2cf well #31598f
+accent #3d3d42 on_accent #ffffff
+oled #ffcf5a
+text 0.55 #09111b / 0.55 #313135

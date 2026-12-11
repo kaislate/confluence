@@ -432,6 +432,49 @@ mod tests {
         }
     }
 
+    /// Every colour role of a finish, one per line: a look change becomes a
+    /// diff instead of a memory. (Not a pixel snapshot: CI has no GPU, and a
+    /// PNG golden would be brittle across adapters for what this can catch.)
+    fn palette(finish: Finish) -> String {
+        let s = GearSkin::preset(finish);
+        let c = |x: Color32| format!("#{:02x}{:02x}{:02x}", x.r(), x.g(), x.b());
+        [
+            format!("finish {finish:?}"),
+            format!("ground {} {}", c(s.ground), c(s.ground_ink)),
+            format!("panel {} {} {}", c(s.p1), c(s.p2), c(s.p3)),
+            format!("ink {} bed {} well {}", c(s.ink), c(s.bed), c(s.well)),
+            format!("accent {} on_accent {}", c(s.accent), c(s.on_accent())),
+            format!("oled {}", c(s.oled)),
+            format!("text 0.55 {} / 0.55 {}", c(s.text(s.ink, 0.55)), c(s.text(s.ground_ink, 0.55))),
+        ]
+        .join("\n")
+    }
+
+    /// One golden file per finish under `tests/goldens/`. Regenerate with
+    /// `UPDATE_GOLDENS=1 cargo test -p confluence-app --lib each_finishs_look`
+    /// and commit the result - only when the change is intended.
+    #[test]
+    fn each_finishs_look_is_locked() {
+        for finish in Finish::all() {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/goldens")
+                .join(format!("skin-{finish:?}.txt").to_lowercase());
+            let got = palette(finish);
+            if std::env::var("UPDATE_GOLDENS").is_ok() {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, &got).unwrap();
+                continue;
+            }
+            let want = std::fs::read_to_string(&path).unwrap_or_default();
+            assert_eq!(
+                got,
+                want,
+                "the look changed on {finish:?} (or {} is missing): if intended, UPDATE_GOLDENS=1 and commit",
+                path.display()
+            );
+        }
+    }
+
     #[test]
     fn powered_off_is_greyer_and_darker() {
         let on = GearSkin::preset(Finish::Candy).for_device(Some(DEVICE_PALETTE[6]));

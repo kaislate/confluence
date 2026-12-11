@@ -1,0 +1,7 @@
+finish Graphite
+ground #1f2024 #d8d8de
+panel #4a4c53 #34363c #26272c
+ink #e8e8ec bed #17181b well #1e1f23
+accent #f3bf3d on_accent #1c1d21
+oled #ffcf5a
+text 0.55 #88888b / 0.55 #7a7a7d
