@@ -94,6 +94,11 @@ pub struct Welcome {
 /// Largest accepted frame, guarding against corrupt or hostile length prefixes.
 pub const MAX_FRAME_BYTES: u32 = 1 << 20;
 
+/// Exit code of an engine that stopped because it was asked to restart
+/// ([`Command::RestartEngine`]): its state was saved first, and a supervisor
+/// (the GUI's launcher) may start it again.
+pub const RESTART_EXIT_CODE: u8 = 75;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Command {
     /// Adds or updates a matrix point. Gain is in dB (−100 … +24; lower = silent).
@@ -342,6 +347,11 @@ pub enum Command {
     OpenPairingWindow {
         seconds: u32,
     },
+    /// Asks the engine process to save its state and exit with
+    /// [`RESTART_EXIT_CODE`], so a supervisor can start it again: the master
+    /// clock driver cannot be reopened in place while its callback drives the
+    /// engine. The reply is `Ok` before it stops.
+    RestartEngine,
 }
 
 /// One channel of a slot: an input or an output, 0-based.
@@ -585,7 +595,7 @@ pub struct SlotHealth {
     pub device_faults: u64,
     /// Reset, resync and rate-change requests from the driver. A soft device is
     /// closed and reopened automatically, keeping its slots and routes; the
-    /// master clock needs an engine restart.
+    /// master clock is restarted with the engine ([`Command::RestartEngine`]).
     pub driver_requests: u64,
     /// For a slot served to another program (VASIO, VAIO): whether one is attached.
     /// `None` for slots where this does not apply.
@@ -1284,6 +1294,16 @@ mod tests {
             let b = postcard::to_allocvec(&resp).unwrap();
             assert_eq!(postcard::from_bytes::<Response>(&b).unwrap(), resp);
         }
+    }
+
+    #[test]
+    fn restart_engine_is_appended_and_round_trips() {
+        let window = postcard::to_allocvec(&Command::OpenPairingWindow { seconds: 5 }).unwrap()[0];
+        let restart = Command::RestartEngine;
+        let b = postcard::to_allocvec(&restart).unwrap();
+        assert_eq!(b[0], window + 1, "appended: older journals still read");
+        assert_eq!(postcard::from_bytes::<Command>(&b).unwrap(), restart);
+        assert!(!restart.is_mutation(), "a restart changes no state: it saves it");
     }
 
     #[test]

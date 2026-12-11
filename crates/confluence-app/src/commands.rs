@@ -121,6 +121,9 @@ pub enum Edit {
         pos: Option<confluence_api::PosId>,
     },
     ClearClip,
+    /// Save the engine's state and stop it, so it can be started again: the
+    /// only recovery for a master clock driver reset.
+    RestartEngine,
     /// A custom name for a slot's device (`channel: None`) or one channel.
     SetSlotLabel {
         id: u32,
@@ -184,6 +187,7 @@ impl Edit {
             Edit::SetEnabled { pos, on } => Command::SetEnabled { pos: *pos, on: *on },
             Edit::SetMaster { pos } => Command::SetMaster { pos: *pos },
             Edit::ClearClip => Command::ClearClip,
+            Edit::RestartEngine => Command::RestartEngine,
             Edit::SetSlotLabel { id, channel, name } => {
                 Command::SetSlotLabel { id: *id, channel: *channel, name: name.clone() }
             }
