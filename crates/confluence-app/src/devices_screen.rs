@@ -155,7 +155,7 @@ pub(crate) const SHAPES: [u32; 7] = [2, 4, 8, 16, 32, 64, 128];
 pub fn split_name(kind: DeviceKind, raw: &str) -> (String, String) {
     let raw = raw.trim();
     match kind {
-        DeviceKind::WasapiCapture | DeviceKind::WasapiRender => {
+        DeviceKind::WasapiCapture | DeviceKind::WasapiRender | DeviceKind::WasapiLoopback => {
             if let Some((name, rest)) = raw.split_once(" (") {
                 let inner = rest.trim_end_matches(')').trim();
                 let digits = inner.chars().take_while(|c| c.is_ascii_digit()).count();

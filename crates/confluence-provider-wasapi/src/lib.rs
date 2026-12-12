@@ -1,6 +1,6 @@
-//! WASAPI provider for Confluence: shared-mode render/capture endpoints and
-//! per-application capture via process loopback (spec §7.2, §7.3). All COM work
-//! happens on dedicated MTA threads.
+//! WASAPI provider for Confluence: shared-mode render/capture endpoints,
+//! endpoint loopback capture and per-application capture via process loopback
+//! (spec §7.2, §7.3). All COM work happens on dedicated MTA threads.
 
 #[cfg(windows)]
 mod endpoints;

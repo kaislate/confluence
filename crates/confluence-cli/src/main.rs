@@ -44,7 +44,7 @@ enum Cmd {
     Shutdown,
     /// List audio devices the engine can open.
     Devices,
-    /// Open a device as slot(s): `add-device asio "MOTU Gen 5"`, `add-device vasio 1:8x2`, `add-device vaio 1`.
+    /// Open a device as slot(s): `add-device asio "MOTU Gen 5"`, `add-device wasapi-loop "Speakers"`, `add-device vasio 1:8x2`, `add-device vaio 1`.
     AddDevice { kind: Kind, name: String },
     /// Close a slot and remove the routes on its channels.
     RemoveSlot { id: u32 },
@@ -310,6 +310,7 @@ enum Kind {
     Asio,
     WasapiOut,
     WasapiIn,
+    WasapiLoop,
     App,
     Vasio,
     Vaio,
@@ -323,6 +324,7 @@ impl From<Kind> for DeviceKind {
             Kind::Asio => DeviceKind::Asio,
             Kind::WasapiOut => DeviceKind::WasapiRender,
             Kind::WasapiIn => DeviceKind::WasapiCapture,
+            Kind::WasapiLoop => DeviceKind::WasapiLoopback,
             Kind::App => DeviceKind::AppCapture,
             Kind::Vasio => DeviceKind::Vasio,
             Kind::Vaio => DeviceKind::Vaio,
@@ -1247,6 +1249,11 @@ v7  slot #3 removed"
         );
         let cli = Cli::try_parse_from(["confluence-cli", "add-device", "vasio", "2:8x2"]).unwrap();
         assert_eq!(cli.command.to_command(), Command::AddDevice { kind: DeviceKind::Vasio, name: "2:8x2".into() });
+        let cli = Cli::try_parse_from(["confluence-cli", "add-device", "wasapi-loop", "Speakers (USB Audio)"]).unwrap();
+        assert_eq!(
+            cli.command.to_command(),
+            Command::AddDevice { kind: DeviceKind::WasapiLoopback, name: "Speakers (USB Audio)".into() }
+        );
         let cli = Cli::try_parse_from(["confluence-cli", "remove-slot", "3"]).unwrap();
         assert_eq!(cli.command.to_command(), Command::RemoveSlot { id: 3 });
     }

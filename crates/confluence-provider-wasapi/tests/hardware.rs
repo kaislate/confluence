@@ -89,6 +89,21 @@ fn app_capture_receives_what_this_process_plays() {
 
 #[test]
 #[ignore = "needs a Windows audio engine; see file header"]
+fn endpoint_loopback_receives_what_the_endpoint_plays() {
+    assert!(enabled(), "set CONFLUENCE_HW_WASAPI=1");
+    // Play silence on the default output and capture that same endpoint in
+    // loopback: it must deliver frames at the loopback rate.
+    let out = default_endpoint(Direction::Render).unwrap();
+    let mut player = WasapiStream::open(Target::Endpoint { id: out.id.clone(), direction: Direction::Render }).unwrap();
+    player.start(Handler::Render(Box::new(|buf: &mut [f32], _| buf.fill(0.0)))).unwrap();
+    let (calls, frames, rate, _) = run(Target::Loopback { id: out.id }, 3.0);
+    drop(player);
+    println!("  endpoint loopback: {calls} callbacks, {frames} frames (expected ≈{:.0})", 3.0 * rate);
+    assert!((frames as f64 / (3.0 * rate) - 1.0).abs() < 0.15, "loopback delivered {frames} frames");
+}
+
+#[test]
+#[ignore = "needs a Windows audio engine; see file header"]
 fn app_capture_opens_and_closes_repeatedly() {
     assert!(enabled(), "set CONFLUENCE_HW_WASAPI=1");
     for _ in 0..10 {

@@ -66,7 +66,7 @@ impl PosGroup {
             PosGroup::Vasio => &[DeviceKind::Vasio],
             PosGroup::Vaio => &[DeviceKind::Vaio],
             PosGroup::Asio => &[DeviceKind::Asio],
-            PosGroup::WinIn => &[DeviceKind::WasapiCapture],
+            PosGroup::WinIn => &[DeviceKind::WasapiCapture, DeviceKind::WasapiLoopback],
             PosGroup::WinOut => &[DeviceKind::WasapiRender],
             PosGroup::App => &[DeviceKind::AppCapture],
             PosGroup::NetIn => &[DeviceKind::NetReceive],
@@ -78,7 +78,7 @@ impl PosGroup {
             DeviceKind::Vasio => PosGroup::Vasio,
             DeviceKind::Vaio => PosGroup::Vaio,
             DeviceKind::Asio => PosGroup::Asio,
-            DeviceKind::WasapiCapture => PosGroup::WinIn,
+            DeviceKind::WasapiCapture | DeviceKind::WasapiLoopback => PosGroup::WinIn,
             DeviceKind::WasapiRender => PosGroup::WinOut,
             DeviceKind::AppCapture => PosGroup::App,
             DeviceKind::NetReceive => PosGroup::NetIn,
@@ -223,6 +223,7 @@ mod tests {
             DeviceKind::Vaio,
             DeviceKind::NetSend,
             DeviceKind::NetReceive,
+            DeviceKind::WasapiLoopback,
         ] {
             assert!(PosGroup::for_kind(k).kinds().contains(&k), "{k:?}");
         }

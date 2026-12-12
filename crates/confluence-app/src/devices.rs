@@ -13,6 +13,7 @@ pub fn kind_title(kind: DeviceKind) -> &'static str {
         DeviceKind::Vaio => "VAIO",
         DeviceKind::NetSend => "Network send",
         DeviceKind::NetReceive => "Network receive",
+        DeviceKind::WasapiLoopback => "Windows loopback",
     }
 }
 
