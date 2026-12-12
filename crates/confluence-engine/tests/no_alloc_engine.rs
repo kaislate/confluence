@@ -130,3 +130,49 @@ fn process_block_with_meters_does_not_allocate() {
         }
     });
 }
+
+/// A processor that writes silence and holds no allocation: a drain ends
+/// after its silence window with nothing to free or move on the audio thread.
+struct Silent;
+
+impl confluence_core::processor::Processor for Silent {
+    fn process(
+        &mut self,
+        mut io: confluence_core::processor::BusIo<'_>,
+    ) -> Result<(), confluence_core::processor::ProcessError> {
+        for c in 0..io.channels() {
+            io.ret(c).fill(0.0);
+        }
+        Ok(())
+    }
+}
+
+/// Starting and ending a drain (and taking a held note's off on a draining
+/// rack) is lock-free, allocation-free bookkeeping.
+#[test]
+fn drain_bookkeeping_does_not_allocate() {
+    let mut cfg = EngineConfig::new(48_000.0, 256);
+    cfg.max_inputs = 16;
+    cfg.max_outputs = 16;
+    let (mut engine, mut audio) = Engine::new(cfg);
+    let spec = BusSpec { name: "Verb".into(), channels: 2, first_input: None, first_output: None };
+    engine.add_bus_with(&spec, Some(Box::new(Silent))).unwrap();
+    let bus = engine.slots()[0].clone();
+    let point =
+        |mute: bool| Command::SetPoint { input: 15, output: bus.first_output, gain_db: 0.0, mute, invert: false };
+    engine.handle(&point(false));
+    engine.save_scene("on", 0).unwrap();
+    engine.handle(&point(true));
+    engine.save_scene("off", 0).unwrap();
+    let note = |bytes: Vec<u8>| confluence_engine::midi::MidiEvent { device: "Keys".into(), bytes };
+    engine.recall_scene_at("on", std::time::Instant::now(), true).unwrap();
+    engine.midi_event(&note(vec![0x90, 60, 100]));
+    engine.recall_scene_at("off", std::time::Instant::now(), true).unwrap();
+    engine.midi_event(&note(vec![0x80, 60, 0]));
+    engine.tick();
+    assert_no_alloc(|| {
+        for n in 0..300 {
+            audio.process_block(n as f64 * 0.005);
+        }
+    });
+}

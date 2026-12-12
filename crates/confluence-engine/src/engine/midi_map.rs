@@ -109,12 +109,24 @@ impl Engine {
         self.monitor.record(ev, std::time::Instant::now());
         let mut out = Vec::new();
         if let [status, number, value] = ev.bytes[..] {
-            if status & 0xF0 == 0xB0 {
-                let control: Control = (ev.device.clone(), (status & 0x0F) + 1, number);
-                if let Some(learned) = self.midi_learned(&control) {
-                    return vec![learned];
+            let channel = (status & 0x0F) + 1;
+            match status & 0xF0 {
+                // Notes reach the racks; a held note stays with its rack across
+                // a scene recall (patch persist).
+                0x90 if value > 0 => self.note_on(&ev.device, channel, number, value),
+                0x80 | 0x90 => self.note_off(&ev.device, channel, number),
+                0xB0 => {
+                    let control: Control = (ev.device.clone(), channel, number);
+                    if let Some(learned) = self.midi_learned(&control) {
+                        return vec![learned];
+                    }
+                    out = self.midi_control(control, value & 0x7F);
+                    // All notes off / all sound off: nothing may stay held.
+                    if number == 123 || number == 120 {
+                        self.release_held(Some(&ev.device), Some(channel));
+                    }
                 }
-                out = self.midi_control(control, value & 0x7F);
+                _ => {}
             }
         }
         out.extend(self.scripts_on_midi(ev));

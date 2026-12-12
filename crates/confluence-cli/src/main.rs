@@ -950,6 +950,9 @@ fn render_change(c: &Change) -> String {
         ),
         Change::MidiMonitorChanged(entries) => format!("MIDI monitor: {} messages", entries.len()),
         Change::MidiMonitorAppended(entries) => format!("MIDI monitor: {} new messages", entries.len()),
+        Change::TailChanged(t) => {
+            format!("tail: {}, timeout {:.1} s", if t.enabled { "on" } else { "off" }, t.timeout_ms as f32 / 1000.0)
+        }
     }
 }
 
@@ -1242,6 +1245,7 @@ v7  slot #3 removed"
             action_lists: Vec::new(),
             setlist: confluence_api::SetlistState::default(),
             midi_monitor: Vec::new(),
+            tail: Default::default(),
         };
         let text = render_midi(&st);
         assert!(text.contains("nanoKONTROL2"), "{text}");

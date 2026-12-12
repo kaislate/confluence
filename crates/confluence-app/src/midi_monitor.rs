@@ -157,6 +157,7 @@ mod tests {
             action_lists: Vec::new(),
             setlist: confluence_api::SetlistState::default(),
             midi_monitor: entries,
+            tail: Default::default(),
         }
     }
 

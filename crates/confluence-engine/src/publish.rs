@@ -121,6 +121,7 @@ pub fn published_state(
         action_lists: Vec::new(),
         setlist: confluence_api::SetlistState::default(),
         midi_monitor: Vec::new(),
+        tail: engine.tail(),
     }
 }
 
@@ -168,6 +169,7 @@ mod tests {
             action_lists: Vec::new(),
             setlist: confluence_api::SetlistState::default(),
             midi_monitor: Vec::new(),
+            tail: confluence_api::TailState::default(),
         }
     }
 

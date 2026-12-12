@@ -407,6 +407,7 @@ mod tests {
                 part: None,
             },
             midi_monitor: Vec::new(),
+            tail: Default::default(),
         }
     }
 

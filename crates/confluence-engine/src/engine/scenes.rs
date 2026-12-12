@@ -203,6 +203,10 @@ impl Engine {
     /// at once if `instant` (start-up replay) or its morph time is 0.
     pub fn recall_scene_at(&mut self, name: &str, now: Instant, instant: bool) -> Result<(), EngineError> {
         let scene = self.scene(name).cloned().ok_or_else(|| EngineError::NoScene(name.into()))?;
+        // Racks: what this scene feeds comes in, what it no longer feeds rings out.
+        let before = self.fed_now();
+        let after = self.fed_after(&scene);
+        self.switch_racks(&before, &after);
         // What a running morph was moving and this scene does not cover is
         // finished at once, not left part-way.
         if let Some(old) = self.scenes.morph.take() {

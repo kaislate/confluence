@@ -906,10 +906,14 @@ impl ConfluenceApp {
     fn settings_screen(&mut self, ui: &mut egui::Ui) {
         let skin = self.skin();
         let (mut finish, mut reduce) = (self.finish, self.motion.reduce);
+        let tail = self.view.state.as_ref().map(|s| s.tail).unwrap_or_default();
         let (prefs, motion) = (&mut self.prefs, &mut self.motion);
-        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-            crate::settings::screen(ui, &skin, &mut finish, &mut reduce, prefs, motion);
-        });
+        let edits = egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| crate::settings::screen(ui, &skin, &mut finish, &mut reduce, prefs, motion, tail));
+        for e in edits.inner {
+            self.worker.send(e);
+        }
         self.finish = finish;
         self.motion.reduce = reduce;
     }

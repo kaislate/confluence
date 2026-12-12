@@ -12,7 +12,7 @@ pub use positions::*;
 pub use state::diff;
 
 /// Protocol version. Bump the major part for incompatible changes.
-pub const API_VERSION: u16 = 23;
+pub const API_VERSION: u16 = 24;
 
 /// The oldest protocol this build speaks. The pipe serves any client in
 /// `MIN_API_VERSION..=API_VERSION` (a newer engine for an older client) and
@@ -417,6 +417,13 @@ pub enum Command {
     },
     /// Empties the MIDI monitor (runtime only).
     ClearMidiMonitor,
+    /// How a scene or rack change lets the outgoing path ring out: keep it
+    /// running until it is silent (or the timeout cuts it), and how long that
+    /// may take. Saved like other settings.
+    SetTail {
+        enabled: bool,
+        timeout_ms: u32,
+    },
 }
 
 /// One channel of a slot: an input or an output, 0-based.
@@ -818,6 +825,7 @@ impl Command {
                 | Command::DeleteActionList { .. }
                 | Command::PutSetlist { .. }
                 | Command::SetSongPart { .. }
+                | Command::SetTail { .. }
         )
     }
 }
@@ -1149,6 +1157,27 @@ pub struct EngineStatus {
     pub xruns: u64,
 }
 
+/// The default longest tail, in milliseconds.
+pub const DEFAULT_TAIL_MS: u32 = 10_000;
+/// The longest tail a user can set, in milliseconds.
+pub const MAX_TAIL_MS: u32 = 60_000;
+
+/// How a scene or rack change treats the outgoing path's tail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TailState {
+    /// Keep the outgoing path running until it is silent (or times out);
+    /// false cuts it at once.
+    pub enabled: bool,
+    /// Longest a tail may run, in milliseconds.
+    pub timeout_ms: u32,
+}
+
+impl Default for TailState {
+    fn default() -> Self {
+        TailState { enabled: true, timeout_ms: DEFAULT_TAIL_MS }
+    }
+}
+
 /// Everything a subscriber needs to rebuild the engine's state.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct State {
@@ -1202,6 +1231,9 @@ pub struct State {
     /// [`MIDI_MONITOR_CAPACITY`].
     #[serde(default)]
     pub midi_monitor: Vec<MidiMonitorEntry>,
+    /// Tail handling for scene and rack changes.
+    #[serde(default)]
+    pub tail: TailState,
 }
 
 /// One difference between two published states.
@@ -1252,6 +1284,8 @@ pub enum Change {
     /// New MIDI monitor entries were appended; the oldest fall off past
     /// [`MIDI_MONITOR_CAPACITY`].
     MidiMonitorAppended(Vec<MidiMonitorEntry>),
+    /// The tail setting changed.
+    TailChanged(TailState),
 }
 
 impl Change {
@@ -1262,6 +1296,7 @@ impl Change {
         match self {
             Change::WidgetsChanged(..) => 22,
             Change::ActionsChanged(..) | Change::MidiMonitorChanged(..) | Change::MidiMonitorAppended(..) => 23,
+            Change::TailChanged(..) => 24,
             // Every other change is in the oldest supported client's enum.
             _ => 13,
         }
@@ -1598,7 +1633,7 @@ mod tests {
         assert!(!c.is_mutation(), "positions persist in devices.json");
         let s = PositionStatus::Disabled;
         assert_eq!(postcard::from_bytes::<PositionStatus>(&postcard::to_allocvec(&s).unwrap()).unwrap(), s);
-        assert_eq!(API_VERSION, 23, "bump once per batch of appended API");
+        assert_eq!(API_VERSION, 24, "bump once per batch of appended API");
         assert_eq!(MIN_API_VERSION, 13, "a change filtered by shape() keeps the window open");
     }
 
@@ -1708,7 +1743,9 @@ mod tests {
         );
         let monitor = Change::MidiMonitorChanged(Vec::new());
         let appended = Change::MidiMonitorAppended(Vec::new());
-        let all = || vec![point.clone(), widgets.clone(), actions.clone(), monitor.clone(), appended.clone()];
+        let tail = Change::TailChanged(TailState::default());
+        let all =
+            || vec![point.clone(), widgets.clone(), actions.clone(), monitor.clone(), appended.clone(), tail.clone()];
         assert_eq!(
             shape(event(all()), 21),
             event(vec![point.clone()]),
@@ -1718,6 +1755,11 @@ mod tests {
             shape(event(all()), 22),
             event(vec![point.clone(), widgets.clone()]),
             "a v22 client knows the widgets but not the action or monitor changes"
+        );
+        assert_eq!(
+            shape(event(all()), 23),
+            event(vec![point.clone(), widgets.clone(), actions.clone(), monitor.clone(), appended.clone()]),
+            "a v23 client does not know TailChanged"
         );
         assert_eq!(shape(event(all()), API_VERSION), event(all()), "the current version knows them all");
     }
@@ -1730,13 +1772,15 @@ mod tests {
         let actions = postcard::to_allocvec(&Change::ActionsChanged(Vec::new(), SetlistState::default())).unwrap()[0];
         let monitor = postcard::to_allocvec(&Change::MidiMonitorChanged(Vec::new())).unwrap()[0];
         let appended = postcard::to_allocvec(&Change::MidiMonitorAppended(Vec::new())).unwrap()[0];
+        let tail = postcard::to_allocvec(&Change::TailChanged(TailState::default())).unwrap()[0];
         assert_eq!(
-            (widgets, actions, monitor, appended),
-            (param + 1, param + 2, param + 3, param + 4),
+            (widgets, actions, monitor, appended, tail),
+            (param + 1, param + 2, param + 3, param + 4, param + 5),
             "every change keeps its index: older events still decode"
         );
         assert_eq!((widgets_change().since(), actions_change().since()), (22, 23));
-        for c in [widgets_change(), actions_change(), monitor_change(), appended_change()] {
+        assert_eq!(tail_change().since(), 24);
+        for c in [widgets_change(), actions_change(), monitor_change(), appended_change(), tail_change()] {
             assert!(c.since() <= API_VERSION, "{c:?} must fit the current version");
         }
     }
@@ -1752,6 +1796,9 @@ mod tests {
     }
     fn appended_change() -> Change {
         Change::MidiMonitorAppended(Vec::new())
+    }
+    fn tail_change() -> Change {
+        Change::TailChanged(TailState::default())
     }
 
     #[test]
@@ -1829,6 +1876,7 @@ mod tests {
             Command::SetSongPart { song: "One".into(), part: "Chorus".into() },
             Command::FireMarker { name: "End".into() },
             Command::ClearMidiMonitor,
+            Command::SetTail { enabled: true, timeout_ms: DEFAULT_TAIL_MS },
         ];
         for (i, c) in cmds.iter().enumerate() {
             let b = postcard::to_allocvec(c).unwrap();
@@ -1837,9 +1885,10 @@ mod tests {
         }
         assert!(cmds[..4].iter().all(Command::is_mutation), "lists, setlist and part are saved");
         assert!(
-            cmds[4..].iter().all(|c| !c.is_mutation()),
+            !cmds[4].is_mutation() && !cmds[5].is_mutation(),
             "firing a marker or clearing the log changes no saved state"
         );
+        assert!(cmds[6].is_mutation(), "the tail setting is saved");
         let entry = MidiMonitorEntry {
             at_ms: 12,
             device: "Pad".into(),
@@ -1934,6 +1983,7 @@ mod tests {
             action_lists: Vec::new(),
             setlist: SetlistState::default(),
             midi_monitor: Vec::new(),
+            tail: TailState::default(),
         };
         let mut b = a.clone();
         let control = MidiControl { device: "Pad".into(), channel: 1, cc: 7 };

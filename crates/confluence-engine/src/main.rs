@@ -809,6 +809,7 @@ mod app {
         out.extend(engine.script_commands());
         out.extend(engine.color_commands());
         out.extend(engine.label_commands());
+        out.push(Command::SetTail { enabled: engine.tail().enabled, timeout_ms: engine.tail().timeout_ms });
         // Mid-morph, the routes are saved where the morph is taking them.
         out.extend(engine.settled_points().into_iter().map(|p| Command::SetPoint {
             input: p.input,

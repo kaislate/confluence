@@ -6,11 +6,13 @@ use std::time::Duration;
 
 use eframe::egui::{self, Align, Align2, Color32, Id, Pos2, Rect, Sense, Vec2, WidgetInfo, WidgetType};
 
+use crate::commands::Edit;
 use crate::gear::motion::Motion;
 use crate::gear::oled_meter::{self, Chan, Geom, Group, MeterLook, MeterStyle};
 use crate::gear::paint;
 use crate::gear::skins::{Finish, GearSkin};
 use crate::prefs::ViewPrefs;
+use confluence_api::{TailState, MAX_TAIL_MS};
 
 /// Where the chosen finish is stored (eframe storage).
 pub const FINISH_KEY: &str = "skin_finish";
@@ -31,7 +33,7 @@ fn section_id() -> Id {
     Id::new("settings-section")
 }
 
-/// Draws the Settings screen in `ui`.
+/// Draws the Settings screen in `ui`; returns the edits it asks for.
 pub fn screen(
     ui: &mut egui::Ui,
     skin: &GearSkin,
@@ -39,7 +41,9 @@ pub fn screen(
     reduce: &mut bool,
     prefs: &mut ViewPrefs,
     _motion: &mut Motion,
-) {
+    tail: TailState,
+) -> Vec<Edit> {
+    let mut edits = Vec::new();
     let area = ui.max_rect();
     paint::ground(ui.painter(), area, skin);
     let (current, mut scroll_to) = ui.ctx().data(|d| d.get_temp::<(usize, bool)>(section_id())).unwrap_or((0, false));
@@ -134,7 +138,7 @@ pub fn screen(
             }
         }
         // Advanced.
-        let r = pane(ui, width, 128.0, "ADVANCED", "Options most people never need.", skin);
+        let r = pane(ui, width, 200.0, "ADVANCED", "Options most people never need.", skin);
         section(ui, 5, r);
         let sw = Rect::from_min_size(r.min + Vec2::new(PANE_PAD, 58.0), Vec2::new(r.width() - 2.0 * PANE_PAD, 44.0));
         paint::switch(
@@ -145,6 +149,34 @@ pub fn screen(
             "The app picker also lists background processes and can capture by process name or PID.",
             skin,
         );
+        // Tails: the outgoing path rings out after a scene or rack change.
+        let mut tail_on = tail.enabled;
+        let sw2 = sw.translate(Vec2::new(0.0, 52.0));
+        if paint::switch(
+            ui,
+            sw2,
+            &mut tail_on,
+            "Keep tails on scene changes",
+            "A rack leaving the scene rings out instead of being cut.",
+            skin,
+        )
+        .clicked()
+        {
+            edits.push(Edit::SetTail { enabled: tail_on, timeout_ms: tail.timeout_ms });
+        }
+        let row = Rect::from_min_size(
+            r.min + Vec2::new(PANE_PAD, 58.0 + 52.0 + 52.0),
+            Vec2::new(r.width() - 2.0 * PANE_PAD, 32.0),
+        );
+        let mut child =
+            ui.new_child(egui::UiBuilder::new().max_rect(row).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        child.label(egui::RichText::new("Tail timeout").color(skin.text(skin.ground_ink, 0.7)));
+        let mut secs = tail.timeout_ms as f32 / 1000.0;
+        let d = child
+            .add(egui::DragValue::new(&mut secs).range(0.0..=(MAX_TAIL_MS as f32 / 1000.0)).speed(0.05).suffix(" s"));
+        if d.changed() {
+            edits.push(Edit::SetTail { enabled: tail.enabled, timeout_ms: (secs * 1000.0).round() as u32 });
+        }
         ui.add_space(24.0);
     });
     if scroll_to {
@@ -152,6 +184,7 @@ pub fn screen(
     }
     // The live meters and the motion demo move.
     ui.ctx().request_repaint_after(Duration::from_millis(33));
+    edits
 }
 
 /// Allocates a pane `height` tall across `width` and draws its frame and
