@@ -915,6 +915,22 @@ fn tray_menu(
                         }
                     }
                 });
+                // Any shape in the driver's range, not just the quick picks.
+                ui.separator();
+                ui.label("Custom (2-128)");
+                let (mut daw_out, mut daw_in) = (ins, outs);
+                ui.horizontal(|ui| {
+                    ui.add(egui::DragValue::new(&mut daw_in).range(2..=128).prefix("in "));
+                    ui.add(egui::DragValue::new(&mut daw_out).range(2..=128).prefix("out "));
+                    if ui.button("Set").clicked() {
+                        actions.push(ScreenAction::Edit(Edit::SetVirtual {
+                            pos: p.pos,
+                            on: true,
+                            shape: Some((daw_out, daw_in)),
+                        }));
+                        ui.close();
+                    }
+                });
             });
         }
         if p.pos.group == PosGroup::Asio && !p.master && ui.button("Make master").clicked() {

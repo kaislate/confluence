@@ -1112,7 +1112,13 @@ impl DeviceManager {
         self.saved.devices.clear();
         let bindings = std::mem::take(&mut self.restore_list);
         let mut warnings = Vec::new();
+        let mut kept = Vec::new();
         for (pos, b) in bindings {
+            if !crate::positions::vaio_enabled() && pos.is_some_and(|p| p.group == PosGroup::Vaio) {
+                // Hidden until its driver is signed: kept in the file, untouched.
+                kept.push((pos, b));
+                continue;
+            }
             if self.bound.iter().any(|x| same_device(&x.binding, b.kind, &b.name)) {
                 warnings.push(format!("{} duplicates an open device; its binding was dropped", b.device()));
                 continue;
@@ -1170,6 +1176,7 @@ impl DeviceManager {
                 }
             }
         }
+        self.restore_list = kept;
         let on: Vec<(PosId, VirtualState)> = self.table.virtuals().filter(|(_, v)| v.on).collect();
         for (pos, v) in on {
             if self.bound.iter().any(|b| b.pos == Some(pos)) {
@@ -2500,8 +2507,15 @@ impl StrictStats for NetSendStats {
     }
 }
 
-/// Milestone 0 has one VAIO endpoint, "1".
+/// Milestone 0 has one VAIO endpoint, "1" - and it is hidden until its kernel
+/// driver can be signed.
 pub fn parse_vaio(name: &str) -> Result<u32, String> {
+    if !crate::positions::vaio_enabled() {
+        return Err(format!(
+            "VAIO is off: its kernel driver is not signed yet (set {}=1 with a test-signed driver)",
+            crate::positions::VAIO_VAR
+        ));
+    }
     match name.trim() {
         "1" => Ok(1),
         other => Err(format!("'{other}' is not a VAIO device: only VAIO 1 exists")),
@@ -2568,8 +2582,10 @@ mod tests {
         assert_eq!((instance_letter(1), instance_letter(8)), ('A', 'H'));
         let b = Binding { kind: DeviceKind::Vasio, name: "2:8x8".into(), ..binding_of(DeviceKind::Vasio, "2:8x8") };
         assert_eq!(offline_slot_name(&b), "VASIO B");
-        let v = binding_of(DeviceKind::Vaio, "1");
-        assert_eq!(offline_slot_name(&v), "VAIO A");
+        if crate::positions::vaio_enabled() {
+            let v = binding_of(DeviceKind::Vaio, "1");
+            assert_eq!(offline_slot_name(&v), "VAIO A");
+        }
         let n = Binding { kind: DeviceKind::NetSend, ..binding_of(DeviceKind::NetSend, "x/y:2") };
         assert_eq!(offline_slot_name(&n), "x/y:2");
     }
@@ -2632,6 +2648,10 @@ mod tests {
 
     #[test]
     fn vaio_has_one_instance_named_1() {
+        if !crate::positions::vaio_enabled() {
+            assert!(parse_vaio("1").is_err(), "VAIO is off until its driver is signed");
+            return;
+        }
         assert_eq!(parse_vaio("1"), Ok(1));
         assert_eq!(parse_vaio(" 1 "), Ok(1));
         assert!(parse_vaio("2").unwrap_err().contains("only VAIO 1"));
@@ -2643,7 +2663,11 @@ mod tests {
         let (mut engine, _audio) = Engine::new(EngineConfig::new(44_100.0, 256));
         let mut devices = DeviceManager::new(None);
         let err = devices.add(&mut engine, DeviceKind::Vaio, "1").unwrap_err();
-        assert!(err.contains("48 kHz") && err.contains("44100"), "{err}");
+        if crate::positions::vaio_enabled() {
+            assert!(err.contains("48 kHz") && err.contains("44100"), "{err}");
+        } else {
+            assert!(err.contains("VAIO is off"), "{err}");
+        }
         assert!(engine.slots().is_empty());
     }
 

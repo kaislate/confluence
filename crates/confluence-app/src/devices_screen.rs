@@ -147,7 +147,7 @@ fn kinds(g: PosGroup) -> &'static [DeviceKind] {
 }
 
 /// VASIO shapes per direction (as the engine offers them).
-pub(crate) const SHAPES: [u32; 5] = [2, 4, 8, 16, 32];
+pub(crate) const SHAPES: [u32; 7] = [2, 4, 8, 16, 32, 64, 128];
 
 /// A device name split for the card: the name, and the vendor noise or
 /// the kind as a sub-line. "Game (4- TC-HELICON GoXLR)" is "Game" over
