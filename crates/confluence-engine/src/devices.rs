@@ -254,7 +254,7 @@ fn load(
             let looked_up = net.and_then(|net| net.look_up(&n));
             Loaded::Net(n, looked_up)
         }
-        DeviceKind::WasapiRender | DeviceKind::WasapiCapture | DeviceKind::AppCapture => {
+        DeviceKind::WasapiRender | DeviceKind::WasapiCapture | DeviceKind::WasapiLoopback | DeviceKind::AppCapture => {
             let target = match kind {
                 DeviceKind::WasapiRender => {
                     let ep = find_saved_endpoint(Direction::Render, name, endpoint_id)?;
@@ -264,10 +264,15 @@ fn load(
                     let ep = find_saved_endpoint(Direction::Capture, name, endpoint_id)?;
                     Target::Endpoint { id: ep.id, direction: Direction::Capture }
                 }
+                // A loopback captures a playback endpoint: it is found among the render ones.
+                DeviceKind::WasapiLoopback => {
+                    let ep = find_saved_endpoint(Direction::Render, name, endpoint_id)?;
+                    Target::Loopback { id: ep.id }
+                }
                 _ => Target::App { pid: find_process(name).map_err(|e| e.to_string())? },
             };
             let (id, pid) = match &target {
-                Target::Endpoint { id, .. } => (Some(id.clone()), None),
+                Target::Endpoint { id, .. } | Target::Loopback { id } => (Some(id.clone()), None),
                 Target::App { pid } => (None, Some(*pid)),
             };
             Loaded::Wasapi(WasapiStream::open(target).map_err(|e| e.to_string())?, id, pid)
@@ -774,6 +779,16 @@ impl DeviceManager {
             for ep in endpoints(dir).map_err(|e| e.to_string())? {
                 let (inputs, outputs) =
                     if dir == Direction::Capture { (ep.channels as u32, 0) } else { (0, ep.channels as u32) };
+                // Every playback endpoint can also be captured in loopback,
+                // which is an input (what anything playing there sends).
+                if dir == Direction::Render {
+                    out.push(DeviceInfo {
+                        kind: DeviceKind::WasapiLoopback,
+                        name: ep.name.clone(),
+                        inputs: ep.channels as u32,
+                        outputs: 0,
+                    });
+                }
                 out.push(DeviceInfo { kind, name: ep.name, inputs, outputs });
             }
         }

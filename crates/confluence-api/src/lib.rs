@@ -12,7 +12,7 @@ pub use positions::*;
 pub use state::diff;
 
 /// Protocol version. Bump the major part for incompatible changes.
-pub const API_VERSION: u16 = 20;
+pub const API_VERSION: u16 = 21;
 
 /// The oldest protocol this build speaks. The pipe serves any client in
 /// `MIN_API_VERSION..=API_VERSION` (a newer engine for an older client) and
@@ -672,6 +672,9 @@ pub enum DeviceKind {
     NetSend,
     /// Audio received from another Confluence engine, `<peer>/<stream>[:<channels>]`.
     NetReceive,
+    /// Loopback capture of a Windows playback endpoint: what apps play to it
+    /// becomes engine inputs. `name` is the endpoint's friendly name.
+    WasapiLoopback,
 }
 
 impl DeviceKind {
@@ -686,6 +689,7 @@ impl DeviceKind {
             DeviceKind::Vaio => "vaio",
             DeviceKind::NetSend => "net-out",
             DeviceKind::NetReceive => "net-in",
+            DeviceKind::WasapiLoopback => "wasapi-loop",
         }
     }
 
@@ -700,6 +704,7 @@ impl DeviceKind {
             DeviceKind::Vaio,
             DeviceKind::NetSend,
             DeviceKind::NetReceive,
+            DeviceKind::WasapiLoopback,
         ]
         .into_iter()
         .find(|k| k.prefix() == p)
@@ -1250,7 +1255,7 @@ mod tests {
         assert!(!c.is_mutation(), "positions persist in devices.json");
         let s = PositionStatus::Disabled;
         assert_eq!(postcard::from_bytes::<PositionStatus>(&postcard::to_allocvec(&s).unwrap()).unwrap(), s);
-        assert_eq!(API_VERSION, 20);
+        assert_eq!(API_VERSION, 21);
     }
 
     #[test]
@@ -1490,6 +1495,17 @@ mod tests {
             assert_eq!(DeviceKind::from_prefix(k.prefix()), Some(k));
         }
         assert_eq!(DeviceKind::from_prefix("nope"), None);
+    }
+
+    #[test]
+    fn wasapi_loopback_is_appended_and_parses_from_its_prefix() {
+        let last = postcard::to_allocvec(&DeviceKind::NetReceive).unwrap()[0];
+        let loopback = postcard::to_allocvec(&DeviceKind::WasapiLoopback).unwrap()[0];
+        assert_eq!(loopback, last + 1, "appended: older kinds keep their index");
+        assert_eq!(DeviceKind::WasapiLoopback.prefix(), "wasapi-loop");
+        assert_eq!(DeviceKind::from_prefix("wasapi-loop"), Some(DeviceKind::WasapiLoopback));
+        let bytes = postcard::to_allocvec(&DeviceKind::WasapiLoopback).unwrap();
+        assert_eq!(postcard::from_bytes::<DeviceKind>(&bytes).unwrap(), DeviceKind::WasapiLoopback);
     }
 
     #[test]

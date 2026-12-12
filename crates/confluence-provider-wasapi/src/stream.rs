@@ -1,5 +1,6 @@
-//! Event-driven shared-mode streams: endpoint render/capture and per-app
-//! capture (process loopback). Samples are 32-bit float, interleaved.
+//! Event-driven shared-mode streams: endpoint render/capture, endpoint
+//! loopback capture and per-app capture (process loopback). Samples are 32-bit
+//! float, interleaved.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -40,6 +41,11 @@ pub enum Target {
     /// Capture everything an application (and its child processes) plays.
     App {
         pid: u32,
+    },
+    /// Capture what a render endpoint plays (loopback), as input samples.
+    /// `id` is a playback endpoint's id, opened for capture in loopback mode.
+    Loopback {
+        id: String,
     },
 }
 
@@ -286,43 +292,52 @@ fn activate_app(pid: u32) -> Result<IAudioClient, WasapiError> {
     result
 }
 
+/// Opens an endpoint's audio client and negotiates its format. `loopback`
+/// opens a render endpoint for capture: the stream delivers what the endpoint
+/// plays, so its direction is capture even though the endpoint is a playback
+/// one (`endpoint_direction` says which endpoint to open).
+fn open_endpoint(
+    id: &str,
+    endpoint_direction: Direction,
+    loopback: bool,
+) -> Result<(IAudioClient, StreamFormat), WasapiError> {
+    const BUFFER_HNS: i64 = 200_000; // 20 ms
+    let device = device_by_id(id)?;
+    // SAFETY: valid COM objects; the mix format is freed here.
+    unsafe {
+        let client: IAudioClient = device.Activate(CLSCTX_ALL, None).call("IMMDevice::Activate")?;
+        let mix = client.GetMixFormat().call("IAudioClient::GetMixFormat")?;
+        let (channels, rate) = ((*mix).nChannels, (*mix).nSamplesPerSec);
+        let mask = if (*mix).wFormatTag == WAVE_FORMAT_EXTENSIBLE as u16 {
+            (*mix.cast::<WAVEFORMATEXTENSIBLE>()).dwChannelMask
+        } else {
+            0
+        };
+        CoTaskMemFree(Some(mix as *const _));
+        let fmt = float_format(channels, rate, mask);
+        let mut flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+            | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+            | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+        if loopback {
+            flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
+        }
+        client
+            .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, BUFFER_HNS, 0, &fmt.Format, None)
+            .call("IAudioClient::Initialize")?;
+        let mut period = 0i64;
+        client.GetDevicePeriod(Some(&mut period), None).call("IAudioClient::GetDevicePeriod")?;
+        let period_frames = ((period as f64 * rate as f64 / 1e7).round() as usize).max(1);
+        let direction = if loopback { Direction::Capture } else { endpoint_direction };
+        Ok((client, StreamFormat { direction, channels: channels as usize, sample_rate: rate as f64, period_frames }))
+    }
+}
+
 fn open_client(target: &Target) -> Result<(IAudioClient, StreamFormat), WasapiError> {
     const BUFFER_HNS: i64 = 200_000; // 20 ms
     match target {
-        Target::Endpoint { id, direction } => {
-            let device = device_by_id(id)?;
-            // SAFETY: valid COM objects; the mix format is freed here.
-            unsafe {
-                let client: IAudioClient = device.Activate(CLSCTX_ALL, None).call("IMMDevice::Activate")?;
-                let mix = client.GetMixFormat().call("IAudioClient::GetMixFormat")?;
-                let (channels, rate) = ((*mix).nChannels, (*mix).nSamplesPerSec);
-                let mask = if (*mix).wFormatTag == WAVE_FORMAT_EXTENSIBLE as u16 {
-                    (*mix.cast::<WAVEFORMATEXTENSIBLE>()).dwChannelMask
-                } else {
-                    0
-                };
-                CoTaskMemFree(Some(mix as *const _));
-                let fmt = float_format(channels, rate, mask);
-                let flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
-                    | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
-                    | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-                client
-                    .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, BUFFER_HNS, 0, &fmt.Format, None)
-                    .call("IAudioClient::Initialize")?;
-                let mut period = 0i64;
-                client.GetDevicePeriod(Some(&mut period), None).call("IAudioClient::GetDevicePeriod")?;
-                let period_frames = ((period as f64 * rate as f64 / 1e7).round() as usize).max(1);
-                Ok((
-                    client,
-                    StreamFormat {
-                        direction: *direction,
-                        channels: channels as usize,
-                        sample_rate: rate as f64,
-                        period_frames,
-                    },
-                ))
-            }
-        }
+        Target::Endpoint { id, direction } => open_endpoint(id, *direction, false),
+        // A loopback stream captures a playback endpoint.
+        Target::Loopback { id } => open_endpoint(id, Direction::Render, true),
         Target::App { pid } => {
             let client = activate_app(*pid)?;
             let (channels, rate) = (2u16, 48_000u32);
