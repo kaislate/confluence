@@ -71,6 +71,12 @@ impl Widgets {
         }
         out.into_iter().collect()
     }
+
+    /// Replaces every curve and group (a rig recall).
+    pub(super) fn replace(&mut self, curves: Vec<MidiCurve>, groups: Vec<WidgetGroup>) {
+        self.curves = curves.into_iter().map(|c| (c.control, c.curve)).collect();
+        self.groups = groups;
+    }
 }
 
 impl Engine {
@@ -86,12 +92,14 @@ impl Engine {
     /// the choice is visible in the state).
     pub fn set_midi_curve(&mut self, control: MidiControl, curve: ScaleCurve) {
         self.widgets.curves.insert(control, curve);
+        self.rigs.changed();
     }
 
     pub fn remove_midi_curve(&mut self, control: &MidiControl) -> Result<(), EngineError> {
         if self.widgets.curves.remove(control).is_none() {
             return Err(EngineError::NoMidiCurve(control.device.clone(), control.channel, control.cc));
         }
+        self.rigs.changed();
         Ok(())
     }
 
@@ -122,6 +130,7 @@ impl Engine {
             Some(g) => *g = group,
             None => self.widgets.groups.push(group),
         }
+        self.rigs.changed();
         // A set made (or grown) around controls already on settles at once.
         self.settle_radios();
         Ok(())
@@ -167,6 +176,7 @@ impl Engine {
         if self.widgets.groups.len() == before {
             return Err(EngineError::NoWidgetGroup(name.to_string()));
         }
+        self.rigs.changed();
         Ok(())
     }
 

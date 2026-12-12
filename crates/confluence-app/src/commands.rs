@@ -107,6 +107,17 @@ pub enum Edit {
     RemoveWidgetGroup {
         name: String,
     },
+    /// Save the current MIDI setup as a named rig.
+    SaveRig {
+        name: String,
+    },
+    /// Switch to a saved rig.
+    RecallRig {
+        name: String,
+    },
+    DeleteRig {
+        name: String,
+    },
     SetScript {
         name: String,
         source: String,
@@ -209,6 +220,9 @@ impl Edit {
             }
             Edit::SetWidgetGroup { group } => Command::SetWidgetGroup { group: group.clone() },
             Edit::RemoveWidgetGroup { name } => Command::RemoveWidgetGroup { name: name.clone() },
+            Edit::SaveRig { name } => Command::SaveRig { name: name.clone() },
+            Edit::RecallRig { name } => Command::RecallRig { name: name.clone() },
+            Edit::DeleteRig { name } => Command::DeleteRig { name: name.clone() },
             Edit::DeleteScene { name } => Command::DeleteScene { name: name.clone() },
             Edit::SetScript { name, source, enabled } => {
                 Command::SetScript { name: name.clone(), source: source.clone(), enabled: *enabled }
@@ -595,6 +609,9 @@ mod tests {
             Edit::RemoveWidgetGroup { name: "G".into() }.command(),
             Command::RemoveWidgetGroup { name: "G".into() }
         );
+        assert_eq!(Edit::SaveRig { name: "Main".into() }.command(), Command::SaveRig { name: "Main".into() });
+        assert_eq!(Edit::RecallRig { name: "Main".into() }.command(), Command::RecallRig { name: "Main".into() });
+        assert_eq!(Edit::DeleteRig { name: "Main".into() }.command(), Command::DeleteRig { name: "Main".into() });
     }
 
     #[test]

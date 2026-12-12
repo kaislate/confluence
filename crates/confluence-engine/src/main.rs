@@ -297,6 +297,10 @@ mod app {
                 Some(scene) => Command::PutScene { scene: scene.clone() },
                 None => Command::SaveScene { name: name.clone(), morph_ms: *morph_ms },
             },
+            Command::SaveRig { name } => match engine.rig(name.trim()) {
+                Some(rig) => Command::PutRig { rig: rig.clone() },
+                None => cmd.clone(),
+            },
             other => other.clone(),
         }
     }
@@ -428,6 +432,8 @@ mod app {
         st.midi_learning = engine.midi_learning();
         st.midi_curves = engine.midi_curves();
         st.widget_groups = engine.widget_groups().to_vec();
+        st.rigs = engine.rig_infos();
+        st.current_rig = engine.current_rig().map(String::from);
         st.action_lists = engine.action_lists().to_vec();
         st.setlist = engine.setlist_state();
         st.midi_monitor = engine.midi_monitor();
@@ -803,6 +809,7 @@ mod app {
             .collect();
         out.extend(engine.plugin_commands());
         out.extend(engine.scene_commands());
+        out.extend(engine.rig_commands());
         out.extend(engine.midi_commands());
         out.extend(engine.widget_commands());
         out.extend(engine.action_commands());

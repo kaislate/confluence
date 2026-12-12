@@ -32,6 +32,7 @@ mod colours;
 mod labels;
 mod midi_map;
 mod monitor;
+mod rigs;
 mod scenes;
 mod scripts;
 mod widgets;
@@ -128,6 +129,10 @@ pub enum EngineError {
     WidgetNotFinite,
     #[error("no widget group named {0}")]
     NoWidgetGroup(String),
+    #[error("a rig needs a name")]
+    RigName,
+    #[error("no rig named {0}")]
+    NoRig(String),
     #[error("MIDI messages are 1 to 3 bytes")]
     MidiLength,
     // Kept in words: thiserror reads `{...}` as a field of the variant.
@@ -421,6 +426,8 @@ pub struct Engine {
     scenes: scenes::Scenes,
     /// MIDI bindings and learn.
     midi: midi_map::Midi,
+    /// Saved MIDI rigs and the one in force.
+    rigs: rigs::Rigs,
     /// Scaling curves and widget groups.
     widgets: widgets::Widgets,
     /// Action lists, the setlist and what they run.
@@ -515,6 +522,7 @@ impl Engine {
             edits_held: std::collections::BTreeMap::new(),
             scenes: scenes::Scenes::default(),
             midi: midi_map::Midi::default(),
+            rigs: rigs::Rigs::default(),
             widgets: widgets::Widgets::default(),
             actions: actions::Actions::default(),
             monitor: monitor::Monitor::new(),
@@ -1137,6 +1145,8 @@ impl Engine {
         }
         self.scenes.remap(mv);
         self.midi.remap(mv);
+        // The recalled rig's bindings named the old channels.
+        self.rigs.changed();
         self.plan_dirty |= self.buses > 0;
     }
 
@@ -1711,6 +1721,11 @@ impl Engine {
             | Command::RemoveMidiCurve { .. }
             | Command::SetWidgetGroup { .. }
             | Command::RemoveWidgetGroup { .. } => self.widget_command(cmd),
+            Command::ListRigs
+            | Command::SaveRig { .. }
+            | Command::RecallRig { .. }
+            | Command::DeleteRig { .. }
+            | Command::PutRig { .. } => self.rig_command(cmd),
             Command::SaveScene { .. }
             | Command::PutScene { .. }
             | Command::DeleteScene { .. }

@@ -37,6 +37,14 @@ impl Midi {
             (b.input, b.output) = (mv.input(b.input), mv.output(b.output));
         }
     }
+
+    /// Replaces every binding (a rig recall): what the controls last showed is
+    /// forgotten, so feedback brings them in line, and a pending learn stops.
+    pub(super) fn replace_bindings(&mut self, bindings: Vec<MidiBinding>) {
+        self.bindings = bindings;
+        self.last.clear();
+        self.learning = None;
+    }
 }
 
 impl Engine {
@@ -63,6 +71,7 @@ impl Engine {
         self.midi.bindings.retain(|x| key(x) != k);
         self.midi.last.remove(&k); // its route's value is sent on the next feedback
         self.midi.bindings.push(b);
+        self.rigs.changed();
     }
 
     pub fn remove_midi_binding(&mut self, device: &str, channel: u8, cc: u8) -> Result<(), EngineError> {
@@ -71,6 +80,7 @@ impl Engine {
         if self.midi.bindings.len() == before {
             return Err(EngineError::NoMidiBinding(device.to_string(), channel, cc));
         }
+        self.rigs.changed();
         Ok(())
     }
 

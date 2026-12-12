@@ -751,6 +751,12 @@ fn render(resp: &Response) -> String {
             i.net.as_deref().unwrap_or("off")
         ),
         Response::Latency { frames } => format!("{frames} frames"),
+        Response::Rigs(r) if r.is_empty() => "no rigs".into(),
+        Response::Rigs(r) => r
+            .iter()
+            .map(|x| format!("{}  {} bindings, {} curves, {} groups", x.name, x.bindings, x.curves, x.groups))
+            .collect::<Vec<_>>()
+            .join("\n"),
     }
 }
 
@@ -950,6 +956,9 @@ fn render_change(c: &Change) -> String {
         ),
         Change::MidiMonitorChanged(entries) => format!("MIDI monitor: {} messages", entries.len()),
         Change::MidiMonitorAppended(entries) => format!("MIDI monitor: {} new messages", entries.len()),
+        Change::RigsChanged(rigs, current) => {
+            format!("{} rigs, current: {}", rigs.len(), current.as_deref().unwrap_or("none"))
+        }
     }
 }
 
@@ -1242,6 +1251,8 @@ v7  slot #3 removed"
             action_lists: Vec::new(),
             setlist: confluence_api::SetlistState::default(),
             midi_monitor: Vec::new(),
+            rigs: Vec::new(),
+            current_rig: None,
         };
         let text = render_midi(&st);
         assert!(text.contains("nanoKONTROL2"), "{text}");
