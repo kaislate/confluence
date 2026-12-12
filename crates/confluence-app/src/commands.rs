@@ -94,6 +94,12 @@ pub enum Edit {
         cc: u8,
         curve: confluence_api::ScaleCurve,
     },
+    /// Forget a control's curve (it goes back to linear).
+    RemoveMidiCurve {
+        device: String,
+        channel: u8,
+        cc: u8,
+    },
     /// Add or replace a gang or radio group.
     SetWidgetGroup {
         group: confluence_api::WidgetGroup,
@@ -180,6 +186,9 @@ impl Edit {
             }
             Edit::SetMidiCurve { device, channel, cc, curve } => {
                 Command::SetMidiCurve { device: device.clone(), channel: *channel, cc: *cc, curve: *curve }
+            }
+            Edit::RemoveMidiCurve { device, channel, cc } => {
+                Command::RemoveMidiCurve { device: device.clone(), channel: *channel, cc: *cc }
             }
             Edit::SetWidgetGroup { group } => Command::SetWidgetGroup { group: group.clone() },
             Edit::RemoveWidgetGroup { name } => Command::RemoveWidgetGroup { name: name.clone() },
@@ -548,6 +557,10 @@ mod tests {
                 cc: 7,
                 curve: confluence_api::ScaleCurve::SCurve
             }
+        );
+        assert_eq!(
+            Edit::RemoveMidiCurve { device: "Pad".into(), channel: 1, cc: 7 }.command(),
+            Command::RemoveMidiCurve { device: "Pad".into(), channel: 1, cc: 7 }
         );
         let group = confluence_api::WidgetGroup::new(
             "G",

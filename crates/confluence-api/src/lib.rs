@@ -75,6 +75,12 @@ pub fn shape(resp: Response, version: u16) -> Response {
             w.version = version;
             Response::Welcome(w)
         }
+        // One undecodable change fails the whole event, and with it the
+        // subscription: send only what this client knows.
+        Response::Event(Event::Changed { version: v, mut changes }) => {
+            changes.retain(|c| c.since() <= version);
+            Response::Event(Event::Changed { version: v, changes })
+        }
         other => other,
     }
 }
@@ -1091,6 +1097,19 @@ pub enum Change {
     WidgetsChanged(Vec<MidiCurve>, Vec<WidgetGroup>),
 }
 
+impl Change {
+    /// The API version that introduced it. A client below it cannot decode
+    /// the variant: postcard fails the whole frame on an unknown one, so
+    /// [`shape`] drops it for such clients.
+    pub fn since(&self) -> u16 {
+        match self {
+            Change::WidgetsChanged(..) => 22,
+            // Every other change is in the oldest supported client's enum.
+            _ => 13,
+        }
+    }
+}
+
 /// Peak and RMS of every slot channel, one byte each (see [`meter_byte`]).
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 pub struct MeterFrame {
@@ -1509,6 +1528,30 @@ mod tests {
         for c in [Capability::Meters, Capability::AudioTap] {
             assert!(c.since() <= API_VERSION, "{c:?} must fit the current version");
         }
+    }
+
+    #[test]
+    fn a_widgets_change_is_trimmed_to_clients_that_cannot_decode_it() {
+        let event = |changes| Response::Event(Event::Changed { version: 7, changes });
+        let point = Change::PointRemoved { input: 0, output: 1 };
+        let widgets = Change::WidgetsChanged(
+            vec![MidiCurve {
+                control: MidiControl { device: "Pad".into(), channel: 1, cc: 7 },
+                curve: ScaleCurve::SCurve,
+            }],
+            vec![WidgetGroup::new(
+                "G",
+                WidgetKind::Gang,
+                WidgetMember::direct(MidiControl { device: "Pad".into(), channel: 1, cc: 7 }),
+            )],
+        );
+        assert_eq!(
+            shape(event(vec![point.clone(), widgets.clone()]), 21),
+            event(vec![point.clone()]),
+            "a v21 client cannot decode WidgetsChanged: sending it would lose the subscription"
+        );
+        assert_eq!(shape(event(vec![point.clone(), widgets.clone()]), 22), event(vec![point, widgets]), "v22 knows it");
+        assert_eq!(Change::WidgetsChanged(Vec::new(), Vec::new()).since(), 22);
     }
 
     #[test]

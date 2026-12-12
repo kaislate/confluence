@@ -32,30 +32,37 @@ impl Widgets {
     }
 
     /// The value each control takes when `moved` arrives at `value` (0..=1):
-    /// the moved control itself, then its group fellows. A gang member follows
-    /// with its own offset and scale; in a radio set, turning a member on turns
-    /// every other off (turning it off selects nothing else).
+    /// the moved control itself, then its group fellows.
+    ///
+    /// A gang has one value behind it, and each member shows it through its own
+    /// offset and scale. The moved member's transform is inverted to recover
+    /// that value, so moving any member leaves the others where they were
+    /// (bar clamping). A member with scale 0 shows a constant and carries no
+    /// group value: moving it moves only itself.
+    ///
+    /// In a radio set, a value past halfway turns every other member off. A
+    /// value below it just dims that member: turning it down selects nothing.
     pub(super) fn follow(&self, moved: &MidiControl, value: f32) -> Vec<(MidiControl, f32)> {
         let value = value.clamp(0.0, 1.0);
         let mut out = BTreeMap::new();
         out.insert(moved.clone(), value);
         for g in &self.groups {
-            if g.member(moved).is_none() {
-                continue;
-            }
+            let Some(m) = g.member(moved) else { continue };
             match g.kind {
                 WidgetKind::Gang => {
-                    for m in &g.members {
-                        if &m.control != moved {
-                            out.insert(m.control.clone(), m.follow(value));
-                        }
+                    if m.scale.abs() <= f32::EPSILON {
+                        continue;
+                    }
+                    let group = (value - m.offset) / m.scale;
+                    for x in &g.members {
+                        out.insert(x.control.clone(), x.follow(group));
                     }
                 }
                 WidgetKind::Radio => {
                     if value >= 0.5 {
-                        for m in &g.members {
-                            if &m.control != moved {
-                                out.insert(m.control.clone(), 0.0);
+                        for x in &g.members {
+                            if &x.control != moved {
+                                out.insert(x.control.clone(), 0.0);
                             }
                         }
                     }
@@ -89,22 +96,69 @@ impl Engine {
     }
 
     /// Adds or replaces a widget group by name. A group needs a name and at
-    /// least one member; a control appears at most once in it.
+    /// least one member; a radio set needs two (it keeps exactly one on); a
+    /// control appears at most once; offsets and scales are finite.
     pub fn set_widget_group(&mut self, mut group: WidgetGroup) -> Result<(), EngineError> {
         group.name = group.name.trim().to_string();
         if group.name.is_empty() {
             return Err(EngineError::WidgetName);
         }
-        let mut seen = std::collections::BTreeSet::new();
-        group.members.retain(|m| seen.insert(m.control.clone()));
-        if group.members.is_empty() || group.members.iter().any(|m| !m.offset.is_finite() || !m.scale.is_finite()) {
+        if group.members.is_empty() {
             return Err(EngineError::WidgetMembers);
+        }
+        if group.kind == WidgetKind::Radio && group.members.len() < 2 {
+            return Err(EngineError::WidgetRadioMembers);
+        }
+        if group.members.iter().any(|m| !m.offset.is_finite() || !m.scale.is_finite()) {
+            return Err(EngineError::WidgetNotFinite);
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for m in &group.members {
+            if !seen.insert(m.control.clone()) {
+                return Err(EngineError::WidgetDuplicate(m.control.device.clone(), m.control.channel, m.control.cc));
+            }
         }
         match self.widgets.groups.iter_mut().find(|g| g.name == group.name) {
             Some(g) => *g = group,
             None => self.widgets.groups.push(group),
         }
+        // A set made (or grown) around controls already on settles at once.
+        self.settle_radios();
         Ok(())
+    }
+
+    /// Makes each radio set hold at most one member on (past halfway): when
+    /// several are, the one highest up stays and the rest are turned off. A
+    /// set with none on stays all off: turning the selected member down
+    /// selects nothing. Returns the route changes made.
+    ///
+    /// Run after anything that can turn several on at once: making or growing
+    /// a set, recalling a scene, and restoring the journal.
+    pub fn settle_radios(&mut self) -> Vec<Command> {
+        let mut out = Vec::new();
+        for i in 0..self.widgets.groups.len() {
+            if self.widgets.groups[i].kind != WidgetKind::Radio {
+                continue;
+            }
+            let members = self.widgets.groups[i].members.clone();
+            let values: Vec<f32> = members.iter().map(|m| self.control_value(&m.control)).collect();
+            let mut winner: Option<usize> = None;
+            for (j, v) in values.iter().enumerate() {
+                if *v < 0.5 {
+                    continue;
+                }
+                if winner.is_none_or(|w| *v > values[w]) {
+                    winner = Some(j);
+                }
+            }
+            let Some(winner) = winner else { continue };
+            for (j, m) in members.iter().enumerate() {
+                if j != winner && values[j] >= 0.5 {
+                    self.set_control(&m.control, 0.0, &mut out);
+                }
+            }
+        }
+        out
     }
 
     pub fn remove_widget_group(&mut self, name: &str) -> Result<(), EngineError> {
@@ -184,6 +238,35 @@ mod tests {
         let out: BTreeMap<_, _> = w.follow(&b, 0.0).into_iter().collect();
         assert_eq!(out[&a], 0.0, "a member drives the others too");
         assert_eq!(out[&c], 0.0, "0 * 2 - 0.5, clamped");
+    }
+
+    #[test]
+    fn a_gang_round_trips_through_any_member() {
+        let (a, b, c) = (control("A", 1), control("B", 2), control("C", 3));
+        let w = Widgets {
+            curves: BTreeMap::new(),
+            groups: vec![WidgetGroup {
+                name: "G".into(),
+                kind: WidgetKind::Gang,
+                members: vec![
+                    WidgetMember::direct(a.clone()),
+                    WidgetMember { control: b.clone(), offset: 0.25, scale: 0.5 },
+                    WidgetMember { control: c.clone(), offset: 0.3, scale: 0.0 },
+                ],
+            }],
+        };
+        let there: BTreeMap<_, _> = w.follow(&a, 0.8).into_iter().collect();
+        assert_eq!((there[&a], there[&b]), (0.8, 0.65));
+        // B shows 0.65: moving it back there returns the group to where it
+        // was instead of jumping A to B's shaped value.
+        let back: BTreeMap<_, _> = w.follow(&b, there[&b]).into_iter().collect();
+        assert_eq!(back.len(), there.len());
+        for (control, value) in &there {
+            assert!((back[control] - value).abs() < 1e-6, "{control:?}: {} != {value}", back[control]);
+        }
+        // A member with scale 0 shows a constant and carries no group value.
+        let alone: BTreeMap<_, _> = w.follow(&c, 0.9).into_iter().collect();
+        assert_eq!(alone, BTreeMap::from([(c, 0.9)]), "it moves only itself");
     }
 
     #[test]

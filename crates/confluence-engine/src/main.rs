@@ -856,6 +856,9 @@ mod app {
                 }
             }
         }
+        // Groups replay before the points they govern: a radio set may have
+        // been left with several members on, so settle it once at the end.
+        engine.settle_radios();
         let plugin_dirs = match &args.clap_path {
             Some(dirs) => std::env::split_paths(dirs).collect(),
             None => plugins::default_dirs(),
