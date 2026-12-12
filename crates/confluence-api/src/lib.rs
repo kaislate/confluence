@@ -677,30 +677,18 @@ pub enum Trigger {
 /// One step of an action list. A failing step is reported and the list goes on.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Action {
-    RecallScene {
-        name: String,
-    },
+    /// Recalls a scene. Unlike a client's [`Command::RecallScene`], it does not
+    /// trigger action lists (no cascade).
+    RecallScene { name: String },
     /// Sends a short MIDI message (1 to 3 bytes) to `device`'s output.
-    Midi {
-        device: String,
-        bytes: Vec<u8>,
-    },
+    Midi { device: String, bytes: Vec<u8> },
     /// Sets a loaded plugin's parameter (`bus_at`: the bus's first send column).
-    SetParam {
-        bus_at: u32,
-        param: u32,
-        value: f64,
-    },
+    SetParam { bus_at: u32, param: u32, value: f64 },
     /// Sets a route's gain, keeping its mute and phase.
-    RouteGain {
-        input: u32,
-        output: u32,
-        gain_db: f32,
-    },
-    /// Waits this long before the next action.
-    Wait {
-        ms: u32,
-    },
+    RouteGain { input: u32, output: u32, gain_db: f32 },
+    /// Waits this long before the next action. Waits are not saved: an engine
+    /// restart drops the rest of the run.
+    Wait { ms: u32 },
 }
 
 /// Longest an action list waits between two actions.
@@ -770,6 +758,8 @@ impl MidiKind {
 pub struct MidiMonitorEntry {
     /// Milliseconds since the engine started.
     pub at_ms: u64,
+    /// The input's name, cut to [`MIDI_MONITOR_DEVICE_MAX`] bytes at a
+    /// character boundary (the engine keeps the log allocation-free).
     pub device: String,
     /// 1 to 16 for channel messages, 0 otherwise.
     pub channel: u8,
@@ -782,6 +772,10 @@ pub struct MidiMonitorEntry {
 
 /// Entries the MIDI monitor keeps: the oldest fall off.
 pub const MIDI_MONITOR_CAPACITY: usize = 256;
+
+/// Longest device name a monitor entry keeps, in bytes: a longer one is cut
+/// at a character boundary (the engine stores entries in a fixed-size ring).
+pub const MIDI_MONITOR_DEVICE_MAX: usize = 48;
 
 /// Which insert bus a command means.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1253,8 +1247,11 @@ pub enum Change {
     WidgetsChanged(Vec<MidiCurve>, Vec<WidgetGroup>),
     /// The action lists and the setlist changed.
     ActionsChanged(Vec<ActionList>, SetlistState),
-    /// The MIDI monitor's entries changed (sent whole: it is bounded).
+    /// The MIDI monitor changed as a whole: it was cleared or restarted.
     MidiMonitorChanged(Vec<MidiMonitorEntry>),
+    /// New MIDI monitor entries were appended; the oldest fall off past
+    /// [`MIDI_MONITOR_CAPACITY`].
+    MidiMonitorAppended(Vec<MidiMonitorEntry>),
 }
 
 impl Change {
@@ -1264,7 +1261,7 @@ impl Change {
     pub fn since(&self) -> u16 {
         match self {
             Change::WidgetsChanged(..) => 22,
-            Change::ActionsChanged(..) | Change::MidiMonitorChanged(..) => 23,
+            Change::ActionsChanged(..) | Change::MidiMonitorChanged(..) | Change::MidiMonitorAppended(..) => 23,
             // Every other change is in the oldest supported client's enum.
             _ => 13,
         }
@@ -1601,7 +1598,8 @@ mod tests {
         assert!(!c.is_mutation(), "positions persist in devices.json");
         let s = PositionStatus::Disabled;
         assert_eq!(postcard::from_bytes::<PositionStatus>(&postcard::to_allocvec(&s).unwrap()).unwrap(), s);
-        assert_eq!(API_VERSION, 23);
+        assert_eq!(API_VERSION, 23, "bump once per batch of appended API");
+        assert_eq!(MIN_API_VERSION, 13, "a change filtered by shape() keeps the window open");
     }
 
     #[test]
@@ -1692,27 +1690,68 @@ mod tests {
     }
 
     #[test]
-    fn a_widgets_change_is_trimmed_to_clients_that_cannot_decode_it() {
+    fn a_change_a_client_cannot_decode_is_trimmed_from_an_event() {
         let event = |changes| Response::Event(Event::Changed { version: 7, changes });
         let point = Change::PointRemoved { input: 0, output: 1 };
+        let control = MidiControl { device: "Pad".into(), channel: 1, cc: 7 };
         let widgets = Change::WidgetsChanged(
-            vec![MidiCurve {
-                control: MidiControl { device: "Pad".into(), channel: 1, cc: 7 },
-                curve: ScaleCurve::SCurve,
-            }],
-            vec![WidgetGroup::new(
-                "G",
-                WidgetKind::Gang,
-                WidgetMember::direct(MidiControl { device: "Pad".into(), channel: 1, cc: 7 }),
-            )],
+            vec![MidiCurve { control: control.clone(), curve: ScaleCurve::SCurve }],
+            vec![WidgetGroup::new("G", WidgetKind::Gang, WidgetMember::direct(control))],
         );
+        let actions = Change::ActionsChanged(
+            vec![ActionList {
+                name: "Intro".into(),
+                trigger: Trigger::Marker("End".into()),
+                actions: vec![Action::Wait { ms: 1 }],
+            }],
+            SetlistState::default(),
+        );
+        let monitor = Change::MidiMonitorChanged(Vec::new());
+        let appended = Change::MidiMonitorAppended(Vec::new());
+        let all = || vec![point.clone(), widgets.clone(), actions.clone(), monitor.clone(), appended.clone()];
         assert_eq!(
-            shape(event(vec![point.clone(), widgets.clone()]), 21),
+            shape(event(all()), 21),
             event(vec![point.clone()]),
             "a v21 client cannot decode WidgetsChanged: sending it would lose the subscription"
         );
-        assert_eq!(shape(event(vec![point.clone(), widgets.clone()]), 22), event(vec![point, widgets]), "v22 knows it");
-        assert_eq!(Change::WidgetsChanged(Vec::new(), Vec::new()).since(), 22);
+        assert_eq!(
+            shape(event(all()), 22),
+            event(vec![point.clone(), widgets.clone()]),
+            "a v22 client knows the widgets but not the action or monitor changes"
+        );
+        assert_eq!(shape(event(all()), API_VERSION), event(all()), "the current version knows them all");
+    }
+
+    #[test]
+    fn change_variants_are_append_only() {
+        let param =
+            postcard::to_allocvec(&Change::ParamChanged { bus: 0, id: 0, value: 0.0, text: String::new() }).unwrap()[0];
+        let widgets = postcard::to_allocvec(&Change::WidgetsChanged(Vec::new(), Vec::new())).unwrap()[0];
+        let actions = postcard::to_allocvec(&Change::ActionsChanged(Vec::new(), SetlistState::default())).unwrap()[0];
+        let monitor = postcard::to_allocvec(&Change::MidiMonitorChanged(Vec::new())).unwrap()[0];
+        let appended = postcard::to_allocvec(&Change::MidiMonitorAppended(Vec::new())).unwrap()[0];
+        assert_eq!(
+            (widgets, actions, monitor, appended),
+            (param + 1, param + 2, param + 3, param + 4),
+            "every change keeps its index: older events still decode"
+        );
+        assert_eq!((widgets_change().since(), actions_change().since()), (22, 23));
+        for c in [widgets_change(), actions_change(), monitor_change(), appended_change()] {
+            assert!(c.since() <= API_VERSION, "{c:?} must fit the current version");
+        }
+    }
+
+    fn widgets_change() -> Change {
+        Change::WidgetsChanged(Vec::new(), Vec::new())
+    }
+    fn actions_change() -> Change {
+        Change::ActionsChanged(Vec::new(), SetlistState::default())
+    }
+    fn monitor_change() -> Change {
+        Change::MidiMonitorChanged(Vec::new())
+    }
+    fn appended_change() -> Change {
+        Change::MidiMonitorAppended(Vec::new())
     }
 
     #[test]

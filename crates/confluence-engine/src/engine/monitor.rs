@@ -5,15 +5,15 @@
 use std::collections::VecDeque;
 use std::time::Instant;
 
-use confluence_api::{MidiKind, MidiMonitorEntry, MIDI_MONITOR_CAPACITY};
+use confluence_api::{MidiKind, MidiMonitorEntry, MIDI_MONITOR_CAPACITY, MIDI_MONITOR_DEVICE_MAX};
 
 use crate::midi::MidiEvent;
 
 use super::Engine;
 
 /// Longest device name kept per entry, in bytes (names are short; a longer one
-/// is cut at a character boundary).
-const DEVICE_MAX: usize = 48;
+/// is cut at a character boundary). See [`MIDI_MONITOR_DEVICE_MAX`].
+const DEVICE_MAX: usize = MIDI_MONITOR_DEVICE_MAX;
 
 /// One received message, stored without a heap allocation.
 #[derive(Clone, Copy)]
@@ -42,15 +42,24 @@ impl Default for Entry {
 }
 
 /// The MIDI monitor's ring. `record` runs on the receive path: it only copies
-/// bytes into an entry already in the ring.
+/// bytes into an entry already in the ring. Device names are cut to
+/// [`MIDI_MONITOR_DEVICE_MAX`] bytes at a character boundary.
 pub(super) struct Monitor {
     origin: Instant,
     entries: VecDeque<Entry>,
+    /// `entries` as the API sees them, rebuilt only after the ring changed.
+    cached: Vec<MidiMonitorEntry>,
+    dirty: bool,
 }
 
 impl Monitor {
     pub(super) fn new() -> Monitor {
-        Monitor { origin: Instant::now(), entries: VecDeque::with_capacity(MIDI_MONITOR_CAPACITY) }
+        Monitor {
+            origin: Instant::now(),
+            entries: VecDeque::with_capacity(MIDI_MONITOR_CAPACITY),
+            cached: Vec::new(),
+            dirty: false,
+        }
     }
 
     /// Records `ev` at `now`; the oldest entry falls off when full.
@@ -90,32 +99,40 @@ impl Monitor {
             self.entries.pop_front();
         }
         self.entries.push_back(entry);
+        self.dirty = true;
     }
 
-    /// The entries, oldest first, for publishing.
-    pub(super) fn entries(&self) -> Vec<MidiMonitorEntry> {
-        self.entries
-            .iter()
-            .map(|e| MidiMonitorEntry {
-                at_ms: e.at_ms,
-                device: String::from_utf8_lossy(&e.device[..e.device_len as usize]).into_owned(),
-                channel: e.channel,
-                kind: e.kind,
-                number: e.number,
-                value: e.value,
-            })
-            .collect()
+    /// The entries, oldest first, for publishing: converted once per change,
+    /// not once per publish.
+    pub(super) fn entries(&mut self) -> &[MidiMonitorEntry] {
+        if self.dirty {
+            self.cached = self
+                .entries
+                .iter()
+                .map(|e| MidiMonitorEntry {
+                    at_ms: e.at_ms,
+                    device: String::from_utf8_lossy(&e.device[..e.device_len as usize]).into_owned(),
+                    channel: e.channel,
+                    kind: e.kind,
+                    number: e.number,
+                    value: e.value,
+                })
+                .collect();
+            self.dirty = false;
+        }
+        &self.cached
     }
 
     pub(super) fn clear(&mut self) {
         self.entries.clear();
+        self.dirty = true;
     }
 }
 
 impl Engine {
     /// The MIDI monitor's latest entries, oldest first.
-    pub fn midi_monitor(&self) -> Vec<MidiMonitorEntry> {
-        self.monitor.entries()
+    pub fn midi_monitor(&mut self) -> Vec<MidiMonitorEntry> {
+        self.monitor.entries().to_vec()
     }
 
     /// Empties the MIDI monitor.

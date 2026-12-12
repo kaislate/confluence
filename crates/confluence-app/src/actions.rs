@@ -129,16 +129,19 @@ impl ActionsUi {
                 (!device.is_empty() && (1..=3).contains(&bytes.len()))
                     .then(|| Action::Midi { device: device.to_string(), bytes })
             }
-            ActionKind::SetParam => Some(Action::SetParam {
-                bus_at: self.bus_at.trim().parse().ok()?,
-                param: self.param.trim().parse().ok()?,
-                value: self.param_value.trim().parse().ok()?,
-            }),
-            ActionKind::RouteGain => Some(Action::RouteGain {
-                input: self.route_in.trim().parse().ok()?,
-                output: self.route_out.trim().parse().ok()?,
-                gain_db: self.route_db.trim().parse().ok()?,
-            }),
+            ActionKind::SetParam => {
+                let bus_at = self.bus_at.trim().parse().ok()?;
+                let param = self.param.trim().parse().ok()?;
+                let value: f64 = self.param_value.trim().parse().ok()?;
+                // "NaN" and "inf" parse, but would poison the plugin's value.
+                value.is_finite().then_some(Action::SetParam { bus_at, param, value })
+            }
+            ActionKind::RouteGain => {
+                let input = self.route_in.trim().parse().ok()?;
+                let output = self.route_out.trim().parse().ok()?;
+                let gain_db: f32 = self.route_db.trim().parse().ok()?;
+                gain_db.is_finite().then_some(Action::RouteGain { input, output, gain_db })
+            }
             ActionKind::Wait => {
                 let ms: u32 = self.wait_ms.trim().parse().ok()?;
                 (ms <= MAX_ACTION_WAIT_MS).then_some(Action::Wait { ms })
@@ -339,7 +342,11 @@ pub fn show(ui: &mut egui::Ui, state: &State, w: &mut ActionsUi, skin: &GearSkin
         }
         action_form(ui, w);
         let list = ActionList { name: w.name.trim().to_string(), trigger: w.trigger(), actions: w.actions.clone() };
-        let ok = !list.name.is_empty();
+        let trigger_ok = match &list.trigger {
+            Trigger::Scene(s) | Trigger::Marker(s) => !s.is_empty(),
+            Trigger::SongPart { song, part } => !song.is_empty() && !part.is_empty(),
+        };
+        let ok = !list.name.is_empty() && trigger_ok;
         ui.horizontal(|ui| {
             let save = ui.add_enabled(ok, egui::Button::new("Save list"));
             save.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ok, "Save list"));
@@ -391,6 +398,8 @@ mod tests {
             scripts: Vec::new(),
             peers: Vec::new(),
             positions: Vec::new(),
+            midi_curves: Vec::new(),
+            widget_groups: Vec::new(),
             action_lists: Vec::new(),
             setlist: SetlistState {
                 songs: vec![Song { name: "One".into(), parts: vec!["Verse".into(), "Chorus".into()] }],

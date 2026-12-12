@@ -141,8 +141,12 @@ pub enum EngineError {
     Tap(String),
     #[error("an action list needs a name")]
     ActionName,
+    #[error("an action trigger needs a name")]
+    ActionTrigger,
     #[error("an action waits 0 to 60 s")]
     ActionWait,
+    #[error("an action's value must be a finite number")]
+    ActionNotFinite,
     #[error("no action list named {0}")]
     NoActionList(String),
     #[error("a setlist song needs a name")]
@@ -3694,6 +3698,34 @@ mod tests {
     }
 
     #[test]
+    fn a_scene_recalled_by_an_action_does_not_cascade() {
+        use confluence_api::{Action, Trigger};
+        let (mut e, _audio) = small();
+        route(&mut e, 0, 1);
+        e.handle(&Command::SaveScene { name: "A".into(), morph_ms: 0 });
+        e.handle(&Command::SaveScene { name: "B".into(), morph_ms: 0 });
+        e.put_action_list(action_list(
+            "from a",
+            Trigger::Scene("A".into()),
+            vec![Action::RecallScene { name: "B".into() }],
+        ))
+        .unwrap();
+        e.put_action_list(action_list(
+            "from b",
+            Trigger::Scene("B".into()),
+            vec![Action::RouteGain { input: 0, output: 1, gain_db: -6.0 }],
+        ))
+        .unwrap();
+        assert_eq!(e.handle(&Command::RecallScene { name: "A".into() }), Response::Ok);
+        assert_eq!(e.current_scene(), Some("B"), "A's list recalled B");
+        assert_eq!(
+            e.matrix.point(0, 1).unwrap().gain_db,
+            0.0,
+            "B's own trigger did not run: an action recall does not cascade"
+        );
+    }
+
+    #[test]
     fn a_song_part_change_runs_its_list_and_a_wait_holds_only_that_list() {
         use confluence_api::{Action, Setlist, Song, Trigger};
         let (mut e, _audio) = small();
@@ -3741,6 +3773,9 @@ mod tests {
         e.fire_marker("Go", Instant::now());
         assert_eq!(e.matrix.point(0, 1).unwrap().gain_db, -3.0, "after the failure");
         assert_eq!(e.take_action_failures().len(), 1);
+        let notices = e.action_notices();
+        assert_eq!(notices.len(), 1, "the failure is shown, not only logged: {notices:?}");
+        assert!(notices[0].contains("failed") && notices[0].contains("no route"), "{notices:?}");
         assert_eq!(e.take_action_midi(), vec![("Pad".to_string(), vec![0xB0, 7, 100])]);
     }
 
@@ -3753,6 +3788,40 @@ mod tests {
             err(&mut e, action_list(" ", Trigger::Marker("x".into()), Vec::new())),
             "an action list needs a name"
         );
+        assert_eq!(
+            err(&mut e, action_list("a", Trigger::Marker("  ".into()), Vec::new())),
+            "an action trigger needs a name"
+        );
+        assert_eq!(
+            err(&mut e, action_list("a", Trigger::SongPart { song: "One".into(), part: " ".into() }, Vec::new())),
+            "an action trigger needs a name"
+        );
+        assert_eq!(
+            err(
+                &mut e,
+                action_list(
+                    "a",
+                    Trigger::Marker("x".into()),
+                    vec![Action::RouteGain { input: 0, output: 1, gain_db: f32::NAN }]
+                )
+            ),
+            "an action's value must be a finite number"
+        );
+        assert_eq!(
+            err(
+                &mut e,
+                action_list(
+                    "a",
+                    Trigger::Marker("x".into()),
+                    vec![Action::SetParam { bus_at: 0, param: 1, value: f64::INFINITY }]
+                )
+            ),
+            "an action's value must be a finite number"
+        );
+        e.put_action_list(action_list(" kept ", Trigger::Marker("x".into()), Vec::new())).unwrap();
+        assert_eq!(e.action_lists()[0].name, "kept", "names are stored trimmed");
+        e.delete_action_list(" kept ").unwrap();
+        assert!(e.action_lists().is_empty(), "delete finds it by its trimmed name");
         assert_eq!(
             err(
                 &mut e,

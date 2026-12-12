@@ -949,6 +949,7 @@ fn render_change(c: &Change) -> String {
             }
         ),
         Change::MidiMonitorChanged(entries) => format!("MIDI monitor: {} messages", entries.len()),
+        Change::MidiMonitorAppended(entries) => format!("MIDI monitor: {} new messages", entries.len()),
     }
 }
 

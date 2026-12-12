@@ -431,6 +431,7 @@ mod app {
         st.action_lists = engine.action_lists().to_vec();
         st.setlist = engine.setlist_state();
         st.midi_monitor = engine.midi_monitor();
+        st.notices.extend(engine.action_notices());
         st.scripts = engine.script_infos();
         st.scenes = engine.scene_infos();
         st.current_scene = engine.current_scene().map(String::from);

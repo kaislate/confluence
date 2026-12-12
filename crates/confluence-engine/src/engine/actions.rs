@@ -2,6 +2,10 @@
 //! setlist part change or a named marker), with waits, and the setlist that
 //! drives part changes. Actions run one at a time per list; a failing step is
 //! reported and the rest still run.
+//!
+//! A scene recalled *by an action* does not trigger action lists: only a
+//! client's `RecallScene` does (a cascade could loop). Runs live in memory:
+//! restarting the engine drops the waits and steps still pending.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -15,6 +19,9 @@ use super::{BusPlugin, Engine, EngineError};
 
 /// Most MIDI messages queued for the engine process before the oldest go.
 const MIDI_OUT_MAX: usize = 1024;
+
+/// How long a failed step stays a notice in the published state.
+const FAILURE_NOTICE: Duration = Duration::from_secs(10);
 
 /// One action list run in progress.
 struct Run {
@@ -97,6 +104,8 @@ pub(super) struct Actions {
     journal: Vec<Command>,
     /// Failures not reported yet.
     failures: Vec<Failure>,
+    /// Failure notices and when each stops being shown.
+    notices: Vec<(Instant, String)>,
 }
 
 fn same_trigger(a: &Trigger, b: &Trigger) -> bool {
@@ -121,10 +130,20 @@ fn checked(mut list: ActionList) -> Result<ActionList, EngineError> {
             Trigger::SongPart { song: song.trim().to_string(), part: part.trim().to_string() }
         }
     };
+    let trigger_ok = match &list.trigger {
+        Trigger::Scene(s) | Trigger::Marker(s) => !s.is_empty(),
+        Trigger::SongPart { song, part } => !song.is_empty() && !part.is_empty(),
+    };
+    if !trigger_ok {
+        return Err(EngineError::ActionTrigger);
+    }
     for a in &list.actions {
         match a {
             Action::Midi { bytes, .. } if bytes.is_empty() || bytes.len() > 3 => return Err(EngineError::MidiLength),
             Action::Wait { ms } if *ms > MAX_ACTION_WAIT_MS => return Err(EngineError::ActionWait),
+            // A non-finite value would poison the gain conversion or the plugin.
+            Action::RouteGain { gain_db, .. } if !gain_db.is_finite() => return Err(EngineError::ActionNotFinite),
+            Action::SetParam { value, .. } if !value.is_finite() => return Err(EngineError::ActionNotFinite),
             _ => {}
         }
     }
@@ -143,6 +162,7 @@ impl Engine {
     }
 
     pub fn delete_action_list(&mut self, name: &str) -> Result<(), EngineError> {
+        let name = name.trim();
         let before = self.actions.lists.len();
         self.actions.lists.retain(|l| l.name != name);
         if self.actions.lists.len() == before {
@@ -244,7 +264,20 @@ impl Engine {
         let mut runner = std::mem::take(&mut self.actions.runner);
         let failures = runner.advance(now, |a| self.run_action(a, now));
         self.actions.runner = runner;
+        for f in &failures {
+            let text = format!("action {:?} failed: {}", f.action, f.reason);
+            // One notice per failure: a repeated one is refreshed, not piled up.
+            self.actions.notices.retain(|(_, n)| n != &text);
+            self.actions.notices.push((now + FAILURE_NOTICE, text));
+        }
         self.actions.failures.extend(failures);
+    }
+
+    /// Failure notices still current, for the published state's notices.
+    pub fn action_notices(&mut self) -> Vec<String> {
+        let now = Instant::now();
+        self.actions.notices.retain(|(until, _)| *until > now);
+        self.actions.notices.iter().map(|(_, n)| n.clone()).collect()
     }
 
     /// One step of a list. What it changes is queued for the journal.

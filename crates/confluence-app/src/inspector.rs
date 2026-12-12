@@ -1248,7 +1248,17 @@ mod display_tests {
         let pending = std::collections::HashMap::new();
         let mut h = Harness::new_ui(|ui| {
             let ui_state = PluginUi { pending: &pending, loading: None };
-            show(ui, &view, &look, &Selection::None, None, None, true, &ui_state);
+            show(
+                ui,
+                &view,
+                &look,
+                &Selection::None,
+                None,
+                None,
+                true,
+                &ui_state,
+                &mut crate::midi_monitor::MonitorUi::default(),
+            );
         });
         h.run();
         assert!(h.query_by_label("1 shaped control").is_some(), "linear is not shaped");
