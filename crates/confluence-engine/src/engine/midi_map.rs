@@ -3,8 +3,8 @@
 
 use std::collections::HashMap;
 
-use confluence_api::taper::{cc_to_db, db_to_cc};
-use confluence_api::{Command, MidiBinding, Response};
+use confluence_api::taper::{db_to_cc, fader_db, fader_pos, SILENT_DB};
+use confluence_api::{Command, MidiBinding, MidiControl, Response};
 use confluence_core::gain::PointParams;
 
 use super::{Engine, EngineError};
@@ -130,30 +130,79 @@ impl Engine {
         Some(Command::SetMidiBinding { binding })
     }
 
-    /// A bound control moved: its routes' gains, as journal records.
-    fn midi_control(&mut self, control: Control, value: u8) -> Vec<Command> {
-        let routes: Vec<(u32, u32)> =
-            self.midi.bindings.iter().filter(|b| key(b) == control).map(|b| (b.input, b.output)).collect();
-        if routes.is_empty() {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        for (input, output) in routes {
+    /// The routes a control is bound to.
+    fn control_routes(&self, control: &MidiControl) -> Vec<(u32, u32)> {
+        self.midi
+            .bindings
+            .iter()
+            .filter(|b| b.device == control.device && b.channel == control.channel && b.cc == control.cc)
+            .map(|b| (b.input, b.output))
+            .collect()
+    }
+
+    /// Sets every route bound to `target` to position `at` (0..=1) through the
+    /// fader taper, keeping mute and phase; returns the journal records.
+    pub(super) fn set_control(&mut self, target: &MidiControl, at: f32, out: &mut Vec<Command>) {
+        for (input, output) in self.control_routes(target) {
             let Some(cur) = self.matrix.point(input, output) else { continue };
-            let p = PointParams { gain_db: cc_to_db(value), mute: cur.mute, invert: cur.invert };
-            // What feedback would show now (a muted route shows the bottom):
-            // recorded so the control is not answered with anything else.
-            self.midi.last.insert(control.clone(), db_to_cc(p.gain_db, p.mute));
+            // The bottom of the travel is silence; elsewhere the fader taper.
+            let gain_db = if at <= 0.0 { SILENT_DB } else { (fader_db(at) * 10.0).round() / 10.0 };
+            let p = PointParams { gain_db, mute: cur.mute, invert: cur.invert };
             if self.matrix.set_point(input, output, p).is_ok() {
                 self.scenes.route_changed(input, output);
                 out.push(Command::SetPoint { input, output, gain_db: p.gain_db, mute: p.mute, invert: p.invert });
+            }
+        }
+    }
+
+    /// The raw travel a control shows for a route value: the fader's CC
+    /// through the inverse of the control's curve.
+    fn control_cc(&self, control: &MidiControl, gain_db: f32, mute: bool) -> u8 {
+        let shown = f32::from(db_to_cc(gain_db, mute)) / 127.0;
+        (self.widgets.curve(control).invert(shown) * 127.0).round().clamp(0.0, 127.0) as u8
+    }
+
+    /// The value a control shows now, 0..=1: its route's fader position (0
+    /// when it is unbound, gone, muted or silent).
+    pub(super) fn control_value(&self, control: &MidiControl) -> f32 {
+        let Some(b) = self
+            .midi
+            .bindings
+            .iter()
+            .find(|b| b.device == control.device && b.channel == control.channel && b.cc == control.cc)
+        else {
+            return 0.0;
+        };
+        match self.matrix.point(b.input, b.output) {
+            Some(p) if !p.mute => fader_pos(p.gain_db),
+            _ => 0.0,
+        }
+    }
+
+    /// A bound control moved: its routes' gains (and its widget group's
+    /// fellows'), shaped by the control's curve, as journal records.
+    fn midi_control(&mut self, control: Control, value: u8) -> Vec<Command> {
+        let moved = MidiControl { device: control.0, channel: control.1, cc: control.2 };
+        let at = self.widgets.curve(&moved).apply(f32::from(value.min(127)) / 127.0);
+        let mut out = Vec::new();
+        for (target, at) in self.widgets.follow(&moved, at) {
+            self.set_control(&target, at, &mut out);
+        }
+        // Only the moved control is suppressed: its raw travel now shows what
+        // its route does, so feedback does not echo the move back at it. Its
+        // fellows did not move, and get their LED or motor update.
+        if let Some(&(input, output)) = self.control_routes(&moved).first() {
+            if let Some(p) = self.matrix.point(input, output) {
+                let shown = self.control_cc(&moved, p.gain_db, p.mute);
+                self.midi.last.insert((moved.device.clone(), moved.channel, moved.cc), shown);
             }
         }
         out
     }
 
     /// The control changes to send so each bound control shows its route's
-    /// gain: only values that differ from what the control last had.
+    /// gain: only values that differ from what the control last had, through
+    /// the inverse of the control's curve (feedback is in raw travel).
     pub fn midi_feedback(&mut self) -> Vec<(String, [u8; 3])> {
         let mut out = Vec::new();
         for b in &self.midi.bindings {
@@ -161,7 +210,8 @@ impl Engine {
                 continue; // unplugged: brought in line when it returns
             }
             let Some(cur) = self.matrix.point(b.input, b.output) else { continue };
-            let v = db_to_cc(cur.gain_db, cur.mute);
+            let shown = f32::from(db_to_cc(cur.gain_db, cur.mute)) / 127.0;
+            let v = (self.widgets.curve(&b.control()).invert(shown) * 127.0).round().clamp(0.0, 127.0) as u8;
             let k = key(b);
             if self.midi.last.get(&k) != Some(&v) {
                 self.midi.last.insert(k, v);

@@ -12,7 +12,7 @@ pub use positions::*;
 pub use state::diff;
 
 /// Protocol version. Bump the major part for incompatible changes.
-pub const API_VERSION: u16 = 22;
+pub const API_VERSION: u16 = 23;
 
 /// The oldest protocol this build speaks. The pipe serves any client in
 /// `MIN_API_VERSION..=API_VERSION` (a newer engine for an older client) and
@@ -74,6 +74,12 @@ pub fn shape(resp: Response, version: u16) -> Response {
             // The reply says which version it actually speaks.
             w.version = version;
             Response::Welcome(w)
+        }
+        // One undecodable change fails the whole event, and with it the
+        // subscription: send only what this client knows.
+        Response::Event(Event::Changed { version: v, mut changes }) => {
+            changes.retain(|c| c.since() <= version);
+            Response::Event(Event::Changed { version: v, changes })
         }
         other => other,
     }
@@ -367,6 +373,28 @@ pub enum Command {
     /// clock driver cannot be reopened in place while its callback drives the
     /// engine. The reply is `Ok` before it stops.
     RestartEngine,
+    /// Sets the scaling curve a MIDI control's travel goes through before it
+    /// drives its bound parameter (replacing that control's curve).
+    SetMidiCurve {
+        device: String,
+        channel: u8,
+        cc: u8,
+        curve: ScaleCurve,
+    },
+    /// Forgets a control's curve (it goes back to linear).
+    RemoveMidiCurve {
+        device: String,
+        channel: u8,
+        cc: u8,
+    },
+    /// Adds or replaces a widget group (gang or radio) by name.
+    SetWidgetGroup {
+        group: WidgetGroup,
+    },
+    /// Removes a widget group by name.
+    RemoveWidgetGroup {
+        name: String,
+    },
     /// Stores an action list (replacing one with that name).
     PutActionList {
         list: ActionList,
@@ -473,6 +501,136 @@ pub struct MidiBinding {
     /// The route, by its channels.
     pub input: u32,
     pub output: u32,
+}
+
+impl MidiBinding {
+    /// The control this binding listens to.
+    pub fn control(&self) -> MidiControl {
+        MidiControl { device: self.device.clone(), channel: self.channel, cc: self.cc }
+    }
+}
+
+/// A MIDI control: a CC on a channel of an input.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct MidiControl {
+    /// The MIDI input's name.
+    pub device: String,
+    /// 1 to 16.
+    pub channel: u8,
+    pub cc: u8,
+}
+
+/// How a control's travel is shaped before it drives a parameter. The input is
+/// the control's position, 0..=1; the output is the parameter's, 0..=1.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScaleCurve {
+    /// Straight through: the position is the value.
+    #[default]
+    Linear,
+    /// Squared: finer near the bottom, coarser at the top.
+    Exponential,
+    /// Smoothstep: finer at both ends, steepest in the middle.
+    SCurve,
+}
+
+impl ScaleCurve {
+    /// Every curve, in the order a picker shows them.
+    pub const ALL: [ScaleCurve; 3] = [ScaleCurve::Linear, ScaleCurve::Exponential, ScaleCurve::SCurve];
+
+    /// The value this curve makes of a control position (`x` is clamped to 0..=1).
+    pub fn apply(self, x: f32) -> f32 {
+        let x = x.clamp(0.0, 1.0);
+        match self {
+            ScaleCurve::Linear => x,
+            ScaleCurve::Exponential => x * x,
+            ScaleCurve::SCurve => x * x * (3.0 - 2.0 * x),
+        }
+    }
+
+    /// The control position that this curve maps to `y` (its inverse).
+    pub fn invert(self, y: f32) -> f32 {
+        let y = y.clamp(0.0, 1.0);
+        match self {
+            ScaleCurve::Linear => y,
+            ScaleCurve::Exponential => y.sqrt(),
+            ScaleCurve::SCurve => 0.5 - ((1.0 - 2.0 * y).clamp(-1.0, 1.0).asin() / 3.0).sin(),
+        }
+    }
+
+    /// Its name, as a person reads it.
+    pub fn label(self) -> &'static str {
+        match self {
+            ScaleCurve::Linear => "Linear",
+            ScaleCurve::Exponential => "Exponential",
+            ScaleCurve::SCurve => "S-curve",
+        }
+    }
+}
+
+/// A control's scaling curve, as the engine keeps it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MidiCurve {
+    pub control: MidiControl,
+    pub curve: ScaleCurve,
+}
+
+/// What a widget group does when one of its controls moves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WidgetKind {
+    /// Every member follows: each with its own offset and scale.
+    Gang,
+    /// A set where exactly one is on: moving one member on turns the rest off.
+    Radio,
+}
+
+impl WidgetKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            WidgetKind::Gang => "Gang",
+            WidgetKind::Radio => "Radio",
+        }
+    }
+}
+
+/// One control in a widget group and how it follows the control that moved.
+/// Its value is `moved * scale + offset`, clamped to 0..=1.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WidgetMember {
+    pub control: MidiControl,
+    pub offset: f32,
+    pub scale: f32,
+}
+
+impl WidgetMember {
+    /// A member that follows exactly (scale 1, offset 0).
+    pub fn direct(control: MidiControl) -> Self {
+        WidgetMember { control, offset: 0.0, scale: 1.0 }
+    }
+
+    /// The value this member takes when the group's moved control is at `value`.
+    pub fn follow(&self, value: f32) -> f32 {
+        (value * self.scale + self.offset).clamp(0.0, 1.0)
+    }
+}
+
+/// Controls ganged together, or a radio set.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WidgetGroup {
+    pub name: String,
+    pub kind: WidgetKind,
+    pub members: Vec<WidgetMember>,
+}
+
+impl WidgetGroup {
+    /// A group of `kind` named `name` with one member.
+    pub fn new(name: impl Into<String>, kind: WidgetKind, member: WidgetMember) -> Self {
+        WidgetGroup { name: name.into(), kind, members: vec![member] }
+    }
+
+    /// The member for `control`, if it is one.
+    pub fn member(&self, control: &MidiControl) -> Option<&WidgetMember> {
+        self.members.iter().find(|m| &m.control == control)
+    }
 }
 
 /// Most a morph can last.
@@ -652,6 +810,10 @@ impl Command {
                 | Command::RecallScene { .. }
                 | Command::SetMidiBinding { .. }
                 | Command::RemoveMidiBinding { .. }
+                | Command::SetMidiCurve { .. }
+                | Command::RemoveMidiCurve { .. }
+                | Command::SetWidgetGroup { .. }
+                | Command::RemoveWidgetGroup { .. }
                 | Command::SetScript { .. }
                 | Command::DeleteScript { .. }
                 | Command::SetSlotColor { .. }
@@ -1030,6 +1192,12 @@ pub struct State {
     /// Every fixed slot position (spec: slot model).
     #[serde(default)]
     pub positions: Vec<PositionState>,
+    /// Per-control scaling curves, sorted by control.
+    #[serde(default)]
+    pub midi_curves: Vec<MidiCurve>,
+    /// Widget groups (gangs and radio sets), in the order they were made.
+    #[serde(default)]
+    pub widget_groups: Vec<WidgetGroup>,
     /// Action lists, in the order they were made.
     #[serde(default)]
     pub action_lists: Vec<ActionList>,
@@ -1081,10 +1249,26 @@ pub enum Change {
         value: f64,
         text: String,
     },
+    /// The per-control curves and the widget groups.
+    WidgetsChanged(Vec<MidiCurve>, Vec<WidgetGroup>),
     /// The action lists and the setlist changed.
     ActionsChanged(Vec<ActionList>, SetlistState),
     /// The MIDI monitor's entries changed (sent whole: it is bounded).
     MidiMonitorChanged(Vec<MidiMonitorEntry>),
+}
+
+impl Change {
+    /// The API version that introduced it. A client below it cannot decode
+    /// the variant: postcard fails the whole frame on an unknown one, so
+    /// [`shape`] drops it for such clients.
+    pub fn since(&self) -> u16 {
+        match self {
+            Change::WidgetsChanged(..) => 22,
+            Change::ActionsChanged(..) | Change::MidiMonitorChanged(..) => 23,
+            // Every other change is in the oldest supported client's enum.
+            _ => 13,
+        }
+    }
 }
 
 /// Peak and RMS of every slot channel, one byte each (see [`meter_byte`]).
@@ -1417,7 +1601,7 @@ mod tests {
         assert!(!c.is_mutation(), "positions persist in devices.json");
         let s = PositionStatus::Disabled;
         assert_eq!(postcard::from_bytes::<PositionStatus>(&postcard::to_allocvec(&s).unwrap()).unwrap(), s);
-        assert_eq!(API_VERSION, 22);
+        assert_eq!(API_VERSION, 23);
     }
 
     #[test]
@@ -1508,6 +1692,30 @@ mod tests {
     }
 
     #[test]
+    fn a_widgets_change_is_trimmed_to_clients_that_cannot_decode_it() {
+        let event = |changes| Response::Event(Event::Changed { version: 7, changes });
+        let point = Change::PointRemoved { input: 0, output: 1 };
+        let widgets = Change::WidgetsChanged(
+            vec![MidiCurve {
+                control: MidiControl { device: "Pad".into(), channel: 1, cc: 7 },
+                curve: ScaleCurve::SCurve,
+            }],
+            vec![WidgetGroup::new(
+                "G",
+                WidgetKind::Gang,
+                WidgetMember::direct(MidiControl { device: "Pad".into(), channel: 1, cc: 7 }),
+            )],
+        );
+        assert_eq!(
+            shape(event(vec![point.clone(), widgets.clone()]), 21),
+            event(vec![point.clone()]),
+            "a v21 client cannot decode WidgetsChanged: sending it would lose the subscription"
+        );
+        assert_eq!(shape(event(vec![point.clone(), widgets.clone()]), 22), event(vec![point, widgets]), "v22 knows it");
+        assert_eq!(Change::WidgetsChanged(Vec::new(), Vec::new()).since(), 22);
+    }
+
+    #[test]
     fn pairing_commands_are_appended_and_round_trip() {
         let list_taps = postcard::to_allocvec(&Command::ListTaps).unwrap()[0];
         let start = Command::StartPairing { address: "127.0.0.1:6990".into() };
@@ -1585,7 +1793,7 @@ mod tests {
         ];
         for (i, c) in cmds.iter().enumerate() {
             let b = postcard::to_allocvec(c).unwrap();
-            assert_eq!(b[0], restart + 1 + i as u8, "{c:?} is appended");
+            assert_eq!(b[0], restart + 5 + i as u8, "{c:?} is appended after the widget commands");
             assert_eq!(&postcard::from_bytes::<Command>(&b).unwrap(), c);
         }
         assert!(cmds[..4].iter().all(Command::is_mutation), "lists, setlist and part are saved");
@@ -1603,6 +1811,101 @@ mod tests {
         };
         let b = postcard::to_allocvec(&entry).unwrap();
         assert_eq!(postcard::from_bytes::<MidiMonitorEntry>(&b).unwrap(), entry);
+    }
+
+    #[test]
+    fn scale_curves_shape_and_unshape_the_travel() {
+        for c in ScaleCurve::ALL {
+            assert_eq!(c.apply(0.0), 0.0, "{c:?}");
+            assert_eq!(c.apply(1.0), 1.0, "{c:?}");
+            let mut last = -1.0;
+            for i in 0..=100 {
+                let x = i as f32 / 100.0;
+                let y = c.apply(x);
+                assert!(y >= last && (0.0..=1.0).contains(&y), "{c:?} at {x}: {y}");
+                last = y;
+                assert!((c.invert(y) - x).abs() < 1e-3, "{c:?} inverts {x} -> {y}");
+            }
+        }
+        assert_eq!(ScaleCurve::Linear.apply(0.5), 0.5);
+        assert!(ScaleCurve::Exponential.apply(0.5) < 0.5, "finer near the bottom");
+        assert!(ScaleCurve::SCurve.apply(0.25) < 0.25, "flat at the ends");
+        assert!(ScaleCurve::SCurve.apply(0.75) > 0.75);
+        assert_eq!(ScaleCurve::Exponential.invert(0.25), 0.5);
+        assert_eq!(ScaleCurve::default(), ScaleCurve::Linear);
+    }
+
+    #[test]
+    fn widget_commands_are_appended_and_round_trip() {
+        let restart = postcard::to_allocvec(&Command::RestartEngine).unwrap()[0];
+        let control = MidiControl { device: "nanoKONTROL2".into(), channel: 1, cc: 7 };
+        let group = WidgetGroup::new(
+            "Monitors",
+            WidgetKind::Radio,
+            WidgetMember { control: control.clone(), offset: 0.25, scale: 0.5 },
+        );
+        let cmds = [
+            Command::SetMidiCurve { device: "nanoKONTROL2".into(), channel: 1, cc: 7, curve: ScaleCurve::SCurve },
+            Command::RemoveMidiCurve { device: "nanoKONTROL2".into(), channel: 1, cc: 7 },
+            Command::SetWidgetGroup { group: group.clone() },
+            Command::RemoveWidgetGroup { name: "Monitors".into() },
+        ];
+        for (i, c) in cmds.iter().enumerate() {
+            let b = postcard::to_allocvec(c).unwrap();
+            assert_eq!(b[0], restart + 1 + i as u8, "{c:?} keeps its index");
+            assert_eq!(&postcard::from_bytes::<Command>(&b).unwrap(), c);
+            assert!(c.is_mutation(), "{c:?} is saved");
+        }
+        assert_eq!(group.member(&control).map(|m| m.follow(0.5)), Some(0.5));
+        assert_eq!(WidgetMember::direct(control.clone()).follow(1.0), 1.0);
+        assert_eq!(WidgetMember { control, offset: -1.0, scale: 2.0 }.follow(1.0), 1.0, "clamped");
+    }
+
+    #[test]
+    fn widget_changes_are_diffed_and_applied() {
+        use crate::diff;
+        let a = State {
+            version: 0,
+            status: EngineStatus {
+                master: "internal".into(),
+                sample_rate: 48_000.0,
+                block: 256,
+                blocks: 0,
+                dsp_load: 0.0,
+                xruns: 0,
+            },
+            slots: Vec::new(),
+            points: Vec::new(),
+            devices: Vec::new(),
+            notices: Vec::new(),
+            plugins: Vec::new(),
+            bad_plugins: Vec::new(),
+            bus_plugins: Vec::new(),
+            scenes: Vec::new(),
+            current_scene: None,
+            morphing: false,
+            midi_inputs: Vec::new(),
+            midi_bindings: Vec::new(),
+            midi_learning: None,
+            scripts: Vec::new(),
+            peers: Vec::new(),
+            positions: Vec::new(),
+            midi_curves: Vec::new(),
+            widget_groups: Vec::new(),
+            action_lists: Vec::new(),
+            setlist: SetlistState::default(),
+            midi_monitor: Vec::new(),
+        };
+        let mut b = a.clone();
+        let control = MidiControl { device: "Pad".into(), channel: 1, cc: 7 };
+        b.midi_curves = vec![MidiCurve { control: control.clone(), curve: ScaleCurve::Exponential }];
+        b.widget_groups = vec![WidgetGroup::new("G", WidgetKind::Gang, WidgetMember::direct(control))];
+        let changes = diff(&a, &b);
+        assert_eq!(changes, vec![Change::WidgetsChanged(b.midi_curves.clone(), b.widget_groups.clone())]);
+        let mut applied = a;
+        applied.apply(&changes);
+        assert_eq!(applied, b);
+        assert!(diff(&b, &b).is_empty());
     }
 
     #[test]

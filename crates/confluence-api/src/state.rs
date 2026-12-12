@@ -55,6 +55,9 @@ pub fn diff(old: &State, new: &State) -> Vec<Change> {
     if old.scripts != new.scripts {
         out.push(Change::ScriptsChanged(new.scripts.clone()));
     }
+    if old.midi_curves != new.midi_curves || old.widget_groups != new.widget_groups {
+        out.push(Change::WidgetsChanged(new.midi_curves.clone(), new.widget_groups.clone()));
+    }
     if old.action_lists != new.action_lists || old.setlist != new.setlist {
         out.push(Change::ActionsChanged(new.action_lists.clone(), new.setlist.clone()));
     }
@@ -134,6 +137,10 @@ impl State {
                     self.midi_learning = *learning;
                 }
                 Change::ScriptsChanged(scripts) => self.scripts = scripts.clone(),
+                Change::WidgetsChanged(curves, groups) => {
+                    self.midi_curves = curves.clone();
+                    self.widget_groups = groups.clone();
+                }
                 Change::ActionsChanged(lists, setlist) => {
                     self.action_lists = lists.clone();
                     self.setlist = setlist.clone();
@@ -226,6 +233,8 @@ mod tests {
             scripts: Vec::new(),
             peers: Vec::new(),
             positions: Vec::new(),
+            midi_curves: Vec::new(),
+            widget_groups: Vec::new(),
             action_lists: Vec::new(),
             setlist: crate::SetlistState::default(),
             midi_monitor: Vec::new(),

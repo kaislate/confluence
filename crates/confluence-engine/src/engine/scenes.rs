@@ -311,6 +311,8 @@ impl Engine {
         // Done once every final value went through (a full queue: next tick).
         if t >= 1.0 && !unsent {
             self.scenes.morph = None;
+            // A recalled scene can leave several members of a radio set on.
+            self.settle_radios();
         }
     }
 

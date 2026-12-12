@@ -87,6 +87,26 @@ pub enum Edit {
         channel: u8,
         cc: u8,
     },
+    /// Shape a control's travel (linear, exponential, S-curve).
+    SetMidiCurve {
+        device: String,
+        channel: u8,
+        cc: u8,
+        curve: confluence_api::ScaleCurve,
+    },
+    /// Forget a control's curve (it goes back to linear).
+    RemoveMidiCurve {
+        device: String,
+        channel: u8,
+        cc: u8,
+    },
+    /// Add or replace a gang or radio group.
+    SetWidgetGroup {
+        group: confluence_api::WidgetGroup,
+    },
+    RemoveWidgetGroup {
+        name: String,
+    },
     SetScript {
         name: String,
         source: String,
@@ -181,6 +201,14 @@ impl Edit {
             Edit::RemoveMidiBinding { device, channel, cc } => {
                 Command::RemoveMidiBinding { device: device.clone(), channel: *channel, cc: *cc }
             }
+            Edit::SetMidiCurve { device, channel, cc, curve } => {
+                Command::SetMidiCurve { device: device.clone(), channel: *channel, cc: *cc, curve: *curve }
+            }
+            Edit::RemoveMidiCurve { device, channel, cc } => {
+                Command::RemoveMidiCurve { device: device.clone(), channel: *channel, cc: *cc }
+            }
+            Edit::SetWidgetGroup { group } => Command::SetWidgetGroup { group: group.clone() },
+            Edit::RemoveWidgetGroup { name } => Command::RemoveWidgetGroup { name: name.clone() },
             Edit::DeleteScene { name } => Command::DeleteScene { name: name.clone() },
             Edit::SetScript { name, source, enabled } => {
                 Command::SetScript { name: name.clone(), source: source.clone(), enabled: *enabled }
@@ -537,6 +565,36 @@ mod tests {
         let t = Instant::now();
         assert_eq!(o.next_ready(t), Some(colour(1, 20)));
         assert_eq!(colour(1, 20).command(), Command::SetSlotColor { id: 1, color: Some([20, 20, 20]) });
+    }
+
+    #[test]
+    fn widget_edits_become_their_commands() {
+        let control = confluence_api::MidiControl { device: "Pad".into(), channel: 1, cc: 7 };
+        let curve =
+            Edit::SetMidiCurve { device: "Pad".into(), channel: 1, cc: 7, curve: confluence_api::ScaleCurve::SCurve };
+        assert_eq!(
+            curve.command(),
+            Command::SetMidiCurve {
+                device: "Pad".into(),
+                channel: 1,
+                cc: 7,
+                curve: confluence_api::ScaleCurve::SCurve
+            }
+        );
+        assert_eq!(
+            Edit::RemoveMidiCurve { device: "Pad".into(), channel: 1, cc: 7 }.command(),
+            Command::RemoveMidiCurve { device: "Pad".into(), channel: 1, cc: 7 }
+        );
+        let group = confluence_api::WidgetGroup::new(
+            "G",
+            confluence_api::WidgetKind::Gang,
+            confluence_api::WidgetMember::direct(control),
+        );
+        assert_eq!(Edit::SetWidgetGroup { group: group.clone() }.command(), Command::SetWidgetGroup { group });
+        assert_eq!(
+            Edit::RemoveWidgetGroup { name: "G".into() }.command(),
+            Command::RemoveWidgetGroup { name: "G".into() }
+        );
     }
 
     #[test]
