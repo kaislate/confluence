@@ -27,9 +27,11 @@ use confluence_core::processor::Processor;
 use crate::alloc::ChannelAllocator;
 use crate::tap;
 
+mod actions;
 mod colours;
 mod labels;
 mod midi_map;
+mod monitor;
 mod scenes;
 mod scripts;
 use crate::audio::{
@@ -122,6 +124,20 @@ pub enum EngineError {
     NoSuchTap(u32),
     #[error("tap: {0}")]
     Tap(String),
+    #[error("an action list needs a name")]
+    ActionName,
+    #[error("an action waits 0 to 60 s")]
+    ActionWait,
+    #[error("no action list named {0}")]
+    NoActionList(String),
+    #[error("a setlist song needs a name")]
+    SetlistName,
+    #[error("song {0} is listed twice")]
+    SetlistSong(String),
+    #[error("song {0} has no parts")]
+    SetlistPart(String),
+    #[error("no part {1} in song {0}")]
+    NoSongPart(String, String),
 }
 
 /// The engine's handle on the plugin of an insert bus (its audio side runs as
@@ -386,6 +402,10 @@ pub struct Engine {
     scenes: scenes::Scenes,
     /// MIDI bindings and learn.
     midi: midi_map::Midi,
+    /// Action lists, the setlist and what they run.
+    actions: actions::Actions,
+    /// The bounded log of received MIDI.
+    monitor: monitor::Monitor,
     /// Luau scripts.
     scripts: confluence_script::ScriptHost,
     /// Colours chosen for devices and buses.
@@ -474,6 +494,8 @@ impl Engine {
             edits_held: std::collections::BTreeMap::new(),
             scenes: scenes::Scenes::default(),
             midi: midi_map::Midi::default(),
+            actions: actions::Actions::default(),
+            monitor: monitor::Monitor::new(),
             scripts: confluence_script::ScriptHost::new(),
             colours: colours::Colours::default(),
             labels: labels::Labels::default(),
@@ -1322,7 +1344,9 @@ impl Engine {
             self.plan_dirty = false;
         }
         self.plan.tick();
-        self.advance_morph(std::time::Instant::now());
+        let now = std::time::Instant::now();
+        self.advance_morph(now);
+        self.advance_actions(now);
         self.matrix.tick();
         self.send_meter_ranges();
         self.drain_returns();
@@ -1645,6 +1669,10 @@ impl Engine {
                 self.meters_out.clear_clips();
                 Response::Ok
             }
+            Command::ClearMidiMonitor => {
+                self.clear_midi_monitor();
+                Response::Ok
+            }
             Command::SetSlotColor { id, color } => match self.color_key(id) {
                 Some(key) => self.colours.set(&key, color).map_or_else(Response::Error, |()| Response::Ok),
                 None => Response::Error(format!("there is no slot {id}")),
@@ -1663,6 +1691,11 @@ impl Engine {
             | Command::SetSceneMorph { .. }
             | Command::RecallScene { .. }
             | Command::ListScenes => self.scene_command(cmd),
+            Command::PutActionList { .. }
+            | Command::DeleteActionList { .. }
+            | Command::PutSetlist { .. }
+            | Command::SetSongPart { .. }
+            | Command::FireMarker { .. } => self.action_command(cmd),
             Command::ListPlugins
             | Command::LoadPlugin { .. }
             | Command::UnloadPlugin { .. }
@@ -1849,6 +1882,7 @@ mod tests {
     use super::*;
     use confluence_core::processor::{BusIo, ProcessError, Processor};
     use std::sync::Mutex;
+    use std::time::Instant;
 
     fn small() -> (Engine, AudioEngine) {
         let mut cfg = EngineConfig::new(48_000.0, 64);
@@ -3377,6 +3411,183 @@ mod tests {
         assert_eq!(p, vec![PointState { input: 3, output: 5, gain_db: -6.0, mute: false, invert: true }]);
         let bad = Command::SetPoint { input: 5000, output: 0, gain_db: 0.0, mute: false, invert: false };
         assert!(matches!(e.handle(&bad), Response::Error(_)));
+    }
+
+    fn action_list(
+        name: &str,
+        trigger: confluence_api::Trigger,
+        actions: Vec<confluence_api::Action>,
+    ) -> confluence_api::ActionList {
+        confluence_api::ActionList { name: name.into(), trigger, actions }
+    }
+
+    #[test]
+    fn a_scene_recall_runs_its_action_list_and_the_changes_are_journaled() {
+        use confluence_api::{Action, Trigger};
+        let (mut e, _audio) = small();
+        route(&mut e, 0, 1);
+        e.handle(&Command::SaveScene { name: "Verse".into(), morph_ms: 0 });
+        e.put_action_list(action_list(
+            "on verse",
+            Trigger::Scene("Verse".into()),
+            vec![Action::RouteGain { input: 0, output: 1, gain_db: -6.0 }],
+        ))
+        .unwrap();
+        assert_eq!(e.handle(&Command::RecallScene { name: "Verse".into() }), Response::Ok);
+        assert_eq!(e.matrix.point(0, 1).unwrap().gain_db, -6.0, "the action ran after the recall");
+        assert!(e.take_action_commands().contains(&Command::SetPoint {
+            input: 0,
+            output: 1,
+            gain_db: -6.0,
+            mute: false,
+            invert: false
+        }));
+    }
+
+    #[test]
+    fn a_song_part_change_runs_its_list_and_a_wait_holds_only_that_list() {
+        use confluence_api::{Action, Setlist, Song, Trigger};
+        let (mut e, _audio) = small();
+        route(&mut e, 0, 1);
+        e.put_setlist(Setlist { songs: vec![Song { name: "One".into(), parts: vec!["A".into(), "B".into()] }] })
+            .unwrap();
+        e.put_action_list(action_list(
+            "part b",
+            Trigger::SongPart { song: "One".into(), part: "B".into() },
+            vec![
+                Action::RouteGain { input: 0, output: 1, gain_db: -12.0 },
+                Action::Wait { ms: 50 },
+                Action::RouteGain { input: 0, output: 1, gain_db: -24.0 },
+            ],
+        ))
+        .unwrap();
+        let t0 = Instant::now();
+        e.set_song_part("One", "B", t0).unwrap();
+        assert_eq!((e.matrix.point(0, 1).unwrap().gain_db, e.setlist_state().part.as_deref()), (-12.0, Some("B")));
+        e.advance_actions(t0 + Duration::from_millis(25));
+        assert_eq!(e.matrix.point(0, 1).unwrap().gain_db, -12.0, "waiting");
+        e.advance_actions(t0 + Duration::from_millis(50));
+        assert_eq!(e.matrix.point(0, 1).unwrap().gain_db, -24.0, "the wait is over");
+        assert_eq!(
+            e.set_song_part("One", "Nope", t0).err(),
+            Some(EngineError::NoSongPart("One".into(), "Nope".into()))
+        );
+    }
+
+    #[test]
+    fn a_marker_runs_its_list_and_a_failing_step_does_not_stop_the_rest() {
+        use confluence_api::{Action, Trigger};
+        let (mut e, _audio) = small();
+        route(&mut e, 0, 1);
+        e.put_action_list(action_list(
+            "marker",
+            Trigger::Marker("Go".into()),
+            vec![
+                Action::RouteGain { input: 9, output: 9, gain_db: 0.0 }, // no such route
+                Action::RouteGain { input: 0, output: 1, gain_db: -3.0 },
+                Action::Midi { device: "Pad".into(), bytes: vec![0xB0, 7, 100] },
+            ],
+        ))
+        .unwrap();
+        e.fire_marker("Go", Instant::now());
+        assert_eq!(e.matrix.point(0, 1).unwrap().gain_db, -3.0, "after the failure");
+        assert_eq!(e.take_action_failures().len(), 1);
+        assert_eq!(e.take_action_midi(), vec![("Pad".to_string(), vec![0xB0, 7, 100])]);
+    }
+
+    #[test]
+    fn action_lists_and_the_setlist_are_validated() {
+        use confluence_api::{Action, ActionList, Trigger, MAX_ACTION_WAIT_MS};
+        let (mut e, _audio) = small();
+        let err = |e: &mut Engine, l: ActionList| e.put_action_list(l).unwrap_err().to_string();
+        assert_eq!(
+            err(&mut e, action_list(" ", Trigger::Marker("x".into()), Vec::new())),
+            "an action list needs a name"
+        );
+        assert_eq!(
+            err(
+                &mut e,
+                action_list("a", Trigger::Marker("x".into()), vec![Action::Wait { ms: MAX_ACTION_WAIT_MS + 1 }])
+            ),
+            "an action waits 0 to 60 s"
+        );
+        assert_eq!(
+            err(
+                &mut e,
+                action_list(
+                    "a",
+                    Trigger::Marker("x".into()),
+                    vec![Action::Midi { device: "P".into(), bytes: vec![1, 2, 3, 4] }]
+                )
+            ),
+            "MIDI messages are 1 to 3 bytes"
+        );
+        assert_eq!(e.delete_action_list("nope").err().map(|x| x.to_string()), Some("no action list named nope".into()));
+        use confluence_api::{Setlist, Song};
+        assert_eq!(
+            e.put_setlist(Setlist { songs: vec![Song { name: " ".into(), parts: vec!["A".into()] }] })
+                .unwrap_err()
+                .to_string(),
+            "a setlist song needs a name"
+        );
+        assert_eq!(
+            e.put_setlist(Setlist { songs: vec![Song { name: "One".into(), parts: vec![" ".into()] }] })
+                .unwrap_err()
+                .to_string(),
+            "song One has no parts"
+        );
+        assert_eq!(
+            e.put_setlist(Setlist {
+                songs: vec![
+                    Song { name: "One".into(), parts: vec!["A".into()] },
+                    Song { name: "One".into(), parts: vec!["B".into()] }
+                ]
+            })
+            .unwrap_err()
+            .to_string(),
+            "song One is listed twice"
+        );
+    }
+
+    #[test]
+    fn action_lists_and_the_current_part_come_back_from_their_commands() {
+        use confluence_api::{Action, Setlist, Song, Trigger};
+        let (mut e, _audio) = small();
+        e.put_action_list(action_list("list", Trigger::Marker("Go".into()), vec![Action::Wait { ms: 10 }])).unwrap();
+        e.put_setlist(Setlist { songs: vec![Song { name: "One".into(), parts: vec!["A".into(), "B".into()] }] })
+            .unwrap();
+        e.set_song_part("One", "B", Instant::now()).unwrap();
+        let cmds = e.action_commands();
+        assert!(matches!(cmds[0], Command::PutActionList { .. }));
+        assert!(matches!(cmds[1], Command::PutSetlist { .. }));
+        assert_eq!(cmds[2], Command::SetSongPart { song: "One".into(), part: "B".into() });
+
+        let (mut e2, _audio) = small();
+        for c in &cmds {
+            match c {
+                Command::SetSongPart { song, part } => e2.restore_song_part(song, part).unwrap(),
+                _ => {
+                    e2.handle(c);
+                }
+            }
+        }
+        assert_eq!(e2.action_lists(), e.action_lists());
+        assert_eq!(e2.setlist_state(), e.setlist_state());
+    }
+
+    #[test]
+    fn received_midi_lands_in_the_monitor_and_clearing_empties_it() {
+        use confluence_api::MidiKind;
+        let (mut e, _audio) = small();
+        e.midi_event(&crate::midi::MidiEvent { device: "Pad".into(), bytes: vec![0xB2, 7, 64] });
+        let got = e.midi_monitor();
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            (got[0].device.as_str(), got[0].channel, got[0].kind, got[0].number, got[0].value),
+            ("Pad", 3, MidiKind::ControlChange, 7, 64)
+        );
+        assert_eq!(e.handle(&Command::ClearMidiMonitor), Response::Ok);
+        assert!(e.midi_monitor().is_empty());
     }
 
     #[test]

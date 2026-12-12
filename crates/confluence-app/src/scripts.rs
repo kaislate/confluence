@@ -179,6 +179,9 @@ mod tests {
             scripts,
             peers: Vec::new(),
             positions: Vec::new(),
+            action_lists: Vec::new(),
+            setlist: confluence_api::SetlistState::default(),
+            midi_monitor: Vec::new(),
         }
     }
 

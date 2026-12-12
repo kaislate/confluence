@@ -55,6 +55,12 @@ pub fn diff(old: &State, new: &State) -> Vec<Change> {
     if old.scripts != new.scripts {
         out.push(Change::ScriptsChanged(new.scripts.clone()));
     }
+    if old.action_lists != new.action_lists || old.setlist != new.setlist {
+        out.push(Change::ActionsChanged(new.action_lists.clone(), new.setlist.clone()));
+    }
+    if old.midi_monitor != new.midi_monitor {
+        out.push(Change::MidiMonitorChanged(new.midi_monitor.clone()));
+    }
     if old.plugins != new.plugins || old.bad_plugins != new.bad_plugins {
         out.push(Change::PluginsChanged(new.plugins.clone(), new.bad_plugins.clone()));
     }
@@ -128,6 +134,11 @@ impl State {
                     self.midi_learning = *learning;
                 }
                 Change::ScriptsChanged(scripts) => self.scripts = scripts.clone(),
+                Change::ActionsChanged(lists, setlist) => {
+                    self.action_lists = lists.clone();
+                    self.setlist = setlist.clone();
+                }
+                Change::MidiMonitorChanged(entries) => self.midi_monitor = entries.clone(),
                 Change::PeersChanged(peers) => self.peers = peers.clone(),
                 Change::PositionsChanged(p) => self.positions = p.clone(),
                 Change::PluginsChanged(found, bad) => {
@@ -215,6 +226,9 @@ mod tests {
             scripts: Vec::new(),
             peers: Vec::new(),
             positions: Vec::new(),
+            action_lists: Vec::new(),
+            setlist: crate::SetlistState::default(),
+            midi_monitor: Vec::new(),
         }
     }
 
@@ -290,6 +304,42 @@ mod tests {
         let mut applied = a.clone();
         applied.apply(&changes);
         assert_eq!(applied, b);
+    }
+
+    #[test]
+    fn action_and_monitor_changes_are_found_and_applied() {
+        let a = state(vec![slot(1, true)], vec![]);
+        let mut b = a.clone();
+        b.action_lists = vec![crate::ActionList {
+            name: "Intro".into(),
+            trigger: crate::Trigger::Marker("Start".into()),
+            actions: vec![crate::Action::Wait { ms: 100 }],
+        }];
+        b.setlist = crate::SetlistState {
+            songs: vec![crate::Song { name: "One".into(), parts: vec!["Verse".into()] }],
+            song: Some("One".into()),
+            part: Some("Verse".into()),
+        };
+        b.midi_monitor = vec![crate::MidiMonitorEntry {
+            at_ms: 5,
+            device: "Pad".into(),
+            channel: 1,
+            kind: crate::MidiKind::NoteOn,
+            number: 36,
+            value: 100,
+        }];
+        let changes = diff(&a, &b);
+        assert_eq!(
+            changes,
+            vec![
+                Change::ActionsChanged(b.action_lists.clone(), b.setlist.clone()),
+                Change::MidiMonitorChanged(b.midi_monitor.clone()),
+            ]
+        );
+        let mut applied = a.clone();
+        applied.apply(&changes);
+        assert_eq!(applied, b);
+        assert!(diff(&b, &b).is_empty());
     }
 
     #[test]

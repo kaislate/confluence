@@ -344,7 +344,16 @@ impl Engine {
             Command::PutScene { scene } => self.put_scene(scene.clone()),
             Command::DeleteScene { name } => self.delete_scene(name),
             Command::SetSceneMorph { name, morph_ms } => self.set_scene_morph(name, *morph_ms),
-            Command::RecallScene { name } => self.recall_scene_at(name, Instant::now(), false),
+            Command::RecallScene { name } => {
+                let now = Instant::now();
+                let r = self.recall_scene_at(name, now, false);
+                if r.is_ok() {
+                    // A recall runs the action lists it triggers (journal replay
+                    // recalls directly, so it runs their records instead).
+                    self.fire_trigger(confluence_api::Trigger::Scene(name.clone()), now);
+                }
+                r
+            }
             Command::ListScenes => return Response::Scenes(self.scene_infos()),
             _ => return Response::Error("not a scene command".into()),
         };

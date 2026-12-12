@@ -132,6 +132,23 @@ pub enum Edit {
     },
     /// A pairing query or action: its answer comes back as `Outcome::Reply`.
     Pairing(confluence_api::Command),
+    PutActionList {
+        list: confluence_api::ActionList,
+    },
+    DeleteActionList {
+        name: String,
+    },
+    PutSetlist {
+        setlist: confluence_api::Setlist,
+    },
+    SetSongPart {
+        song: String,
+        part: String,
+    },
+    FireMarker {
+        name: String,
+    },
+    ClearMidiMonitor,
 }
 
 /// What a merged, rate-limited edit is about.
@@ -192,6 +209,12 @@ impl Edit {
                 Command::SetSlotLabel { id: *id, channel: *channel, name: name.clone() }
             }
             Edit::Pairing(c) => c.clone(),
+            Edit::PutActionList { list } => Command::PutActionList { list: list.clone() },
+            Edit::DeleteActionList { name } => Command::DeleteActionList { name: name.clone() },
+            Edit::PutSetlist { setlist } => Command::PutSetlist { setlist: setlist.clone() },
+            Edit::SetSongPart { song, part } => Command::SetSongPart { song: song.clone(), part: part.clone() },
+            Edit::FireMarker { name } => Command::FireMarker { name: name.clone() },
+            Edit::ClearMidiMonitor => Command::ClearMidiMonitor,
         }
     }
 

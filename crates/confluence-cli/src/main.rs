@@ -936,6 +936,16 @@ fn render_change(c: &Change) -> String {
             if *morphing { " (morphing)" } else { "" }
         ),
         Change::ParamChanged { bus, id, text, .. } => format!("bus #{bus}: parameter {id} = {text}"),
+        Change::ActionsChanged(lists, setlist) => format!(
+            "{} action lists, setlist: {} songs{}",
+            lists.len(),
+            setlist.songs.len(),
+            match (&setlist.song, &setlist.part) {
+                (Some(s), Some(p)) => format!(", at {s} / {p}"),
+                _ => String::new(),
+            }
+        ),
+        Change::MidiMonitorChanged(entries) => format!("MIDI monitor: {} messages", entries.len()),
     }
 }
 
@@ -1223,6 +1233,9 @@ v7  slot #3 removed"
             scripts: Vec::new(),
             peers: Vec::new(),
             positions: Vec::new(),
+            action_lists: Vec::new(),
+            setlist: confluence_api::SetlistState::default(),
+            midi_monitor: Vec::new(),
         };
         let text = render_midi(&st);
         assert!(text.contains("nanoKONTROL2"), "{text}");

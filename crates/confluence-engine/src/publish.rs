@@ -116,6 +116,9 @@ pub fn published_state(
         scripts: Vec::new(),
         peers: devices.peers(),
         positions: devices.positions(engine),
+        action_lists: Vec::new(),
+        setlist: confluence_api::SetlistState::default(),
+        midi_monitor: Vec::new(),
     }
 }
 
@@ -158,6 +161,9 @@ mod tests {
             scripts: Vec::new(),
             peers: Vec::new(),
             positions: Vec::new(),
+            action_lists: Vec::new(),
+            setlist: confluence_api::SetlistState::default(),
+            midi_monitor: Vec::new(),
         }
     }
 

@@ -12,7 +12,7 @@ pub use positions::*;
 pub use state::diff;
 
 /// Protocol version. Bump the major part for incompatible changes.
-pub const API_VERSION: u16 = 21;
+pub const API_VERSION: u16 = 22;
 
 /// The oldest protocol this build speaks. The pipe serves any client in
 /// `MIN_API_VERSION..=API_VERSION` (a newer engine for an older client) and
@@ -367,6 +367,28 @@ pub enum Command {
     /// clock driver cannot be reopened in place while its callback drives the
     /// engine. The reply is `Ok` before it stops.
     RestartEngine,
+    /// Stores an action list (replacing one with that name).
+    PutActionList {
+        list: ActionList,
+    },
+    DeleteActionList {
+        name: String,
+    },
+    /// Stores the setlist (replacing it whole).
+    PutSetlist {
+        setlist: Setlist,
+    },
+    /// Moves the setlist to a song's part; action lists triggered by it run.
+    SetSongPart {
+        song: String,
+        part: String,
+    },
+    /// Runs the action lists triggered by marker `name`.
+    FireMarker {
+        name: String,
+    },
+    /// Empties the MIDI monitor (runtime only).
+    ClearMidiMonitor,
 }
 
 /// One channel of a slot: an input or an output, 0-based.
@@ -483,6 +505,126 @@ pub struct SceneInfo {
     pub params: u32,
 }
 
+/// What starts an action list.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Trigger {
+    /// A scene was recalled.
+    Scene(String),
+    /// The setlist moved to this song's part.
+    SongPart { song: String, part: String },
+    /// A named marker was fired.
+    Marker(String),
+}
+
+/// One step of an action list. A failing step is reported and the list goes on.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Action {
+    RecallScene {
+        name: String,
+    },
+    /// Sends a short MIDI message (1 to 3 bytes) to `device`'s output.
+    Midi {
+        device: String,
+        bytes: Vec<u8>,
+    },
+    /// Sets a loaded plugin's parameter (`bus_at`: the bus's first send column).
+    SetParam {
+        bus_at: u32,
+        param: u32,
+        value: f64,
+    },
+    /// Sets a route's gain, keeping its mute and phase.
+    RouteGain {
+        input: u32,
+        output: u32,
+        gain_db: f32,
+    },
+    /// Waits this long before the next action.
+    Wait {
+        ms: u32,
+    },
+}
+
+/// Longest an action list waits between two actions.
+pub const MAX_ACTION_WAIT_MS: u32 = 60_000;
+
+/// A declarative list of actions run together on a trigger.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ActionList {
+    pub name: String,
+    pub trigger: Trigger,
+    pub actions: Vec<Action>,
+}
+
+/// A song in the setlist: named parts played in order.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Song {
+    pub name: String,
+    pub parts: Vec<String>,
+}
+
+/// The songs of a show.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Setlist {
+    pub songs: Vec<Song>,
+}
+
+/// The setlist and where in it the show is.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetlistState {
+    pub songs: Vec<Song>,
+    pub song: Option<String>,
+    pub part: Option<String>,
+}
+
+/// The kind of a received MIDI message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MidiKind {
+    NoteOff,
+    NoteOn,
+    PolyPressure,
+    ControlChange,
+    ProgramChange,
+    ChannelPressure,
+    PitchBend,
+    /// System messages (clock, active sensing…).
+    System,
+}
+
+impl MidiKind {
+    /// A short name for a list or a log.
+    pub fn name(self) -> &'static str {
+        match self {
+            MidiKind::NoteOff => "note off",
+            MidiKind::NoteOn => "note on",
+            MidiKind::PolyPressure => "poly pressure",
+            MidiKind::ControlChange => "CC",
+            MidiKind::ProgramChange => "program",
+            MidiKind::ChannelPressure => "pressure",
+            MidiKind::PitchBend => "pitch bend",
+            MidiKind::System => "system",
+        }
+    }
+}
+
+/// One received MIDI message, for the monitor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MidiMonitorEntry {
+    /// Milliseconds since the engine started.
+    pub at_ms: u64,
+    pub device: String,
+    /// 1 to 16 for channel messages, 0 otherwise.
+    pub channel: u8,
+    pub kind: MidiKind,
+    /// The data byte 1 (note, controller, program…).
+    pub number: u8,
+    /// The data byte 2 (velocity, value…), 0 when there is none.
+    pub value: u8,
+}
+
+/// Entries the MIDI monitor keeps: the oldest fall off.
+pub const MIDI_MONITOR_CAPACITY: usize = 256;
+
 /// Which insert bus a command means.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BusRef {
@@ -516,6 +658,10 @@ impl Command {
                 | Command::SetColor { .. }
                 | Command::SetSlotLabel { .. }
                 | Command::SetLabel { .. }
+                | Command::PutActionList { .. }
+                | Command::DeleteActionList { .. }
+                | Command::PutSetlist { .. }
+                | Command::SetSongPart { .. }
         )
     }
 }
@@ -884,6 +1030,16 @@ pub struct State {
     /// Every fixed slot position (spec: slot model).
     #[serde(default)]
     pub positions: Vec<PositionState>,
+    /// Action lists, in the order they were made.
+    #[serde(default)]
+    pub action_lists: Vec<ActionList>,
+    /// The setlist and where in it the show is.
+    #[serde(default)]
+    pub setlist: SetlistState,
+    /// The latest received MIDI messages, oldest first, at most
+    /// [`MIDI_MONITOR_CAPACITY`].
+    #[serde(default)]
+    pub midi_monitor: Vec<MidiMonitorEntry>,
 }
 
 /// One difference between two published states.
@@ -925,6 +1081,10 @@ pub enum Change {
         value: f64,
         text: String,
     },
+    /// The action lists and the setlist changed.
+    ActionsChanged(Vec<ActionList>, SetlistState),
+    /// The MIDI monitor's entries changed (sent whole: it is bounded).
+    MidiMonitorChanged(Vec<MidiMonitorEntry>),
 }
 
 /// Peak and RMS of every slot channel, one byte each (see [`meter_byte`]).
@@ -1257,7 +1417,7 @@ mod tests {
         assert!(!c.is_mutation(), "positions persist in devices.json");
         let s = PositionStatus::Disabled;
         assert_eq!(postcard::from_bytes::<PositionStatus>(&postcard::to_allocvec(&s).unwrap()).unwrap(), s);
-        assert_eq!(API_VERSION, 21);
+        assert_eq!(API_VERSION, 22);
     }
 
     #[test]
@@ -1395,6 +1555,54 @@ mod tests {
         assert!(b[0] > window, "appended: older journals still read");
         assert_eq!(postcard::from_bytes::<Command>(&b).unwrap(), restart);
         assert!(!restart.is_mutation(), "a restart changes no state: it saves it");
+    }
+
+    #[test]
+    fn action_and_monitor_types_are_appended_and_round_trip() {
+        let restart = postcard::to_allocvec(&Command::RestartEngine).unwrap()[0];
+        let list = ActionList {
+            name: "Intro".into(),
+            trigger: Trigger::Scene("Verse".into()),
+            actions: vec![
+                Action::RecallScene { name: "Quiet".into() },
+                Action::Midi { device: "Pad".into(), bytes: vec![0xB0, 7, 100] },
+                Action::SetParam { bus_at: 8, param: 1, value: -6.0 },
+                Action::RouteGain { input: 1, output: 2, gain_db: -3.0 },
+                Action::Wait { ms: 250 },
+            ],
+        };
+        let cmds = [
+            Command::PutActionList { list: list.clone() },
+            Command::DeleteActionList { name: "Intro".into() },
+            Command::PutSetlist {
+                setlist: Setlist {
+                    songs: vec![Song { name: "One".into(), parts: vec!["Verse".into(), "Chorus".into()] }],
+                },
+            },
+            Command::SetSongPart { song: "One".into(), part: "Chorus".into() },
+            Command::FireMarker { name: "End".into() },
+            Command::ClearMidiMonitor,
+        ];
+        for (i, c) in cmds.iter().enumerate() {
+            let b = postcard::to_allocvec(c).unwrap();
+            assert_eq!(b[0], restart + 1 + i as u8, "{c:?} is appended");
+            assert_eq!(&postcard::from_bytes::<Command>(&b).unwrap(), c);
+        }
+        assert!(cmds[..4].iter().all(Command::is_mutation), "lists, setlist and part are saved");
+        assert!(
+            cmds[4..].iter().all(|c| !c.is_mutation()),
+            "firing a marker or clearing the log changes no saved state"
+        );
+        let entry = MidiMonitorEntry {
+            at_ms: 12,
+            device: "Pad".into(),
+            channel: 1,
+            kind: MidiKind::ControlChange,
+            number: 7,
+            value: 100,
+        };
+        let b = postcard::to_allocvec(&entry).unwrap();
+        assert_eq!(postcard::from_bytes::<MidiMonitorEntry>(&b).unwrap(), entry);
     }
 
     #[test]

@@ -260,6 +260,11 @@ pub struct ConfluenceApp {
     /// A bus whose plugin is being loaded.
     plugin_loading: Option<u32>,
     scene_bar: crate::scenes::SceneBar,
+    /// The actions window and the action lists setlist shown in it.
+    actions_open: bool,
+    actions: crate::actions::ActionsUi,
+    /// The MIDI monitor's filters, in the inspector.
+    monitor: crate::midi_monitor::MonitorUi,
     scripts_open: bool,
     scripts: crate::scripts::ScriptsUi,
     /// The gear finish (Settings), and the one egui's widgets were last styled for.
@@ -349,6 +354,9 @@ impl ConfluenceApp {
             param_pending: HashMap::new(),
             plugin_loading: None,
             scene_bar: crate::scenes::SceneBar::default(),
+            actions_open: false,
+            actions: crate::actions::ActionsUi::default(),
+            monitor: crate::midi_monitor::MonitorUi::default(),
             scripts_open: false,
             scripts: crate::scripts::ScriptsUi::default(),
             finish: Finish::default(),
@@ -692,7 +700,8 @@ impl ConfluenceApp {
         }
         let motion = &mut self.motion;
         let screen = &mut self.screen;
-        let (inspector, scripts) = (&mut self.inspector_open, &mut self.scripts_open);
+        let (inspector, scripts, actions_open) =
+            (&mut self.inspector_open, &mut self.scripts_open, &mut self.actions_open);
         egui::Panel::top("top-bar").frame(egui::Frame::NONE).exact_size(shell::RAIL_H).show_separator_line(false).show(
             ui,
             |ui| {
@@ -746,7 +755,8 @@ impl ConfluenceApp {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     // Latching toggles, not tabs: the lit accent stays with the
                     // current screen, the one primary thing on the rail.
-                    for (open, label) in [(scripts, "Scripts…"), (inspector, "Inspector")] {
+                    for (open, label) in [(actions_open, "Actions…"), (scripts, "Scripts…"), (inspector, "Inspector")]
+                    {
                         let resp = paint::pill_latched(ui, label, label, *open, &skin);
                         if resp.clicked() {
                             *open = !*open;
@@ -1098,6 +1108,7 @@ impl ConfluenceApp {
                             history.as_ref(),
                             editable,
                             &plugin_ui,
+                            &mut self.monitor,
                         )
                     })
                     .inner
@@ -1126,6 +1137,20 @@ impl ConfluenceApp {
                 .open(&mut self.scripts_open)
                 .default_width(520.0)
                 .show(ctx, |ui| crate::scripts::show(ui, state, scripts, editable))
+                .and_then(|r| r.inner)
+                .unwrap_or_default();
+            for e in edits {
+                self.send(e);
+            }
+        }
+        if let (true, Some(state)) = (self.actions_open, view.state.as_ref()) {
+            let editable = self.live();
+            let skin = self.skin();
+            let actions = &mut self.actions;
+            let edits = egui::Window::new("Actions")
+                .open(&mut self.actions_open)
+                .default_width(560.0)
+                .show(ctx, |ui| crate::actions::show(ui, state, actions, &skin, editable))
                 .and_then(|r| r.inner)
                 .unwrap_or_default();
             for e in edits {

@@ -809,6 +809,57 @@ fn scenes_and_recalls_survive_restarts() {
     shutdown(child, &mut c);
 }
 
+/// Action lists and the setlist are saved with the project; a part change runs
+/// its list; received MIDI is logged in the monitor.
+#[test]
+fn action_lists_run_and_survive_restarts() {
+    use confluence_api::{Action, ActionList, MidiKind, Setlist, Song, Trigger};
+    let dir = tempfile::tempdir().unwrap();
+    let journal = dir.path().join("journal.bin");
+    let pipe = format!("confluence-actions-{}", std::process::id());
+
+    let mut child = spawn(&pipe, &journal);
+    let mut c = Client::connect(&pipe, Duration::from_secs(10)).unwrap();
+    let set = Command::SetPoint { input: 0, output: 1, gain_db: 0.0, mute: false, invert: false };
+    assert!(matches!(c.call(set).unwrap(), Response::Applied { .. }));
+    let list = ActionList {
+        name: "on part".into(),
+        trigger: Trigger::SongPart { song: "One".into(), part: "B".into() },
+        actions: vec![
+            Action::RouteGain { input: 0, output: 1, gain_db: -9.0 },
+            Action::Midi { device: "Nowhere".into(), bytes: vec![0xB0, 7, 1] },
+        ],
+    };
+    assert!(matches!(c.call(Command::PutActionList { list }).unwrap(), Response::Applied { .. }));
+    let setlist = Setlist { songs: vec![Song { name: "One".into(), parts: vec!["A".into(), "B".into()] }] };
+    assert!(matches!(c.call(Command::PutSetlist { setlist }).unwrap(), Response::Applied { .. }));
+    assert!(matches!(
+        c.call(Command::SetSongPart { song: "One".into(), part: "B".into() }).unwrap(),
+        Response::Applied { .. }
+    ));
+    let st = scenes_now(&pipe);
+    assert_eq!(st.setlist.part.as_deref(), Some("B"));
+    assert_eq!(st.action_lists.len(), 1);
+    assert_eq!(st.points[0].gain_db, -9.0, "the action ran");
+
+    c.call(Command::InjectMidi { device: "Pad".into(), bytes: vec![0x92, 36, 100] }).unwrap();
+    let st = scenes_now(&pipe);
+    let last = st.midi_monitor.last().unwrap();
+    assert_eq!(
+        (last.device.as_str(), last.channel, last.kind, last.number, last.value),
+        ("Pad", 3, MidiKind::NoteOn, 36, 100)
+    );
+    child.kill(); // the monitor is runtime only
+
+    let child = spawn(&pipe, &journal);
+    let mut c = Client::connect(&pipe, Duration::from_secs(10)).unwrap();
+    let st = scenes_now(&pipe);
+    assert_eq!(st.action_lists.len(), 1, "the list came back");
+    assert_eq!(st.setlist.part.as_deref(), Some("B"), "the part came back");
+    assert!(st.midi_monitor.is_empty(), "the monitor starts empty");
+    shutdown(child, &mut c);
+}
+
 /// MIDI Learn and a bound control over the pipe (messages injected: no MIDI
 /// hardware needed); the binding survives a restart.
 #[test]
