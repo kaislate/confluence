@@ -32,6 +32,7 @@ mod labels;
 mod midi_map;
 mod scenes;
 mod scripts;
+mod widgets;
 use crate::audio::{
     AudioEngine, AudioMsg, BusEntry, Delay, DelayBank, InputEntry, LoadMeter, MeterRanges, Metering, OutputEntry,
     Returned, StrictEntry, StrictSide, MAX_BUSES, MAX_SLOTS,
@@ -111,6 +112,20 @@ pub enum EngineError {
     NoRoute(u32, u32),
     #[error("no MIDI binding for CC {2} on channel {1} of {0}")]
     NoMidiBinding(String, u8, u8),
+    #[error("no curve for CC {2} on channel {1} of {0}")]
+    NoMidiCurve(String, u8, u8),
+    #[error("a widget group needs a name")]
+    WidgetName,
+    #[error("a widget group needs at least one member")]
+    WidgetMembers,
+    #[error("a radio group needs at least two members: it keeps exactly one on")]
+    WidgetRadioMembers,
+    #[error("a widget group has a control only once: CC {2} on channel {1} of {0}")]
+    WidgetDuplicate(String, u8, u8),
+    #[error("a widget member's offset and scale must be finite numbers")]
+    WidgetNotFinite,
+    #[error("no widget group named {0}")]
+    NoWidgetGroup(String),
     #[error("MIDI messages are 1 to 3 bytes")]
     MidiLength,
     // Kept in words: thiserror reads `{...}` as a field of the variant.
@@ -386,6 +401,8 @@ pub struct Engine {
     scenes: scenes::Scenes,
     /// MIDI bindings and learn.
     midi: midi_map::Midi,
+    /// Scaling curves and widget groups.
+    widgets: widgets::Widgets,
     /// Luau scripts.
     scripts: confluence_script::ScriptHost,
     /// Colours chosen for devices and buses.
@@ -474,6 +491,7 @@ impl Engine {
             edits_held: std::collections::BTreeMap::new(),
             scenes: scenes::Scenes::default(),
             midi: midi_map::Midi::default(),
+            widgets: widgets::Widgets::default(),
             scripts: confluence_script::ScriptHost::new(),
             colours: colours::Colours::default(),
             labels: labels::Labels::default(),
@@ -1657,6 +1675,10 @@ impl Engine {
             | Command::SetMidiBinding { .. }
             | Command::RemoveMidiBinding { .. }
             | Command::InjectMidi { .. } => self.midi_command(cmd),
+            Command::SetMidiCurve { .. }
+            | Command::RemoveMidiCurve { .. }
+            | Command::SetWidgetGroup { .. }
+            | Command::RemoveWidgetGroup { .. } => self.widget_command(cmd),
             Command::SaveScene { .. }
             | Command::PutScene { .. }
             | Command::DeleteScene { .. }
@@ -3174,6 +3196,233 @@ mod tests {
             e.midi_event(&cc("Pad", 1, 7, v));
         }
         assert_eq!(level(&mut e, 0, 1).0, confluence_api::taper::cc_to_db(100), "the last value wins");
+    }
+
+    fn widget_control(device: &str, channel: u8, cc: u8) -> confluence_api::MidiControl {
+        confluence_api::MidiControl { device: device.into(), channel, cc }
+    }
+
+    #[test]
+    fn a_curve_shapes_a_control_and_a_gang_moves_its_members() {
+        let (mut e, _a) = small();
+        set(&mut e, 0, 1, 0.0, false);
+        set(&mut e, 0, 2, 0.0, false);
+        e.set_midi_binding(binding("Pad", 1, 7, 0, 1));
+        e.set_midi_binding(binding("Keys", 1, 7, 0, 2));
+        let pad = widget_control("Pad", 1, 7);
+        let keys = widget_control("Keys", 1, 7);
+        assert_eq!(
+            e.handle(&Command::SetMidiCurve {
+                device: "Pad".into(),
+                channel: 1,
+                cc: 7,
+                curve: confluence_api::ScaleCurve::Exponential,
+            }),
+            Response::Ok
+        );
+        let group = confluence_api::WidgetGroup {
+            name: "G".into(),
+            kind: confluence_api::WidgetKind::Gang,
+            members: vec![
+                confluence_api::WidgetMember::direct(pad),
+                confluence_api::WidgetMember { control: keys, offset: 0.25, scale: 0.5 },
+            ],
+        };
+        assert_eq!(e.handle(&Command::SetWidgetGroup { group }), Response::Ok);
+        e.midi_event(&cc("Pad", 1, 7, 64));
+        let x = 64.0_f32 / 127.0;
+        let shaped = x * x;
+        let want = (confluence_api::taper::fader_db(shaped) * 10.0).round() / 10.0;
+        assert_eq!(level(&mut e, 0, 1).0, want, "the exponential curve");
+        let followed = shaped * 0.5 + 0.25;
+        let want_keys = (confluence_api::taper::fader_db(followed) * 10.0).round() / 10.0;
+        assert_eq!(level(&mut e, 0, 2).0, want_keys, "the gang member with its offset and scale");
+        // Another member moved drives the first one too: Pad follows with its
+        // own offset and scale (here direct, so the full value).
+        e.midi_event(&cc("Keys", 1, 7, 127));
+        let want_pad = (confluence_api::taper::fader_db(1.0) * 10.0).round() / 10.0;
+        assert_eq!(level(&mut e, 0, 1).0, want_pad);
+    }
+
+    #[test]
+    fn a_radio_group_leaves_exactly_one_on() {
+        let (mut e, _a) = small();
+        set(&mut e, 0, 1, 0.0, false);
+        set(&mut e, 0, 2, 0.0, false);
+        e.set_midi_binding(binding("Pad", 1, 7, 0, 1));
+        e.set_midi_binding(binding("Keys", 1, 7, 0, 2));
+        let group = confluence_api::WidgetGroup {
+            name: "R".into(),
+            kind: confluence_api::WidgetKind::Radio,
+            members: vec![
+                confluence_api::WidgetMember::direct(widget_control("Pad", 1, 7)),
+                confluence_api::WidgetMember::direct(widget_control("Keys", 1, 7)),
+            ],
+        };
+        assert_eq!(e.handle(&Command::SetWidgetGroup { group }), Response::Ok);
+        e.midi_event(&cc("Pad", 1, 7, 127));
+        assert_eq!(level(&mut e, 0, 1).0, 12.0);
+        assert_eq!(level(&mut e, 0, 2).0, -100.0, "the other went off");
+        e.midi_event(&cc("Keys", 1, 7, 127));
+        assert_eq!(level(&mut e, 0, 1).0, -100.0);
+        assert_eq!(level(&mut e, 0, 2).0, 12.0);
+        e.midi_event(&cc("Keys", 1, 7, 0));
+        assert_eq!(level(&mut e, 0, 2).0, -100.0, "turning it down changes nothing else");
+    }
+
+    fn radio_group(name: &str) -> confluence_api::WidgetGroup {
+        confluence_api::WidgetGroup {
+            name: name.into(),
+            kind: confluence_api::WidgetKind::Radio,
+            members: vec![
+                confluence_api::WidgetMember::direct(widget_control("Pad", 1, 7)),
+                confluence_api::WidgetMember::direct(widget_control("Keys", 1, 7)),
+            ],
+        }
+    }
+
+    #[test]
+    fn a_radio_set_settles_when_made_and_after_a_scene_recall() {
+        let (mut e, _a) = small();
+        set(&mut e, 0, 1, 3.0, false);
+        set(&mut e, 0, 2, 0.0, false);
+        e.set_midi_binding(binding("Pad", 1, 7, 0, 1));
+        e.set_midi_binding(binding("Keys", 1, 7, 0, 2));
+        // Both were on: making the set leaves only the higher one on.
+        assert_eq!(e.handle(&Command::SetWidgetGroup { group: radio_group("R") }), Response::Ok);
+        assert_eq!(level(&mut e, 0, 1), (3.0, false), "the higher stays");
+        assert_eq!(level(&mut e, 0, 2).0, -100.0, "the other went off");
+
+        // A scene that turns both on settles again when recalled.
+        set(&mut e, 0, 1, 6.0, false);
+        set(&mut e, 0, 2, 0.0, false);
+        e.save_scene("both", 0).unwrap();
+        set(&mut e, 0, 1, -20.0, false);
+        set(&mut e, 0, 2, -20.0, false);
+        e.recall_scene_at("both", std::time::Instant::now(), false).unwrap();
+        assert_eq!(level(&mut e, 0, 1).0, 6.0, "the higher of the two");
+        assert_eq!(level(&mut e, 0, 2).0, -100.0);
+    }
+
+    #[test]
+    fn a_restored_radio_settles_after_the_points_replay() {
+        let (mut e, _a) = small();
+        e.set_midi_binding(binding("Pad", 1, 7, 0, 1));
+        e.set_midi_binding(binding("Keys", 1, 7, 0, 2));
+        // The compacted journal writes groups before the points they govern.
+        assert_eq!(e.handle(&Command::SetWidgetGroup { group: radio_group("R") }), Response::Ok);
+        for (input, output, gain_db) in [(0, 1, 6.0), (0, 2, 0.0)] {
+            e.handle(&Command::SetPoint { input, output, gain_db, mute: false, invert: false });
+        }
+        assert_eq!(e.settle_radios().len(), 1, "the replay's end settle");
+        assert_eq!(level(&mut e, 0, 1).0, 6.0);
+        assert_eq!(level(&mut e, 0, 2).0, -100.0);
+        assert!(e.settle_radios().is_empty(), "settled once");
+    }
+
+    #[test]
+    fn widget_groups_are_validated() {
+        let (mut e, _a) = small();
+        let member = |cc| confluence_api::WidgetMember::direct(widget_control("A", 1, cc));
+        let group = |kind, members| confluence_api::WidgetGroup { name: "G".into(), kind, members };
+        let set = |e: &mut Engine, group| e.handle(&Command::SetWidgetGroup { group });
+        assert_eq!(
+            set(&mut e, group(confluence_api::WidgetKind::Gang, vec![])),
+            Response::Error("a widget group needs at least one member".into())
+        );
+        assert_eq!(
+            set(&mut e, group(confluence_api::WidgetKind::Radio, vec![member(1)])),
+            Response::Error("a radio group needs at least two members: it keeps exactly one on".into())
+        );
+        assert_eq!(
+            set(&mut e, group(confluence_api::WidgetKind::Gang, vec![member(1), member(1)])),
+            Response::Error("a widget group has a control only once: CC 1 on channel 1 of A".into())
+        );
+        let mut bad = group(confluence_api::WidgetKind::Gang, vec![member(1)]);
+        bad.members[0].offset = f32::NAN;
+        assert_eq!(
+            set(&mut e, bad),
+            Response::Error("a widget member's offset and scale must be finite numbers".into())
+        );
+        let mut named = group(confluence_api::WidgetKind::Gang, vec![member(1)]);
+        named.name = "  ".into();
+        assert_eq!(set(&mut e, named), Response::Error("a widget group needs a name".into()));
+        assert_eq!(
+            set(&mut e, group(confluence_api::WidgetKind::Gang, vec![member(1)])),
+            Response::Ok,
+            "a one-member gang is a set of one"
+        );
+    }
+
+    #[test]
+    fn feedback_reaches_group_fellows_through_their_curves() {
+        let (mut e, _a) = small();
+        set(&mut e, 0, 1, 0.0, false);
+        set(&mut e, 0, 2, 0.0, false);
+        e.set_midi_binding(binding("Pad", 1, 7, 0, 1));
+        e.set_midi_binding(binding("Keys", 1, 7, 0, 2));
+        assert_eq!(e.midi_feedback().len(), 2, "both brought in line");
+        let group = confluence_api::WidgetGroup {
+            name: "G".into(),
+            kind: confluence_api::WidgetKind::Gang,
+            members: vec![
+                confluence_api::WidgetMember::direct(widget_control("Pad", 1, 7)),
+                confluence_api::WidgetMember::direct(widget_control("Keys", 1, 7)),
+            ],
+        };
+        assert_eq!(e.handle(&Command::SetWidgetGroup { group }), Response::Ok);
+        assert_eq!(
+            e.handle(&Command::SetMidiCurve {
+                device: "Keys".into(),
+                channel: 1,
+                cc: 7,
+                curve: confluence_api::ScaleCurve::Exponential,
+            }),
+            Response::Ok
+        );
+        e.midi_event(&cc("Pad", 1, 7, 64));
+        let fb = e.midi_feedback();
+        assert!(fb.iter().all(|(d, _)| d != "Pad"), "the moved control is not echoed: {fb:?}");
+        let (_, keys) = fb.iter().find(|(d, _)| d == "Keys").expect("the fellow gets its LED update");
+        let followed = 64.0_f32 / 127.0;
+        let shown = f32::from(confluence_api::taper::db_to_cc(
+            (confluence_api::taper::fader_db(followed) * 10.0).round() / 10.0,
+            false,
+        )) / 127.0;
+        let want = (confluence_api::ScaleCurve::Exponential.invert(shown) * 127.0).round() as u8;
+        assert_eq!(keys[2], want, "the fellow's curve is inverted for feedback");
+    }
+
+    #[test]
+    fn widget_curves_and_groups_are_saved_and_replay() {
+        let (mut e, _a) = small();
+        let group = confluence_api::WidgetGroup {
+            name: "G".into(),
+            kind: confluence_api::WidgetKind::Gang,
+            members: vec![confluence_api::WidgetMember::direct(widget_control("Pad", 1, 7))],
+        };
+        let curve = Command::SetMidiCurve {
+            device: "Pad".into(),
+            channel: 1,
+            cc: 7,
+            curve: confluence_api::ScaleCurve::SCurve,
+        };
+        assert_eq!(e.handle(&curve), Response::Ok);
+        assert_eq!(e.handle(&Command::SetWidgetGroup { group: group.clone() }), Response::Ok);
+        let saved = e.widget_commands();
+        assert_eq!(saved, vec![curve, Command::SetWidgetGroup { group: group.clone() }]);
+        let (mut back, _b) = small();
+        for c in &saved {
+            assert_eq!(back.handle(c), Response::Ok);
+        }
+        assert_eq!(back.midi_curves(), e.midi_curves());
+        assert_eq!(back.widget_groups().to_vec(), vec![group]);
+        let rm = Command::RemoveWidgetGroup { name: "G".into() };
+        assert_eq!(back.handle(&rm), Response::Ok);
+        assert_eq!(back.handle(&rm), Response::Error("no widget group named G".into()));
+        let rm = Command::RemoveMidiCurve { device: "Pad".into(), channel: 1, cc: 7 };
+        assert_eq!(back.handle(&rm), Response::Ok);
+        assert_eq!(back.handle(&rm), Response::Error("no curve for CC 7 on channel 1 of Pad".into()));
     }
 
     #[test]

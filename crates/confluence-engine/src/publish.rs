@@ -116,6 +116,8 @@ pub fn published_state(
         scripts: Vec::new(),
         peers: devices.peers(),
         positions: devices.positions(engine),
+        midi_curves: Vec::new(),
+        widget_groups: Vec::new(),
     }
 }
 
@@ -158,6 +160,8 @@ mod tests {
             scripts: Vec::new(),
             peers: Vec::new(),
             positions: Vec::new(),
+            midi_curves: Vec::new(),
+            widget_groups: Vec::new(),
         }
     }
 

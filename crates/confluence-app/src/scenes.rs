@@ -179,6 +179,8 @@ mod tests {
             scripts: Vec::new(),
             peers: Vec::new(),
             positions: Vec::new(),
+            midi_curves: Vec::new(),
+            widget_groups: Vec::new(),
         }
     }
 
