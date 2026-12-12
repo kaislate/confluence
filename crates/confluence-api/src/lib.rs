@@ -12,7 +12,7 @@ pub use positions::*;
 pub use state::diff;
 
 /// Protocol version. Bump the major part for incompatible changes.
-pub const API_VERSION: u16 = 23;
+pub const API_VERSION: u16 = 24;
 
 /// The oldest protocol this build speaks. The pipe serves any client in
 /// `MIN_API_VERSION..=API_VERSION` (a newer engine for an older client) and
@@ -41,6 +41,8 @@ pub enum Capability {
     NetworkAudio,
     /// Read-only audio taps over shared memory (`CreateTap`).
     AudioTap,
+    /// Scriptlets: Luau MIDI processors chained on the MIDI input path.
+    Scriptlets,
 }
 
 impl Capability {
@@ -57,6 +59,7 @@ impl Capability {
             | Capability::Midi
             | Capability::NetworkAudio => 13,
             Capability::AudioTap => 14,
+            Capability::Scriptlets => 24,
         }
     }
 }
@@ -417,6 +420,14 @@ pub enum Command {
     },
     /// Empties the MIDI monitor (runtime only).
     ClearMidiMonitor,
+    /// Sets the ordered scriptlet chain: file names in the scriptlet library
+    /// that every MIDI input event runs through, in order.
+    SetScriptletChain {
+        chain: Vec<String>,
+    },
+    /// Reloads the scriptlet library from disk now (it also reloads by itself
+    /// when a file changes). Runtime only.
+    ReloadScriptlets,
 }
 
 /// One channel of a slot: an input or an output, 0-based.
@@ -486,6 +497,34 @@ pub struct ScriptInfo {
     pub source: String,
     pub enabled: bool,
     pub status: ScriptStatus,
+    /// Its last log lines (`confluence.log`, `print`), oldest first.
+    pub log: Vec<String>,
+}
+
+/// The longest scriptlet chain: a MIDI event runs through at most this many.
+pub const MAX_SCRIPTLET_CHAIN: usize = 64;
+/// The longest scriptlet file name, in characters.
+pub const MAX_SCRIPTLET_NAME: usize = 128;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScriptletStatus {
+    Running,
+    /// It failed to load, raised an error or ran out of time; reloading it
+    /// (or saving its file again) starts it.
+    Stopped(String),
+}
+
+/// A scriptlet: a small Luau MIDI processor from the library, as clients see it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptletInfo {
+    /// Its file name in the library folder: what the chain lists.
+    pub file: String,
+    /// The manifest's fields (from the table the script returns).
+    pub name: String,
+    pub description: String,
+    pub author: String,
+    pub version: String,
+    pub status: ScriptletStatus,
     /// Its last log lines (`confluence.log`, `print`), oldest first.
     pub log: Vec<String>,
 }
@@ -818,6 +857,7 @@ impl Command {
                 | Command::DeleteActionList { .. }
                 | Command::PutSetlist { .. }
                 | Command::SetSongPart { .. }
+                | Command::SetScriptletChain { .. }
         )
     }
 }
@@ -1202,6 +1242,12 @@ pub struct State {
     /// [`MIDI_MONITOR_CAPACITY`].
     #[serde(default)]
     pub midi_monitor: Vec<MidiMonitorEntry>,
+    /// The scriptlet library, sorted by file name.
+    #[serde(default)]
+    pub scriptlets: Vec<ScriptletInfo>,
+    /// The scriptlet chain, in processing order: file names in the library.
+    #[serde(default)]
+    pub scriptlet_chain: Vec<String>,
 }
 
 /// One difference between two published states.
@@ -1252,6 +1298,8 @@ pub enum Change {
     /// New MIDI monitor entries were appended; the oldest fall off past
     /// [`MIDI_MONITOR_CAPACITY`].
     MidiMonitorAppended(Vec<MidiMonitorEntry>),
+    /// The scriptlet library and the chain changed.
+    ScriptletsChanged(Vec<ScriptletInfo>, Vec<String>),
 }
 
 impl Change {
@@ -1262,6 +1310,7 @@ impl Change {
         match self {
             Change::WidgetsChanged(..) => 22,
             Change::ActionsChanged(..) | Change::MidiMonitorChanged(..) | Change::MidiMonitorAppended(..) => 23,
+            Change::ScriptletsChanged(..) => 24,
             // Every other change is in the oldest supported client's enum.
             _ => 13,
         }
@@ -1598,7 +1647,7 @@ mod tests {
         assert!(!c.is_mutation(), "positions persist in devices.json");
         let s = PositionStatus::Disabled;
         assert_eq!(postcard::from_bytes::<PositionStatus>(&postcard::to_allocvec(&s).unwrap()).unwrap(), s);
-        assert_eq!(API_VERSION, 23, "bump once per batch of appended API");
+        assert_eq!(API_VERSION, 24, "bump once per batch of appended API");
         assert_eq!(MIN_API_VERSION, 13, "a change filtered by shape() keeps the window open");
     }
 
@@ -1676,15 +1725,17 @@ mod tests {
             version: API_VERSION,
             min_version: MIN_API_VERSION,
             max_version: API_VERSION,
-            capabilities: vec![Capability::Meters, Capability::AudioTap],
+            capabilities: vec![Capability::Meters, Capability::AudioTap, Capability::Scriptlets],
         };
         let Response::Welcome(old) = shape(Response::Welcome(welcome.clone()), 13) else { panic!() };
         assert_eq!(old.version, 13, "it says which version it speaks");
         assert_eq!(old.capabilities, [Capability::Meters], "nothing a v13 client cannot decode");
+        let Response::Welcome(v23) = shape(Response::Welcome(welcome.clone()), 23) else { panic!() };
+        assert_eq!(v23.capabilities, [Capability::Meters, Capability::AudioTap], "scriptlets are newer");
         let Response::Welcome(now) = shape(Response::Welcome(welcome), API_VERSION) else { panic!() };
-        assert_eq!(now.capabilities.len(), 2);
+        assert_eq!(now.capabilities.len(), 3);
         assert_eq!(shape(Response::Ok, 13), Response::Ok, "most replies need nothing");
-        for c in [Capability::Meters, Capability::AudioTap] {
+        for c in [Capability::Meters, Capability::AudioTap, Capability::Scriptlets] {
             assert!(c.since() <= API_VERSION, "{c:?} must fit the current version");
         }
     }
@@ -1708,7 +1759,10 @@ mod tests {
         );
         let monitor = Change::MidiMonitorChanged(Vec::new());
         let appended = Change::MidiMonitorAppended(Vec::new());
-        let all = || vec![point.clone(), widgets.clone(), actions.clone(), monitor.clone(), appended.clone()];
+        let scriptlets = Change::ScriptletsChanged(Vec::new(), Vec::new());
+        let all = || {
+            vec![point.clone(), widgets.clone(), actions.clone(), monitor.clone(), appended.clone(), scriptlets.clone()]
+        };
         assert_eq!(
             shape(event(all()), 21),
             event(vec![point.clone()]),
@@ -1718,6 +1772,11 @@ mod tests {
             shape(event(all()), 22),
             event(vec![point.clone(), widgets.clone()]),
             "a v22 client knows the widgets but not the action or monitor changes"
+        );
+        assert_eq!(
+            shape(event(all()), 23),
+            event(vec![point.clone(), widgets.clone(), actions.clone(), monitor.clone(), appended.clone()]),
+            "a v23 client does not know the scriptlet change"
         );
         assert_eq!(shape(event(all()), API_VERSION), event(all()), "the current version knows them all");
     }
@@ -1730,13 +1789,15 @@ mod tests {
         let actions = postcard::to_allocvec(&Change::ActionsChanged(Vec::new(), SetlistState::default())).unwrap()[0];
         let monitor = postcard::to_allocvec(&Change::MidiMonitorChanged(Vec::new())).unwrap()[0];
         let appended = postcard::to_allocvec(&Change::MidiMonitorAppended(Vec::new())).unwrap()[0];
+        let scriptlets = postcard::to_allocvec(&Change::ScriptletsChanged(Vec::new(), Vec::new())).unwrap()[0];
         assert_eq!(
-            (widgets, actions, monitor, appended),
-            (param + 1, param + 2, param + 3, param + 4),
+            (widgets, actions, monitor, appended, scriptlets),
+            (param + 1, param + 2, param + 3, param + 4, param + 5),
             "every change keeps its index: older events still decode"
         );
         assert_eq!((widgets_change().since(), actions_change().since()), (22, 23));
-        for c in [widgets_change(), actions_change(), monitor_change(), appended_change()] {
+        assert_eq!(scriptlets_change().since(), 24);
+        for c in [widgets_change(), actions_change(), monitor_change(), appended_change(), scriptlets_change()] {
             assert!(c.since() <= API_VERSION, "{c:?} must fit the current version");
         }
     }
@@ -1752,6 +1813,9 @@ mod tests {
     }
     fn appended_change() -> Change {
         Change::MidiMonitorAppended(Vec::new())
+    }
+    fn scriptlets_change() -> Change {
+        Change::ScriptletsChanged(Vec::new(), Vec::new())
     }
 
     #[test]
@@ -1934,6 +1998,8 @@ mod tests {
             action_lists: Vec::new(),
             setlist: SetlistState::default(),
             midi_monitor: Vec::new(),
+            scriptlets: Vec::new(),
+            scriptlet_chain: Vec::new(),
         };
         let mut b = a.clone();
         let control = MidiControl { device: "Pad".into(), channel: 1, cc: 7 };
@@ -2081,6 +2147,34 @@ mod tests {
         write_frame(&mut wire, &Envelope::new(1, Command::ListSlots)).unwrap();
         wire.truncate(wire.len() - 1);
         assert!(read_frame::<_, Envelope<Command>>(&mut &wire[..]).is_err());
+    }
+
+    #[test]
+    fn scriptlet_commands_changes_and_infos_are_appended_and_round_trip() {
+        let reload = Command::ReloadScriptlets;
+        let chain = Command::SetScriptletChain { chain: vec!["transpose.luau".into(), "filter.luau".into()] };
+        let rb = postcard::to_allocvec(&reload).unwrap();
+        let cb = postcard::to_allocvec(&chain).unwrap();
+        assert_eq!(rb[0], cb[0] + 1, "appended after SetScriptletChain");
+        assert_eq!(postcard::from_bytes::<Command>(&rb).unwrap(), reload);
+        assert_eq!(postcard::from_bytes::<Command>(&cb).unwrap(), chain);
+        assert!(!reload.is_mutation(), "reloading saves nothing");
+        assert!(chain.is_mutation(), "the chain is saved");
+        let info = ScriptletInfo {
+            file: "transpose.luau".into(),
+            name: "Transpose".into(),
+            description: "Moves notes".into(),
+            author: "Confluence".into(),
+            version: "1.0.0".into(),
+            status: ScriptletStatus::Stopped("boom".into()),
+            log: vec!["hi".into()],
+        };
+        let change = Change::ScriptletsChanged(vec![info.clone()], vec![info.file.clone()]);
+        let bytes = postcard::to_allocvec(&change).unwrap();
+        assert_eq!(postcard::from_bytes::<Change>(&bytes).unwrap(), change);
+        assert_eq!(change.since(), API_VERSION);
+        let status = ScriptletStatus::Running;
+        assert_eq!(postcard::from_bytes::<ScriptletStatus>(&postcard::to_allocvec(&status).unwrap()).unwrap(), status);
     }
 
     #[test]

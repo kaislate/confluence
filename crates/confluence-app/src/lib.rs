@@ -30,6 +30,7 @@ pub mod rack;
 pub mod rack_view;
 pub mod running_apps;
 pub mod scenes;
+pub mod scriptlets;
 pub mod scripts;
 pub mod settings;
 pub mod shell;

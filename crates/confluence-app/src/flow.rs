@@ -1398,6 +1398,8 @@ mod tests {
             action_lists: Vec::new(),
             setlist: confluence_api::SetlistState::default(),
             midi_monitor: Vec::new(),
+            scriptlets: Vec::new(),
+            scriptlet_chain: Vec::new(),
         }
     }
 

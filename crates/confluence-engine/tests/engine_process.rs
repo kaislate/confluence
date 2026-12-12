@@ -936,6 +936,54 @@ fn a_script_reacts_to_midi_and_survives_a_restart() {
     shutdown(child, &mut c);
 }
 
+/// Scriptlets process injected MIDI over the pipe, and the chain survives a
+/// restart (it is journaled) with its library reloaded from the folder.
+#[test]
+fn scriptlets_process_midi_and_the_chain_survives_a_restart() {
+    use confluence_api::ScriptletStatus;
+    let dir = tempfile::tempdir().unwrap();
+    let journal = dir.path().join("journal.bin");
+    let pipe = format!("confluence-scriptlet-{}", std::process::id());
+    let library = dir.path().join("scriptlets");
+    std::fs::create_dir_all(&library).unwrap();
+    std::fs::write(
+        library.join("up.luau"),
+        "return { name = 'Up', description = 'twelve up', author = 'test', version = '1',
+            process = function(e) if e.kind == 'note_on' then e.number = e.number + 12 end return { e } end }",
+    )
+    .unwrap();
+    let note = |n: u8| Command::InjectMidi { device: "Pad".into(), bytes: vec![0x90, n, 100] };
+    let script = Command::SetScript {
+        name: "catch".into(),
+        source: "function on_midi(m) if m.kind == 'note_on' then confluence.set_route(1, 2, -m.note) end end".into(),
+        enabled: true,
+    };
+
+    let child = spawn(&pipe, &journal);
+    let mut c = Client::connect(&pipe, Duration::from_secs(10)).unwrap();
+    assert!(matches!(c.call(script).unwrap(), Response::Applied { .. }));
+    let chain = Command::SetScriptletChain { chain: vec!["up.luau".into()] };
+    assert!(matches!(c.call(chain).unwrap(), Response::Applied { .. }));
+    let st = scenes_now(&pipe);
+    assert_eq!(st.scriptlet_chain, ["up.luau"]);
+    assert_eq!(
+        (&st.scriptlets[0].name, &st.scriptlets[0].description, st.scriptlets[0].status.clone()),
+        (&"Up".to_string(), &"twelve up".to_string(), ScriptletStatus::Running)
+    );
+    assert!(matches!(c.call(note(10)).unwrap(), Response::Applied { .. }));
+    assert_eq!(scenes_now(&pipe).points[0].gain_db, -22.0, "the script saw the raised note");
+    shutdown(child, &mut c);
+
+    let child = spawn(&pipe, &journal);
+    let mut c = Client::connect(&pipe, Duration::from_secs(10)).unwrap();
+    let st = scenes_now(&pipe);
+    assert_eq!(st.scriptlet_chain, ["up.luau"], "the chain was journaled");
+    assert_eq!(st.scriptlets[0].status, ScriptletStatus::Running, "its library file came back");
+    assert!(matches!(c.call(note(20)).unwrap(), Response::Applied { .. }));
+    assert_eq!(scenes_now(&pipe).points[0].gain_db, -32.0, "and it still runs");
+    shutdown(child, &mut c);
+}
+
 /// A free UDP port on loopback (taken again by an engine just after).
 fn free_udp_port() -> u16 {
     std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()

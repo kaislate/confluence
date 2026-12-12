@@ -375,6 +375,7 @@ mod app {
     /// MIDI each control tick: devices that came or went, messages received,
     /// and feedback for gains that changed.
     fn midi_tick(s: &mut State) {
+        s.engine.reload_scriptlets_if_stale(Instant::now());
         let Some(mut hub) = s.midi.take() else {
             // Injected messages still produce feedback state; there is nowhere to send it.
             let _ = s.engine.midi_feedback();
@@ -433,6 +434,8 @@ mod app {
         st.midi_monitor = engine.midi_monitor();
         st.notices.extend(engine.action_notices());
         st.scripts = engine.script_infos();
+        st.scriptlets = engine.scriptlet_infos();
+        st.scriptlet_chain = engine.scriptlet_chain().to_vec();
         st.scenes = engine.scene_infos();
         st.current_scene = engine.current_scene().map(String::from);
         st.morphing = engine.morphing();
@@ -760,6 +763,7 @@ mod app {
                         | Command::HideEditor { .. }
                         | Command::FireMarker { .. }
                         | Command::ClearMidiMonitor
+                        | Command::ReloadScriptlets
                 ) {
                     publish(&mut s);
                 }
@@ -807,6 +811,7 @@ mod app {
         out.extend(engine.widget_commands());
         out.extend(engine.action_commands());
         out.extend(engine.script_commands());
+        out.extend(engine.scriptlet_commands());
         out.extend(engine.color_commands());
         out.extend(engine.label_commands());
         // Mid-morph, the routes are saved where the morph is taking them.
@@ -864,6 +869,11 @@ mod app {
             None => (args.rate, args.block),
         };
         let (mut engine, audio) = Engine::new(EngineConfig::new(rate, block));
+        // Scriptlets live next to the journal; the chain itself is in it.
+        let scriptlet_dir = journal_path.parent().unwrap_or(std::path::Path::new(".")).join("scriptlets");
+        if let Err(e) = engine.open_scriptlets(&scriptlet_dir) {
+            eprintln!("confluence-engine: warning: the scriptlet library could not be opened: {e}");
+        }
         let plugin_thread = PluginThread::start()?;
         let exe = std::env::current_exe()?;
         let replay = confluence_engine::journal::collapse_params(replay);

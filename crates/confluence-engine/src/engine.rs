@@ -429,6 +429,8 @@ pub struct Engine {
     monitor: monitor::Monitor,
     /// Luau scripts.
     scripts: confluence_script::ScriptHost,
+    /// Scriptlets: Luau MIDI processors chained on the input path.
+    scriptlets: confluence_script::ScriptletHost,
     /// Colours chosen for devices and buses.
     colours: colours::Colours,
     /// Custom names for devices and channels.
@@ -519,6 +521,7 @@ impl Engine {
             actions: actions::Actions::default(),
             monitor: monitor::Monitor::new(),
             scripts: confluence_script::ScriptHost::new(),
+            scriptlets: confluence_script::ScriptletHost::new(),
             colours: colours::Colours::default(),
             labels: labels::Labels::default(),
             edits_saved: std::collections::HashMap::new(),
@@ -1662,6 +1665,7 @@ impl Engine {
             Command::RestartEngine => Response::Ok,
             Command::Hello { min_version, max_version } => crate::handshake::welcome(min_version, max_version),
             Command::SetScript { .. } | Command::DeleteScript { .. } => self.script_command(cmd),
+            Command::SetScriptletChain { .. } | Command::ReloadScriptlets => self.scriptlet_command(cmd),
             Command::FillPosition { .. }
             | Command::ClearPosition { .. }
             | Command::SetVirtual { .. }
@@ -3188,6 +3192,94 @@ mod tests {
         );
         assert_eq!(e.handle(&Command::DeleteScript { name: "b".into() }), Response::Ok);
         assert_eq!(e.script_commands(), vec![off]);
+    }
+
+    #[test]
+    fn scriptlets_are_managed_and_saved() {
+        let (mut e, _a) = small();
+        assert_eq!(e.scriptlet_commands(), vec![], "an empty chain saves nothing");
+        let chain = Command::SetScriptletChain { chain: vec!["first.luau".into(), "second.luau".into()] };
+        assert_eq!(e.handle(&chain), Response::Ok);
+        assert_eq!(e.scriptlet_commands(), vec![chain]);
+        assert_eq!(
+            e.handle(&Command::SetScriptletChain { chain: vec!["a".into(), "a".into()] }),
+            Response::Error("a is in the chain twice".into())
+        );
+        assert_eq!(e.scriptlet_chain().len(), 2, "a refused chain changes nothing");
+        assert_eq!(e.handle(&Command::ReloadScriptlets), Response::Ok, "nothing to reload is fine");
+        e.handle(&Command::SetScriptletChain { chain: Vec::new() });
+        assert_eq!(e.scriptlet_commands(), vec![]);
+    }
+
+    /// Writes `file` into a fresh library and chains it.
+    fn scriptlet_chain(e: &mut Engine, files: &[(&str, &str)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for (file, source) in files {
+            std::fs::write(dir.path().join(file), source).unwrap();
+        }
+        e.open_scriptlets(dir.path()).unwrap();
+        let chain = files.iter().map(|(f, _)| f.to_string()).collect();
+        assert_eq!(e.handle(&Command::SetScriptletChain { chain }), Response::Ok);
+        dir
+    }
+
+    #[test]
+    fn a_scriptlet_chain_processes_midi_before_scripts() {
+        let (mut e, _a) = small();
+        scriptlet_chain(
+            &mut e,
+            &[(
+                "up.luau",
+                "return { process = function(ev)
+                    if ev.kind == 'note_on' then ev.number = ev.number + 12 end
+                    return { ev }
+                end }",
+            )],
+        );
+        script(
+            &mut e,
+            "catch",
+            "function on_midi(m) if m.kind == 'note_on' and m.note == 60 then confluence.set_route(0, 1, -12) end end",
+        );
+        let journal = e.midi_event(&note("Pad", 48));
+        assert_eq!(
+            journal,
+            vec![Command::SetPoint { input: 0, output: 1, gain_db: -12.0, mute: false, invert: false }]
+        );
+        assert!(e.midi_event(&note("Pad", 47)).is_empty(), "48 is the one raised to 60");
+    }
+
+    #[test]
+    fn a_scriptlet_can_filter_what_bindings_see() {
+        let (mut e, _a) = small();
+        set(&mut e, 0, 1, -6.0, false);
+        e.set_midi_binding(binding("Pad", 1, 7, 0, 1));
+        let _dir = scriptlet_chain(
+            &mut e,
+            &[("drop.luau", "return { process = function(ev) if ev.kind == 'cc' and ev.number == 7 then return {} end return { ev } end }")],
+        );
+        assert!(e.midi_event(&cc("Pad", 1, 7, 127)).is_empty(), "filtered: no binding ran");
+        assert_eq!(level(&mut e, 0, 1).0, -6.0);
+        e.handle(&Command::SetScriptletChain { chain: Vec::new() });
+        assert_eq!(e.midi_event(&cc("Pad", 1, 7, 127)).len(), 1, "without the chain the binding runs");
+    }
+
+    #[test]
+    fn a_failing_scriptlet_is_reported_and_midi_carries_on() {
+        let (mut e, _a) = small();
+        set(&mut e, 0, 1, -6.0, false);
+        e.set_midi_binding(binding("Pad", 1, 7, 0, 1));
+        let _dir = scriptlet_chain(&mut e, &[("boom.luau", "return { process = function(ev) error('boom') end }")]);
+        assert!(e.midi_event(&cc("Pad", 1, 7, 127)).is_empty(), "the failing one passes nothing");
+        let info = &e.scriptlet_infos()[0];
+        assert!(
+            matches!(&info.status, confluence_api::ScriptletStatus::Stopped(why) if why.contains("boom")),
+            "{:?}",
+            info.status
+        );
+        // MIDI is not dead: clearing the chain lets the same control through.
+        e.handle(&Command::SetScriptletChain { chain: Vec::new() });
+        assert_eq!(e.midi_event(&cc("Pad", 1, 7, 127)).len(), 1);
     }
 
     #[test]

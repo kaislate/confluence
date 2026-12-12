@@ -10,5 +10,8 @@ description = "Luau scripts for Confluence: sandboxed, reacting to MIDI and cont
 confluence-api = { path = "../confluence-api" }
 mlua = { version = "0.12", features = ["luau", "send"] }
 
+[dev-dependencies]
+tempfile = "3"
+
 [lints]
 workspace = true

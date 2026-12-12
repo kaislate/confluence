@@ -64,6 +64,9 @@ pub fn diff(old: &State, new: &State) -> Vec<Change> {
     if old.midi_monitor != new.midi_monitor {
         out.push(monitor_change(&old.midi_monitor, &new.midi_monitor));
     }
+    if old.scriptlets != new.scriptlets || old.scriptlet_chain != new.scriptlet_chain {
+        out.push(Change::ScriptletsChanged(new.scriptlets.clone(), new.scriptlet_chain.clone()));
+    }
     if old.plugins != new.plugins || old.bad_plugins != new.bad_plugins {
         out.push(Change::PluginsChanged(new.plugins.clone(), new.bad_plugins.clone()));
     }
@@ -170,6 +173,10 @@ impl State {
                     let excess = self.midi_monitor.len().saturating_sub(MIDI_MONITOR_CAPACITY);
                     self.midi_monitor.drain(..excess);
                 }
+                Change::ScriptletsChanged(scriptlets, chain) => {
+                    self.scriptlets = scriptlets.clone();
+                    self.scriptlet_chain = chain.clone();
+                }
                 Change::PeersChanged(peers) => self.peers = peers.clone(),
                 Change::PositionsChanged(p) => self.positions = p.clone(),
                 Change::PluginsChanged(found, bad) => {
@@ -262,6 +269,8 @@ mod tests {
             action_lists: Vec::new(),
             setlist: crate::SetlistState::default(),
             midi_monitor: Vec::new(),
+            scriptlets: Vec::new(),
+            scriptlet_chain: Vec::new(),
         }
     }
 
@@ -322,6 +331,28 @@ mod tests {
         let mut applied = a.clone();
         applied.apply(&changes);
         assert_eq!(applied, b);
+    }
+
+    #[test]
+    fn scriptlet_changes_are_found_and_applied() {
+        let a = state(vec![slot(1, true)], vec![]);
+        let mut b = a.clone();
+        b.scriptlets = vec![crate::ScriptletInfo {
+            file: "transpose.luau".into(),
+            name: "Transpose".into(),
+            description: "Moves notes".into(),
+            author: "Confluence".into(),
+            version: "1.0.0".into(),
+            status: crate::ScriptletStatus::Running,
+            log: Vec::new(),
+        }];
+        b.scriptlet_chain = vec!["transpose.luau".into()];
+        let changes = diff(&a, &b);
+        assert_eq!(changes, vec![Change::ScriptletsChanged(b.scriptlets.clone(), b.scriptlet_chain.clone())]);
+        let mut applied = a.clone();
+        applied.apply(&changes);
+        assert_eq!(applied, b);
+        assert!(diff(&b, &b).is_empty());
     }
 
     #[test]
@@ -463,6 +494,8 @@ mod tests {
             a.action_lists.clone(),
             a.setlist.clone(),
             a.midi_monitor.clone(),
+            a.scriptlets.clone(),
+            a.scriptlet_chain.clone(),
         ))
         .unwrap();
         assert!(ea.ends_with(&tail), "the appended fields are the last bytes");
