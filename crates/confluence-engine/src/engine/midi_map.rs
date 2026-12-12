@@ -3,8 +3,8 @@
 
 use std::collections::HashMap;
 
-use confluence_api::taper::{cc_to_db, db_to_cc};
-use confluence_api::{Command, MidiBinding, Response};
+use confluence_api::taper::{db_to_cc, fader_db, SILENT_DB};
+use confluence_api::{Command, MidiBinding, MidiControl, Response};
 use confluence_core::gain::PointParams;
 
 use super::{Engine, EngineError};
@@ -129,23 +129,32 @@ impl Engine {
         Some(Command::SetMidiBinding { binding })
     }
 
-    /// A bound control moved: its routes' gains, as journal records.
+    /// A bound control moved: its routes' gains (and its widget group's
+    /// fellows'), shaped by the control's curve, as journal records.
     fn midi_control(&mut self, control: Control, value: u8) -> Vec<Command> {
-        let routes: Vec<(u32, u32)> =
-            self.midi.bindings.iter().filter(|b| key(b) == control).map(|b| (b.input, b.output)).collect();
-        if routes.is_empty() {
-            return Vec::new();
-        }
+        let moved = MidiControl { device: control.0, channel: control.1, cc: control.2 };
+        let at = self.widgets.curve(&moved).apply(f32::from(value.min(127)) / 127.0);
         let mut out = Vec::new();
-        for (input, output) in routes {
-            let Some(cur) = self.matrix.point(input, output) else { continue };
-            let p = PointParams { gain_db: cc_to_db(value), mute: cur.mute, invert: cur.invert };
-            // What feedback would show now (a muted route shows the bottom):
-            // recorded so the control is not answered with anything else.
-            self.midi.last.insert(control.clone(), db_to_cc(p.gain_db, p.mute));
-            if self.matrix.set_point(input, output, p).is_ok() {
-                self.scenes.route_changed(input, output);
-                out.push(Command::SetPoint { input, output, gain_db: p.gain_db, mute: p.mute, invert: p.invert });
+        for (target, at) in self.widgets.follow(&moved, at) {
+            let routes: Vec<(u32, u32)> = self
+                .midi
+                .bindings
+                .iter()
+                .filter(|b| b.device == target.device && b.channel == target.channel && b.cc == target.cc)
+                .map(|b| (b.input, b.output))
+                .collect();
+            for (input, output) in routes {
+                let Some(cur) = self.matrix.point(input, output) else { continue };
+                // The bottom of the travel is silence; elsewhere the fader taper.
+                let gain_db = if at <= 0.0 { SILENT_DB } else { (fader_db(at) * 10.0).round() / 10.0 };
+                let p = PointParams { gain_db, mute: cur.mute, invert: cur.invert };
+                // What feedback would show now (a muted route shows the bottom):
+                // recorded so the control is not answered with anything else.
+                self.midi.last.insert((target.device.clone(), target.channel, target.cc), db_to_cc(p.gain_db, p.mute));
+                if self.matrix.set_point(input, output, p).is_ok() {
+                    self.scenes.route_changed(input, output);
+                    out.push(Command::SetPoint { input, output, gain_db: p.gain_db, mute: p.mute, invert: p.invert });
+                }
             }
         }
         out

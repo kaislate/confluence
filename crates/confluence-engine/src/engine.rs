@@ -32,6 +32,7 @@ mod labels;
 mod midi_map;
 mod scenes;
 mod scripts;
+mod widgets;
 use crate::audio::{
     AudioEngine, AudioMsg, BusEntry, Delay, DelayBank, InputEntry, LoadMeter, MeterRanges, Metering, OutputEntry,
     Returned, StrictEntry, StrictSide, MAX_BUSES, MAX_SLOTS,
@@ -111,6 +112,14 @@ pub enum EngineError {
     NoRoute(u32, u32),
     #[error("no MIDI binding for CC {2} on channel {1} of {0}")]
     NoMidiBinding(String, u8, u8),
+    #[error("no curve for CC {2} on channel {1} of {0}")]
+    NoMidiCurve(String, u8, u8),
+    #[error("a widget group needs a name")]
+    WidgetName,
+    #[error("a widget group needs at least one member")]
+    WidgetMembers,
+    #[error("no widget group named {0}")]
+    NoWidgetGroup(String),
     #[error("MIDI messages are 1 to 3 bytes")]
     MidiLength,
     // Kept in words: thiserror reads `{...}` as a field of the variant.
@@ -386,6 +395,8 @@ pub struct Engine {
     scenes: scenes::Scenes,
     /// MIDI bindings and learn.
     midi: midi_map::Midi,
+    /// Scaling curves and widget groups.
+    widgets: widgets::Widgets,
     /// Luau scripts.
     scripts: confluence_script::ScriptHost,
     /// Colours chosen for devices and buses.
@@ -474,6 +485,7 @@ impl Engine {
             edits_held: std::collections::BTreeMap::new(),
             scenes: scenes::Scenes::default(),
             midi: midi_map::Midi::default(),
+            widgets: widgets::Widgets::default(),
             scripts: confluence_script::ScriptHost::new(),
             colours: colours::Colours::default(),
             labels: labels::Labels::default(),
@@ -1657,6 +1669,10 @@ impl Engine {
             | Command::SetMidiBinding { .. }
             | Command::RemoveMidiBinding { .. }
             | Command::InjectMidi { .. } => self.midi_command(cmd),
+            Command::SetMidiCurve { .. }
+            | Command::RemoveMidiCurve { .. }
+            | Command::SetWidgetGroup { .. }
+            | Command::RemoveWidgetGroup { .. } => self.widget_command(cmd),
             Command::SaveScene { .. }
             | Command::PutScene { .. }
             | Command::DeleteScene { .. }
@@ -3174,6 +3190,110 @@ mod tests {
             e.midi_event(&cc("Pad", 1, 7, v));
         }
         assert_eq!(level(&mut e, 0, 1).0, confluence_api::taper::cc_to_db(100), "the last value wins");
+    }
+
+    fn widget_control(device: &str, channel: u8, cc: u8) -> confluence_api::MidiControl {
+        confluence_api::MidiControl { device: device.into(), channel, cc }
+    }
+
+    #[test]
+    fn a_curve_shapes_a_control_and_a_gang_moves_its_members() {
+        let (mut e, _a) = small();
+        set(&mut e, 0, 1, 0.0, false);
+        set(&mut e, 0, 2, 0.0, false);
+        e.set_midi_binding(binding("Pad", 1, 7, 0, 1));
+        e.set_midi_binding(binding("Keys", 1, 7, 0, 2));
+        let pad = widget_control("Pad", 1, 7);
+        let keys = widget_control("Keys", 1, 7);
+        assert_eq!(
+            e.handle(&Command::SetMidiCurve {
+                device: "Pad".into(),
+                channel: 1,
+                cc: 7,
+                curve: confluence_api::ScaleCurve::Exponential,
+            }),
+            Response::Ok
+        );
+        let group = confluence_api::WidgetGroup {
+            name: "G".into(),
+            kind: confluence_api::WidgetKind::Gang,
+            members: vec![
+                confluence_api::WidgetMember::direct(pad),
+                confluence_api::WidgetMember { control: keys, offset: 0.25, scale: 0.5 },
+            ],
+        };
+        assert_eq!(e.handle(&Command::SetWidgetGroup { group }), Response::Ok);
+        e.midi_event(&cc("Pad", 1, 7, 64));
+        let x = 64.0_f32 / 127.0;
+        let shaped = x * x;
+        let want = (confluence_api::taper::fader_db(shaped) * 10.0).round() / 10.0;
+        assert_eq!(level(&mut e, 0, 1).0, want, "the exponential curve");
+        let followed = shaped * 0.5 + 0.25;
+        let want_keys = (confluence_api::taper::fader_db(followed) * 10.0).round() / 10.0;
+        assert_eq!(level(&mut e, 0, 2).0, want_keys, "the gang member with its offset and scale");
+        // Another member moved drives the first one too: Pad follows with its
+        // own offset and scale (here direct, so the full value).
+        e.midi_event(&cc("Keys", 1, 7, 127));
+        let want_pad = (confluence_api::taper::fader_db(1.0) * 10.0).round() / 10.0;
+        assert_eq!(level(&mut e, 0, 1).0, want_pad);
+    }
+
+    #[test]
+    fn a_radio_group_leaves_exactly_one_on() {
+        let (mut e, _a) = small();
+        set(&mut e, 0, 1, 0.0, false);
+        set(&mut e, 0, 2, 0.0, false);
+        e.set_midi_binding(binding("Pad", 1, 7, 0, 1));
+        e.set_midi_binding(binding("Keys", 1, 7, 0, 2));
+        let group = confluence_api::WidgetGroup {
+            name: "R".into(),
+            kind: confluence_api::WidgetKind::Radio,
+            members: vec![
+                confluence_api::WidgetMember::direct(widget_control("Pad", 1, 7)),
+                confluence_api::WidgetMember::direct(widget_control("Keys", 1, 7)),
+            ],
+        };
+        assert_eq!(e.handle(&Command::SetWidgetGroup { group }), Response::Ok);
+        e.midi_event(&cc("Pad", 1, 7, 127));
+        assert_eq!(level(&mut e, 0, 1).0, 12.0);
+        assert_eq!(level(&mut e, 0, 2).0, -100.0, "the other went off");
+        e.midi_event(&cc("Keys", 1, 7, 127));
+        assert_eq!(level(&mut e, 0, 1).0, -100.0);
+        assert_eq!(level(&mut e, 0, 2).0, 12.0);
+        e.midi_event(&cc("Keys", 1, 7, 0));
+        assert_eq!(level(&mut e, 0, 2).0, -100.0, "turning it down changes nothing else");
+    }
+
+    #[test]
+    fn widget_curves_and_groups_are_saved_and_replay() {
+        let (mut e, _a) = small();
+        let group = confluence_api::WidgetGroup {
+            name: "G".into(),
+            kind: confluence_api::WidgetKind::Gang,
+            members: vec![confluence_api::WidgetMember::direct(widget_control("Pad", 1, 7))],
+        };
+        let curve = Command::SetMidiCurve {
+            device: "Pad".into(),
+            channel: 1,
+            cc: 7,
+            curve: confluence_api::ScaleCurve::SCurve,
+        };
+        assert_eq!(e.handle(&curve), Response::Ok);
+        assert_eq!(e.handle(&Command::SetWidgetGroup { group: group.clone() }), Response::Ok);
+        let saved = e.widget_commands();
+        assert_eq!(saved, vec![curve, Command::SetWidgetGroup { group: group.clone() }]);
+        let (mut back, _b) = small();
+        for c in &saved {
+            assert_eq!(back.handle(c), Response::Ok);
+        }
+        assert_eq!(back.midi_curves(), e.midi_curves());
+        assert_eq!(back.widget_groups().to_vec(), vec![group]);
+        let rm = Command::RemoveWidgetGroup { name: "G".into() };
+        assert_eq!(back.handle(&rm), Response::Ok);
+        assert_eq!(back.handle(&rm), Response::Error("no widget group named G".into()));
+        let rm = Command::RemoveMidiCurve { device: "Pad".into(), channel: 1, cc: 7 };
+        assert_eq!(back.handle(&rm), Response::Ok);
+        assert_eq!(back.handle(&rm), Response::Error("no curve for CC 7 on channel 1 of Pad".into()));
     }
 
     #[test]

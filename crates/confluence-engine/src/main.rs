@@ -415,6 +415,8 @@ mod app {
         st.midi_inputs = engine.midi_inputs().to_vec();
         st.midi_bindings = engine.midi_bindings().to_vec();
         st.midi_learning = engine.midi_learning();
+        st.midi_curves = engine.midi_curves();
+        st.widget_groups = engine.widget_groups().to_vec();
         st.scripts = engine.script_infos();
         st.scenes = engine.scene_infos();
         st.current_scene = engine.current_scene().map(String::from);
@@ -778,6 +780,7 @@ mod app {
         out.extend(engine.plugin_commands());
         out.extend(engine.scene_commands());
         out.extend(engine.midi_commands());
+        out.extend(engine.widget_commands());
         out.extend(engine.script_commands());
         out.extend(engine.color_commands());
         out.extend(engine.label_commands());

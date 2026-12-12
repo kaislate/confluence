@@ -1,7 +1,10 @@
 //! The inspector: the selected route, the selected slot (with clock health),
 //! or a summary when nothing is selected.
 
-use confluence_api::{ClockRole, PluginStatus, PointState, SlotState, State};
+use confluence_api::{
+    ClockRole, MidiBinding, MidiControl, PluginStatus, PointState, ScaleCurve, SlotState, State, WidgetGroup,
+    WidgetKind, WidgetMember,
+};
 use std::collections::VecDeque;
 
 use confluence_client::{HealthSample, StoreView, HISTORY_LEN};
@@ -197,6 +200,15 @@ fn summary(ui: &mut egui::Ui, look: &Look, state: &State) {
     if !state.notices.is_empty() {
         ui.add_space(8.0);
     }
+    if !state.widget_groups.is_empty() || !state.midi_curves.is_empty() {
+        desk::section(ui, "Widgets");
+        for g in &state.widget_groups {
+            ui.label(format!("{} · {} · {} members", g.name, g.kind.label(), g.members.len()));
+        }
+        if !state.midi_curves.is_empty() {
+            note(ui, &format!("{} shaped controls", state.midi_curves.len()));
+        }
+    }
     note(ui, "Click a cell or a slot header to inspect it.");
 }
 
@@ -267,10 +279,105 @@ fn point_panel(
     }
 }
 
-/// The route's MIDI controls: bindings (with Forget) and MIDI Learn.
+/// A group name not in use yet (`Gang 1`, `Gang 2`, …).
+fn fresh_group_name(groups: &[WidgetGroup], kind: WidgetKind) -> String {
+    (1..)
+        .map(|n| format!("{} {n}", kind.label()))
+        .find(|name| !groups.iter().any(|g| &g.name == name))
+        .unwrap_or_default()
+}
+
+/// One control's curve picker; a choice sends the edit.
+fn curve_picker(ui: &mut egui::Ui, state: &State, control: &MidiControl, actions: &mut Vec<Action>) {
+    let curve = state.midi_curves.iter().find(|c| &c.control == control).map(|c| c.curve).unwrap_or_default();
+    ui.label("Curve");
+    egui::ComboBox::from_id_salt(("curve", &control.device, control.channel, control.cc))
+        .selected_text(curve.label())
+        .show_ui(ui, |ui| {
+            for c in ScaleCurve::ALL {
+                if ui.selectable_label(c == curve, c.label()).clicked() && c != curve {
+                    actions.push(Action::Edit(Edit::SetMidiCurve {
+                        device: control.device.clone(),
+                        channel: control.channel,
+                        cc: control.cc,
+                        curve: c,
+                    }));
+                }
+            }
+        });
+}
+
+/// The groups this route's controls belong to: members, offsets and scales,
+/// with a way to leave or delete one.
+fn group_editor(ui: &mut egui::Ui, state: &State, controls: &[MidiControl], actions: &mut Vec<Action>) {
+    let groups: Vec<&WidgetGroup> =
+        state.widget_groups.iter().filter(|g| g.members.iter().any(|m| controls.contains(&m.control))).collect();
+    for g in groups {
+        let mut edited = g.clone();
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("{} · {}", g.kind.label(), g.name)).strong());
+            if ui.small_button("Delete group").clicked() {
+                edited.members.clear();
+                changed = true;
+            }
+        });
+        for m in &g.members {
+            let binding = state.midi_bindings.iter().find(|b| b.control() == m.control);
+            let route = binding
+                .map(|b| point_label(&state.slots, b.input, b.output))
+                .unwrap_or_else(|| format!("CC {} · ch {}", m.control.cc, m.control.channel));
+            // A radio set shows which member is on (its route above silence).
+            let on = binding.is_some_and(|b| {
+                state
+                    .points
+                    .iter()
+                    .any(|p| (p.input, p.output) == (b.input, b.output) && p.gain_db > confluence_api::taper::SILENT_DB)
+            });
+            let mark = match (g.kind, on) {
+                (WidgetKind::Radio, true) => "\u{25cf} ",
+                (WidgetKind::Radio, false) => "\u{25cb} ",
+                (WidgetKind::Gang, _) => "",
+            };
+            ui.horizontal(|ui| {
+                ui.label(format!("{mark}{route}"));
+                if g.kind == WidgetKind::Gang {
+                    let mut offset = m.offset;
+                    let mut scale = m.scale;
+                    let o = ui.add(DragValue::new(&mut offset).range(-1.0..=1.0).speed(0.01).prefix("off "));
+                    let s = ui.add(DragValue::new(&mut scale).range(0.0..=2.0).speed(0.01).prefix("x "));
+                    if o.changed() || s.changed() {
+                        if let Some(x) = edited.members.iter_mut().find(|x| x.control == m.control) {
+                            (x.offset, x.scale) = (offset, scale);
+                        }
+                        changed = true;
+                    }
+                }
+                if ui.small_button("Leave").clicked() {
+                    edited.members.retain(|x| x.control != m.control);
+                    changed = true;
+                }
+            });
+        }
+        if changed {
+            if edited.members.is_empty() {
+                actions.push(Action::Edit(Edit::RemoveWidgetGroup { name: g.name.clone() }));
+            } else {
+                actions.push(Action::Edit(Edit::SetWidgetGroup { group: edited }));
+            }
+        }
+    }
+}
+
+/// The route's MIDI controls: bindings (with Forget), their curves, widget
+/// groups, and MIDI Learn.
 fn midi_section(ui: &mut egui::Ui, state: &State, input: u32, output: u32, actions: &mut Vec<Action>) {
     desk::section(ui, "MIDI");
-    for b in state.midi_bindings.iter().filter(|b| (b.input, b.output) == (input, output)) {
+    let bindings: Vec<&MidiBinding> =
+        state.midi_bindings.iter().filter(|b| (b.input, b.output) == (input, output)).collect();
+    let controls: Vec<MidiControl> = bindings.iter().map(|b| b.control()).collect();
+    for b in &bindings {
+        let control = b.control();
         ui.horizontal(|ui| {
             ui.label(format!("CC {} · ch {} · {}", b.cc, b.channel, b.device));
             if ui.small_button("Forget").clicked() {
@@ -279,6 +386,42 @@ fn midi_section(ui: &mut egui::Ui, state: &State, input: u32, output: u32, actio
                     channel: b.channel,
                     cc: b.cc,
                 }));
+            }
+        });
+        ui.horizontal(|ui| {
+            curve_picker(ui, state, &control, actions);
+            // Joining a group that exists: the group then drives this control too.
+            let mut join = None;
+            egui::ComboBox::from_id_salt(("group", &control.device, control.channel, control.cc))
+                .selected_text("Add to group")
+                .show_ui(ui, |ui| {
+                    for g in state.widget_groups.iter().filter(|g| g.member(&control).is_none()) {
+                        if ui.button(&g.name).clicked() {
+                            join = Some(g.name.clone());
+                        }
+                    }
+                });
+            if let Some(name) = join {
+                if let Some(g) = state.widget_groups.iter().find(|g| g.name == name) {
+                    let mut g = g.clone();
+                    g.members.push(WidgetMember::direct(control.clone()));
+                    actions.push(Action::Edit(Edit::SetWidgetGroup { group: g }));
+                }
+            }
+        });
+    }
+    group_editor(ui, state, &controls, actions);
+    if !bindings.is_empty()
+        && !state.widget_groups.iter().any(|g| g.members.iter().any(|m| controls.contains(&m.control)))
+    {
+        ui.horizontal(|ui| {
+            for kind in [WidgetKind::Gang, WidgetKind::Radio] {
+                let button = if kind == WidgetKind::Gang { "New gang" } else { "New radio" };
+                if ui.small_button(button).clicked() {
+                    let name = fresh_group_name(&state.widget_groups, kind);
+                    let group = WidgetGroup::new(name, kind, WidgetMember::direct(bindings[0].control()));
+                    actions.push(Action::Edit(Edit::SetWidgetGroup { group }));
+                }
             }
         });
     }
@@ -627,6 +770,8 @@ mod tests {
             scripts: Vec::new(),
             peers: Vec::new(),
             positions: Vec::new(),
+            midi_curves: Vec::new(),
+            widget_groups: Vec::new(),
         };
         assert_eq!(routes_of(&state, &a), 2, "0→2 (its input) and 1→1 (both)");
         assert_eq!(routes_of(&state, &b), 2, "0→2 (its output) and 3→3");
@@ -686,6 +831,8 @@ mod display_tests {
                 scripts: Vec::new(),
                 peers: Vec::new(),
                 positions: Vec::new(),
+                midi_curves: Vec::new(),
+                widget_groups: Vec::new(),
             }),
             conn: ConnState::Live,
             status: None,
@@ -961,6 +1108,49 @@ mod display_tests {
             h.get_by_label("Cancel").click();
         });
         assert_eq!(edits(&learning), [&Edit::CancelMidiLearn]);
+    }
+
+    #[test]
+    fn a_routes_widget_curve_is_shown_and_a_group_is_made_and_deleted() {
+        let pt = PointState { input: 0, output: 0, gain_db: 0.0, mute: false, invert: false };
+        let mut view = view_with(pt);
+        let control = MidiControl { device: "Pad".into(), channel: 1, cc: 7 };
+        {
+            let state = view.state.as_mut().unwrap();
+            state.midi_bindings = vec![MidiBinding { device: "Pad".into(), channel: 1, cc: 7, input: 0, output: 0 }];
+            state.midi_curves = vec![confluence_api::MidiCurve { control: control.clone(), curve: ScaleCurve::SCurve }];
+        }
+        let made = route_panel_actions(&view, |h| {
+            assert!(h.query_by_label("Curve").is_some(), "the control's curve is shown");
+            h.get_by_label("New gang").click();
+        });
+        let group = made
+            .iter()
+            .find_map(|a| match a {
+                Action::Edit(Edit::SetWidgetGroup { group }) => Some(group.clone()),
+                _ => None,
+            })
+            .expect("a group was made");
+        assert_eq!(group.kind, WidgetKind::Gang);
+        assert_eq!(group.name, "Gang 1");
+        assert_eq!(group.members, [WidgetMember::direct(control.clone())]);
+
+        view.state.as_mut().unwrap().widget_groups =
+            vec![WidgetGroup::new("G", WidgetKind::Radio, WidgetMember::direct(control))];
+        let deleted = route_panel_actions(&view, |h| h.get_by_label("Delete group").click());
+        assert_eq!(edits(&deleted), [&Edit::RemoveWidgetGroup { name: "G".into() }]);
+    }
+
+    #[test]
+    fn a_fresh_group_name_does_not_clash() {
+        assert_eq!(fresh_group_name(&[], WidgetKind::Gang), "Gang 1");
+        assert_eq!(fresh_group_name(&[], WidgetKind::Radio), "Radio 1");
+        let groups = [WidgetGroup::new(
+            "Gang 1",
+            WidgetKind::Gang,
+            WidgetMember::direct(MidiControl { device: "Pad".into(), channel: 1, cc: 1 }),
+        )];
+        assert_eq!(fresh_group_name(&groups, WidgetKind::Gang), "Gang 2");
     }
 
     #[test]
