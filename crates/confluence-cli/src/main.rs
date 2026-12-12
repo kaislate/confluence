@@ -215,6 +215,25 @@ enum Cmd {
     Identity,
     /// Answer first-contact pairing requests for SECONDS (default 120; 0 closes).
     PairWindow { seconds: Option<u32> },
+    /// Write the whole setup (devices, routes, scenes, scripts) to FILE as one
+    /// versioned JSON bundle.
+    Backup {
+        file: std::path::PathBuf,
+        /// The engine's data directory (default: %LOCALAPPDATA%\Confluence).
+        #[arg(long)]
+        data_dir: Option<std::path::PathBuf>,
+    },
+    /// Restore a setup from a backup FILE (stop the engine first); --dry-run
+    /// prints the diff and writes nothing.
+    Restore {
+        file: std::path::PathBuf,
+        /// Show what would change and write nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// The engine's data directory (default: %LOCALAPPDATA%\Confluence).
+        #[arg(long)]
+        data_dir: Option<std::path::PathBuf>,
+    },
 }
 
 fn parse_key(s: &str) -> Result<[u8; 32], String> {
@@ -415,6 +434,8 @@ impl Cmd {
             Cmd::Unpair { peer } => Command::Unpair { peer },
             Cmd::Identity => Command::Identity,
             Cmd::PairWindow { seconds } => Command::OpenPairingWindow { seconds: seconds.unwrap_or(120) },
+            // Handled locally in `main`: they touch the engine's files, not a running engine.
+            Cmd::Backup { .. } | Cmd::Restore { .. } => Command::Status,
         }
     }
 }
@@ -758,6 +779,12 @@ fn main() -> ExitCode {
     use confluence_client::{default_pipe_name, Client};
 
     let cli = Cli::parse();
+    // Backup and restore work on the engine's files, not through a running one.
+    match &cli.command {
+        Cmd::Backup { file, data_dir } => return backup(file, data_dir.clone()),
+        Cmd::Restore { file, dry_run, data_dir } => return restore(file, *dry_run, data_dir.clone()),
+        _ => {}
+    }
     let pipe = cli.pipe.clone().unwrap_or_else(default_pipe_name);
     if matches!(cli.command, Cmd::Watch) {
         return watch(&pipe);
@@ -810,6 +837,50 @@ fn main() -> ExitCode {
         }
         Err(e) => {
             eprintln!("request failed: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// The engine's data directory: `--data-dir`, else `%LOCALAPPDATA%\Confluence`
+/// (the same default `confluence-engine` uses).
+#[cfg(windows)]
+fn data_dir(arg: Option<std::path::PathBuf>) -> std::path::PathBuf {
+    arg.unwrap_or_else(|| {
+        let base = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        base.join("Confluence")
+    })
+}
+
+#[cfg(windows)]
+fn backup(file: &std::path::Path, dir: Option<std::path::PathBuf>) -> ExitCode {
+    match confluence_backup::backup(&data_dir(dir), file) {
+        Ok(s) => {
+            println!("backed up to {} ({} devices, {} journal bytes)", file.display(), s.devices, s.journal_bytes);
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("backup failed: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(windows)]
+fn restore(file: &std::path::Path, dry_run: bool, dir: Option<std::path::PathBuf>) -> ExitCode {
+    match confluence_backup::restore(&data_dir(dir), file, dry_run) {
+        Ok(confluence_backup::RestoreOutcome::Preview(d)) => {
+            println!("{}", d.render());
+            println!("dry run: nothing was written");
+            ExitCode::SUCCESS
+        }
+        Ok(confluence_backup::RestoreOutcome::Restored(d)) => {
+            println!("{}", d.render());
+            println!("restored; the old files are kept as .previous");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("restore failed: {e}");
             ExitCode::FAILURE
         }
     }
@@ -1315,5 +1386,29 @@ v7  slot #3 removed"
         unexplained.attached = Some(false);
         let text = render(&Response::Health { blocks: 9, slots: vec![unexplained], notices: Vec::new() });
         assert!(text.contains("nothing attached"), "{text}");
+    }
+
+    #[test]
+    fn backup_and_restore_parse() {
+        let cli = Cli::try_parse_from(["confluence-cli", "backup", "setup.json"]).unwrap();
+        match cli.command {
+            Cmd::Backup { file, data_dir } => {
+                assert_eq!(file, std::path::PathBuf::from("setup.json"));
+                assert!(data_dir.is_none());
+            }
+            _ => panic!("not a backup"),
+        }
+        let cli = Cli::try_parse_from(["confluence-cli", "restore", "setup.json", "--dry-run", "--data-dir", "D:\\c"])
+            .unwrap();
+        match cli.command {
+            Cmd::Restore { file, dry_run, data_dir } => {
+                assert_eq!(file, std::path::PathBuf::from("setup.json"));
+                assert!(dry_run);
+                assert_eq!(data_dir, Some(std::path::PathBuf::from("D:\\c")));
+            }
+            _ => panic!("not a restore"),
+        }
+        let cli = Cli::try_parse_from(["confluence-cli", "restore", "setup.json"]).unwrap();
+        assert!(matches!(cli.command, Cmd::Restore { dry_run: false, .. }));
     }
 }

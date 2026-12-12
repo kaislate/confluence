@@ -51,6 +51,16 @@ Add devices as soft slots. Each one gets its own channels and a drift-corrected 
 
 A saved device that is missing at startup keeps its channels as an OFFLINE slot, so routes to it survive.
 
+### Backup and restore
+
+The whole setup - devices, routes, buses, plugins, scenes, scripts, MIDI bindings - is two files in `%LOCALAPPDATA%\Confluence`. A backup puts both in one versioned JSON bundle:
+
+    cargo run -p confluence-cli -- backup my-setup.json
+    cargo run -p confluence-cli -- restore my-setup.json --dry-run   # the diff, nothing written
+    cargo run -p confluence-cli -- restore my-setup.json             # stop the engine first
+
+A restore refuses while the engine runs, keeps the replaced files as `.previous`, and never leaves a half-written setup (both files are staged first, and a failure rolls back). `--data-dir` points either command at another data directory. The pairing identity and paired peers are not in the bundle: they belong to the machine.
+
 ### Watching the engine
 
     cargo run -p confluence-cli -- watch     # every change to routes, slots and devices, plus a status line each second
