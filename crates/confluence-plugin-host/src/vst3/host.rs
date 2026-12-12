@@ -17,10 +17,11 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize
 use std::sync::{Mutex, MutexGuard};
 
 use vst3::Steinberg::Vst::{
-    Event, IAttributeList, IAttributeListTrait, IComponentHandler, IComponentHandler2, IComponentHandler2Trait,
-    IComponentHandlerTrait, IEventList, IEventListTrait, IHostApplication, IHostApplicationTrait, IMessage,
-    IMessageTrait, IParamValueQueue, IParamValueQueueTrait, IParameterChanges, IParameterChangesTrait,
-    IPlugInterfaceSupport, IPlugInterfaceSupportTrait, ParamID, ParamValue, RestartFlags_, String128, TChar,
+    Event, Event_, Event__type0, IAttributeList, IAttributeListTrait, IComponentHandler, IComponentHandler2,
+    IComponentHandler2Trait, IComponentHandlerTrait, IEventList, IEventListTrait, IHostApplication,
+    IHostApplicationTrait, IMessage, IMessageTrait, IParamValueQueue, IParamValueQueueTrait, IParameterChanges,
+    IParameterChangesTrait, IPlugInterfaceSupport, IPlugInterfaceSupportTrait, NoteOffEvent, NoteOnEvent, ParamID,
+    ParamValue, RestartFlags_, String128, TChar,
 };
 use vst3::Steinberg::{
     int32, int64, kInvalidArgument, kResultFalse, kResultOk, tresult, FIDString, IBStream, IBStreamTrait, IBStream_,
@@ -476,6 +477,45 @@ impl EventList {
 
     pub(crate) fn clear(&self) {
         self.count.store(0, Ordering::Relaxed);
+    }
+
+    /// Queues a note as a VST3 note event (the form a plugin's MIDI input
+    /// takes here). Fixed storage only: no allocation, no lock. Other MIDI
+    /// messages have no VST3 event to carry them and are dropped.
+    pub(crate) fn push_note(&self, on: bool, channel: u8, key: u8, velocity: u8) {
+        let mut event: Event = unsafe { std::mem::zeroed() };
+        event.busIndex = 0;
+        event.sampleOffset = 0;
+        event.ppqPosition = 0.0;
+        event.flags = 0;
+        let velocity = f32::from(velocity) / 127.0;
+        if on {
+            event.r#type = Event_::EventTypes_::kNoteOnEvent as u16;
+            event.__field0 = Event__type0 {
+                noteOn: NoteOnEvent {
+                    channel: i16::from(channel),
+                    pitch: i16::from(key),
+                    tuning: 0.0,
+                    velocity,
+                    length: 0,
+                    noteId: -1,
+                },
+            };
+        } else {
+            event.r#type = Event_::EventTypes_::kNoteOffEvent as u16;
+            event.__field0 = Event__type0 {
+                noteOff: NoteOffEvent {
+                    channel: i16::from(channel),
+                    pitch: i16::from(key),
+                    velocity,
+                    noteId: -1,
+                    tuning: 0.0,
+                },
+            };
+        }
+        // SAFETY: the list is the processing thread's, called one event at a
+        // time; `addEvent` copies the event into the list's own storage.
+        let _ = unsafe { self.addEvent(std::ptr::from_mut(&mut event)) };
     }
 }
 
@@ -963,5 +1003,16 @@ mod tests {
         assert_eq!(unsafe { list.getEventCount() }, 4);
         // Past its capacity it refuses instead of growing.
         assert_eq!(unsafe { list.addEvent(std::ptr::from_ref(&event).cast_mut()) }, kResultFalse);
+    }
+
+    #[test]
+    fn note_events_queue_without_allocating() {
+        let list = EventList::new(4);
+        assert_no_alloc(|| {
+            list.clear();
+            list.push_note(true, 0, 60, 100);
+            list.push_note(false, 0, 60, 0);
+        });
+        assert_eq!(unsafe { list.getEventCount() }, 2);
     }
 }

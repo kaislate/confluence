@@ -82,6 +82,9 @@ pub(crate) struct BusEntry {
     pub drain_frames: u64,
     /// Frames the output has been under the silence level.
     pub silent_frames: u64,
+    /// Which drain this is: a `RackDrained` carries it so a stale one (the
+    /// rack was activated and drained again since) is ignored.
+    pub drain_generation: u64,
 }
 
 impl BusEntry {
@@ -140,12 +143,13 @@ impl BusEntry {
                 return None;
             }
         }
-        // Done: stop processing and give back silence, not the last tail block.
+        // Done: stop calling it and give back silence, not the last tail block.
+        // The processor is not stopped here: `stop` may not be real-time safe
+        // (a CLAP host has to stop processing), and deactivation already
+        // happens on the plugin thread when the processor is replaced or
+        // removed. A suspended processor simply stays activated and idle.
         self.draining = false;
         self.suspended = true;
-        if let Some(p) = self.processor.as_mut() {
-            p.stop();
-        }
         for ch in self.first_return..self.first_return + self.channels {
             returns.channel_mut(ch).fill(0.0);
         }
@@ -202,9 +206,11 @@ pub(crate) enum Returned {
     MeterRanges(Box<MeterRanges>),
     Tap(Box<dyn TapSide>),
     Delays(Box<DelayBank>),
-    /// A draining rack ended: its tail ran out or its timeout cut it.
+    /// A draining rack ended: its tail ran out or its timeout cut it. `drain`
+    /// is which drain (a stale one is ignored by the control side).
     RackDrained {
         bus: u32,
+        drain: u64,
     },
 }
 
@@ -390,7 +396,8 @@ impl AudioEngine {
                                 )
                                 .is_some()
                                 {
-                                    let _ = returns.try_send(Returned::RackDrained { bus: b.id });
+                                    let _ = returns
+                                        .try_send(Returned::RackDrained { bus: b.id, drain: b.drain_generation });
                                 }
                             }
                         }
@@ -488,13 +495,23 @@ impl AudioEngine {
                     // Held notes keep reaching a draining (or suspended) rack:
                     // its processor is still there to take the note-off.
                     if let Some(b) = self.buses.iter_mut().find(|b| b.id == bus) {
-                        if let Some(p) = b.processor.as_mut() {
-                            p.midi(&bytes);
+                        // A faulted plugin is not called at all, as for audio.
+                        if !b.faulted {
+                            if let Some(p) = b.processor.as_mut() {
+                                // A plugin that panics on MIDI faults like one
+                                // that panics on audio: it is not called again.
+                                let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.midi(&bytes)));
+                                if ran.is_err() {
+                                    b.faults.fetch_add(1, Ordering::Relaxed);
+                                    b.faulted = true;
+                                }
+                            }
                         }
                     }
                 }
                 AudioMsg::DrainBus(bus) => {
                     if let Some(b) = self.buses.iter_mut().find(|b| b.id == bus) {
+                        b.drain_generation += 1;
                         b.draining = true;
                         b.suspended = false;
                         b.drain_frames = 0;

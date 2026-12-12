@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use confluence_api::{BusRef, Command, PointState, Response, Scene, SceneInfo, SceneParam, MAX_MORPH_MS};
 use confluence_core::gain::PointParams;
 
-use super::{BusPlugin, Engine, EngineError};
+use super::{BusPlugin, Engine, EngineError, RackState};
 
 /// Gain a muted route glides through: treated as silence.
 const SILENT_DB: f32 = -100.0;
@@ -203,10 +203,20 @@ impl Engine {
     /// at once if `instant` (start-up replay) or its morph time is 0.
     pub fn recall_scene_at(&mut self, name: &str, now: Instant, instant: bool) -> Result<(), EngineError> {
         let scene = self.scene(name).cloned().ok_or_else(|| EngineError::NoScene(name.into()))?;
-        // Racks: what this scene feeds comes in, what it no longer feeds rings out.
+        // Racks: what this scene feeds comes in, what it no longer feeds rings
+        // out. A morph still feeds the outgoing racks while it runs, so they
+        // drain at its end (the tick reconciles), not at its start.
         let before = self.fed_now();
         let after = self.fed_after(&scene);
-        self.switch_racks(&before, &after);
+        if instant || scene.morph_ms == 0 {
+            self.switch_racks(&before, &after);
+        } else {
+            for &bus in after.difference(&before) {
+                if self.racks.get(&bus).is_some_and(|s| *s != RackState::Active) {
+                    self.activate_rack(bus);
+                }
+            }
+        }
         // What a running morph was moving and this scene does not cover is
         // finished at once, not left part-way.
         if let Some(old) = self.scenes.morph.take() {

@@ -35,5 +35,13 @@ fn processing_with_parameter_changes_does_not_allocate() {
             p.process(BusIo::new(&sends, 0, &mut returns, 0, 2)).unwrap();
         }
     });
+    // Patch persist: a held note's on and off are queued into the same
+    // preallocated event buffer and run through the plugin.
+    assert_no_alloc(|| {
+        p.midi(&[0x90, 60, 100]);
+        p.process(BusIo::new(&sends, 0, &mut returns, 0, 2)).unwrap();
+        p.midi(&[0x80, 60, 0]);
+        p.process(BusIo::new(&sends, 0, &mut returns, 0, 2)).unwrap();
+    });
     assert!(link.poll());
 }

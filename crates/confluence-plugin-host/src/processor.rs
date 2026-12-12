@@ -1,6 +1,6 @@
 //! The audio-thread half of a hosted plugin.
 
-use clack_host::events::event_types::ParamValueEvent;
+use clack_host::events::event_types::{NoteOffEvent, NoteOnEvent, ParamValueEvent};
 use clack_host::events::spaces::CoreEventSpace;
 use clack_host::prelude::*;
 use clack_host::process::PluginAudioProcessor;
@@ -81,8 +81,11 @@ impl Processor for ClapProcessor {
             }
         }
 
-        events_in.clear();
-        for _ in 0..EVENTS_PER_BLOCK {
+        // The buffer starts empty: block events were cleared at the end of the
+        // last block, and only queued MIDI (below the parameter changes) is
+        // in it.
+        let room = EVENTS_PER_BLOCK.saturating_sub(events_in.len() as usize);
+        for _ in 0..room {
             let Some((id, value)) = params.try_recv() else { break };
             events_in.push(&ParamValueEvent::new(0, ClapId::new(id), Pckn::match_all(), value));
         }
@@ -108,6 +111,9 @@ impl Processor for ClapProcessor {
             None,
         );
         self.steady += frames as u64;
+        // Cleared after the plugin has seen them, so MIDI queued between
+        // blocks survives to the next one.
+        events_in.clear();
         result.map_err(|_| ProcessError)?;
 
         // The plugin's first output port → the bus returns; returns past it are silent.
@@ -129,6 +135,24 @@ impl Processor for ClapProcessor {
             }
         }
         Ok(())
+    }
+
+    fn midi(&mut self, msg: &[u8]) {
+        // Queued into this block's input events; the buffer is cleared after
+        // each block, and `push` is inside its preallocated capacity.
+        let Some(&status) = msg.first() else { return };
+        let Some(&key) = msg.get(1) else { return };
+        let velocity = f64::from(msg.get(2).copied().unwrap_or(0)) / 127.0;
+        if self.events_in.len() >= EVENTS_PER_BLOCK as u32 {
+            return;
+        }
+        // The key stands in for the note id: its on and off carry the same one.
+        let pckn = Pckn::new(0u16, u16::from(status & 0x0F), u16::from(key), u32::from(key));
+        match status & 0xF0 {
+            0x90 if velocity > 0.0 => self.events_in.push(&NoteOnEvent::new(0, pckn, velocity)),
+            0x80 | 0x90 => self.events_in.push(&NoteOffEvent::new(0, pckn, velocity)),
+            _ => {}
+        }
     }
 
     fn stop(&mut self) {

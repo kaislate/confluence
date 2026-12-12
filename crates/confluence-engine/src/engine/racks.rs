@@ -17,6 +17,10 @@ use confluence_api::{Command, Response, Scene, TailState, MAX_TAIL_MS};
 use super::{Engine, EngineError, RackState, SlotStats};
 use crate::audio::AudioMsg;
 
+/// Most held notes remembered for patch persist. Past it the oldest is let go
+/// (a lost note-off is worse than a note that never comes back).
+const MAX_HELD_NOTES: usize = 4096;
+
 impl Engine {
     /// How scene and rack changes treat an outgoing path's tail.
     pub fn tail(&self) -> TailState {
@@ -48,38 +52,53 @@ impl Engine {
         &self.racks
     }
 
-    /// The buses the routes feed now (a rack at the end of a running morph
-    /// counts where the morph is taking it).
+    /// The buses the routes use now (the live points, so a rack keeps
+    /// counting as fed while a morph is still feeding it).
     pub(super) fn fed_now(&self) -> BTreeSet<u32> {
-        self.fed_by(self.settled_points().into_iter().map(|p| (p.output, p.gain_db, p.mute)))
+        self.fed_by(self.matrix.points().into_iter().map(|(input, output, p)| (input, output, p.gain_db, p.mute)))
     }
 
-    /// The buses the routes feed once `scene` is recalled.
+    /// The buses the routes use once `scene` is recalled.
     pub(super) fn fed_after(&self, scene: &Scene) -> BTreeSet<u32> {
         let mut points: BTreeMap<(u32, u32), (f32, bool)> =
-            self.settled_points().into_iter().map(|p| ((p.input, p.output), (p.gain_db, p.mute))).collect();
+            self.matrix.points().into_iter().map(|(i, o, p)| ((i, o), (p.gain_db, p.mute))).collect();
         for p in &scene.points {
-            points.insert((p.input, p.output), (p.gain_db, p.mute));
+            // A point whose route is gone is skipped on recall; it must not
+            // mark a bus fed here either.
+            if self.matrix.point(p.input, p.output).is_some() {
+                points.insert((p.input, p.output), (p.gain_db, p.mute));
+            }
         }
-        self.fed_by(points.into_iter().map(|((_, output), (gain_db, mute))| (output, gain_db, mute)))
+        self.fed_by(points.into_iter().map(|((input, output), (gain_db, mute))| (input, output, gain_db, mute)))
     }
 
-    fn fed_by(&self, points: impl Iterator<Item = (u32, f32, bool)>) -> BTreeSet<u32> {
-        let spans: Vec<(u32, u32, u32)> = self
+    /// The buses the given points use, audibly. A bus is used when a route
+    /// feeds its sends, or - for an instrument, a bus nothing is routed into -
+    /// when a route takes its returns.
+    fn fed_by(&self, points: impl Iterator<Item = (u32, u32, f32, bool)>) -> BTreeSet<u32> {
+        let points: Vec<(u32, u32, f32, bool)> = points.collect();
+        let spans: Vec<(u32, u32, u32, u32, u32)> = self
             .slots
             .iter()
             .filter(|s| matches!(s.stats, SlotStats::Bus(_)))
-            .map(|s| (s.state.id, s.state.first_output, s.state.outputs))
+            .map(|s| (s.state.id, s.state.first_output, s.state.outputs, s.state.first_input, s.state.inputs))
             .collect();
         let mut fed = BTreeSet::new();
-        for (output, gain_db, mute) in points {
-            if mute || gain_db <= SILENT_DB {
-                continue;
-            }
-            for &(id, first, count) in &spans {
-                if output >= first && output < first + count {
-                    fed.insert(id);
+        for &(id, send_first, send_count, ret_first, ret_count) in &spans {
+            // An effect's return route is always there, so it must not keep
+            // the rack alive on its own; an instrument has no send route.
+            let instrument =
+                !points.iter().any(|&(_, output, _, _)| output >= send_first && output < send_first + send_count);
+            let used = points.iter().any(|&(input, output, gain_db, mute)| {
+                if mute || gain_db <= SILENT_DB {
+                    return false;
                 }
+                let feeds = output >= send_first && output < send_first + send_count;
+                let takes = instrument && input >= ret_first && input < ret_first + ret_count;
+                feeds || takes
+            });
+            if used {
+                fed.insert(id);
             }
         }
         fed
@@ -100,8 +119,25 @@ impl Engine {
         }
     }
 
+    /// Brings the racks in line with the live routes: one fed again comes
+    /// back (even from suspended), one no longer fed drains. Runs every tick
+    /// (and after a route change), so a suspended rack revives without a
+    /// scene recall, and a drain that could not be sent is retried.
+    pub(super) fn reconcile_racks(&mut self) {
+        let fed = self.fed_now();
+        let ids: Vec<u32> = self.racks.keys().copied().collect();
+        for bus in ids {
+            match self.racks[&bus] {
+                RackState::Active if !fed.contains(&bus) => self.drain_rack(bus),
+                RackState::Draining | RackState::Suspended if fed.contains(&bus) => self.activate_rack(bus),
+                _ => {}
+            }
+        }
+    }
+
     /// A rack that joins the scene: process again.
     pub(super) fn activate_rack(&mut self, bus: u32) {
+        // A full mailbox leaves the state alone: the next tick reconciles again.
         if self.to_audio.try_send(AudioMsg::ActivateBus(bus)).is_ok() {
             self.racks.insert(bus, RackState::Active);
         }
@@ -109,7 +145,9 @@ impl Engine {
 
     /// A rack that leaves the scene: mute its inputs and let it ring out.
     pub(super) fn drain_rack(&mut self, bus: u32) {
+        // As `activate_rack`: a failed send is retried on the next tick.
         if self.to_audio.try_send(AudioMsg::DrainBus(bus)).is_ok() {
+            *self.rack_drains.entry(bus).or_insert(0) += 1;
             self.racks.insert(bus, RackState::Draining);
         }
     }
@@ -129,7 +167,14 @@ impl Engine {
         for &bus in &targets {
             let _ = self.to_audio.try_send(AudioMsg::Midi { bus, bytes });
         }
-        let held = self.held_notes.entry((device.to_string(), channel, note)).or_default();
+        let key = (device.to_string(), channel, note);
+        if !self.held_notes.contains_key(&key) && self.held_notes.len() >= MAX_HELD_NOTES {
+            // Full: let the oldest go, so its rack gets its offs.
+            if let Some(old) = self.held_notes.keys().next().cloned() {
+                self.note_off(&old.0, old.1, old.2);
+            }
+        }
+        let held = self.held_notes.entry(key).or_default();
         for bus in targets {
             if !held.contains(&bus) {
                 held.push(bus);
@@ -145,6 +190,25 @@ impl Engine {
         for bus in targets {
             let _ = self.to_audio.try_send(AudioMsg::Midi { bus, bytes });
         }
+    }
+
+    /// Forgets everything about the rack on `bus`: its state, its drain
+    /// generation and the held notes that would go to it. Nothing can release
+    /// a note on a rack that is gone.
+    pub(super) fn forget_rack(&mut self, bus: u32) {
+        self.rack_drains.remove(&bus);
+        self.clear_rack(bus);
+    }
+
+    /// Forgets the rack's state and held notes but keeps its drain
+    /// generation: the bus (and the audio side's counter) is still there, and
+    /// a processor may come back on it.
+    pub(super) fn clear_rack(&mut self, bus: u32) {
+        self.racks.remove(&bus);
+        for held in self.held_notes.values_mut() {
+            held.retain(|b| *b != bus);
+        }
+        self.held_notes.retain(|_, held| !held.is_empty());
     }
 
     /// Lets go of held notes (all notes off): all, or those of a device and/or

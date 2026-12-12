@@ -82,6 +82,11 @@ impl Engine {
     /// that has (re)appeared is brought in line by the next feedback.
     pub fn set_midi_inputs(&mut self, inputs: Vec<String>) {
         let back: Vec<String> = inputs.iter().filter(|n| !self.midi.inputs.contains(n)).cloned().collect();
+        // A closed input sends no more note-offs: let its held notes go now.
+        let closed: Vec<String> = self.midi.inputs.iter().filter(|n| !inputs.contains(n)).cloned().collect();
+        for device in &closed {
+            self.release_held(Some(device), None);
+        }
         self.midi.inputs = inputs;
         self.midi.inputs_known = true;
         self.midi_reopened(&back);
@@ -116,15 +121,16 @@ impl Engine {
                 0x90 if value > 0 => self.note_on(&ev.device, channel, number, value),
                 0x80 | 0x90 => self.note_off(&ev.device, channel, number),
                 0xB0 => {
+                    // All notes off / all sound off: nothing may stay held,
+                    // even while a control is being learned.
+                    if number == 123 || number == 120 {
+                        self.release_held(Some(&ev.device), Some(channel));
+                    }
                     let control: Control = (ev.device.clone(), channel, number);
                     if let Some(learned) = self.midi_learned(&control) {
                         return vec![learned];
                     }
                     out = self.midi_control(control, value & 0x7F);
-                    // All notes off / all sound off: nothing may stay held.
-                    if number == 123 || number == 120 {
-                        self.release_held(Some(&ev.device), Some(channel));
-                    }
                 }
                 _ => {}
             }
@@ -155,6 +161,7 @@ impl Engine {
     /// Sets every route bound to `target` to position `at` (0..=1) through the
     /// fader taper, keeping mute and phase; returns the journal records.
     pub(super) fn set_control(&mut self, target: &MidiControl, at: f32, out: &mut Vec<Command>) {
+        let mut changed = false;
         for (input, output) in self.control_routes(target) {
             let Some(cur) = self.matrix.point(input, output) else { continue };
             // The bottom of the travel is silence; elsewhere the fader taper.
@@ -163,7 +170,12 @@ impl Engine {
             if self.matrix.set_point(input, output, p).is_ok() {
                 self.scenes.route_changed(input, output);
                 out.push(Command::SetPoint { input, output, gain_db: p.gain_db, mute: p.mute, invert: p.invert });
+                changed = true;
             }
+        }
+        if changed {
+            // A fader moved a rack into or out of the path.
+            self.reconcile_racks();
         }
     }
 
