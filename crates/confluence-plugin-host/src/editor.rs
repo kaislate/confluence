@@ -124,6 +124,59 @@ mod imp {
         }
     }
 
+    /// Opens a hidden top-level window for a plugin editor owned by the host
+    /// (VST3 attaches its view to it).
+    pub(crate) fn create_plugin_window(title: &str, plugin: u64) -> Result<HWND, String> {
+        // SAFETY: a new top-level window on this thread.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_APPWINDOW,
+                class(),
+                &HSTRING::from(title),
+                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                DEFAULT_SIZE.0 as i32,
+                DEFAULT_SIZE.1 as i32,
+                None,
+                None,
+                GetModuleHandleW(None).ok().map(Into::into),
+                None,
+            )
+        }
+        .map_err(|_| "could not open the plugin's editor window".to_string())?;
+        // SAFETY: our own window.
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, plugin as isize) };
+        Ok(hwnd)
+    }
+
+    /// Shows a host editor window and brings it to the front.
+    pub(crate) fn show_plugin_window(hwnd: HWND) {
+        // SAFETY: our own window.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+
+    /// Gives the host editor window a client area of `w` × `h`.
+    pub(crate) fn set_plugin_window_size(hwnd: HWND, w: u32, h: u32) -> bool {
+        set_client_size(hwnd, w, h);
+        true
+    }
+
+    /// The window's monitor scale (1.0 at 96 dpi).
+    pub(crate) fn window_scale(hwnd: HWND) -> f64 {
+        // SAFETY: valid window; read-only query.
+        f64::from(unsafe { GetDpiForWindow(hwnd) }.max(96)) / 96.0
+    }
+
+    /// Destroys a host editor window.
+    pub(crate) fn destroy_plugin_window(hwnd: HWND) {
+        // SAFETY: our own window, no longer used by the plugin.
+        let _ = unsafe { DestroyWindow(hwnd) };
+    }
+
     /// Opens the plugin's editor for plugin `id`, titled `title`.
     pub(crate) fn open(
         instance: &mut PluginInstance<Host>,

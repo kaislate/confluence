@@ -73,11 +73,11 @@ mod app {
         /// Engine block size in frames (internal clock; an ASIO master uses its preferred size).
         #[arg(long, default_value_t = 256)]
         block: usize,
-        /// Folders searched for CLAP plugins, `;`-separated (default: the
-        /// standard CLAP folders and `CLAP_PATH`).
+        /// Folders searched for CLAP and VST3 plugins, `;`-separated (default:
+        /// the standard folders and `CLAP_PATH`/`VST3_PATH`).
         #[arg(long)]
         clap_path: Option<String>,
-        /// Scan mode: print the plugins in this CLAP file as JSON and exit.
+        /// Scan mode: print the plugins in this CLAP file or VST3 bundle as JSON and exit.
         #[arg(long)]
         pub scan: Option<PathBuf>,
         /// With `--scan`: instead, load, start and run this plugin once (the load check).
@@ -197,9 +197,9 @@ mod app {
         master: String,
         /// Where network audio listens (`ip:port`), for pairing.
         net_addr: Option<String>,
-        /// Owns every plugin instance (CLAP main-thread calls happen there).
+        /// Owns every plugin instance (CLAP and VST3 main-thread calls happen there).
         plugin_thread: PluginThread,
-        /// Finds CLAP plugins in the background.
+        /// Finds CLAP and VST3 plugins in the background.
         scanner: Scanner,
         /// This program, run as the load-check process.
         exe: PathBuf,
