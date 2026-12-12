@@ -72,6 +72,10 @@ Front ends subscribe to the engine: they get a snapshot, then versioned change e
 
 Scriptlets are small Luau MIDI processors chained on the MIDI input path. Each file in `%LOCALAPPDATA%\Confluence\scriptlets` returns a table with a manifest and a `process(event)` function; the chain, edited in the Scriptlets window, runs every MIDI input event through them in order. The folder starts with `transpose.luau` and `filter.luau`; a changed file reloads by itself, and a failing scriptlet passes nothing on and is reported without stopping MIDI.
 
+### Soundboard
+
+The Soundboard window plays clips (MP3, WAV, OGG, M4A/AAC, FLAC; WMA is refused by name) on pads, mixing them into the soundboard's own matrix input channels (16 of them, eight stereo pairs) so each pad can be routed anywhere the matrix goes. A pad has gain, pan, fade in/out, trim on a waveform, a play mode (one shot, play/stop, restart, overlap, loop, queue), a category, a colour, an emoji or image, a keyboard shortcut, a MIDI trigger (learned from a control change), a routing target, an optional send to an insert bus, speed, and ducking. Decoding and resampling happen on the control side; the audio thread only mixes preallocated voices, and a removed clip is handed back to the control side to be freed. Clips are saved in the journal by path and settings, and read again at start-up.
+
 ### Taps
 
 A tap is a read-only copy of engine channels for another program (a visualizer, a recorder, a streamer), carried over the shared-memory protocol in `confluence-shm`:

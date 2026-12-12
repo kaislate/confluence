@@ -43,6 +43,23 @@ impl PlanarBuffer {
         &mut self.data[start..start + self.frames]
     }
 
+    /// Two channels at once, mutably (a stereo pair). Panics if `a == b` or
+    /// either is out of range.
+    pub fn channel_pair_mut(&mut self, a: usize, b: usize) -> (&mut [f32], &mut [f32]) {
+        assert!(a != b && a < self.channels && b < self.channels);
+        let frames = self.frames;
+        let cap = self.capacity;
+        let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+        let (head, tail) = self.data.split_at_mut(hi * cap);
+        let first = &mut head[lo * cap..lo * cap + frames];
+        let second = &mut tail[..frames];
+        if a < b {
+            (first, second)
+        } else {
+            (second, first)
+        }
+    }
+
     /// Zeroes the valid frames of every channel.
     pub fn clear(&mut self) {
         for ch in 0..self.channels {
@@ -64,5 +81,20 @@ mod tests {
         assert_eq!(b.channel(1), &[1.0; 4]);
         b.set_frames(100);
         assert_eq!(b.frames(), 8);
+    }
+
+    #[test]
+    fn a_pair_is_written_in_either_order() {
+        let mut b = PlanarBuffer::new(3, 4);
+        b.set_frames(3);
+        let (l, r) = b.channel_pair_mut(2, 0);
+        l.copy_from_slice(&[1.0, 2.0, 3.0]);
+        r.copy_from_slice(&[4.0, 5.0, 6.0]);
+        assert_eq!(b.channel(2), &[1.0, 2.0, 3.0]);
+        assert_eq!(b.channel(0), &[4.0, 5.0, 6.0]);
+        let (x, y) = b.channel_pair_mut(0, 1);
+        x[0] = 7.0;
+        y[0] = 8.0;
+        assert_eq!((b.channel(0)[0], b.channel(1)[0]), (7.0, 8.0));
     }
 }

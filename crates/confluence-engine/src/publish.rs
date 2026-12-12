@@ -126,6 +126,7 @@ pub fn published_state(
         scriptlets: Vec::new(),
         scriptlet_chain: Vec::new(),
         tail: engine.tail(),
+        soundboard: engine.soundboard_state(),
     }
 }
 
@@ -178,6 +179,7 @@ mod tests {
             scriptlets: Vec::new(),
             scriptlet_chain: Vec::new(),
             tail: confluence_api::TailState::default(),
+            soundboard: confluence_api::SoundboardState::default(),
         }
     }
 

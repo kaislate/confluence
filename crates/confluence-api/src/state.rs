@@ -96,6 +96,15 @@ pub fn diff(old: &State, new: &State) -> Vec<Change> {
     if old.tail != new.tail {
         out.push(Change::TailChanged(new.tail));
     }
+    if old.soundboard.pads != new.soundboard.pads {
+        out.push(Change::SoundPadsChanged(new.soundboard.pads.clone()));
+    }
+    if old.soundboard.playing != new.soundboard.playing {
+        out.push(Change::SoundPlayingChanged(new.soundboard.playing.clone()));
+    }
+    if old.soundboard.ducking != new.soundboard.ducking {
+        out.push(Change::DuckingChanged(new.soundboard.ducking));
+    }
     out
 }
 
@@ -224,6 +233,9 @@ impl State {
                     }
                 }
                 Change::TailChanged(t) => self.tail = *t,
+                Change::SoundPadsChanged(pads) => self.soundboard.pads = pads.clone(),
+                Change::SoundPlayingChanged(playing) => self.soundboard.playing = playing.clone(),
+                Change::DuckingChanged(ducking) => self.soundboard.ducking = *ducking,
             }
         }
     }
@@ -302,6 +314,7 @@ mod tests {
             scriptlets: Vec::new(),
             scriptlet_chain: Vec::new(),
             tail: crate::TailState::default(),
+            soundboard: crate::SoundboardState::default(),
         }
     }
 
@@ -554,6 +567,7 @@ mod tests {
             a.scriptlets.clone(),
             a.scriptlet_chain.clone(),
             a.tail,
+            a.soundboard.clone(),
         ))
         .unwrap();
         assert!(ea.ends_with(&tail), "the appended fields are the last bytes");

@@ -191,6 +191,32 @@ pub enum Edit {
         enabled: bool,
         timeout_ms: u32,
     },
+    /// Load a clip file as a pad (decoding happens in the engine). Boxed: a
+    /// pad is much bigger than the other edits.
+    LoadSoundClip {
+        pad: Box<confluence_api::SoundPad>,
+    },
+    /// Change a loaded pad's settings.
+    EditSoundPad {
+        pad: Box<confluence_api::SoundPad>,
+    },
+    RemoveSoundClip {
+        id: u32,
+    },
+    PlaySoundClip {
+        id: u32,
+    },
+    StopSoundClip {
+        id: u32,
+    },
+    StopAllClips,
+    SetDucking {
+        ducking: confluence_api::DuckSettings,
+    },
+    LearnSoundMidi {
+        id: u32,
+    },
+    CancelSoundMidiLearn,
 }
 
 /// What a merged, rate-limited edit is about.
@@ -199,6 +225,8 @@ enum MergeKey {
     Point(u32, u32),
     Param(u32, u32),
     Color(u32),
+    SoundPad(u32),
+    Ducking,
 }
 
 impl Edit {
@@ -271,6 +299,15 @@ impl Edit {
             Edit::FireMarker { name } => Command::FireMarker { name: name.clone() },
             Edit::ClearMidiMonitor => Command::ClearMidiMonitor,
             Edit::SetTail { enabled, timeout_ms } => Command::SetTail { enabled: *enabled, timeout_ms: *timeout_ms },
+            Edit::LoadSoundClip { pad } => Command::LoadSoundClip { pad: pad.clone() },
+            Edit::EditSoundPad { pad } => Command::EditSoundPad { pad: pad.clone() },
+            Edit::RemoveSoundClip { id } => Command::RemoveSoundClip { id: *id },
+            Edit::PlaySoundClip { id } => Command::PlaySoundClip { id: *id },
+            Edit::StopSoundClip { id } => Command::StopSoundClip { id: *id },
+            Edit::StopAllClips => Command::StopAllClips,
+            Edit::SetDucking { ducking } => Command::SetDucking { ducking: *ducking },
+            Edit::LearnSoundMidi { id } => Command::LearnSoundMidi { id: *id },
+            Edit::CancelSoundMidiLearn => Command::CancelSoundMidiLearn,
         }
     }
 
@@ -285,11 +322,21 @@ impl Edit {
     /// Opening a device or loading a plugin can take seconds: it gets its own
     /// connection and thread.
     fn is_slow(&self) -> bool {
-        matches!(self, Edit::AddDevice { .. } | Edit::FillPosition { .. } | Edit::LoadPlugin { .. })
+        matches!(
+            self,
+            Edit::AddDevice { .. } | Edit::FillPosition { .. } | Edit::LoadPlugin { .. } | Edit::LoadSoundClip { .. }
+        )
     }
 
     /// Gains and parameter values: merged while queued and rate limited.
     fn merge_key(&self) -> Option<MergeKey> {
+        // Pads and ducking carry heap data: matched by reference, before the
+        // copy-only variants below.
+        match self {
+            Edit::EditSoundPad { pad } => return Some(MergeKey::SoundPad(pad.id)),
+            Edit::SetDucking { .. } => return Some(MergeKey::Ducking),
+            _ => {}
+        }
         match *self {
             Edit::SetPoint { input, output, .. } => Some(MergeKey::Point(input, output)),
             Edit::SetParam { bus, param, .. } => Some(MergeKey::Param(bus, param)),
@@ -336,7 +383,9 @@ impl Outbox {
         if let Some(k) = edit.merge_key() {
             let about = |e: &Edit| match k {
                 MergeKey::Point(i, o) => e.point() == Some((i, o)),
-                MergeKey::Param(..) | MergeKey::Color(_) => e.merge_key() == Some(k),
+                MergeKey::Param(..) | MergeKey::Color(_) | MergeKey::SoundPad(_) | MergeKey::Ducking => {
+                    e.merge_key() == Some(k)
+                }
             };
             if let Some(last) = self.queue.iter_mut().rev().find(|e| about(e)) {
                 if last.merge_key() == Some(k) {

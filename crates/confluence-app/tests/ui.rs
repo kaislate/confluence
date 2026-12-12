@@ -6,7 +6,7 @@ mod support;
 
 use std::time::Duration;
 
-use confluence_api::{Command, DeviceKind, Response};
+use confluence_api::{Command, DeviceKind, Response, SoundPad};
 use eframe::egui::accesskit::Role;
 use egui_kittest::kittest::{NodeT, Queryable};
 use support::*;
@@ -1792,5 +1792,57 @@ fn the_inspectors_fader_and_latches_edit_the_route() {
     pump_until(&mut h, "the latch lit", LONG, |h| {
         h.get_by_label("Invert").accesskit_node().toggled() == Some(Toggled::True)
     });
+    c.call(Command::Shutdown).unwrap();
+}
+/// A minimal 16-bit PCM WAV file.
+fn write_wav(path: &std::path::Path, rate: u32, frames: usize) {
+    let samples: Vec<i16> = (0..frames).map(|i| (i as f32 / frames as f32 * 12_000.0) as i16).collect();
+    let data = (samples.len() * 2) as u32;
+    let mut b: Vec<u8> = Vec::new();
+    b.extend_from_slice(b"RIFF");
+    b.extend_from_slice(&(36 + data).to_le_bytes());
+    b.extend_from_slice(b"WAVEfmt ");
+    b.extend_from_slice(&16u32.to_le_bytes());
+    b.extend_from_slice(&1u16.to_le_bytes());
+    b.extend_from_slice(&1u16.to_le_bytes());
+    b.extend_from_slice(&rate.to_le_bytes());
+    b.extend_from_slice(&(rate * 2).to_le_bytes());
+    b.extend_from_slice(&2u16.to_le_bytes());
+    b.extend_from_slice(&16u16.to_le_bytes());
+    b.extend_from_slice(b"data");
+    b.extend_from_slice(&data.to_le_bytes());
+    for s in &samples {
+        b.extend_from_slice(&s.to_le_bytes());
+    }
+    std::fs::write(path, b).unwrap();
+}
+
+#[test]
+fn a_soundboard_pad_shows_on_the_grid_and_opens_in_the_editor() {
+    let d = EngineDir::new("soundboard");
+    let _engine = Engine::spawn(&d);
+    let mut c = client(&d);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("air-horn.wav");
+    write_wav(&path, 48_000, 480);
+    let r =
+        c.call(Command::LoadSoundClip { pad: Box::new(SoundPad::new("Air horn", path.to_str().unwrap())) }).unwrap();
+    assert!(matches!(r, Response::Applied { .. }), "{r:?}");
+    let mut h = harness_fast(app_for(&d));
+    pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+    h.get_by_label("Soundboard…").click();
+    pump_until(&mut h, "the pad", LONG, |h| h.query_by_label("Pad Air horn").is_some());
+    h.get_by_label("Pad Air horn").click();
+    pump_until(&mut h, "the editor", LONG, |h| h.query_by_label("Play pad").is_some());
+    // The editor shows the waveform, trim, fades, mode and routing controls.
+    for field in ["Gain", "Fade in", "Fade out", "Mode", "Routing", "Shortcut", "MIDI", "Duck"] {
+        assert!(h.query_by_label(field).is_some(), "the editor has {field}");
+    }
+    h.get_by_label("Remove pad").click();
+    let pads = |c: &mut confluence_client::Client| match c.call(Command::ListSoundPads).unwrap() {
+        Response::SoundPads(p) => p,
+        other => panic!("{other:?}"),
+    };
+    pump_until(&mut h, "the pad gone from the engine", LONG, |_| pads(&mut c).is_empty());
     c.call(Command::Shutdown).unwrap();
 }

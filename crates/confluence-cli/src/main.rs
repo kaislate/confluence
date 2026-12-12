@@ -760,6 +760,22 @@ fn render(resp: &Response) -> String {
             .map(|x| format!("{}  {} bindings, {} curves, {} groups", x.name, x.bindings, x.curves, x.groups))
             .collect::<Vec<_>>()
             .join("\n"),
+        Response::SoundPads(p) if p.is_empty() => "no sound pads".into(),
+        Response::SoundPads(p) => p
+            .iter()
+            .map(|x| {
+                format!(
+                    "#{:<3} {:<20} {:<10} {:>+6.1} dB  pair {}{}",
+                    x.id,
+                    x.name,
+                    x.mode.label(),
+                    x.gain_db,
+                    x.channel + 1,
+                    if x.category.is_empty() { String::new() } else { format!("  [{}]", x.category) }
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
     }
 }
 
@@ -967,6 +983,11 @@ fn render_change(c: &Change) -> String {
         }
         Change::TailChanged(t) => {
             format!("tail: {}, timeout {:.1} s", if t.enabled { "on" } else { "off" }, t.timeout_ms as f32 / 1000.0)
+        }
+        Change::SoundPadsChanged(pads) => format!("soundboard: {} pads", pads.len()),
+        Change::SoundPlayingChanged(playing) => format!("soundboard: {} playing", playing.len()),
+        Change::DuckingChanged(d) => {
+            format!("ducking: {}, {} dB on input {}", if d.enabled { "on" } else { "off" }, d.depth_db, d.first_input)
         }
     }
 }
@@ -1265,6 +1286,7 @@ v7  slot #3 removed"
             scriptlets: Vec::new(),
             scriptlet_chain: Vec::new(),
             tail: Default::default(),
+            soundboard: Default::default(),
         };
         let text = render_midi(&st);
         assert!(text.contains("nanoKONTROL2"), "{text}");

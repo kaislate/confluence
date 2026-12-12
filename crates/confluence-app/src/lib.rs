@@ -35,4 +35,5 @@ pub mod scripts;
 pub mod settings;
 pub mod shell;
 pub mod skin;
+pub mod soundboard;
 pub mod theme;

@@ -131,6 +131,80 @@ fn process_block_with_meters_does_not_allocate() {
     });
 }
 
+/// A minimal 16-bit PCM WAV file.
+fn write_wav(path: &std::path::Path, rate: u32, frames: usize) {
+    let samples: Vec<i16> = (0..frames).map(|i| (i as f32 / frames as f32 * 12_000.0) as i16).collect();
+    let data = (samples.len() * 2) as u32;
+    let mut b: Vec<u8> = Vec::new();
+    b.extend_from_slice(b"RIFF");
+    b.extend_from_slice(&(36 + data).to_le_bytes());
+    b.extend_from_slice(b"WAVEfmt ");
+    b.extend_from_slice(&16u32.to_le_bytes());
+    b.extend_from_slice(&1u16.to_le_bytes());
+    b.extend_from_slice(&1u16.to_le_bytes());
+    b.extend_from_slice(&rate.to_le_bytes());
+    b.extend_from_slice(&(rate * 2).to_le_bytes());
+    b.extend_from_slice(&2u16.to_le_bytes());
+    b.extend_from_slice(&16u16.to_le_bytes());
+    b.extend_from_slice(b"data");
+    b.extend_from_slice(&data.to_le_bytes());
+    for s in &samples {
+        b.extend_from_slice(&s.to_le_bytes());
+    }
+    std::fs::write(path, b).unwrap();
+}
+
+/// Starting, mixing, queueing and ending clips, and taking a removed clip
+/// back, is lock-free and allocation-free bookkeeping.
+#[test]
+fn soundboard_blocks_do_not_allocate() {
+    use confluence_api::{DuckSettings, PlayMode, SoundPad};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("clip.wav");
+    write_wav(&path, 48_000, 32);
+    let mut cfg = EngineConfig::new(48_000.0, 256);
+    cfg.max_inputs = 16;
+    cfg.max_outputs = 16;
+    let (mut engine, mut audio) = Engine::new(cfg);
+    let mut p1 = SoundPad::new("One", path.to_str().unwrap());
+    p1.mode = PlayMode::Queue;
+    let mut p2 = SoundPad::new("Two", path.to_str().unwrap());
+    p2.mode = PlayMode::Queue;
+    engine.handle(&Command::LoadSoundClip { pad: Box::new(p1) });
+    engine.handle(&Command::LoadSoundClip { pad: Box::new(p2) });
+    let ids: Vec<u32> = engine.soundboard_pads().iter().map(|p| p.id).collect();
+    engine.handle(&Command::SetPoint { input: 16, output: 0, gain_db: 0.0, mute: false, invert: false });
+    engine.handle(&Command::SetDucking {
+        ducking: DuckSettings {
+            enabled: true,
+            first_input: 0,
+            channels: 2,
+            depth_db: -12.0,
+            attack_ms: 20,
+            release_ms: 200,
+        },
+    });
+    engine.tick();
+    engine.handle(&Command::PlaySoundClip { id: ids[0] });
+    engine.handle(&Command::PlaySoundClip { id: ids[1] });
+    // Applying the messages, mixing, the queue taking over and voices ending.
+    assert_no_alloc(|| {
+        for n in 0..100 {
+            audio.process_block(n as f64 * 0.005);
+        }
+    });
+    // Removing a clip hands its PCM back through the return mailbox.
+    engine.handle(&Command::LoadSoundClip { pad: Box::new(SoundPad::new("Three", path.to_str().unwrap())) });
+    let id = engine.soundboard_pads()[2].id;
+    engine.handle(&Command::RemoveSoundClip { id });
+    assert_no_alloc(|| {
+        for n in 0..8 {
+            audio.process_block(0.5 + n as f64 * 0.005);
+        }
+    });
+}
+
 /// A processor that writes silence and holds no allocation: a drain ends
 /// after its silence window with nothing to free or move on the audio thread.
 struct Silent;

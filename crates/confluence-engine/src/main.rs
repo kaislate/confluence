@@ -301,6 +301,16 @@ mod app {
                 Some(rig) => Command::PutRig { rig: rig.clone() },
                 None => cmd.clone(),
             },
+            // A loaded clip is saved as the pad it became (its id and
+            // waveform included), so a replay recreates it exactly.
+            Command::LoadSoundClip { pad } => match engine.soundboard_saved(pad) {
+                Some(saved) => Command::PutSoundPad { pad: Box::new(saved.clone()) },
+                None => cmd.clone(),
+            },
+            Command::EditSoundPad { pad } => match engine.soundboard_pad(pad.id) {
+                Some(saved) => Command::PutSoundPad { pad: Box::new(saved.clone()) },
+                None => cmd.clone(),
+            },
             other => other.clone(),
         }
     }
@@ -439,12 +449,14 @@ mod app {
         st.setlist = engine.setlist_state();
         st.midi_monitor = engine.midi_monitor();
         st.notices.extend(engine.action_notices());
+        st.notices.extend(engine.soundboard_notices());
         st.scripts = engine.script_infos();
         st.scriptlets = engine.scriptlet_infos();
         st.scriptlet_chain = engine.scriptlet_chain().to_vec();
         st.scenes = engine.scene_infos();
         st.current_scene = engine.current_scene().map(String::from);
         st.morphing = engine.morphing();
+        st.soundboard = engine.soundboard_state();
         st
     }
 
@@ -770,6 +782,11 @@ mod app {
                         | Command::FireMarker { .. }
                         | Command::ClearMidiMonitor
                         | Command::ReloadScriptlets
+                        | Command::PlaySoundClip { .. }
+                        | Command::StopSoundClip { .. }
+                        | Command::StopAllClips
+                        | Command::LearnSoundMidi { .. }
+                        | Command::CancelSoundMidiLearn
                 ) {
                     publish(&mut s);
                 }
@@ -822,6 +839,7 @@ mod app {
         out.extend(engine.color_commands());
         out.extend(engine.label_commands());
         out.push(Command::SetTail { enabled: engine.tail().enabled, timeout_ms: engine.tail().timeout_ms });
+        out.extend(engine.soundboard_commands());
         // Mid-morph, the routes are saved where the morph is taking them.
         out.extend(engine.settled_points().into_iter().map(|p| Command::SetPoint {
             input: p.input,
@@ -1199,6 +1217,53 @@ mod app {
                 assert_eq!(back.midi_bindings(), e.midi_bindings());
                 e = back;
             }
+        }
+
+        /// A minimal 16-bit PCM WAV file.
+        fn wav(path: &std::path::Path) {
+            let samples: Vec<i16> = (0..64).map(|i| i as i16 * 100).collect();
+            let data = (samples.len() * 2) as u32;
+            let mut b: Vec<u8> = Vec::new();
+            b.extend_from_slice(b"RIFF");
+            b.extend_from_slice(&(36 + data).to_le_bytes());
+            b.extend_from_slice(b"WAVEfmt ");
+            b.extend_from_slice(&16u32.to_le_bytes());
+            b.extend_from_slice(&1u16.to_le_bytes());
+            b.extend_from_slice(&1u16.to_le_bytes());
+            b.extend_from_slice(&48_000u32.to_le_bytes());
+            b.extend_from_slice(&96_000u32.to_le_bytes());
+            b.extend_from_slice(&2u16.to_le_bytes());
+            b.extend_from_slice(&16u16.to_le_bytes());
+            b.extend_from_slice(b"data");
+            b.extend_from_slice(&data.to_le_bytes());
+            for s in &samples {
+                b.extend_from_slice(&s.to_le_bytes());
+            }
+            std::fs::write(path, b).unwrap();
+        }
+
+        #[test]
+        fn a_loaded_clip_is_journaled_as_its_pad_and_replays() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("horn.wav");
+            wav(&path);
+            let mut e = small();
+            let load =
+                Command::LoadSoundClip { pad: Box::new(confluence_api::SoundPad::new("Horn", path.to_str().unwrap())) };
+            assert_eq!(e.handle(&load), Response::Ok);
+            let Command::PutSoundPad { pad } = journal_form(&e, &load) else {
+                panic!("a loaded clip is kept as the pad it became")
+            };
+            assert_ne!(pad.id, 0, "the pad's id is fixed when it is saved");
+            assert_eq!(pad.frames, 64);
+            // Replaying the journaled form recreates the pad (the PCM is
+            // decoded again from its path).
+            let mut back = small();
+            assert_eq!(back.handle(&Command::PutSoundPad { pad: pad.clone() }), Response::Ok);
+            assert_eq!(back.soundboard_pads(), [*pad]);
+            // And a compacted journal holds it too.
+            let saved = state_commands(&mut e);
+            assert!(saved.iter().any(|c| matches!(c, Command::PutSoundPad { .. })));
         }
 
         #[test]

@@ -189,6 +189,7 @@ mod tests {
             scriptlets: Vec::new(),
             scriptlet_chain: Vec::new(),
             tail: Default::default(),
+            soundboard: Default::default(),
         }
     }
 

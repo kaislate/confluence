@@ -12,7 +12,7 @@ pub use positions::*;
 pub use state::diff;
 
 /// Protocol version. Bump the major part for incompatible changes.
-pub const API_VERSION: u16 = 26;
+pub const API_VERSION: u16 = 27;
 
 /// The oldest protocol this build speaks. The pipe serves any client in
 /// `MIN_API_VERSION..=API_VERSION` (a newer engine for an older client) and
@@ -43,6 +43,8 @@ pub enum Capability {
     AudioTap,
     /// Scriptlets: Luau MIDI processors chained on the MIDI input path.
     Scriptlets,
+    /// The soundboard: clip pads mixed into their own matrix input channels.
+    Soundboard,
 }
 
 impl Capability {
@@ -60,6 +62,7 @@ impl Capability {
             | Capability::NetworkAudio => 13,
             Capability::AudioTap => 14,
             Capability::Scriptlets => 25,
+            Capability::Soundboard => 27,
         }
     }
 }
@@ -455,6 +458,43 @@ pub enum Command {
         enabled: bool,
         timeout_ms: u32,
     },
+    /// Loads (or replaces) a soundboard pad from a clip file: the file is
+    /// decoded, resampled to the engine rate and kept in memory. `pad.id` 0
+    /// makes a new pad. The PCM is not saved: the journal keeps the path and
+    /// settings, and the file is read again at start-up.
+    LoadSoundClip {
+        pad: Box<SoundPad>,
+    },
+    /// Stores a pad as given (the journal's form of `LoadSoundClip`).
+    PutSoundPad {
+        pad: Box<SoundPad>,
+    },
+    /// Changes a loaded pad's settings (gain, trim, mode, routing…): the clip
+    /// stays in memory.
+    EditSoundPad {
+        pad: Box<SoundPad>,
+    },
+    RemoveSoundClip {
+        id: u32,
+    },
+    PlaySoundClip {
+        id: u32,
+    },
+    StopSoundClip {
+        id: u32,
+    },
+    StopAllClips,
+    /// Lists the pads. Replies [`Response::SoundPads`].
+    ListSoundPads,
+    /// Ducking: while a ducking pad plays, these input channels are turned down.
+    SetDucking {
+        ducking: DuckSettings,
+    },
+    /// The next control change binds to pad `id` (its MIDI trigger).
+    LearnSoundMidi {
+        id: u32,
+    },
+    CancelSoundMidiLearn,
 }
 
 /// One channel of a slot: an input or an output, 0-based.
@@ -914,6 +954,11 @@ impl Command {
                 | Command::PutRig { .. }
                 | Command::SetScriptletChain { .. }
                 | Command::SetTail { .. }
+                | Command::LoadSoundClip { .. }
+                | Command::PutSoundPad { .. }
+                | Command::EditSoundPad { .. }
+                | Command::RemoveSoundClip { .. }
+                | Command::SetDucking { .. }
         )
     }
 }
@@ -1230,6 +1275,8 @@ pub enum Response {
     },
     /// The saved MIDI rigs (the reply to [`Command::ListRigs`]).
     Rigs(Vec<RigInfo>),
+    /// The soundboard's pads (the reply to [`Command::ListSoundPads`]).
+    SoundPads(Vec<SoundPad>),
 }
 
 /// Live engine numbers: in snapshots and in every telemetry event.
@@ -1266,6 +1313,192 @@ impl Default for TailState {
     fn default() -> Self {
         TailState { enabled: true, timeout_ms: DEFAULT_TAIL_MS }
     }
+}
+
+/// The matrix input channels the soundboard owns: it mixes clips into them
+/// and they are routed like any other source. Even channels start a stereo
+/// pair (a pad plays on one pair), so there are this many / 2 targets.
+pub const SOUNDBOARD_CHANNELS: u32 = 16;
+/// Most pads a soundboard holds.
+pub const MAX_SOUND_PADS: usize = 64;
+/// Longest pad name, in characters.
+pub const MAX_SOUND_NAME: usize = 64;
+/// Longest category name, in characters.
+pub const MAX_SOUND_CATEGORY: usize = 32;
+
+fn default_speed() -> f32 {
+    1.0
+}
+
+/// What pressing a pad again does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PlayMode {
+    /// Plays once; a press while it plays is ignored.
+    #[default]
+    OneShot,
+    /// Plays until pressed again (a press stops it).
+    PlayStop,
+    /// A press starts it over from the beginning.
+    Restart,
+    /// Each press starts another copy on top.
+    Overlap,
+    /// Repeats until pressed again.
+    Loop,
+    /// Plays after the pad playing before it finishes.
+    Queue,
+}
+
+impl PlayMode {
+    /// Every mode, in the order a picker shows them.
+    pub const ALL: [PlayMode; 6] =
+        [PlayMode::OneShot, PlayMode::PlayStop, PlayMode::Restart, PlayMode::Overlap, PlayMode::Loop, PlayMode::Queue];
+
+    /// Its name, as a person reads it.
+    pub fn label(self) -> &'static str {
+        match self {
+            PlayMode::OneShot => "One shot",
+            PlayMode::PlayStop => "Play/Stop",
+            PlayMode::Restart => "Restart",
+            PlayMode::Overlap => "Overlap",
+            PlayMode::Loop => "Loop",
+            PlayMode::Queue => "Queue",
+        }
+    }
+}
+
+/// One soundboard pad: a clip and how it plays.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SoundPad {
+    /// Unique; 0 in a request makes a new one.
+    pub id: u32,
+    pub name: String,
+    /// The clip file (MP3, WAV, OGG, M4A/AAC, FLAC…).
+    pub path: String,
+    /// A short badge shown on the pad (an emoji or initials).
+    #[serde(default)]
+    pub emoji: String,
+    /// An image shown on the pad instead of the emoji, if it loads.
+    #[serde(default)]
+    pub image: Option<String>,
+    /// The group it is filed under (empty: none).
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub color: Option<Rgb>,
+    pub gain_db: f32,
+    /// -1 (left) to 1 (right).
+    pub pan: f32,
+    pub fade_in_ms: u32,
+    pub fade_out_ms: u32,
+    /// Trim: where it starts, and where it ends (`None`: the clip's end), in
+    /// source frames.
+    pub start_frame: u64,
+    pub end_frame: Option<u64>,
+    pub mode: PlayMode,
+    /// Routing target: a stereo pair of the soundboard's input channels,
+    /// counted from [`SOUNDBOARD_CHANNELS`]' first, 0-based.
+    pub channel: u32,
+    /// A keyboard shortcut, as its key's name (e.g. `1`, `Q`, `F5`).
+    #[serde(default)]
+    pub shortcut: Option<String>,
+    /// A MIDI control that triggers it.
+    #[serde(default)]
+    pub midi: Option<MidiControl>,
+    /// Also send it to this insert bus (its first send column), at `send_db`.
+    #[serde(default)]
+    pub send_bus: Option<u32>,
+    #[serde(default)]
+    pub send_db: f32,
+    /// Playback speed, which also shifts pitch (1: as recorded).
+    #[serde(default = "default_speed")]
+    pub speed: f32,
+    /// This pad's playback ducks the configured input.
+    #[serde(default)]
+    pub duck: bool,
+    /// The clip's length in source frames (filled when it is loaded).
+    #[serde(default)]
+    pub frames: u64,
+    /// A small waveform for the editor: 0..=255 per bucket (filled when loaded).
+    #[serde(default)]
+    pub peaks: Vec<u8>,
+}
+
+impl Default for SoundPad {
+    /// A pad that plays at normal speed and gain (the fields a UI edits).
+    fn default() -> Self {
+        SoundPad {
+            id: 0,
+            name: String::new(),
+            path: String::new(),
+            emoji: String::new(),
+            image: None,
+            category: String::new(),
+            color: None,
+            gain_db: 0.0,
+            pan: 0.0,
+            fade_in_ms: 0,
+            fade_out_ms: 0,
+            start_frame: 0,
+            end_frame: None,
+            mode: PlayMode::OneShot,
+            channel: 0,
+            shortcut: None,
+            midi: None,
+            send_bus: None,
+            send_db: 0.0,
+            speed: 1.0,
+            duck: false,
+            frames: 0,
+            peaks: Vec::new(),
+        }
+    }
+}
+
+impl SoundPad {
+    /// A pad for `path` with the defaults a new pad gets.
+    pub fn new(name: impl Into<String>, path: impl Into<String>) -> SoundPad {
+        SoundPad {
+            name: name.into(),
+            path: path.into(),
+            gain_db: 0.0,
+            fade_in_ms: 0,
+            fade_out_ms: 0,
+            speed: 1.0,
+            ..SoundPad::default()
+        }
+    }
+}
+
+/// How clips duck another input while they play.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DuckSettings {
+    pub enabled: bool,
+    /// The first input channel turned down.
+    pub first_input: u32,
+    /// How many input channels are turned down (1 to 64).
+    pub channels: u32,
+    /// How far down, in dB (negative; -60 to 0).
+    pub depth_db: f32,
+    /// How fast it goes down, in milliseconds.
+    pub attack_ms: u32,
+    /// How fast it comes back, in milliseconds.
+    pub release_ms: u32,
+}
+
+impl Default for DuckSettings {
+    fn default() -> Self {
+        DuckSettings { enabled: false, first_input: 0, channels: 2, depth_db: -12.0, attack_ms: 50, release_ms: 300 }
+    }
+}
+
+/// The soundboard as clients see it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SoundboardState {
+    /// The pads, sorted by id.
+    pub pads: Vec<SoundPad>,
+    /// The pads with a voice playing now, sorted.
+    pub playing: Vec<u32>,
+    pub ducking: DuckSettings,
 }
 
 /// Everything a subscriber needs to rebuild the engine's state.
@@ -1336,6 +1569,9 @@ pub struct State {
     /// Tail handling for scene and rack changes.
     #[serde(default)]
     pub tail: TailState,
+    /// The soundboard's pads, what plays, and its ducking.
+    #[serde(default)]
+    pub soundboard: SoundboardState,
 }
 
 /// One difference between two published states.
@@ -1392,6 +1628,12 @@ pub enum Change {
     ScriptletsChanged(Vec<ScriptletInfo>, Vec<String>),
     /// The tail setting changed.
     TailChanged(TailState),
+    /// The pads were added, removed or changed (sent whole: a pad is small).
+    SoundPadsChanged(Vec<SoundPad>),
+    /// Which pads are playing changed.
+    SoundPlayingChanged(Vec<u32>),
+    /// The ducking settings changed.
+    DuckingChanged(DuckSettings),
 }
 
 impl Change {
@@ -1405,6 +1647,7 @@ impl Change {
             Change::RigsChanged(..) => 24,
             Change::ScriptletsChanged(..) => 25,
             Change::TailChanged(..) => 26,
+            Change::SoundPadsChanged(..) | Change::SoundPlayingChanged(..) | Change::DuckingChanged(..) => 27,
             // Every other change is in the oldest supported client's enum.
             _ => 13,
         }
@@ -1741,7 +1984,7 @@ mod tests {
         assert!(!c.is_mutation(), "positions persist in devices.json");
         let s = PositionStatus::Disabled;
         assert_eq!(postcard::from_bytes::<PositionStatus>(&postcard::to_allocvec(&s).unwrap()).unwrap(), s);
-        assert_eq!(API_VERSION, 26, "bump once per batch of appended API");
+        assert_eq!(API_VERSION, 27, "bump once per batch of appended API");
         assert_eq!(MIN_API_VERSION, 13, "a change filtered by shape() keeps the window open");
     }
 
@@ -2191,6 +2434,7 @@ mod tests {
             scriptlets: Vec::new(),
             scriptlet_chain: Vec::new(),
             tail: TailState::default(),
+            soundboard: SoundboardState::default(),
         };
         let mut b = a.clone();
         b.rigs = vec![RigInfo { name: "Main".into(), bindings: 2, curves: 1, groups: 0 }];
@@ -2241,6 +2485,7 @@ mod tests {
             scriptlets: Vec::new(),
             scriptlet_chain: Vec::new(),
             tail: TailState::default(),
+            soundboard: SoundboardState::default(),
         };
         let mut b = a.clone();
         let control = MidiControl { device: "Pad".into(), channel: 1, cc: 7 };
@@ -2438,5 +2683,89 @@ b", "", 0
             script_problem("a", &half, MAX_SCRIPTS_BYTES - half.len() + 1),
             Some("all scripts together are at most 512 KB".into())
         );
+    }
+
+    fn a_pad() -> SoundPad {
+        SoundPad {
+            id: 3,
+            name: "Air horn".into(),
+            path: "horn.wav".into(),
+            emoji: "📣".into(),
+            image: None,
+            category: "Funnies".into(),
+            color: Some([0x40, 0xa0, 0xff]),
+            gain_db: -3.0,
+            pan: 0.25,
+            fade_in_ms: 10,
+            fade_out_ms: 200,
+            start_frame: 100,
+            end_frame: Some(20_000),
+            mode: PlayMode::Overlap,
+            channel: 1,
+            shortcut: Some("Q".into()),
+            midi: Some(MidiControl { device: "Pad".into(), channel: 1, cc: 36 }),
+            send_bus: Some(8),
+            send_db: -6.0,
+            speed: 1.25,
+            duck: true,
+            frames: 30_000,
+            peaks: vec![0, 128, 255],
+        }
+    }
+
+    #[test]
+    fn soundboard_commands_are_appended_and_round_trip() {
+        let tail = postcard::to_allocvec(&Command::SetTail { enabled: true, timeout_ms: 1 }).unwrap()[0];
+        let pad = a_pad();
+        let ducking = DuckSettings::default();
+        let cmds = [
+            Command::LoadSoundClip { pad: Box::new(pad.clone()) },
+            Command::PutSoundPad { pad: Box::new(pad.clone()) },
+            Command::EditSoundPad { pad: Box::new(pad.clone()) },
+            Command::RemoveSoundClip { id: 3 },
+            Command::PlaySoundClip { id: 3 },
+            Command::StopSoundClip { id: 3 },
+            Command::StopAllClips,
+            Command::ListSoundPads,
+            Command::SetDucking { ducking },
+            Command::LearnSoundMidi { id: 3 },
+            Command::CancelSoundMidiLearn,
+        ];
+        for (i, c) in cmds.iter().enumerate() {
+            let b = postcard::to_allocvec(c).unwrap();
+            assert_eq!(b[0], tail + 1 + i as u8, "{c:?} is appended after SetTail");
+            assert_eq!(&postcard::from_bytes::<Command>(&b).unwrap(), c);
+        }
+        let saved: Vec<bool> = cmds.iter().map(Command::is_mutation).collect();
+        assert_eq!(
+            saved,
+            [true, true, true, true, false, false, false, false, true, false, false],
+            "pads and ducking are saved; playing, listing and learning are not"
+        );
+        let resp = Response::SoundPads(vec![pad.clone()]);
+        let b = postcard::to_allocvec(&resp).unwrap();
+        assert_eq!(postcard::from_bytes::<Response>(&b).unwrap(), resp);
+        assert_eq!(postcard::from_bytes::<SoundPad>(&postcard::to_allocvec(&pad).unwrap()).unwrap(), pad);
+        assert_eq!(PlayMode::default(), PlayMode::OneShot);
+        assert_eq!(PlayMode::ALL.len(), 6);
+    }
+
+    #[test]
+    fn soundboard_changes_are_appended() {
+        let tail = postcard::to_allocvec(&Change::TailChanged(TailState::default())).unwrap()[0];
+        let pads = Change::SoundPadsChanged(vec![a_pad()]);
+        let playing = Change::SoundPlayingChanged(vec![3]);
+        let duck = Change::DuckingChanged(DuckSettings::default());
+        for (i, c) in [&pads, &playing, &duck].into_iter().enumerate() {
+            let b = postcard::to_allocvec(c).unwrap();
+            assert_eq!(b[0], tail + 1 + i as u8, "{c:?} is appended after TailChanged");
+            assert_eq!(&postcard::from_bytes::<Change>(&b).unwrap(), c);
+            assert_eq!(c.since(), 27, "the soundboard changes came in v27");
+            assert!(c.since() <= API_VERSION);
+        }
+        // An older client cannot decode them: shape() drops them.
+        let event = Response::Event(Event::Changed { version: 1, changes: vec![pads.clone(), playing.clone()] });
+        assert_eq!(shape(event, 26), Response::Event(Event::Changed { version: 1, changes: Vec::new() }));
+        assert_eq!(Capability::Soundboard.since(), 27);
     }
 }

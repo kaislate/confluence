@@ -12,8 +12,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use confluence_api::{
-    BusRef, ClockRole, Command, LoadedPlugin, ParamState, PluginInfo, PluginStatus, PointState, Response, SlotHealth,
-    SlotState, TapCapacity, TapInfo, TapSource, TapStat, BUS_DEVICE,
+    BusRef, ClockRole, Command, DuckSettings, LoadedPlugin, ParamState, PluginInfo, PluginStatus, PointState, Response,
+    SlotHealth, SlotState, SoundPad, SoundboardState, TapCapacity, TapInfo, TapSource, TapStat, BUS_DEVICE,
 };
 use confluence_core::asrc::AsrcQuality;
 use confluence_core::bridge::{soft_input, soft_output, BridgeConfig, BridgeStats, InputDeviceSide, OutputDeviceSide};
@@ -165,6 +165,24 @@ pub enum EngineError {
     NoSongPart(String, String),
     #[error("the tail timeout is 0 to 60 s")]
     TailTime,
+    #[error("a sound pad's name is at most 64 characters")]
+    SoundName,
+    #[error("a sound category is at most 32 characters")]
+    SoundCategory,
+    #[error("a sound pad needs a clip file")]
+    SoundPath,
+    #[error("a sound pad's {0} is out of range")]
+    SoundValue(&'static str),
+    #[error("a sound pad plays on a stereo pair of the soundboard's channels")]
+    SoundChannel,
+    #[error("too many sound pads")]
+    TooManySoundPads,
+    #[error("the clip could not be read: {0}")]
+    SoundFile(String),
+    #[error("no sound pad with id {0}")]
+    NoSoundPad(u32),
+    #[error("ducking: depth -60 to 0 dB, attack and release 0 to 5 s, 1 to 64 channels inside the input space")]
+    SoundDucking,
 }
 
 /// The engine's handle on the plugin of an insert bus (its audio side runs as
@@ -472,6 +490,8 @@ pub struct Engine {
     /// the note-on. A note-off goes to them even after a scene recall moved
     /// new notes elsewhere (patch persist).
     held_notes: std::collections::HashMap<(String, u8, u8), Vec<u32>>,
+    /// Clip pads, what plays, ducking and MIDI learn (see [`crate::soundboard`]).
+    soundboard: crate::soundboard::Soundboard,
 }
 
 /// Where a rack (an insert bus and its processor) is.
@@ -488,18 +508,23 @@ pub enum RackState {
 impl Engine {
     /// Builds a connected control/audio pair.
     pub fn new(cfg: EngineConfig) -> (Engine, AudioEngine) {
-        let (matrix_ctl, router) = matrix(cfg.max_inputs, cfg.max_outputs, cfg.ramp, cfg.sample_rate as f32);
+        // The soundboard's channels sit after every device channel: they are
+        // extra matrix input rows, never handed out to a slot, so devices keep
+        // their numbering whatever the soundboard holds.
+        let sound_first = cfg.max_inputs as u32;
+        let total_inputs = cfg.max_inputs + crate::soundboard::CHANNELS;
+        let (matrix_ctl, router) = matrix(total_inputs, cfg.max_outputs, cfg.ramp, cfg.sample_rate as f32);
         let (plan_ctl, plan_run) = plan(cfg.max_outputs as u32);
         let (to_audio, inbox) = mailbox::channel(4 * (MAX_SLOTS + MAX_BUSES));
         let (returns_tx, returns) = mailbox::channel(4 * (MAX_SLOTS + MAX_BUSES));
         let blocks = Arc::new(AtomicU64::new(0));
         let master_ppm = Arc::new(AtomicU64::new(0f64.to_bits()));
         let dsp_load = Arc::new(AtomicU32::new(0));
-        let mut inputs = PlanarBuffer::new(cfg.max_inputs, cfg.block);
+        let mut inputs = PlanarBuffer::new(total_inputs, cfg.block);
         let mut outputs = PlanarBuffer::new(cfg.max_outputs, cfg.block);
         inputs.set_frames(cfg.block);
         outputs.set_frames(cfg.block);
-        let meters_in = MeterBank::new(cfg.max_inputs);
+        let meters_in = MeterBank::new(total_inputs);
         let meters_out = MeterBank::new(cfg.max_outputs);
         let audio = AudioEngine {
             router,
@@ -510,6 +535,12 @@ impl Engine {
             strict: Vec::with_capacity(MAX_SLOTS),
             buses: Vec::with_capacity(MAX_BUSES),
             taps: Vec::with_capacity(tap::MAX_TAPS),
+            soundboard: crate::soundboard::SoundboardAudio::new(
+                sound_first as usize,
+                crate::soundboard::CHANNELS,
+                &confluence_api::DuckSettings::default(),
+                cfg.max_inputs,
+            ),
             delays: Box::default(),
             plan: plan_run,
             inbox,
@@ -532,6 +563,7 @@ impl Engine {
             tail_silence_frames: (cfg.sample_rate * crate::audio::TAIL_SILENCE_S) as u64,
             tail_silence_level: 10f32.powf(crate::audio::TAIL_SILENCE_DB / 20.0),
         };
+        let soundboard = crate::soundboard::Soundboard::new(cfg.sample_rate, sound_first);
         let engine = Engine {
             cfg,
             matrix: matrix_ctl,
@@ -575,6 +607,7 @@ impl Engine {
             racks: std::collections::BTreeMap::new(),
             rack_drains: std::collections::BTreeMap::new(),
             held_notes: std::collections::HashMap::new(),
+            soundboard,
         };
         (engine, audio)
     }
@@ -1453,6 +1486,9 @@ impl Engine {
                 r.outputs.push((s.state.first_output as usize, s.state.outputs as usize));
             }
         }
+        if self.soundboard.active() {
+            r.inputs.push((self.soundboard.first_input() as usize, crate::soundboard::CHANNELS));
+        }
         if r != self.meter_ranges && self.to_audio.try_send(AudioMsg::SetMeterRanges(Box::new(r.clone()))).is_ok() {
             self.meter_ranges = r;
         }
@@ -1479,7 +1515,7 @@ impl Engine {
             return Err(EngineError::TapChannels);
         }
         let max = match source {
-            TapSource::Inputs => self.cfg.max_inputs,
+            TapSource::Inputs => self.cfg.max_inputs + crate::soundboard::CHANNELS,
             TapSource::Outputs => self.cfg.max_outputs,
         } as u32;
         if first.checked_add(channels).is_none_or(|end| end > max) {
@@ -1574,6 +1610,8 @@ impl Engine {
                         self.racks.insert(bus, RackState::Suspended);
                     }
                 }
+                Returned::SoundClip(c) => drop(c),
+                Returned::SoundFinished { pad, remaining } => self.soundboard.finished(pad, remaining),
             }
         }
     }
@@ -1581,8 +1619,7 @@ impl Engine {
     /// Every slot channel's level since the last call (peak) and now (RMS),
     /// with the clipped channels (spec: slot model §4).
     pub fn meter_frame(&self) -> MeterFrame {
-        let span = |dir: fn(&SlotState) -> (u32, u32)| {
-            let ranges: Vec<(u32, u32)> = self.slots.iter().map(|s| dir(&s.state)).filter(|r| r.1 > 0).collect();
+        let span = |ranges: Vec<(u32, u32)>| {
             let first = ranges.iter().map(|r| r.0).min().unwrap_or(0);
             let end = ranges.iter().map(|r| r.0 + r.1).max().unwrap_or(0);
             (first, end, ranges)
@@ -1596,14 +1633,28 @@ impl Engine {
             let clipped = (first..end).filter(|&c| live(c) && bank.clipped(c as usize)).collect();
             (first, levels, clipped)
         };
-        let (first_input, inputs, clipped_in) = read(&self.meters_in, span(|s| (s.first_input, s.inputs)));
-        let (first_output, outputs, clipped_out) = read(&self.meters_out, span(|s| (s.first_output, s.outputs)));
+        let mut in_ranges: Vec<(u32, u32)> =
+            self.slots.iter().filter(|s| s.state.inputs > 0).map(|s| (s.state.first_input, s.state.inputs)).collect();
+        if self.soundboard.active() {
+            in_ranges.push((self.soundboard.first_input(), confluence_api::SOUNDBOARD_CHANNELS));
+        }
+        let out_ranges: Vec<(u32, u32)> = self
+            .slots
+            .iter()
+            .filter(|s| s.state.outputs > 0)
+            .map(|s| (s.state.first_output, s.state.outputs))
+            .collect();
+        let (first_input, inputs, clipped_in) = read(&self.meters_in, span(in_ranges));
+        let (first_output, outputs, clipped_out) = read(&self.meters_out, span(out_ranges));
         MeterFrame { inputs, outputs, first_input, first_output, clipped_in, clipped_out }
     }
 
-    /// Current slot list (same data as `Command::ListSlots`).
+    /// Current slot list (same data as `Command::ListSlots`). The soundboard
+    /// is shown as a slot while it has pads: its channels are routed like any
+    /// source's.
     pub fn slots(&self) -> Vec<SlotState> {
-        self.slots
+        let mut out: Vec<SlotState> = self
+            .slots
             .iter()
             .map(|s| {
                 let (input_names, output_names) = channel_names(&s.state);
@@ -1621,7 +1672,9 @@ impl Engine {
                     ..s.state.clone()
                 }
             })
-            .collect()
+            .collect();
+        out.extend(self.sound_slot());
+        out
     }
 
     /// Names slot `id`'s channels as its device does (missing ones get
@@ -1678,6 +1731,123 @@ impl Engine {
     /// The commands that recreate every colour chosen (for the journal).
     pub fn color_commands(&self) -> Vec<Command> {
         self.colours.commands()
+    }
+
+    /// Loads a pad: its PCM goes to the audio side and its send route follows.
+    /// `strict`: a missing or unreadable file is an error (a person asked);
+    /// at replay the pad is kept silent instead.
+    fn load_sound_pad(&mut self, pad: SoundPad, strict: bool) -> Result<SoundPad, EngineError> {
+        let old = self.soundboard.pad(pad.id).cloned();
+        let saved = self.soundboard.put(pad, &mut self.to_audio, strict)?;
+        self.sync_sound_send(old.as_ref(), Some(&saved));
+        Ok(saved)
+    }
+
+    fn edit_sound_pad(&mut self, pad: SoundPad) -> Result<(), EngineError> {
+        let old = self.soundboard.pad(pad.id).cloned();
+        self.soundboard.edit(pad, &mut self.to_audio)?;
+        let now = old.as_ref().and_then(|p| self.soundboard.pad(p.id)).cloned();
+        self.sync_sound_send(old.as_ref(), now.as_ref());
+        Ok(())
+    }
+
+    fn remove_sound_pad(&mut self, id: u32) -> Result<(), EngineError> {
+        let old = self.soundboard.pad(id).cloned();
+        self.soundboard.remove(id, &mut self.to_audio)?;
+        self.sync_sound_send(old.as_ref(), None);
+        Ok(())
+    }
+
+    /// The send route a pad asks for, as a matrix point from its channel to
+    /// the bus's first send column: the sound reaches the plugin like any
+    /// other source. The old one is removed when it moves or goes.
+    fn sync_sound_send(&mut self, old: Option<&SoundPad>, new: Option<&SoundPad>) {
+        let point = |p: &SoundPad| p.send_bus.map(|bus| (self.soundboard.pad_input(p), bus));
+        let before = old.and_then(point);
+        let after = new.and_then(point);
+        if before == after {
+            return;
+        }
+        if let Some((input, output)) = before {
+            let _ = self.matrix.remove_point(input, output);
+        }
+        if let Some((input, output)) = after {
+            let gain_db = new.map_or(0.0, |p| p.send_db);
+            let _ = self.matrix.set_point(input, output, PointParams { gain_db, mute: false, invert: false });
+        }
+        self.plan_dirty |= self.buses > 0;
+    }
+
+    /// The soundboard's place in the matrix, shown as a slot while it has pads.
+    fn sound_slot(&self) -> Option<SlotState> {
+        if !self.soundboard.active() {
+            return None;
+        }
+        let first = self.soundboard.first_input();
+        let n = confluence_api::SOUNDBOARD_CHANNELS;
+        Some(SlotState {
+            // Never a real slot's id: the soundboard has no SlotRecord and
+            // sorts after every device in the grid.
+            id: u32::MAX,
+            name: "Soundboard".into(),
+            device: "soundboard".into(),
+            role: ClockRole::Soft,
+            online: true,
+            first_input: first,
+            inputs: n,
+            first_output: 0,
+            outputs: 0,
+            color: self.colours.of_key("soundboard"),
+            input_names: (0..n).map(|k| format!("Pad {} {}", k / 2 + 1, if k % 2 == 0 { "L" } else { "R" })).collect(),
+            output_names: Vec::new(),
+            label: self.labels.of("soundboard").map(str::to_string),
+            input_labels: (0..n)
+                .map(|k| self.labels.of(&labels::channel_key("soundboard", true, k)).map(str::to_string))
+                .collect(),
+            output_labels: Vec::new(),
+        })
+    }
+
+    /// The pad `id`, as stored.
+    pub fn soundboard_pad(&self, id: u32) -> Option<&SoundPad> {
+        self.soundboard.pad(id)
+    }
+
+    /// The pad a load made for `request`: by id when it has one, else the last
+    /// pad with its path (a request of id 0 gets the next id).
+    pub fn soundboard_saved(&self, request: &SoundPad) -> Option<&SoundPad> {
+        if request.id != 0 {
+            return self.soundboard.pad(request.id);
+        }
+        self.soundboard.pads().iter().rev().find(|p| p.path == request.path)
+    }
+
+    /// Every pad, sorted by id.
+    pub fn soundboard_pads(&self) -> &[SoundPad] {
+        self.soundboard.pads()
+    }
+
+    /// The soundboard's part of the published state.
+    pub fn soundboard_state(&self) -> SoundboardState {
+        self.soundboard.state()
+    }
+
+    /// Every pad and the ducking setting, as journal records.
+    pub fn soundboard_commands(&self) -> Vec<Command> {
+        self.soundboard.commands()
+    }
+
+    pub fn soundboard_ducking(&self) -> DuckSettings {
+        self.soundboard.ducking()
+    }
+
+    pub fn soundboard_learning(&self) -> Option<u32> {
+        self.soundboard.learning()
+    }
+
+    /// Clips that could not be read at replay, and why.
+    pub fn soundboard_notices(&self) -> Vec<String> {
+        self.soundboard.notices().to_vec()
     }
 
     /// Executes one Control API command. Device commands (`ListDevices`,
@@ -1775,6 +1945,43 @@ impl Engine {
                 Response::Ok
             }
             Command::SetTail { .. } => self.rack_command(cmd),
+            Command::LoadSoundClip { ref pad } => self
+                .load_sound_pad((**pad).clone(), true)
+                .map_or_else(|e| Response::Error(e.to_string()), |_| Response::Ok),
+            Command::PutSoundPad { ref pad } => match self.load_sound_pad((**pad).clone(), false) {
+                Ok(_) => Response::Ok,
+                Err(e) => Response::Error(e.to_string()),
+            },
+            Command::EditSoundPad { ref pad } => {
+                self.edit_sound_pad((**pad).clone()).map_or_else(|e| Response::Error(e.to_string()), |()| Response::Ok)
+            }
+            Command::RemoveSoundClip { id } => {
+                self.remove_sound_pad(id).map_or_else(|e| Response::Error(e.to_string()), |()| Response::Ok)
+            }
+            Command::PlaySoundClip { id } => self
+                .soundboard
+                .play(id, &mut self.to_audio)
+                .map_or_else(|e| Response::Error(e.to_string()), |()| Response::Ok),
+            Command::StopSoundClip { id } => self
+                .soundboard
+                .stop(id, &mut self.to_audio)
+                .map_or_else(|e| Response::Error(e.to_string()), |()| Response::Ok),
+            Command::StopAllClips => {
+                self.soundboard.stop_all(&mut self.to_audio);
+                Response::Ok
+            }
+            Command::ListSoundPads => Response::SoundPads(self.soundboard.pads().to_vec()),
+            Command::SetDucking { ducking } => self
+                .soundboard
+                .set_ducking(ducking, &mut self.to_audio, self.cfg.max_inputs)
+                .map_or_else(|e| Response::Error(e.to_string()), |()| Response::Ok),
+            Command::LearnSoundMidi { id } => {
+                self.soundboard.learn(id).map_or_else(|e| Response::Error(e.to_string()), |()| Response::Ok)
+            }
+            Command::CancelSoundMidiLearn => {
+                self.soundboard.cancel_learn();
+                Response::Ok
+            }
             Command::SetSlotColor { id, color } => match self.color_key(id) {
                 Some(key) => self.colours.set(&key, color).map_or_else(Response::Error, |()| Response::Ok),
                 None => Response::Error(format!("there is no slot {id}")),

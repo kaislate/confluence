@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use confluence_core::meter::MeterBank;
 
+use crate::soundboard::{DuckAudio, SoundClipEntry, SoundboardAudio};
 use crate::tap::TapSide;
 use confluence_core::bridge::{InputEngineSide, OutputEngineSide};
 use confluence_core::buffer::PlanarBuffer;
@@ -194,6 +195,16 @@ pub(crate) enum AudioMsg {
         enabled: bool,
         timeout_frames: u64,
     },
+    /// A soundboard clip was loaded or replaced; the old one is returned.
+    SetSoundClip(Box<SoundClipEntry>),
+    /// A loaded clip's settings changed (its PCM stays).
+    UpdateSoundClip(Box<SoundClipEntry>),
+    RemoveSoundClip(u32),
+    PlaySoundClip(u32),
+    StopSoundClip(u32),
+    StopAllSounds,
+    /// New ducking settings.
+    SetDucking(DuckAudio),
 }
 
 /// Slot state handed back to the control side (never dropped on the audio thread).
@@ -211,6 +222,14 @@ pub(crate) enum Returned {
     RackDrained {
         bus: u32,
         drain: u64,
+    },
+    /// A removed or replaced soundboard clip, to be dropped on the control side.
+    SoundClip(Box<SoundClipEntry>),
+    /// A clip voice ended (one-shot, queue or a stop's fade); `remaining` is
+    /// how many voices of that pad still play.
+    SoundFinished {
+        pad: u32,
+        remaining: u16,
     },
 }
 
@@ -264,6 +283,8 @@ pub struct AudioEngine {
     pub(crate) buses: Vec<Box<BusEntry>>,
     /// Read-only streams to other programs (see [`crate::tap`]).
     pub(crate) taps: Vec<Box<dyn TapSide>>,
+    /// Clips mixed into the soundboard's input channels (see [`crate::soundboard`]).
+    pub(crate) soundboard: SoundboardAudio,
     /// Plugin delay compensation for the input channels (see [`DelayBank`]).
     /// Boxed so replacing it hands the old one back without allocating here.
     pub(crate) delays: Box<DelayBank>,
@@ -355,6 +376,9 @@ impl AudioEngine {
         for e in self.soft_inputs.iter_mut() {
             e.side.read(&mut self.inputs, e.first_channel, now, master_ppm);
         }
+        // The soundboard is a source like a device: its clips are mixed into
+        // its own input rows first, then routed with everything else.
+        self.soundboard.process(&mut self.inputs, &mut self.returns);
         self.router.begin_block();
         self.plan.begin_block();
         let (tail_enabled, tail_timeout, tail_silence_frames, tail_silence_level) =
@@ -530,6 +554,24 @@ impl AudioEngine {
                     self.tail_enabled = enabled;
                     self.tail_timeout_frames = timeout_frames;
                 }
+                AudioMsg::SetSoundClip(e) => {
+                    if let Some(old) = self.soundboard.set_clip(e) {
+                        self.give_back(Returned::SoundClip(old));
+                    }
+                }
+                AudioMsg::UpdateSoundClip(e) => {
+                    let e = self.soundboard.update_clip(e);
+                    self.give_back(Returned::SoundClip(e));
+                }
+                AudioMsg::RemoveSoundClip(id) => {
+                    if let Some(old) = self.soundboard.remove_clip(id) {
+                        self.give_back(Returned::SoundClip(old));
+                    }
+                }
+                AudioMsg::PlaySoundClip(id) => self.soundboard.play(id),
+                AudioMsg::StopSoundClip(id) => self.soundboard.stop(id),
+                AudioMsg::StopAllSounds => self.soundboard.stop_all(),
+                AudioMsg::SetDucking(d) => self.soundboard.set_duck(d),
                 AudioMsg::AddTap(t) => {
                     if self.taps.len() < self.taps.capacity() {
                         self.taps.push(t);

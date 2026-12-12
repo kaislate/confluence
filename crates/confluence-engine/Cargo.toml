@@ -14,6 +14,18 @@ thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 clap = { version = "4", features = ["derive"] }
+# Soundboard clip decoding on the control side: pure Rust, one API for MP3,
+# WAV, OGG/Vorbis, M4A/AAC and FLAC (WMA has no decoder here and is refused).
+symphonia = { version = "0.5", default-features = false, features = [
+    "mp3",
+    "wav",
+    "ogg",
+    "vorbis",
+    "aac",
+    "flac",
+    "isomp4",
+    "pcm",
+] }
 
 [target.'cfg(windows)'.dependencies]
 confluence-client = { path = "../confluence-client" }

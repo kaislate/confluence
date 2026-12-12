@@ -268,6 +268,9 @@ pub struct ConfluenceApp {
     scripts_open: bool,
     scripts: crate::scripts::ScriptsUi,
     scriptlets_open: bool,
+    /// The soundboard window and its editor.
+    soundboard_open: bool,
+    soundboard: crate::soundboard::SoundboardUi,
     /// The gear finish (Settings), and the one egui's widgets were last styled for.
     finish: Finish,
     styled_for: Option<Finish>,
@@ -361,6 +364,8 @@ impl ConfluenceApp {
             scripts_open: false,
             scripts: crate::scripts::ScriptsUi::default(),
             scriptlets_open: false,
+            soundboard_open: false,
+            soundboard: crate::soundboard::SoundboardUi::default(),
             finish: Finish::default(),
             styled_for: None,
             prefs: crate::prefs::ViewPrefs::default(),
@@ -660,6 +665,25 @@ impl ConfluenceApp {
                     fit_cell(self.matrix_area, (l.rows.len, l.rows.bands.len()), (l.cols.len, l.cols.bands.len()));
             }
         }
+        // Pad shortcuts play their clips while the soundboard is open. egui
+        // only sees keys the window has focus for, so they are not global.
+        if self.soundboard_open {
+            let plays: Vec<u32> = match &self.view.state {
+                Some(state) => state
+                    .soundboard
+                    .pads
+                    .iter()
+                    .filter_map(|p| {
+                        let key = crate::soundboard::shortcut_key(p.shortcut.as_deref()?)?;
+                        ui.input(|i| i.key_pressed(key)).then_some(p.id)
+                    })
+                    .collect(),
+                None => Vec::new(),
+            };
+            for id in plays {
+                self.send(Edit::PlaySoundClip { id });
+            }
+        }
     }
 
     fn scene_rail(&mut self, ui: &mut egui::Ui, view: &StoreView) {
@@ -702,8 +726,13 @@ impl ConfluenceApp {
         }
         let motion = &mut self.motion;
         let screen = &mut self.screen;
-        let (inspector, scripts, scriptlets, actions_open) =
-            (&mut self.inspector_open, &mut self.scripts_open, &mut self.scriptlets_open, &mut self.actions_open);
+        let (inspector, scripts, scriptlets, actions_open, soundboard) = (
+            &mut self.inspector_open,
+            &mut self.scripts_open,
+            &mut self.scriptlets_open,
+            &mut self.actions_open,
+            &mut self.soundboard_open,
+        );
         egui::Panel::top("top-bar").frame(egui::Frame::NONE).exact_size(shell::RAIL_H).show_separator_line(false).show(
             ui,
             |ui| {
@@ -762,6 +791,9 @@ impl ConfluenceApp {
                     // decode the scriptlet commands.
                     if view.capabilities.contains(&Capability::Scriptlets) {
                         toggles.push((scriptlets, "Scriptlets…"));
+                    }
+                    if view.capabilities.contains(&Capability::Soundboard) {
+                        toggles.push((soundboard, "Soundboard…"));
                     }
                     toggles.push((inspector, "Inspector"));
                     for (open, label) in toggles {
@@ -1165,6 +1197,23 @@ impl ConfluenceApp {
                 .open(&mut self.scriptlets_open)
                 .default_width(520.0)
                 .show(ctx, |ui| crate::scriptlets::show(ui, state, &skin, editable))
+                .and_then(|r| r.inner)
+                .unwrap_or_default();
+            for e in edits {
+                self.send(e);
+            }
+        }
+        if !view.capabilities.contains(&Capability::Soundboard) {
+            self.soundboard_open = false;
+        }
+        if let (true, Some(state)) = (self.soundboard_open, view.state.as_ref()) {
+            let editable = self.live();
+            let skin = self.skin();
+            let sb = &mut self.soundboard;
+            let edits = egui::Window::new("Soundboard")
+                .open(&mut self.soundboard_open)
+                .default_width(560.0)
+                .show(ctx, |ui| crate::soundboard::show(ui, state, sb, &skin, editable))
                 .and_then(|r| r.inner)
                 .unwrap_or_default();
             for e in edits {

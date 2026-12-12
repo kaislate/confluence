@@ -857,6 +857,7 @@ mod tests {
             scriptlets: Vec::new(),
             scriptlet_chain: Vec::new(),
             tail: Default::default(),
+            soundboard: Default::default(),
         };
         assert_eq!(routes_of(&state, &a), 2, "0→2 (its input) and 1→1 (both)");
         assert_eq!(routes_of(&state, &b), 2, "0→2 (its output) and 3→3");
@@ -926,6 +927,7 @@ mod display_tests {
                 scriptlets: Vec::new(),
                 scriptlet_chain: Vec::new(),
                 tail: Default::default(),
+                soundboard: Default::default(),
             }),
             conn: ConnState::Live,
             status: None,

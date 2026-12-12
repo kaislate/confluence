@@ -21,6 +21,7 @@ pub mod positions;
 #[cfg(windows)]
 pub mod publish;
 pub mod sim;
+pub mod soundboard;
 mod tap;
 
 #[cfg(windows)]

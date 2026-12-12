@@ -143,6 +143,12 @@ impl Engine {
                         if let Some(learned) = self.midi_learned(&control) {
                             return vec![learned];
                         }
+                        // The soundboard's learn and triggers come before routes
+                        // are moved: a pad's control is not a fader.
+                        let mc = MidiControl { device: control.0.clone(), channel: control.1, cc: control.2 };
+                        if let Some(cmd) = self.soundboard.midi(&mc, value & 0x7F, &mut self.to_audio) {
+                            out.push(cmd);
+                        }
                         out.extend(self.midi_control(control, value & 0x7F));
                     }
                     _ => {}
