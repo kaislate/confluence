@@ -11,6 +11,7 @@ pub mod commands;
 pub mod devices;
 pub mod devices_screen;
 pub mod engine_launch;
+pub mod flow;
 pub mod gear;
 pub mod graph;
 pub mod grid_view;
