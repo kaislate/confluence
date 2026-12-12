@@ -407,6 +407,8 @@ mod tests {
                 part: None,
             },
             midi_monitor: Vec::new(),
+            rigs: Vec::new(),
+            current_rig: None,
         }
     }
 

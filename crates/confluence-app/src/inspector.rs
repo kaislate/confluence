@@ -8,7 +8,7 @@ use confluence_api::{
 use std::collections::VecDeque;
 
 use confluence_client::{HealthSample, StoreView, HISTORY_LEN};
-use eframe::egui::{self, Button, Color32, DragValue, RichText, Slider};
+use eframe::egui::{self, Button, Color32, DragValue, RichText, Slider, TextEdit};
 
 use crate::gear::desk;
 
@@ -143,7 +143,7 @@ pub fn show(
         return actions;
     };
     ui.add_enabled_ui(editable, |ui| match *selection {
-        Selection::None => summary(ui, look, state),
+        Selection::None => summary(ui, look, state, &mut actions),
         Selection::Cell { input, output } => point_panel(ui, state, input, output, point, &mut actions),
         Selection::Slot(id) => slot_panel(ui, look, view, history, state, id, plugin_ui, &mut actions),
         Selection::Block { inputs, outputs } => block_panel(ui, state, inputs, outputs, &mut actions),
@@ -194,7 +194,7 @@ fn block_panel(ui: &mut egui::Ui, state: &State, inputs: (u32, u32), outputs: (u
     });
 }
 
-fn summary(ui: &mut egui::Ui, look: &Look, state: &State) {
+fn summary(ui: &mut egui::Ui, look: &Look, state: &State, actions: &mut Vec<Action>) {
     for n in &state.notices {
         // The finish's warning tone (dark on a light ground); the skin file's
         // warn colour is for the matrix.
@@ -214,6 +214,9 @@ fn summary(ui: &mut egui::Ui, look: &Look, state: &State) {
             note(ui, &format!("{shaped} shaped control{}", if shaped == 1 { "" } else { "s" }));
         }
     }
+    // Rigs are the whole MIDI setup, not one route's: they live here, where
+    // they can be reached with nothing selected.
+    rig_section(ui, state, actions);
     note(ui, "Click a cell or a slot header to inspect it.");
 }
 
@@ -460,6 +463,56 @@ fn midi_section(ui: &mut egui::Ui, state: &State, input: u32, output: u32, actio
     if state.midi_inputs.is_empty() {
         note(ui, "No MIDI inputs found");
     }
+}
+
+/// The rig picker: the saved rigs (switch or delete), the one in force named,
+/// and a field to save the current setup under a name.
+fn rig_section(ui: &mut egui::Ui, state: &State, actions: &mut Vec<Action>) {
+    desk::section(ui, "Rigs");
+    match &state.current_rig {
+        Some(name) => {
+            ui.label(RichText::new(format!("Current rig: {name}")).strong());
+        }
+        None => note(ui, "No rig in use"),
+    }
+    for r in &state.rigs {
+        ui.horizontal(|ui| {
+            let current = state.current_rig.as_deref() == Some(r.name.as_str());
+            let mark = if current { "\u{25cf} " } else { "" };
+            ui.label(format!("{mark}{} \u{b7} {} bindings", r.name, r.bindings));
+            if ui.small_button("Switch").on_hover_text(format!("Switch to {}", r.name)).clicked() {
+                actions.push(Action::Edit(Edit::RecallRig { name: r.name.clone() }));
+            }
+            // Deleting asks first: the button becomes the question.
+            let ask = egui::Id::new(("delete-rig", r.name.as_str()));
+            let pending: bool = ui.memory(|m| m.data.get_temp(ask).unwrap_or(false));
+            if pending {
+                if ui.small_button("Delete?").clicked() {
+                    actions.push(Action::Edit(Edit::DeleteRig { name: r.name.clone() }));
+                    ui.memory_mut(|m| m.data.insert_temp(ask, false));
+                }
+                if ui.small_button("Keep").clicked() {
+                    ui.memory_mut(|m| m.data.insert_temp(ask, false));
+                }
+            } else if ui.small_button("Delete rig").clicked() {
+                ui.memory_mut(|m| m.data.insert_temp(ask, true));
+            }
+        });
+    }
+    // The name being typed lives in egui's memory: the inspector is redrawn
+    // every frame and keeps nothing else.
+    let id = egui::Id::new("new-rig-name");
+    let mut name: String = ui.memory(|m| m.data.get_temp(id).unwrap_or_default());
+    ui.horizontal(|ui| {
+        ui.add(TextEdit::singleline(&mut name).hint_text("Rig name").desired_width(120.0));
+        let trimmed = name.trim().to_string();
+        let save = ui.add_enabled(!trimmed.is_empty(), Button::new("Save rig").small());
+        if save.clicked() {
+            actions.push(Action::Edit(Edit::SaveRig { name: trimmed }));
+            name.clear();
+        }
+    });
+    ui.memory_mut(|m| m.data.insert_temp(id, name));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -799,6 +852,8 @@ mod tests {
             action_lists: Vec::new(),
             setlist: confluence_api::SetlistState::default(),
             midi_monitor: Vec::new(),
+            rigs: Vec::new(),
+            current_rig: None,
         };
         assert_eq!(routes_of(&state, &a), 2, "0→2 (its input) and 1→1 (both)");
         assert_eq!(routes_of(&state, &b), 2, "0→2 (its output) and 3→3");
@@ -863,6 +918,8 @@ mod display_tests {
                 action_lists: Vec::new(),
                 setlist: confluence_api::SetlistState::default(),
                 midi_monitor: Vec::new(),
+                rigs: Vec::new(),
+                current_rig: None,
             }),
             conn: ConnState::Live,
             status: None,
@@ -1199,6 +1256,66 @@ mod display_tests {
             vec![WidgetGroup::new("G", WidgetKind::Radio, WidgetMember::direct(control))];
         let deleted = route_panel_actions(&view, |h| h.get_by_label("Delete group").click());
         assert_eq!(edits(&deleted), [&Edit::RemoveWidgetGroup { name: "G".into() }]);
+    }
+
+    /// The summary panel's actions (nothing selected), after `setup`.
+    fn summary_actions(view: &StoreView, setup: impl Fn(&mut Harness<'_>)) -> Vec<Action> {
+        let look = Look::builtin();
+        let pending = std::collections::HashMap::new();
+        let mut out = Vec::new();
+        {
+            let mut h = Harness::new_ui(|ui| {
+                let ui_state = PluginUi { pending: &pending, loading: None };
+                out.extend(show(
+                    ui,
+                    view,
+                    &look,
+                    &Selection::None,
+                    None,
+                    None,
+                    true,
+                    &ui_state,
+                    &mut crate::midi_monitor::MonitorUi::default(),
+                ));
+            });
+            h.run();
+            setup(&mut h);
+            h.run();
+        }
+        out
+    }
+
+    #[test]
+    fn rigs_are_saved_switched_and_deleted_without_a_route() {
+        let pt = PointState { input: 0, output: 0, gain_db: 0.0, mute: false, invert: false };
+        let mut view = view_with(pt);
+        {
+            let state = view.state.as_mut().unwrap();
+            state.rigs = vec![confluence_api::RigInfo { name: "Main".into(), bindings: 1, curves: 0, groups: 0 }];
+            state.current_rig = Some("Main".into());
+        }
+        // Nothing is selected: the rig picker is still there.
+        let saved = summary_actions(&view, |h| {
+            assert!(h.query_by_label("Current rig: Main").is_some(), "the one in force is named");
+            h.get_by(|n| n.placeholder() == Some("Rig name")).click();
+            h.run();
+            h.get_by(|n| n.placeholder() == Some("Rig name")).type_text("Live");
+            h.run(); // the save button enables with the name
+            h.get_by_label("Save rig").click();
+        });
+        assert_eq!(edits(&saved), [&Edit::SaveRig { name: "Live".into() }]);
+        let switched = summary_actions(&view, |h| h.get_by_label("Switch").click());
+        assert_eq!(edits(&switched), [&Edit::RecallRig { name: "Main".into() }]);
+        // Deleting asks first.
+        let asked = summary_actions(&view, |h| h.get_by_label("Delete rig").click());
+        assert!(edits(&asked).is_empty(), "the first click only asks");
+        let deleted = summary_actions(&view, |h| {
+            h.get_by_label("Delete rig").click();
+            h.run();
+            assert!(h.query_by_label("Delete?").is_some(), "the question is shown");
+            h.get_by_label("Delete?").click();
+        });
+        assert_eq!(edits(&deleted), [&Edit::DeleteRig { name: "Main".into() }]);
     }
 
     #[test]

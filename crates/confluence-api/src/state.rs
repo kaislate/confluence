@@ -64,6 +64,9 @@ pub fn diff(old: &State, new: &State) -> Vec<Change> {
     if old.midi_monitor != new.midi_monitor {
         out.push(monitor_change(&old.midi_monitor, &new.midi_monitor));
     }
+    if old.rigs != new.rigs || old.current_rig != new.current_rig {
+        out.push(Change::RigsChanged(new.rigs.clone(), new.current_rig.clone()));
+    }
     if old.plugins != new.plugins || old.bad_plugins != new.bad_plugins {
         out.push(Change::PluginsChanged(new.plugins.clone(), new.bad_plugins.clone()));
     }
@@ -170,6 +173,10 @@ impl State {
                     let excess = self.midi_monitor.len().saturating_sub(MIDI_MONITOR_CAPACITY);
                     self.midi_monitor.drain(..excess);
                 }
+                Change::RigsChanged(rigs, current) => {
+                    self.rigs = rigs.clone();
+                    self.current_rig = current.clone();
+                }
                 Change::PeersChanged(peers) => self.peers = peers.clone(),
                 Change::PositionsChanged(p) => self.positions = p.clone(),
                 Change::PluginsChanged(found, bad) => {
@@ -262,6 +269,8 @@ mod tests {
             action_lists: Vec::new(),
             setlist: crate::SetlistState::default(),
             midi_monitor: Vec::new(),
+            rigs: Vec::new(),
+            current_rig: None,
         }
     }
 
@@ -452,6 +461,8 @@ mod tests {
             part: Some("Verse".into()),
         };
         b.midi_monitor = vec![monitor_entry(5)];
+        b.rigs = vec![crate::RigInfo { name: "Main".into(), bindings: 1, curves: 0, groups: 0 }];
+        b.current_rig = Some("Main".into());
         let ea = postcard::to_allocvec(&a).unwrap();
         let eb = postcard::to_allocvec(&b).unwrap();
         // The fields added since are exactly the encoding's tail, in order,
@@ -463,6 +474,8 @@ mod tests {
             a.action_lists.clone(),
             a.setlist.clone(),
             a.midi_monitor.clone(),
+            a.rigs.clone(),
+            a.current_rig.clone(),
         ))
         .unwrap();
         assert!(ea.ends_with(&tail), "the appended fields are the last bytes");

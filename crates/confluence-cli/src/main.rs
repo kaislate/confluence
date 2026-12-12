@@ -75,6 +75,8 @@ enum Cmd {
     DeleteScene { name: String },
     /// Show MIDI inputs and bindings.
     Midi,
+    /// List the saved MIDI rigs.
+    Rigs,
     /// List the Luau scripts and their status.
     Scripts,
     /// List the other Confluence engines found on the network.
@@ -383,6 +385,7 @@ impl Cmd {
             Cmd::RecallScene { ref name } => Command::RecallScene { name: name.clone() },
             Cmd::DeleteScene { ref name } => Command::DeleteScene { name: name.clone() },
             Cmd::Midi | Cmd::Scripts | Cmd::Peers => Command::Subscribe,
+            Cmd::Rigs => Command::ListRigs,
             // Reads a file: see `script_command`.
             Cmd::SetScript { ref name, .. } => {
                 Command::SetScript { name: name.clone(), source: String::new(), enabled: false }
@@ -751,6 +754,12 @@ fn render(resp: &Response) -> String {
             i.net.as_deref().unwrap_or("off")
         ),
         Response::Latency { frames } => format!("{frames} frames"),
+        Response::Rigs(r) if r.is_empty() => "no rigs".into(),
+        Response::Rigs(r) => r
+            .iter()
+            .map(|x| format!("{}  {} bindings, {} curves, {} groups", x.name, x.bindings, x.curves, x.groups))
+            .collect::<Vec<_>>()
+            .join("\n"),
     }
 }
 
@@ -950,6 +959,9 @@ fn render_change(c: &Change) -> String {
         ),
         Change::MidiMonitorChanged(entries) => format!("MIDI monitor: {} messages", entries.len()),
         Change::MidiMonitorAppended(entries) => format!("MIDI monitor: {} new messages", entries.len()),
+        Change::RigsChanged(rigs, current) => {
+            format!("{} rigs, current: {}", rigs.len(), current.as_deref().unwrap_or("none"))
+        }
     }
 }
 
@@ -1242,6 +1254,8 @@ v7  slot #3 removed"
             action_lists: Vec::new(),
             setlist: confluence_api::SetlistState::default(),
             midi_monitor: Vec::new(),
+            rigs: Vec::new(),
+            current_rig: None,
         };
         let text = render_midi(&st);
         assert!(text.contains("nanoKONTROL2"), "{text}");
@@ -1307,6 +1321,7 @@ v7  slot #3 removed"
         assert_eq!(parse(&["recall-scene", "Verse"]), Command::RecallScene { name: "Verse".into() });
         assert_eq!(parse(&["delete-scene", "Verse"]), Command::DeleteScene { name: "Verse".into() });
         assert_eq!(parse(&["learn-midi", "1", "2"]), Command::LearnMidi { input: 1, output: 2 });
+        assert_eq!(parse(&["rigs"]), Command::ListRigs);
         assert_eq!(parse(&["delete-script", "mute"]), Command::DeleteScript { name: "mute".into() });
         assert_eq!(
             parse(&["inject-midi", "nanoKONTROL2", "0xB0", "7", "100"]),

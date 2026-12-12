@@ -12,7 +12,7 @@ pub use positions::*;
 pub use state::diff;
 
 /// Protocol version. Bump the major part for incompatible changes.
-pub const API_VERSION: u16 = 23;
+pub const API_VERSION: u16 = 24;
 
 /// The oldest protocol this build speaks. The pipe serves any client in
 /// `MIN_API_VERSION..=API_VERSION` (a newer engine for an older client) and
@@ -417,6 +417,26 @@ pub enum Command {
     },
     /// Empties the MIDI monitor (runtime only).
     ClearMidiMonitor,
+    /// Lists the saved MIDI rigs. Replies [`Response::Rigs`].
+    ListRigs,
+    /// Saves the current MIDI setup (bindings, curves and widget groups) as
+    /// rig `name`, replacing one of that name.
+    SaveRig {
+        name: String,
+    },
+    /// Applies rig `name`: its bindings, curves and groups replace the current
+    /// ones. Controls of a device that is not connected stay bound (the rig is
+    /// kept whole) and work again when it returns.
+    RecallRig {
+        name: String,
+    },
+    DeleteRig {
+        name: String,
+    },
+    /// Stores a rig as given (the journal's form of `SaveRig`).
+    PutRig {
+        rig: Rig,
+    },
 }
 
 /// One channel of a slot: an input or an output, 0-based.
@@ -633,6 +653,30 @@ impl WidgetGroup {
     }
 }
 
+/// A named MIDI setup: the controller bindings, the controls' curves and the
+/// widget groups, kept together so one can be switched in whole. A binding
+/// names its device, so a rig keeps working (and stays whole) while a device
+/// is unplugged.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Rig {
+    pub name: String,
+    /// One per control, as when it was saved.
+    pub bindings: Vec<MidiBinding>,
+    /// Sorted by control.
+    pub curves: Vec<MidiCurve>,
+    /// In the order they were made.
+    pub groups: Vec<WidgetGroup>,
+}
+
+/// What clients see of a saved rig.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RigInfo {
+    pub name: String,
+    pub bindings: u32,
+    pub curves: u32,
+    pub groups: u32,
+}
+
 /// Most a morph can last.
 pub const MAX_MORPH_MS: u32 = 10_000;
 
@@ -818,6 +862,10 @@ impl Command {
                 | Command::DeleteActionList { .. }
                 | Command::PutSetlist { .. }
                 | Command::SetSongPart { .. }
+                | Command::SaveRig { .. }
+                | Command::RecallRig { .. }
+                | Command::DeleteRig { .. }
+                | Command::PutRig { .. }
         )
     }
 }
@@ -1132,6 +1180,8 @@ pub enum Response {
     Latency {
         frames: u32,
     },
+    /// The saved MIDI rigs (the reply to [`Command::ListRigs`]).
+    Rigs(Vec<RigInfo>),
 }
 
 /// Live engine numbers: in snapshots and in every telemetry event.
@@ -1202,6 +1252,12 @@ pub struct State {
     /// [`MIDI_MONITOR_CAPACITY`].
     #[serde(default)]
     pub midi_monitor: Vec<MidiMonitorEntry>,
+    /// Saved MIDI rigs, in the order they were made.
+    #[serde(default)]
+    pub rigs: Vec<RigInfo>,
+    /// The rig last recalled, until the MIDI setup changes by other means.
+    #[serde(default)]
+    pub current_rig: Option<String>,
 }
 
 /// One difference between two published states.
@@ -1252,6 +1308,8 @@ pub enum Change {
     /// New MIDI monitor entries were appended; the oldest fall off past
     /// [`MIDI_MONITOR_CAPACITY`].
     MidiMonitorAppended(Vec<MidiMonitorEntry>),
+    /// The saved rigs and the one in force.
+    RigsChanged(Vec<RigInfo>, Option<String>),
 }
 
 impl Change {
@@ -1262,6 +1320,7 @@ impl Change {
         match self {
             Change::WidgetsChanged(..) => 22,
             Change::ActionsChanged(..) | Change::MidiMonitorChanged(..) | Change::MidiMonitorAppended(..) => 23,
+            Change::RigsChanged(..) => 24,
             // Every other change is in the oldest supported client's enum.
             _ => 13,
         }
@@ -1598,7 +1657,7 @@ mod tests {
         assert!(!c.is_mutation(), "positions persist in devices.json");
         let s = PositionStatus::Disabled;
         assert_eq!(postcard::from_bytes::<PositionStatus>(&postcard::to_allocvec(&s).unwrap()).unwrap(), s);
-        assert_eq!(API_VERSION, 23, "bump once per batch of appended API");
+        assert_eq!(API_VERSION, 24, "bump once per batch of appended API");
         assert_eq!(MIN_API_VERSION, 13, "a change filtered by shape() keeps the window open");
     }
 
@@ -1708,7 +1767,9 @@ mod tests {
         );
         let monitor = Change::MidiMonitorChanged(Vec::new());
         let appended = Change::MidiMonitorAppended(Vec::new());
-        let all = || vec![point.clone(), widgets.clone(), actions.clone(), monitor.clone(), appended.clone()];
+        let rigs = Change::RigsChanged(Vec::new(), None);
+        let all =
+            || vec![point.clone(), widgets.clone(), actions.clone(), monitor.clone(), appended.clone(), rigs.clone()];
         assert_eq!(
             shape(event(all()), 21),
             event(vec![point.clone()]),
@@ -1718,6 +1779,11 @@ mod tests {
             shape(event(all()), 22),
             event(vec![point.clone(), widgets.clone()]),
             "a v22 client knows the widgets but not the action or monitor changes"
+        );
+        assert_eq!(
+            shape(event(all()), 23),
+            event(vec![point.clone(), widgets.clone(), actions.clone(), monitor.clone(), appended.clone()]),
+            "a v23 client knows the actions and monitor but not the rigs"
         );
         assert_eq!(shape(event(all()), API_VERSION), event(all()), "the current version knows them all");
     }
@@ -1730,13 +1796,14 @@ mod tests {
         let actions = postcard::to_allocvec(&Change::ActionsChanged(Vec::new(), SetlistState::default())).unwrap()[0];
         let monitor = postcard::to_allocvec(&Change::MidiMonitorChanged(Vec::new())).unwrap()[0];
         let appended = postcard::to_allocvec(&Change::MidiMonitorAppended(Vec::new())).unwrap()[0];
+        let rigs = postcard::to_allocvec(&Change::RigsChanged(Vec::new(), None)).unwrap()[0];
         assert_eq!(
-            (widgets, actions, monitor, appended),
-            (param + 1, param + 2, param + 3, param + 4),
+            (widgets, actions, monitor, appended, rigs),
+            (param + 1, param + 2, param + 3, param + 4, param + 5),
             "every change keeps its index: older events still decode"
         );
-        assert_eq!((widgets_change().since(), actions_change().since()), (22, 23));
-        for c in [widgets_change(), actions_change(), monitor_change(), appended_change()] {
+        assert_eq!((widgets_change().since(), actions_change().since(), rigs_change().since()), (22, 23, 24));
+        for c in [widgets_change(), actions_change(), monitor_change(), appended_change(), rigs_change()] {
             assert!(c.since() <= API_VERSION, "{c:?} must fit the current version");
         }
     }
@@ -1752,6 +1819,9 @@ mod tests {
     }
     fn appended_change() -> Change {
         Change::MidiMonitorAppended(Vec::new())
+    }
+    fn rigs_change() -> Change {
+        Change::RigsChanged(Vec::new(), None)
     }
 
     #[test]
@@ -1901,6 +1971,87 @@ mod tests {
     }
 
     #[test]
+    fn rig_commands_are_appended_and_round_trip() {
+        let clear = postcard::to_allocvec(&Command::ClearMidiMonitor).unwrap()[0];
+        let rig = Rig {
+            name: "Main".into(),
+            bindings: vec![MidiBinding { device: "Pad".into(), channel: 1, cc: 7, input: 0, output: 0 }],
+            curves: vec![MidiCurve {
+                control: MidiControl { device: "Pad".into(), channel: 1, cc: 7 },
+                curve: ScaleCurve::SCurve,
+            }],
+            groups: Vec::new(),
+        };
+        let cmds = [
+            Command::ListRigs,
+            Command::SaveRig { name: "Main".into() },
+            Command::RecallRig { name: "Main".into() },
+            Command::DeleteRig { name: "Main".into() },
+            Command::PutRig { rig: rig.clone() },
+        ];
+        for (i, c) in cmds.iter().enumerate() {
+            let b = postcard::to_allocvec(c).unwrap();
+            assert_eq!(b[0], clear + 1 + i as u8, "{c:?} keeps its index");
+            assert_eq!(&postcard::from_bytes::<Command>(&b).unwrap(), c);
+        }
+        assert!(!cmds[0].is_mutation(), "listing changes nothing");
+        assert!(cmds[1..].iter().all(Command::is_mutation), "saving, recalling, deleting and restoring are");
+        let b = postcard::to_allocvec(&rig).unwrap();
+        assert_eq!(postcard::from_bytes::<Rig>(&b).unwrap(), rig);
+        let info = RigInfo { name: "Main".into(), bindings: 1, curves: 1, groups: 0 };
+        let resp = Response::Rigs(vec![info]);
+        let b = postcard::to_allocvec(&resp).unwrap();
+        assert_eq!(postcard::from_bytes::<Response>(&b).unwrap(), resp);
+    }
+
+    #[test]
+    fn rig_changes_are_diffed_and_applied() {
+        use crate::diff;
+        let mut a = State {
+            version: 0,
+            status: EngineStatus {
+                master: "internal".into(),
+                sample_rate: 48_000.0,
+                block: 256,
+                blocks: 0,
+                dsp_load: 0.0,
+                xruns: 0,
+            },
+            slots: Vec::new(),
+            points: Vec::new(),
+            devices: Vec::new(),
+            notices: Vec::new(),
+            plugins: Vec::new(),
+            bad_plugins: Vec::new(),
+            bus_plugins: Vec::new(),
+            scenes: Vec::new(),
+            current_scene: None,
+            morphing: false,
+            midi_inputs: Vec::new(),
+            midi_bindings: Vec::new(),
+            midi_learning: None,
+            scripts: Vec::new(),
+            peers: Vec::new(),
+            positions: Vec::new(),
+            midi_curves: Vec::new(),
+            widget_groups: Vec::new(),
+            action_lists: Vec::new(),
+            setlist: SetlistState::default(),
+            midi_monitor: Vec::new(),
+            rigs: Vec::new(),
+            current_rig: None,
+        };
+        let mut b = a.clone();
+        b.rigs = vec![RigInfo { name: "Main".into(), bindings: 2, curves: 1, groups: 0 }];
+        b.current_rig = Some("Main".into());
+        let changes = diff(&a, &b);
+        assert_eq!(changes, vec![Change::RigsChanged(b.rigs.clone(), b.current_rig.clone())]);
+        a.apply(&changes);
+        assert_eq!(a, b);
+        assert!(diff(&b, &b).is_empty());
+    }
+
+    #[test]
     fn widget_changes_are_diffed_and_applied() {
         use crate::diff;
         let a = State {
@@ -1934,6 +2085,8 @@ mod tests {
             action_lists: Vec::new(),
             setlist: SetlistState::default(),
             midi_monitor: Vec::new(),
+            rigs: Vec::new(),
+            current_rig: None,
         };
         let mut b = a.clone();
         let control = MidiControl { device: "Pad".into(), channel: 1, cc: 7 };
