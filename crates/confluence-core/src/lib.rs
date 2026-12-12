@@ -5,6 +5,7 @@ pub mod asrc;
 pub mod bridge;
 pub mod buffer;
 pub mod clock;
+pub mod dsp;
 pub mod gain;
 pub mod mailbox;
 pub mod matrix;

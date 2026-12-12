@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 confluence-api = { path = "../confluence-api" }
+confluence-builtin = { path = "../confluence-builtin" }
 confluence-client = { path = "../confluence-client" }
 eframe = { version = "0.36", features = ["persistence"] }
 serde.workspace = true

@@ -1143,6 +1143,7 @@ name = "confluence-app"
 version = "0.1.0"
 dependencies = [
  "confluence-api",
+ "confluence-builtin",
  "confluence-client",
  "confluence-core",
  "confluence-engine",
@@ -1167,6 +1168,15 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "confluence-builtin"
+version = "0.1.0"
+dependencies = [
+ "assert_no_alloc",
+ "confluence-api",
+ "confluence-core",
 ]
 
 [[package]]
@@ -1197,6 +1207,7 @@ dependencies = [
  "proptest",
  "rtrb",
  "rubato",
+ "rustfft",
 ]
 
 [[package]]
@@ -1206,6 +1217,7 @@ dependencies = [
  "assert_no_alloc",
  "clap",
  "confluence-api",
+ "confluence-builtin",
  "confluence-client",
  "confluence-core",
  "confluence-net",

@@ -15,6 +15,7 @@ vst3 = "0.3"
 libloading = "0.8"
 rubato = "=5.0.0"
 rtrb = "0.3"
+rustfft = "6.4"
 serde = { version = "1", features = ["derive"] }
 postcard = { version = "1", features = ["use-std"] }
 serde_json = "1"

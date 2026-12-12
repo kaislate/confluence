@@ -8,6 +8,7 @@ rust-version.workspace = true
 [dependencies]
 rubato.workspace = true
 rtrb.workspace = true
+rustfft.workspace = true
 
 [target.'cfg(loom)'.dependencies]
 loom.workspace = true

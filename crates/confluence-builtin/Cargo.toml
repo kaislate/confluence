@@ -1,0 +1,17 @@
+[package]
+name = "confluence-builtin"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Confluence's first-party built-in effects: registry, parameter model and DSP"
+
+[dependencies]
+confluence-api = { path = "../confluence-api" }
+confluence-core = { path = "../confluence-core" }
+
+[dev-dependencies]
+assert_no_alloc = { workspace = true }
+
+[lints]
+workspace = true

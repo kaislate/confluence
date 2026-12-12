@@ -33,8 +33,32 @@ pub fn show(ctx: &egui::Context, state: &State, picker: &mut Picker) -> Option<C
         ui.heading("Load a plugin");
         ui.add(TextEdit::singleline(&mut picker.filter).hint_text("Filter").desired_width(f32::INFINITY));
         ui.add_space(4.0);
-        let found = matching(&state.plugins, &picker.filter);
+        let matches = |name: &str, vendor: &str| {
+            let f = picker.filter.trim().to_lowercase();
+            f.is_empty() || name.to_lowercase().contains(&f) || vendor.to_lowercase().contains(&f)
+        };
         egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+            let builtins: Vec<_> =
+                confluence_builtin::effects().iter().filter(|e| matches(e.display, e.vendor)).collect();
+            if !builtins.is_empty() {
+                ui.label(RichText::new("Built-in effects").strong());
+                for e in builtins {
+                    ui.horizontal(|ui| {
+                        let load = ui.button("Load");
+                        load.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Load {}", e.display))
+                        });
+                        if load.clicked() {
+                            choice =
+                                Some(Choice::Load(Edit::LoadBuiltin { bus: picker.bus, name: e.name.to_string() }));
+                        }
+                        ui.label(RichText::new(e.display).strong());
+                        ui.label(RichText::new(e.description).weak());
+                    });
+                }
+                ui.separator();
+            }
+            let found = matching(&state.plugins, &picker.filter);
             if state.plugins.is_empty() {
                 ui.label("No CLAP or VST3 plugins found.");
                 ui.label(

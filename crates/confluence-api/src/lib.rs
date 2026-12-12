@@ -12,7 +12,7 @@ pub use positions::*;
 pub use state::diff;
 
 /// Protocol version. Bump the major part for incompatible changes.
-pub const API_VERSION: u16 = 27;
+pub const API_VERSION: u16 = 28;
 
 /// The oldest protocol this build speaks. The pipe serves any client in
 /// `MIN_API_VERSION..=API_VERSION` (a newer engine for an older client) and
@@ -495,6 +495,14 @@ pub enum Command {
         id: u32,
     },
     CancelSoundMidiLearn,
+    /// Loads the built-in effect `name` (e.g. `prism-shifter`) into an insert
+    /// bus, replacing whatever is there. It is hosted exactly like a plugin
+    /// (its parameters are drawn by the same inspector, its latency is
+    /// compensated) but needs no editor window and no file on disk.
+    LoadBuiltin {
+        bus: BusRef,
+        name: String,
+    },
 }
 
 /// One channel of a slot: an input or an output, 0-based.
@@ -959,6 +967,7 @@ impl Command {
                 | Command::EditSoundPad { .. }
                 | Command::RemoveSoundClip { .. }
                 | Command::SetDucking { .. }
+                | Command::LoadBuiltin { .. }
         )
     }
 }
@@ -1984,7 +1993,7 @@ mod tests {
         assert!(!c.is_mutation(), "positions persist in devices.json");
         let s = PositionStatus::Disabled;
         assert_eq!(postcard::from_bytes::<PositionStatus>(&postcard::to_allocvec(&s).unwrap()).unwrap(), s);
-        assert_eq!(API_VERSION, 27, "bump once per batch of appended API");
+        assert_eq!(API_VERSION, 28, "bump once per batch of appended API");
         assert_eq!(MIN_API_VERSION, 13, "a change filtered by shape() keeps the window open");
     }
 
@@ -2767,5 +2776,15 @@ b", "", 0
         let event = Response::Event(Event::Changed { version: 1, changes: vec![pads.clone(), playing.clone()] });
         assert_eq!(shape(event, 26), Response::Event(Event::Changed { version: 1, changes: Vec::new() }));
         assert_eq!(Capability::Soundboard.since(), 27);
+    }
+
+    #[test]
+    fn load_builtin_is_appended_and_round_trips() {
+        let last = postcard::to_allocvec(&Command::CancelSoundMidiLearn).unwrap()[0];
+        let load = Command::LoadBuiltin { bus: BusRef::At(8), name: "prism-shifter".into() };
+        let b = postcard::to_allocvec(&load).unwrap();
+        assert_eq!(b[0], last + 1, "appended: older journals and clients still read");
+        assert_eq!(postcard::from_bytes::<Command>(&b).unwrap(), load);
+        assert!(load.is_mutation(), "a loaded built-in is part of the saved state");
     }
 }

@@ -49,6 +49,10 @@ pub enum Edit {
         path: String,
         plugin_id: String,
     },
+    LoadBuiltin {
+        bus: u32,
+        name: String,
+    },
     UnloadPlugin {
         bus: u32,
     },
@@ -241,6 +245,7 @@ impl Edit {
             Edit::LoadPlugin { bus, path, plugin_id } => {
                 Command::LoadPlugin { bus: BusRef::Id(*bus), path: path.clone(), plugin_id: plugin_id.clone() }
             }
+            Edit::LoadBuiltin { bus, name } => Command::LoadBuiltin { bus: BusRef::Id(*bus), name: name.clone() },
             Edit::UnloadPlugin { bus } => Command::UnloadPlugin { bus: BusRef::Id(*bus) },
             Edit::ShowEditor { bus } => Command::ShowEditor { bus: BusRef::Id(*bus) },
             Edit::HideEditor { bus } => Command::HideEditor { bus: BusRef::Id(*bus) },
@@ -708,6 +713,17 @@ mod tests {
         let unload = Edit::UnloadPlugin { bus: 2 };
         assert!(!unload.is_slow());
         assert_eq!(unload.command(), Command::UnloadPlugin { bus: confluence_api::BusRef::Id(2) });
+    }
+
+    #[test]
+    fn loading_a_builtin_is_a_plain_edit() {
+        let load = Edit::LoadBuiltin { bus: 3, name: "prism-shifter".into() };
+        assert_eq!(
+            load.command(),
+            Command::LoadBuiltin { bus: confluence_api::BusRef::Id(3), name: "prism-shifter".into() }
+        );
+        assert!(!load.is_slow(), "a built-in loads in-process");
+        assert_eq!(load.merge_key(), None);
     }
 
     #[test]

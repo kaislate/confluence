@@ -54,6 +54,8 @@ enum Cmd {
     Plugins,
     /// Load plugin ID from the CLAP file or VST3 bundle PATH onto insert bus BUS (a slot id).
     LoadPlugin { bus: u32, path: String, id: String },
+    /// Load the built-in effect NAME onto insert bus BUS (a slot id).
+    LoadBuiltin { bus: u32, name: String },
     /// Take the plugin off insert bus BUS.
     UnloadPlugin { bus: u32 },
     /// Open the editor of the plugin on insert bus BUS.
@@ -376,6 +378,7 @@ impl Cmd {
             Cmd::LoadPlugin { bus, ref path, ref id } => {
                 Command::LoadPlugin { bus: BusRef::Id(bus), path: path.clone(), plugin_id: id.clone() }
             }
+            Cmd::LoadBuiltin { bus, ref name } => Command::LoadBuiltin { bus: BusRef::Id(bus), name: name.clone() },
             Cmd::UnloadPlugin { bus } => Command::UnloadPlugin { bus: BusRef::Id(bus) },
             Cmd::ShowEditor { bus } => Command::ShowEditor { bus: BusRef::Id(bus) },
             Cmd::Scenes => Command::ListScenes,
@@ -1342,6 +1345,10 @@ v7  slot #3 removed"
             Command::LoadPlugin { bus: BusRef::Id(4), path: "C:\\x.clap".into(), plugin_id: "dev.x".into() }
         );
         assert_eq!(parse(&["unload-plugin", "4"]), Command::UnloadPlugin { bus: BusRef::Id(4) });
+        assert_eq!(
+            parse(&["load-builtin", "4", "prism-shifter"]),
+            Command::LoadBuiltin { bus: BusRef::Id(4), name: "prism-shifter".into() }
+        );
         assert_eq!(parse(&["show-editor", "4"]), Command::ShowEditor { bus: BusRef::Id(4) });
         assert_eq!(parse(&["scenes"]), Command::ListScenes);
         assert_eq!(parse(&["save-scene", "Verse"]), Command::SaveScene { name: "Verse".into(), morph_ms: 0 });

@@ -28,6 +28,7 @@ use crate::alloc::ChannelAllocator;
 use crate::tap;
 
 mod actions;
+mod builtin;
 mod colours;
 mod labels;
 mod midi_map;
@@ -217,6 +218,11 @@ pub trait PluginControl: Send {
     /// Values the plugin changed itself (in its editor) since the last call.
     fn take_edited(&mut self) -> Vec<(u32, f64)> {
         Vec::new()
+    }
+    /// The registry name when this is a built-in effect rather than a hosted
+    /// plugin: the journal saves it as `LoadBuiltin`, not `LoadPlugin`.
+    fn builtin(&self) -> Option<&'static str> {
+        None
     }
 }
 
@@ -980,9 +986,12 @@ impl Engine {
             v
         };
         let mut out = Vec::new();
+        /// What the journal needs of one bus's plugin: how it is shown, its
+        /// state chunk, its parameter values, and its built-in name (if any).
+        type Saved = (PluginInfo, Option<Vec<u8>>, Vec<(u32, f64)>, Option<&'static str>);
         for (at, bus) in places {
             let Some(p) = self.plugins.get_mut(&bus) else { continue };
-            let (info, state, values): (PluginInfo, Option<Vec<u8>>, Vec<(u32, f64)>) = match p {
+            let (info, state, values, builtin): Saved = match p {
                 BusPlugin::Loaded { control, .. } => {
                     let values = control
                         .params()
@@ -990,13 +999,18 @@ impl Engine {
                         .filter(|q| !q.read_only)
                         .map(|q| (q.id, self.scenes.param_target(bus, q.id).unwrap_or(q.value)))
                         .collect();
-                    (control.info(), control.save_state().ok(), values)
+                    (control.info(), control.save_state().ok(), values, control.builtin())
                 }
                 BusPlugin::Failed { info, state, values, .. } => {
-                    (info.clone(), state.clone(), values.iter().map(|(k, v)| (*k, *v)).collect())
+                    (info.clone(), state.clone(), values.iter().map(|(k, v)| (*k, *v)).collect(), None)
                 }
             };
-            out.push(Command::LoadPlugin { bus: BusRef::At(at), path: info.path.clone(), plugin_id: info.id.clone() });
+            out.push(match builtin {
+                Some(name) => Command::LoadBuiltin { bus: BusRef::At(at), name: name.to_string() },
+                None => {
+                    Command::LoadPlugin { bus: BusRef::At(at), path: info.path.clone(), plugin_id: info.id.clone() }
+                }
+            });
             match state {
                 Some(state) if state.len() + STATE_HEADROOM <= confluence_api::MAX_FRAME_BYTES as usize => {
                     self.plugin_notices.remove(&bus);
@@ -1106,6 +1120,14 @@ impl Engine {
 
     fn plugin_command(&mut self, cmd: &Command) -> Result<(), String> {
         match cmd {
+            Command::LoadBuiltin { bus, name } => {
+                let bus = self.resolve_bus(bus).map_err(|e| e.to_string())?;
+                let channels =
+                    self.slots.iter().find(|s| s.state.id == bus).map(|s| s.state.outputs as usize).unwrap_or(0);
+                let (control, processor) = builtin::load(name, self.cfg.sample_rate, self.cfg.block, channels)
+                    .ok_or_else(|| format!("no built-in effect named {name}"))?;
+                self.set_plugin(bus, Some((Box::new(control), processor))).map_err(|e| e.to_string())
+            }
             Command::UnloadPlugin { bus } => {
                 let bus = self.resolve_bus(bus).map_err(|e| e.to_string())?;
                 self.set_plugin(bus, None).map_err(|e| e.to_string())
@@ -2069,6 +2091,7 @@ impl Engine {
             | Command::SetSongPart { .. }
             | Command::FireMarker { .. } => self.action_command(cmd),
             Command::ListPlugins
+            | Command::LoadBuiltin { .. }
             | Command::LoadPlugin { .. }
             | Command::UnloadPlugin { .. }
             | Command::SetParam { .. }
@@ -2691,6 +2714,87 @@ mod tests {
         e.tick();
         assert_eq!(e.take_returned_processors().len(), 1);
         assert!(e.bus_plugins().is_empty());
+    }
+
+    #[test]
+    fn a_builtin_loads_on_a_bus_with_its_params_latency_and_state() {
+        let (mut e, mut a) = small();
+        let b = e.add_bus(&bus_at("Prism", 2, 8)).unwrap();
+        let load = |name: &str| Command::LoadBuiltin { bus: BusRef::Id(b), name: name.into() };
+        assert_eq!(e.handle(&load("prism-shifter")), Response::Ok);
+        let shown = e.bus_plugins();
+        assert_eq!(shown.len(), 1);
+        let p = &shown[0];
+        assert_eq!((p.bus, p.info.name.as_str(), p.info.vendor.as_str()), (b, "Prism Shifter", "Confluence"));
+        assert!(p.info.path.is_empty(), "a built-in has no file");
+        assert_eq!(p.latency, 2048);
+        assert_eq!(p.status, PluginStatus::Running);
+        assert!(!p.has_editor, "the inspector draws its parameters");
+        let ids: Vec<u32> = p.params.iter().map(|q| q.id).collect();
+        assert_eq!(ids, (0..9).collect::<Vec<_>>());
+
+        // Its latency joins plugin delay compensation like any plugin's: a
+        // device input feeding the bus waits for it on the dry path.
+        e.add_offline_slot(&OfflineSlotSpec {
+            name: "in".into(),
+            device: String::new(),
+            role: ClockRole::Soft,
+            first_input: 0,
+            inputs: 1,
+            first_output: 0,
+            outputs: 0,
+        })
+        .unwrap();
+        route(&mut e, 0, 8);
+        route(&mut e, 8, 3);
+        assert_eq!(e.delay_bank().max_frames(), 2048, "the graph carries the latency");
+        e.tick();
+        // The audio side takes the queued bus and plugin messages first; the
+        // delay bank follows on the next tick.
+        a.process_block(0.0);
+        e.tick();
+        assert_eq!(e.handle(&Command::Latency), Response::Latency { frames: 2048 });
+
+        // A value set over the same command a plugin uses, and its state.
+        assert_eq!(e.handle(&Command::SetParam { bus: BusRef::Id(b), param: 0, value: 12.0 }), Response::Ok);
+        assert_eq!(e.bus_plugins()[0].params[0].value, 12.0);
+        let (info, state) = e.plugin_snapshot(b).unwrap();
+        assert_eq!(info.id, "confluence.prism-shifter");
+        let state = state.unwrap();
+
+        // Reloaded (replacing it) and restored from the state chunk.
+        assert_eq!(e.handle(&load("prism-shifter")), Response::Ok);
+        assert_eq!(e.handle(&Command::SetPluginState { bus: BusRef::Id(b), state }), Response::Ok);
+        assert_eq!(e.bus_plugins()[0].params[0].value, 12.0, "the state round-trips");
+
+        // Unloading leaves a plain summing bus.
+        assert_eq!(e.handle(&Command::UnloadPlugin { bus: BusRef::Id(b) }), Response::Ok);
+        assert!(e.bus_plugins().is_empty());
+        e.tick();
+        assert_eq!(e.handle(&Command::Latency), Response::Latency { frames: 0 });
+    }
+
+    #[test]
+    fn an_unknown_builtin_is_refused_and_changes_nothing() {
+        let (mut e, _a) = small();
+        let b = e.add_bus(&bus_at("Prism", 2, 8)).unwrap();
+        let r = e.handle(&Command::LoadBuiltin { bus: BusRef::Id(b), name: "no-such-effect".into() });
+        assert!(matches!(r, Response::Error(ref why) if why.contains("no-such-effect")), "{r:?}");
+        assert!(e.bus_plugins().is_empty());
+    }
+
+    #[test]
+    fn a_builtins_journal_record_is_load_builtin_not_load_plugin() {
+        let (mut e, _a) = small();
+        let b = e.add_bus(&bus_at("Prism", 2, 8)).unwrap();
+        e.handle(&Command::LoadBuiltin { bus: BusRef::Id(b), name: "prism-shifter".into() });
+        let cmds = e.plugin_commands();
+        assert!(
+            matches!(cmds.first(), Some(Command::LoadBuiltin { bus: BusRef::At(8), name }) if name == "prism-shifter"),
+            "{cmds:?}"
+        );
+        assert!(cmds.iter().any(|c| matches!(c, Command::SetPluginState { bus: BusRef::At(8), .. })), "{cmds:?}");
+        assert!(!cmds.iter().any(|c| matches!(c, Command::LoadPlugin { .. })), "never replays as a file plugin");
     }
 
     #[test]

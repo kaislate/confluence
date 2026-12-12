@@ -283,6 +283,7 @@ mod app {
             Command::LoadPlugin { bus, path, plugin_id } => {
                 Command::LoadPlugin { bus: at(bus), path: path.clone(), plugin_id: plugin_id.clone() }
             }
+            Command::LoadBuiltin { bus, name } => Command::LoadBuiltin { bus: at(bus), name: name.clone() },
             // Slot ids change between runs: a colour is kept under its device.
             Command::SetSlotLabel { id, channel, name } => match engine.label_key(*id, *channel) {
                 Some(key) => Command::SetLabel { key, name: confluence_api::clean_label(name.as_deref()) },

@@ -34,7 +34,10 @@ pub fn collapse_params(cmds: Vec<Command>) -> Vec<Command> {
         match c {
             // A later edit of the same parameter was already seen: this one is overridden.
             Command::SetParam { bus, param, .. } if !seen.insert((*bus, *param)) => keep[i] = false,
-            Command::LoadPlugin { bus, .. } | Command::UnloadPlugin { bus } | Command::SetPluginState { bus, .. } => {
+            Command::LoadPlugin { bus, .. }
+            | Command::LoadBuiltin { bus, .. }
+            | Command::UnloadPlugin { bus }
+            | Command::SetPluginState { bus, .. } => {
                 seen.retain(|(b, _)| b != bus);
             }
             Command::AddBus { .. } | Command::RemoveSlot { .. } => seen.clear(),

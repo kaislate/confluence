@@ -8,6 +8,7 @@ rust-version.workspace = true
 [dependencies]
 confluence-core = { path = "../confluence-core" }
 confluence-api = { path = "../confluence-api" }
+confluence-builtin = { path = "../confluence-builtin" }
 confluence-rt = { path = "../confluence-rt" }
 confluence-script = { path = "../confluence-script" }
 thiserror.workspace = true

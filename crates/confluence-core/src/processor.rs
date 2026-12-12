@@ -77,6 +77,19 @@ impl<'a> BusIo<'a> {
         &mut self.returns.channel_mut(self.first_return + c)[..f]
     }
 
+    /// Send and return channel `c` at once: a processor reads its input while
+    /// writing its output without copying either. Both are empty if
+    /// `c >= channels()`.
+    pub fn split(&mut self, c: usize) -> (&[f32], &mut [f32]) {
+        if c >= self.channels {
+            return (&[], &mut []);
+        }
+        let f = self.frames();
+        let send = &self.sends.channel(self.first_send + c)[..f];
+        let ret = &mut self.returns.channel_mut(self.first_return + c)[..f];
+        (send, ret)
+    }
+
     /// Returns = sends.
     pub fn passthrough(&mut self) {
         let f = self.frames();
@@ -139,5 +152,23 @@ mod tests {
         io.ret(0).fill(2.0);
         assert!(io.send(1).is_empty() && io.ret(1).is_empty(), "past the bus: nothing");
         assert_eq!(r.channel(0), &[2.0; 4]);
+    }
+
+    #[test]
+    fn split_reads_the_send_and_writes_the_return_together() {
+        let (s, mut r) = bufs();
+        {
+            let mut io = BusIo::new(&s, 2, &mut r, 4, 2);
+            let (send, ret) = io.split(0);
+            assert_eq!(send, &[3.0; 4]);
+            ret.fill(9.0);
+            let (send, ret) = io.split(1);
+            assert_eq!(send, &[4.0; 4]);
+            ret.fill(8.0);
+            let (send, ret) = io.split(2);
+            assert!(send.is_empty() && ret.is_empty());
+        }
+        assert_eq!(r.channel(4), &[9.0; 4]);
+        assert_eq!(r.channel(5), &[8.0; 4]);
     }
 }
