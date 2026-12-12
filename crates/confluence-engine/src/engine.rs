@@ -1132,8 +1132,9 @@ impl Engine {
         }
     }
 
-    /// Moves every route, scene point and MIDI binding on a slot's old channels
-    /// to its new ones (a swap or reshape that needed a new place).
+    /// Moves every route, scene point, MIDI binding and saved rig binding on a
+    /// slot's old channels to its new ones (a swap or reshape that needed a
+    /// new place).
     pub fn remap_channels(&mut self, mv: &ChannelMove) {
         let moved: Vec<(u32, u32, PointParams)> =
             self.matrix.points().into_iter().filter(|&(i, o, _)| mv.input(i) != i || mv.output(o) != o).collect();
@@ -1145,8 +1146,7 @@ impl Engine {
         }
         self.scenes.remap(mv);
         self.midi.remap(mv);
-        // The recalled rig's bindings named the old channels.
-        self.rigs.changed();
+        self.rigs.remap(mv);
         self.plan_dirty |= self.buses > 0;
     }
 

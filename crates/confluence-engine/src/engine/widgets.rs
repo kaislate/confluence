@@ -79,6 +79,31 @@ impl Widgets {
     }
 }
 
+/// The rules a widget group must meet, whether it is set directly or stored in
+/// a rig: a name, at least one member, two for a radio, each control once, and
+/// finite offsets and scales (a gang computes gains from them).
+pub(super) fn check_group(group: &WidgetGroup) -> Result<(), EngineError> {
+    if group.name.is_empty() {
+        return Err(EngineError::WidgetName);
+    }
+    if group.members.is_empty() {
+        return Err(EngineError::WidgetMembers);
+    }
+    if group.kind == WidgetKind::Radio && group.members.len() < 2 {
+        return Err(EngineError::WidgetRadioMembers);
+    }
+    if group.members.iter().any(|m| !m.offset.is_finite() || !m.scale.is_finite()) {
+        return Err(EngineError::WidgetNotFinite);
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for m in &group.members {
+        if !seen.insert(m.control.clone()) {
+            return Err(EngineError::WidgetDuplicate(m.control.device.clone(), m.control.channel, m.control.cc));
+        }
+    }
+    Ok(())
+}
+
 impl Engine {
     pub fn midi_curves(&self) -> Vec<MidiCurve> {
         self.widgets.curves()
@@ -108,24 +133,7 @@ impl Engine {
     /// control appears at most once; offsets and scales are finite.
     pub fn set_widget_group(&mut self, mut group: WidgetGroup) -> Result<(), EngineError> {
         group.name = group.name.trim().to_string();
-        if group.name.is_empty() {
-            return Err(EngineError::WidgetName);
-        }
-        if group.members.is_empty() {
-            return Err(EngineError::WidgetMembers);
-        }
-        if group.kind == WidgetKind::Radio && group.members.len() < 2 {
-            return Err(EngineError::WidgetRadioMembers);
-        }
-        if group.members.iter().any(|m| !m.offset.is_finite() || !m.scale.is_finite()) {
-            return Err(EngineError::WidgetNotFinite);
-        }
-        let mut seen = std::collections::BTreeSet::new();
-        for m in &group.members {
-            if !seen.insert(m.control.clone()) {
-                return Err(EngineError::WidgetDuplicate(m.control.device.clone(), m.control.channel, m.control.cc));
-            }
-        }
+        check_group(&group)?;
         match self.widgets.groups.iter_mut().find(|g| g.name == group.name) {
             Some(g) => *g = group,
             None => self.widgets.groups.push(group),

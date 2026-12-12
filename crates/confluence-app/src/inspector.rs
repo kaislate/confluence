@@ -143,7 +143,7 @@ pub fn show(
         return actions;
     };
     ui.add_enabled_ui(editable, |ui| match *selection {
-        Selection::None => summary(ui, look, state),
+        Selection::None => summary(ui, look, state, &mut actions),
         Selection::Cell { input, output } => point_panel(ui, state, input, output, point, &mut actions),
         Selection::Slot(id) => slot_panel(ui, look, view, history, state, id, plugin_ui, &mut actions),
         Selection::Block { inputs, outputs } => block_panel(ui, state, inputs, outputs, &mut actions),
@@ -194,7 +194,7 @@ fn block_panel(ui: &mut egui::Ui, state: &State, inputs: (u32, u32), outputs: (u
     });
 }
 
-fn summary(ui: &mut egui::Ui, look: &Look, state: &State) {
+fn summary(ui: &mut egui::Ui, look: &Look, state: &State, actions: &mut Vec<Action>) {
     for n in &state.notices {
         // The finish's warning tone (dark on a light ground); the skin file's
         // warn colour is for the matrix.
@@ -214,6 +214,9 @@ fn summary(ui: &mut egui::Ui, look: &Look, state: &State) {
             note(ui, &format!("{shaped} shaped control{}", if shaped == 1 { "" } else { "s" }));
         }
     }
+    // Rigs are the whole MIDI setup, not one route's: they live here, where
+    // they can be reached with nothing selected.
+    rig_section(ui, state, actions);
     note(ui, "Click a cell or a slot header to inspect it.");
 }
 
@@ -457,7 +460,6 @@ fn midi_section(ui: &mut egui::Ui, state: &State, input: u32, output: u32, actio
     } else if ui.button("MIDI Learn").clicked() {
         actions.push(Action::Edit(Edit::LearnMidi { input, output }));
     }
-    rig_section(ui, state, actions);
     if state.midi_inputs.is_empty() {
         note(ui, "No MIDI inputs found");
     }
@@ -481,8 +483,19 @@ fn rig_section(ui: &mut egui::Ui, state: &State, actions: &mut Vec<Action>) {
             if ui.small_button("Switch").on_hover_text(format!("Switch to {}", r.name)).clicked() {
                 actions.push(Action::Edit(Edit::RecallRig { name: r.name.clone() }));
             }
-            if ui.small_button("Delete rig").clicked() {
-                actions.push(Action::Edit(Edit::DeleteRig { name: r.name.clone() }));
+            // Deleting asks first: the button becomes the question.
+            let ask = egui::Id::new(("delete-rig", r.name.as_str()));
+            let pending: bool = ui.memory(|m| m.data.get_temp(ask).unwrap_or(false));
+            if pending {
+                if ui.small_button("Delete?").clicked() {
+                    actions.push(Action::Edit(Edit::DeleteRig { name: r.name.clone() }));
+                    ui.memory_mut(|m| m.data.insert_temp(ask, false));
+                }
+                if ui.small_button("Keep").clicked() {
+                    ui.memory_mut(|m| m.data.insert_temp(ask, false));
+                }
+            } else if ui.small_button("Delete rig").clicked() {
+                ui.memory_mut(|m| m.data.insert_temp(ask, true));
             }
         });
     }
@@ -1245,8 +1258,35 @@ mod display_tests {
         assert_eq!(edits(&deleted), [&Edit::RemoveWidgetGroup { name: "G".into() }]);
     }
 
+    /// The summary panel's actions (nothing selected), after `setup`.
+    fn summary_actions(view: &StoreView, setup: impl Fn(&mut Harness<'_>)) -> Vec<Action> {
+        let look = Look::builtin();
+        let pending = std::collections::HashMap::new();
+        let mut out = Vec::new();
+        {
+            let mut h = Harness::new_ui(|ui| {
+                let ui_state = PluginUi { pending: &pending, loading: None };
+                out.extend(show(
+                    ui,
+                    view,
+                    &look,
+                    &Selection::None,
+                    None,
+                    None,
+                    true,
+                    &ui_state,
+                    &mut crate::midi_monitor::MonitorUi::default(),
+                ));
+            });
+            h.run();
+            setup(&mut h);
+            h.run();
+        }
+        out
+    }
+
     #[test]
-    fn a_routes_rig_is_saved_switched_and_deleted() {
+    fn rigs_are_saved_switched_and_deleted_without_a_route() {
         let pt = PointState { input: 0, output: 0, gain_db: 0.0, mute: false, invert: false };
         let mut view = view_with(pt);
         {
@@ -1254,7 +1294,8 @@ mod display_tests {
             state.rigs = vec![confluence_api::RigInfo { name: "Main".into(), bindings: 1, curves: 0, groups: 0 }];
             state.current_rig = Some("Main".into());
         }
-        let saved = route_panel_actions(&view, |h| {
+        // Nothing is selected: the rig picker is still there.
+        let saved = summary_actions(&view, |h| {
             assert!(h.query_by_label("Current rig: Main").is_some(), "the one in force is named");
             h.get_by(|n| n.placeholder() == Some("Rig name")).click();
             h.run();
@@ -1263,9 +1304,17 @@ mod display_tests {
             h.get_by_label("Save rig").click();
         });
         assert_eq!(edits(&saved), [&Edit::SaveRig { name: "Live".into() }]);
-        let switched = route_panel_actions(&view, |h| h.get_by_label("Switch").click());
+        let switched = summary_actions(&view, |h| h.get_by_label("Switch").click());
         assert_eq!(edits(&switched), [&Edit::RecallRig { name: "Main".into() }]);
-        let deleted = route_panel_actions(&view, |h| h.get_by_label("Delete rig").click());
+        // Deleting asks first.
+        let asked = summary_actions(&view, |h| h.get_by_label("Delete rig").click());
+        assert!(edits(&asked).is_empty(), "the first click only asks");
+        let deleted = summary_actions(&view, |h| {
+            h.get_by_label("Delete rig").click();
+            h.run();
+            assert!(h.query_by_label("Delete?").is_some(), "the question is shown");
+            h.get_by_label("Delete?").click();
+        });
         assert_eq!(edits(&deleted), [&Edit::DeleteRig { name: "Main".into() }]);
     }
 

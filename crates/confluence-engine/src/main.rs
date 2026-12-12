@@ -824,6 +824,11 @@ mod app {
             mute: p.mute,
             invert: p.invert,
         }));
+        // Last, after everything the rig holds: replaying it names the rig in
+        // force again (the bindings and groups above cleared it).
+        if let Some(name) = engine.current_rig() {
+            out.push(Command::RecallRig { name: name.to_string() });
+        }
         out
     }
 
@@ -896,6 +901,9 @@ mod app {
         // Groups replay before the points they govern: a radio set may have
         // been left with several members on, so settle it once at the end.
         engine.settle_radios();
+        // What a replayed recall settled is already part of the state being
+        // compacted below, not a change to journal again.
+        engine.take_action_commands();
         let plugin_dirs = match &args.clap_path {
             Some(dirs) => std::env::split_paths(dirs).collect(),
             None => plugins::default_dirs(),
@@ -1147,5 +1155,56 @@ mod app {
         } else {
             std::process::ExitCode::SUCCESS
         })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn small() -> Engine {
+            let mut cfg = EngineConfig::new(48_000.0, 64);
+            cfg.max_inputs = 16;
+            cfg.max_outputs = 16;
+            Engine::new(cfg).0
+        }
+
+        fn binding() -> confluence_api::MidiBinding {
+            confluence_api::MidiBinding { device: "Pad".into(), channel: 1, cc: 7, input: 0, output: 1 }
+        }
+
+        #[test]
+        fn a_recalled_rig_survives_two_restarts() {
+            let mut e = small();
+            e.handle(&Command::SetPoint { input: 0, output: 1, gain_db: 0.0, mute: false, invert: false });
+            e.set_midi_binding(binding());
+            assert_eq!(e.handle(&Command::SaveRig { name: "Main".into() }), Response::Ok);
+            assert_eq!(e.handle(&Command::RecallRig { name: "Main".into() }), Response::Ok);
+            for round in 1..=2 {
+                let mut back = small();
+                for cmd in state_commands(&mut e) {
+                    back.handle(&cmd);
+                }
+                assert_eq!(back.current_rig(), Some("Main"), "still shown after restart {round}");
+                assert_eq!(back.midi_bindings(), e.midi_bindings());
+                e = back;
+            }
+        }
+
+        #[test]
+        fn a_saved_rig_is_journaled_as_what_it_captured() {
+            let mut e = small();
+            e.set_midi_binding(binding());
+            let save = Command::SaveRig { name: " Main ".into() };
+            assert_eq!(e.handle(&save), Response::Ok);
+            let Command::PutRig { rig } = journal_form(&e, &save) else {
+                panic!("a save is kept as the rig it captured")
+            };
+            assert_eq!(rig.name, "Main");
+            assert_eq!(rig.bindings, [binding()]);
+            // Replaying the journaled form restores the same rig.
+            let mut back = small();
+            back.handle(&Command::PutRig { rig });
+            assert_eq!(back.rig_infos(), e.rig_infos());
+        }
     }
 }

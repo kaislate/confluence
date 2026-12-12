@@ -75,6 +75,8 @@ enum Cmd {
     DeleteScene { name: String },
     /// Show MIDI inputs and bindings.
     Midi,
+    /// List the saved MIDI rigs.
+    Rigs,
     /// List the Luau scripts and their status.
     Scripts,
     /// List the other Confluence engines found on the network.
@@ -383,6 +385,7 @@ impl Cmd {
             Cmd::RecallScene { ref name } => Command::RecallScene { name: name.clone() },
             Cmd::DeleteScene { ref name } => Command::DeleteScene { name: name.clone() },
             Cmd::Midi | Cmd::Scripts | Cmd::Peers => Command::Subscribe,
+            Cmd::Rigs => Command::ListRigs,
             // Reads a file: see `script_command`.
             Cmd::SetScript { ref name, .. } => {
                 Command::SetScript { name: name.clone(), source: String::new(), enabled: false }
@@ -1318,6 +1321,7 @@ v7  slot #3 removed"
         assert_eq!(parse(&["recall-scene", "Verse"]), Command::RecallScene { name: "Verse".into() });
         assert_eq!(parse(&["delete-scene", "Verse"]), Command::DeleteScene { name: "Verse".into() });
         assert_eq!(parse(&["learn-midi", "1", "2"]), Command::LearnMidi { input: 1, output: 2 });
+        assert_eq!(parse(&["rigs"]), Command::ListRigs);
         assert_eq!(parse(&["delete-script", "mute"]), Command::DeleteScript { name: "mute".into() });
         assert_eq!(
             parse(&["inject-midi", "nanoKONTROL2", "0xB0", "7", "100"]),

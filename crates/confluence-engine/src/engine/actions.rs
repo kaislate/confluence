@@ -330,6 +330,11 @@ impl Engine {
         std::mem::take(&mut self.actions.journal)
     }
 
+    /// Queues commands a command made besides itself, for the journal.
+    pub(super) fn journal_commands(&mut self, commands: Vec<Command>) {
+        self.actions.journal.extend(commands);
+    }
+
     /// MIDI messages the actions sent, for the engine process's hub.
     pub fn take_action_midi(&mut self) -> Vec<(String, Vec<u8>)> {
         self.actions.midi_out.drain(..).collect()
