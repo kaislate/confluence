@@ -50,9 +50,9 @@ enum Cmd {
     RemoveSlot { id: u32 },
     /// Create an insert bus (send columns + return rows) of CHANNELS channels.
     AddBus { name: String, channels: u32 },
-    /// List the CLAP plugins found on this PC.
+    /// List the CLAP and VST3 plugins found on this PC.
     Plugins,
-    /// Load plugin ID from the CLAP file PATH onto insert bus BUS (a slot id).
+    /// Load plugin ID from the CLAP file or VST3 bundle PATH onto insert bus BUS (a slot id).
     LoadPlugin { bus: u32, path: String, id: String },
     /// Take the plugin off insert bus BUS.
     UnloadPlugin { bus: u32 },
@@ -615,7 +615,7 @@ fn render(resp: &Response) -> String {
             })
             .collect::<Vec<_>>()
             .join("\n"),
-        Response::Plugins(p) if p.is_empty() => "no CLAP plugins found".into(),
+        Response::Plugins(p) if p.is_empty() => "no CLAP or VST3 plugins found".into(),
         Response::Plugins(p) => p
             .iter()
             .map(|p| format!("{} ({}) {}  {}  {}", p.name, p.vendor, p.version, p.id, p.path))

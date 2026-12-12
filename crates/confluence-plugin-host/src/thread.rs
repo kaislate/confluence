@@ -1,6 +1,8 @@
-//! The plugin thread: CLAP wants every main-thread call on one thread, so one
-//! thread owns every plugin instance and runs requests sent to it.
+//! The plugin thread: plugins want every main-thread call on one thread, so
+//! one thread owns every plugin instance (CLAP or VST3) and runs requests
+//! sent to it.
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::path::PathBuf;
@@ -21,6 +23,7 @@ use confluence_core::processor::Processor;
 use crate::editor::{self, Editor, WinEvent};
 use crate::host::{host_info, GuiRequests, Host, Main, Shared};
 use crate::processor::ClapProcessor;
+use crate::vst3;
 use crate::wake::Wake;
 
 /// How long a caller waits for the plugin thread.
@@ -44,7 +47,7 @@ const REPORT_RING: usize = 1024;
 /// Where a plugin file comes from.
 #[derive(Clone)]
 pub enum Source {
-    /// A `.clap` file.
+    /// A `.clap` file or a `.vst3` bundle (or module file).
     File(PathBuf),
     /// A plugin compiled into this program (tests).
     #[doc(hidden)]
@@ -52,14 +55,14 @@ pub enum Source {
 }
 
 thread_local! {
-    /// Every plugin file loaded, kept loaded until the engine exits. Many
+    /// Every CLAP plugin file loaded, kept loaded until the engine exits. Many
     /// plugins do not survive being unloaded and loaded again (e.g. a window
     /// class left registered to code that is gone), so a file is loaded once.
     static ENTRIES: std::cell::RefCell<HashMap<PathBuf, PluginEntry>> = std::cell::RefCell::new(HashMap::new());
 }
 
 impl Source {
-    fn entry(&self) -> Result<PluginEntry, String> {
+    fn clap_entry(&self) -> Result<PluginEntry, String> {
         match self {
             Source::File(p) => {
                 if let Some(e) = ENTRIES.with(|m| m.borrow().get(p).cloned()) {
@@ -82,6 +85,10 @@ impl Source {
             Source::InProcess(_) => "(built in)".into(),
         }
     }
+
+    fn is_vst3(&self) -> bool {
+        matches!(self, Source::File(p) if crate::is_vst3(p))
+    }
 }
 
 /// A plugin loaded on the plugin thread, as the load request returns it.
@@ -92,18 +99,18 @@ struct Loaded {
     has_editor: bool,
     editor_open: Arc<AtomicBool>,
     params: Vec<ParamState>,
-    processor: ClapProcessor,
+    processor: Box<dyn Processor>,
     params_tx: mailbox::Sender<(u32, f64)>,
     reported_rx: mailbox::Receiver<(u32, f64)>,
 }
 
 enum Msg {
-    Load { src: Source, id: String, rate: f64, block: u32, reply: mpsc::Sender<Result<Loaded, String>> },
+    Load { src: Source, id: String, rate: f64, block: u32, channels: u32, reply: mpsc::Sender<Result<Loaded, String>> },
     Text { plugin: u64, id: u32, value: f64, reply: mpsc::Sender<String> },
     Values { plugin: u64, reply: mpsc::Sender<Vec<(u32, f64)>> },
     SaveState { plugin: u64, reply: mpsc::Sender<Result<Vec<u8>, String>> },
     LoadState { plugin: u64, state: Vec<u8>, reply: mpsc::Sender<Result<(), String>> },
-    Reclaim { plugin: u64, processor: Box<ClapProcessor> },
+    Reclaim { plugin: u64, processor: Box<dyn Processor> },
     ShowEditor { plugin: u64, title: String, reply: mpsc::Sender<Result<(), String>> },
     HideEditor { plugin: u64, reply: mpsc::Sender<()> },
     Forget { plugin: u64 },
@@ -145,8 +152,8 @@ impl PluginThread {
         block: u32,
         channels: u32,
     ) -> Result<(PluginLink, Box<dyn Processor>), String> {
-        let _ = channels; // the processor maps whatever the bus has to the plugin's ports
-        let loaded = self.call(LOAD_TIMEOUT, |reply| Msg::Load { src, id: id.to_string(), rate, block, reply })??;
+        let loaded =
+            self.call(LOAD_TIMEOUT, |reply| Msg::Load { src, id: id.to_string(), rate, block, channels, reply })??;
         let link = PluginLink {
             thread: self.clone(),
             plugin: loaded.plugin,
@@ -163,21 +170,29 @@ impl PluginThread {
             host_sets: Vec::new(),
             texts_stale: Vec::new(),
         };
-        Ok((link, Box::new(loaded.processor)))
+        Ok((link, loaded.processor))
     }
 
     /// Takes back a processor the audio side has finished with, to deactivate
     /// its plugin on this thread. Processors that are not plugins are dropped.
     pub fn reclaim(&self, processor: Box<dyn Processor>) {
-        let any: Box<dyn std::any::Any + Send> = processor;
-        if let Ok(p) = any.downcast::<ClapProcessor>() {
-            let plugin = p.plugin;
-            if let Err(mpsc::SendError(Msg::Reclaim { processor, .. })) =
+        let any: Box<dyn Any + Send> = processor;
+        let sent = match any.downcast::<ClapProcessor>() {
+            Ok(p) => {
+                let plugin = p.plugin;
                 self.send(Msg::Reclaim { plugin, processor: p })
-            {
-                // The plugin thread is gone; nothing can deactivate it now.
-                std::mem::forget(processor);
             }
+            Err(any) => match any.downcast::<vst3::Processor>() {
+                Ok(p) => {
+                    let plugin = p.plugin();
+                    self.send(Msg::Reclaim { plugin, processor: p })
+                }
+                Err(_) => return,
+            },
+        };
+        if let Err(mpsc::SendError(Msg::Reclaim { processor, .. })) = sent {
+            // The plugin thread is gone; nothing can deactivate it now.
+            std::mem::forget(processor);
         }
     }
 
@@ -396,21 +411,168 @@ impl Drop for PluginLink {
     }
 }
 
+/// What the plugin thread owns for one loaded plugin, whichever format it
+/// came from.
+trait Hosted {
+    fn text(&mut self, id: u32, value: f64) -> Option<String>;
+    fn values(&mut self) -> Vec<(u32, f64)>;
+    fn save_state(&mut self) -> Result<Vec<u8>, String>;
+    fn load_state(&mut self, state: &[u8]) -> Result<(), String>;
+    fn open_editor(&mut self, plugin: u64, title: &str) -> Result<(), String>;
+    fn close_editor(&mut self);
+    fn editor_resized(&mut self, width: u32, height: u32);
+    /// Serves callbacks and window requests; called every pass.
+    fn idle(&mut self);
+    /// Deactivates the plugin once its processor is back.
+    fn reclaim(&mut self, processor: Box<dyn Processor>);
+}
+
 /// One instance and what still refers to it.
 struct Slot {
-    instance: PluginInstance<Host>,
-    callback: Arc<AtomicBool>,
-    name: String,
-    gui: Arc<GuiRequests>,
-    editor: Option<Editor>,
-    editor_open: Arc<AtomicBool>,
+    hosted: Box<dyn Hosted>,
     /// A link (engine side) still refers to it.
     linked: bool,
     /// Its processor is out on the audio side.
     processing: bool,
 }
 
+/// The CLAP half of a slot.
+struct ClapSlot {
+    instance: PluginInstance<Host>,
+    callback: Arc<AtomicBool>,
+    gui: Arc<GuiRequests>,
+    editor: Option<Editor>,
+    editor_open: Arc<AtomicBool>,
+    name: String,
+}
+
+impl Hosted for ClapSlot {
+    fn text(&mut self, id: u32, value: f64) -> Option<String> {
+        text(&mut self.instance, id, value)
+    }
+
+    fn values(&mut self) -> Vec<(u32, f64)> {
+        values(&mut self.instance)
+    }
+
+    fn save_state(&mut self) -> Result<Vec<u8>, String> {
+        save_state(&mut self.instance)
+    }
+
+    fn load_state(&mut self, state: &[u8]) -> Result<(), String> {
+        load_state(&mut self.instance, state)
+    }
+
+    fn open_editor(&mut self, plugin: u64, title: &str) -> Result<(), String> {
+        match &self.editor {
+            Some(ed) => {
+                editor::front(&mut self.instance, ed);
+                Ok(())
+            }
+            None => editor::open(&mut self.instance, plugin, title, &self.name).map(|ed| {
+                self.editor = Some(ed);
+                self.editor_open.store(true, Ordering::Release);
+            }),
+        }
+    }
+
+    fn close_editor(&mut self) {
+        if let Some(ed) = self.editor.take() {
+            editor::close(&mut self.instance, ed);
+        }
+        self.editor_open.store(false, Ordering::Release);
+    }
+
+    fn editor_resized(&mut self, width: u32, height: u32) {
+        if let Some(ed) = &self.editor {
+            editor::user_resized(&mut self.instance, ed, width, height);
+        }
+    }
+
+    fn idle(&mut self) {
+        let resize = self.gui.resize.lock().ok().and_then(|mut r| r.take());
+        let closed = self.gui.closed.lock().ok().and_then(|mut c| c.take());
+        let show = self.gui.show.swap(false, Ordering::AcqRel);
+        let hide = self.gui.hide.swap(false, Ordering::AcqRel);
+        if let Some(ed) = &self.editor {
+            if let Some((w, h)) = resize {
+                editor::plugin_resized(ed, w, h);
+            }
+            if show || hide {
+                editor::plugin_visibility(ed, show);
+            }
+        }
+        if closed.is_some() {
+            // A floating editor closed by the user: release it (destroy is
+            // safe even if the plugin already did).
+            self.close_editor();
+        }
+        if self.callback.swap(false, Ordering::AcqRel) {
+            self.instance.call_on_main_thread_callback();
+        }
+    }
+
+    fn reclaim(&mut self, processor: Box<dyn Processor>) {
+        let any: Box<dyn Any + Send> = processor;
+        if let Ok(mut p) = any.downcast::<ClapProcessor>() {
+            if let Some(audio) = p.audio.take() {
+                let stopped = audio.into_stopped();
+                self.instance.deactivate(stopped);
+            }
+        }
+    }
+}
+
+/// The VST3 half of a slot.
+struct Vst3Slot {
+    instance: vst3::Instance,
+}
+
+impl Hosted for Vst3Slot {
+    fn text(&mut self, id: u32, value: f64) -> Option<String> {
+        self.instance.text(id, value)
+    }
+
+    fn values(&mut self) -> Vec<(u32, f64)> {
+        self.instance.values()
+    }
+
+    fn save_state(&mut self) -> Result<Vec<u8>, String> {
+        self.instance.save_state()
+    }
+
+    fn load_state(&mut self, state: &[u8]) -> Result<(), String> {
+        self.instance.load_state(state)
+    }
+
+    fn open_editor(&mut self, plugin: u64, title: &str) -> Result<(), String> {
+        self.instance.open_editor(plugin, title)
+    }
+
+    fn close_editor(&mut self) {
+        self.instance.close_editor();
+    }
+
+    fn editor_resized(&mut self, width: u32, height: u32) {
+        self.instance.resize_editor(width, height);
+    }
+
+    fn idle(&mut self) {
+        self.instance.idle();
+    }
+
+    fn reclaim(&mut self, processor: Box<dyn Processor>) {
+        let any: Box<dyn Any + Send> = processor;
+        if let Ok(p) = any.downcast::<vst3::Processor>() {
+            drop(p);
+            self.instance.deactivate();
+        }
+    }
+}
+
 fn run(rx: mpsc::Receiver<Msg>, wake: Arc<Wake>) {
+    #[cfg(windows)]
+    let _com = Com::init();
     #[cfg(windows)]
     windows_setup();
     let mut plugins: HashMap<u64, Slot> = HashMap::new();
@@ -429,9 +591,9 @@ fn run(rx: mpsc::Receiver<Msg>, wake: Arc<Wake>) {
                     // instance now could crash it, so those instances are left
                     // for the process exit.
                     for (_, mut slot) in plugins.drain() {
-                        close_editor(&mut slot);
+                        slot.hosted.close_editor();
                         if slot.processing {
-                            std::mem::forget(slot.instance);
+                            std::mem::forget(slot.hosted);
                         }
                     }
                     return;
@@ -442,25 +604,18 @@ fn run(rx: mpsc::Receiver<Msg>, wake: Arc<Wake>) {
             match ev {
                 WinEvent::Close(id) => {
                     if let Some(slot) = plugins.get_mut(&id) {
-                        close_editor(slot);
+                        slot.hosted.close_editor();
                     }
                 }
                 WinEvent::Resize(id, w, h) => {
                     if let Some(slot) = plugins.get_mut(&id) {
-                        if let Some(ed) = &slot.editor {
-                            editor::user_resized(&mut slot.instance, ed, w, h);
-                        }
+                        slot.hosted.editor_resized(w, h);
                     }
                 }
             }
         }
         for slot in plugins.values_mut() {
-            gui_requests(slot);
-        }
-        for slot in plugins.values_mut() {
-            if slot.callback.swap(false, Ordering::AcqRel) {
-                slot.instance.call_on_main_thread_callback();
-            }
+            slot.hosted.idle();
         }
     }
 }
@@ -522,77 +677,70 @@ fn windows_setup() {
     }
 }
 
-/// Closes a slot's editor, if open: the plugin's GUI, then our window.
-fn close_editor(slot: &mut Slot) {
-    if let Some(ed) = slot.editor.take() {
-        editor::close(&mut slot.instance, ed);
+/// COM for the plugin thread, where plugin instances are made: some plugins
+/// use it while initializing or for their editors. Balanced on drop.
+#[cfg(windows)]
+struct Com(bool);
+
+#[cfg(windows)]
+impl Com {
+    fn init() -> Com {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        // SAFETY: initialized once on this thread and uninitialized by the Drop.
+        let result = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        Com(result.is_ok())
     }
-    slot.editor_open.store(false, Ordering::Release);
 }
 
-/// Acts on what a plugin's editor asked for.
-fn gui_requests(slot: &mut Slot) {
-    let resize = slot.gui.resize.lock().ok().and_then(|mut r| r.take());
-    let closed = slot.gui.closed.lock().ok().and_then(|mut c| c.take());
-    let show = slot.gui.show.swap(false, Ordering::AcqRel);
-    let hide = slot.gui.hide.swap(false, Ordering::AcqRel);
-    if let Some(ed) = &slot.editor {
-        if let Some((w, h)) = resize {
-            editor::plugin_resized(ed, w, h);
+#[cfg(windows)]
+impl Drop for Com {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: balanced with the successful init.
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
         }
-        if show || hide {
-            editor::plugin_visibility(ed, show);
-        }
-    }
-    if closed.is_some() {
-        // A floating editor closed by the user: release it (destroy is safe
-        // even if the plugin already did).
-        close_editor(slot);
     }
 }
 
 /// Removes a plugin's slot: its editor closes first.
 fn remove(plugins: &mut HashMap<u64, Slot>, plugin: u64) {
     if let Some(mut slot) = plugins.remove(&plugin) {
-        close_editor(&mut slot);
+        slot.hosted.close_editor();
     }
 }
 
 fn handle(msg: Msg, plugins: &mut HashMap<u64, Slot>, next: &mut u64) {
     match msg {
-        Msg::Load { src, id, rate, block, reply } => {
+        Msg::Load { src, id, rate, block, channels, reply } => {
             let plugin = *next;
             *next += 1;
-            let _ = reply.send(load(plugin, &src, &id, rate, block, plugins));
+            let _ = reply.send(load(plugin, &src, &id, rate, block, channels, plugins));
         }
         Msg::Text { plugin, id, value, reply } => {
-            let text = plugins.get_mut(&plugin).and_then(|s| text(&mut s.instance, id, value));
+            let text = plugins.get_mut(&plugin).and_then(|s| s.hosted.text(id, value));
             let _ = reply.send(text.unwrap_or_else(|| format!("{value:.3}")));
         }
         Msg::Values { plugin, reply } => {
-            let values = plugins.get_mut(&plugin).map(|s| values(&mut s.instance)).unwrap_or_default();
+            let values = plugins.get_mut(&plugin).map(|s| s.hosted.values()).unwrap_or_default();
             let _ = reply.send(values);
         }
         Msg::SaveState { plugin, reply } => {
             let r = match plugins.get_mut(&plugin) {
-                Some(s) => save_state(&mut s.instance),
+                Some(s) => s.hosted.save_state(),
                 None => Err("the plugin is gone".into()),
             };
             let _ = reply.send(r);
         }
         Msg::LoadState { plugin, state, reply } => {
             let r = match plugins.get_mut(&plugin) {
-                Some(s) => load_state(&mut s.instance, &state),
+                Some(s) => s.hosted.load_state(&state),
                 None => Err("the plugin is gone".into()),
             };
             let _ = reply.send(r);
         }
-        Msg::Reclaim { plugin, mut processor } => {
+        Msg::Reclaim { plugin, processor } => {
             if let Some(slot) = plugins.get_mut(&plugin) {
-                if let Some(audio) = processor.audio.take() {
-                    let stopped = audio.into_stopped();
-                    slot.instance.deactivate(stopped);
-                }
+                slot.hosted.reclaim(processor);
                 slot.processing = false;
                 if !slot.linked {
                     remove(plugins, plugin);
@@ -601,23 +749,14 @@ fn handle(msg: Msg, plugins: &mut HashMap<u64, Slot>, next: &mut u64) {
         }
         Msg::ShowEditor { plugin, title, reply } => {
             let r = match plugins.get_mut(&plugin) {
-                Some(slot) => match &slot.editor {
-                    Some(ed) => {
-                        editor::front(&mut slot.instance, ed);
-                        Ok(())
-                    }
-                    None => editor::open(&mut slot.instance, plugin, &title, &slot.name).map(|ed| {
-                        slot.editor = Some(ed);
-                        slot.editor_open.store(true, Ordering::Release);
-                    }),
-                },
+                Some(slot) => slot.hosted.open_editor(plugin, &title),
                 None => Err("the plugin is gone".into()),
             };
             let _ = reply.send(r);
         }
         Msg::HideEditor { plugin, reply } => {
             if let Some(slot) = plugins.get_mut(&plugin) {
-                close_editor(slot);
+                slot.hosted.close_editor();
             }
             let _ = reply.send(());
         }
@@ -625,7 +764,7 @@ fn handle(msg: Msg, plugins: &mut HashMap<u64, Slot>, next: &mut u64) {
             if let Some(slot) = plugins.get_mut(&plugin) {
                 slot.linked = false;
                 // Nothing can ask for the editor any more.
-                close_editor(slot);
+                slot.hosted.close_editor();
                 if !slot.processing {
                     remove(plugins, plugin);
                 }
@@ -640,9 +779,25 @@ fn load(
     id: &str,
     rate: f64,
     block: u32,
+    channels: u32,
     plugins: &mut HashMap<u64, Slot>,
 ) -> Result<Loaded, String> {
-    let entry = src.entry()?;
+    if src.is_vst3() {
+        load_vst3(plugin, src, id, rate, block, channels, plugins)
+    } else {
+        load_clap(plugin, src, id, rate, block, plugins)
+    }
+}
+
+fn load_clap(
+    plugin: u64,
+    src: &Source,
+    id: &str,
+    rate: f64,
+    block: u32,
+    plugins: &mut HashMap<u64, Slot>,
+) -> Result<Loaded, String> {
+    let entry = src.clap_entry()?;
     let factory = entry.get_plugin_factory().ok_or_else(|| format!("{} has no plugins", src.path()))?;
     let descriptor = factory
         .plugin_descriptors()
@@ -692,17 +847,63 @@ fn load(
     plugins.insert(
         plugin,
         Slot {
-            instance,
-            callback,
-            name: info.name.clone(),
-            gui,
-            editor: None,
-            editor_open: editor_open.clone(),
+            hosted: Box::new(ClapSlot {
+                instance,
+                callback,
+                gui,
+                editor: None,
+                editor_open: editor_open.clone(),
+                name: info.name.clone(),
+            }),
             linked: true,
             processing: true,
         },
     );
-    Ok(Loaded { plugin, info, latency, has_editor, editor_open, params, processor, params_tx, reported_rx })
+    Ok(Loaded {
+        plugin,
+        info,
+        latency,
+        has_editor,
+        editor_open,
+        params,
+        processor: Box::new(processor),
+        params_tx,
+        reported_rx,
+    })
+}
+
+fn load_vst3(
+    plugin: u64,
+    src: &Source,
+    id: &str,
+    rate: f64,
+    block: u32,
+    channels: u32,
+    plugins: &mut HashMap<u64, Slot>,
+) -> Result<Loaded, String> {
+    let Source::File(path) = src else { return Err("VST3 plugins are loaded from files".into()) };
+    let (params_tx, params_rx) = mailbox::channel(PARAM_RING);
+    let (reported_tx, reported_rx) = mailbox::channel(REPORT_RING);
+    let (instance, mut processor) =
+        vst3::Instance::create(plugin, path, id, rate, block, channels, params_rx, reported_tx)?;
+    processor.set_plugin(plugin);
+    let info = instance.api_info.clone();
+    let latency = instance.latency;
+    let has_editor = instance.has_editor;
+    let editor_open = instance.editor_open.clone();
+    let params = instance.params.clone();
+    plugins.insert(plugin, Slot { hosted: Box::new(Vst3Slot { instance }), linked: true, processing: true });
+    Ok(Loaded {
+        plugin,
+        info,
+        latency,
+        has_editor,
+        editor_open,
+        params,
+        processor: Box::new(processor),
+        params_tx,
+        reported_rx,
+    })
 }
 
 /// Channel counts of the plugin's input and output ports.

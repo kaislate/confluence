@@ -1,4 +1,4 @@
-//! The plugin picker: the CLAP plugins the engine found, filtered as you type.
+//! The plugin picker: the CLAP and VST3 plugins the engine found, filtered as you type.
 
 use confluence_api::{PluginInfo, State};
 use eframe::egui::{self, RichText, TextEdit};
@@ -36,11 +36,12 @@ pub fn show(ctx: &egui::Context, state: &State, picker: &mut Picker) -> Option<C
         let found = matching(&state.plugins, &picker.filter);
         egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
             if state.plugins.is_empty() {
-                ui.label("No CLAP plugins found.");
+                ui.label("No CLAP or VST3 plugins found.");
                 ui.label(
                     RichText::new(
-                        "Plugins are looked for in Common Files\\CLAP, in %LOCALAPPDATA%\\Programs\\Common\\CLAP \
-                         and in the folders listed in CLAP_PATH.",
+                        "Plugins are looked for in Common Files\\CLAP and Common Files\\VST3, in \
+                         %LOCALAPPDATA%\\Programs\\Common\\CLAP and \\VST3, and in the folders listed \
+                         in CLAP_PATH and VST3_PATH.",
                     )
                     .weak(),
                 );

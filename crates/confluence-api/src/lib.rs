@@ -29,7 +29,7 @@ pub const MIN_API_VERSION: u16 = 13;
 pub enum Capability {
     /// Live meters (`SubscribeMeters`).
     Meters,
-    /// CLAP plugin hosting on insert buses.
+    /// CLAP and VST3 plugin hosting on insert buses.
     Plugins,
     /// Scenes: save, morph and recall.
     Scenes,
@@ -148,10 +148,11 @@ pub enum Command {
         first_input: Option<u32>,
         first_output: Option<u32>,
     },
-    /// Lists the CLAP plugins found on this PC. Replies `Plugins`.
+    /// Lists the CLAP and VST3 plugins found on this PC. Replies `Plugins`.
     ListPlugins,
-    /// Loads plugin `plugin_id` from the CLAP file `path` into an insert bus,
-    /// replacing any plugin there. The file is checked in a separate process first.
+    /// Loads plugin `plugin_id` from the CLAP file or VST3 bundle `path` into
+    /// an insert bus, replacing any plugin there. The file is checked in a
+    /// separate process first.
     LoadPlugin {
         bus: BusRef,
         path: String,
@@ -711,11 +712,12 @@ impl DeviceKind {
     }
 }
 
-/// A CLAP plugin found on this PC.
+/// A CLAP or VST3 plugin found on this PC.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginInfo {
-    /// The `.clap` file.
+    /// The `.clap` file, or the `.vst3` bundle (or module file).
     pub path: String,
+    /// The CLAP plugin id, or the VST3 class id (32 hex digits).
     pub id: String,
     pub name: String,
     pub vendor: String,
@@ -857,9 +859,9 @@ pub struct State {
     /// Devices that can be added.
     pub devices: Vec<DeviceInfo>,
     pub notices: Vec<String>,
-    /// CLAP plugins found on this PC, sorted by name.
+    /// CLAP and VST3 plugins found on this PC, sorted by name.
     pub plugins: Vec<PluginInfo>,
-    /// CLAP files that failed the load check: (path, why).
+    /// Plugin files that failed the load check: (path, why).
     pub bad_plugins: Vec<(String, String)>,
     /// The plugin on each insert bus that has one, sorted by bus id.
     pub bus_plugins: Vec<LoadedPlugin>,

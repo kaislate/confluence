@@ -1,6 +1,6 @@
-//! Finding CLAP plugins, and checking a plugin in a separate process before the
-//! engine loads it: a plugin that crashes while loading takes down only that
-//! process.
+//! Finding CLAP and VST3 plugins, and checking a plugin in a separate process
+//! before the engine loads it: a plugin that crashes while loading takes down
+//! only that process.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
@@ -26,23 +26,36 @@ pub const CHECK_PASSED: &str = "confluence-check-passed";
 /// started may keep the pipes open.
 const OUTPUT_GRACE: Duration = Duration::from_secs(2);
 
-/// The standard CLAP folders on Windows, then each folder in `CLAP_PATH`.
+/// The standard CLAP and VST3 folders on Windows, then each folder in
+/// `CLAP_PATH` and `VST3_PATH`.
 pub fn default_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(common) = std::env::var_os("COMMONPROGRAMFILES") {
-        dirs.push(PathBuf::from(common).join("CLAP"));
+        dirs.push(PathBuf::from(&common).join("CLAP"));
+        dirs.push(PathBuf::from(common).join("VST3"));
     }
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        dirs.push(PathBuf::from(local).join("Programs").join("Common").join("CLAP"));
+        dirs.push(PathBuf::from(&local).join("Programs").join("Common").join("CLAP"));
+        dirs.push(PathBuf::from(local).join("Programs").join("Common").join("VST3"));
     }
     if let Some(extra) = std::env::var_os("CLAP_PATH") {
+        dirs.extend(std::env::split_paths(&extra));
+    }
+    if let Some(extra) = std::env::var_os("VST3_PATH") {
         dirs.extend(std::env::split_paths(&extra));
     }
     dirs
 }
 
-/// Every `*.clap` file under `dirs`, recursively.
-fn clap_files(dirs: &[PathBuf]) -> Vec<PathBuf> {
+/// A `.clap` file or a `.vst3` bundle (a directory) or module (a file).
+fn is_plugin(path: &Path) -> bool {
+    path.extension().is_some_and(|x| x.eq_ignore_ascii_case("clap") || x.eq_ignore_ascii_case("vst3"))
+}
+
+/// Every plugin file under `dirs`, recursively: `.clap` files, `.vst3`
+/// module files, and `.vst3` bundles (not descended into: their binary has
+/// the same extension).
+fn plugin_files(dirs: &[PathBuf]) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut stack: Vec<PathBuf> = dirs.to_vec();
     while let Some(dir) = stack.pop() {
@@ -50,8 +63,12 @@ fn clap_files(dirs: &[PathBuf]) -> Vec<PathBuf> {
         for e in entries.flatten() {
             let path = e.path();
             if path.is_dir() {
-                stack.push(path);
-            } else if path.extension().is_some_and(|x| x.eq_ignore_ascii_case("clap")) {
+                if path.extension().is_some_and(|x| x.eq_ignore_ascii_case("vst3")) {
+                    out.push(path);
+                } else {
+                    stack.push(path);
+                }
+            } else if is_plugin(&path) {
                 out.push(path);
             }
         }
@@ -497,7 +514,7 @@ impl Drop for Scanner {
 }
 
 fn scan_once(exe: &Path, dirs: &[PathBuf], found: &Mutex<Found>, stop: &AtomicBool) {
-    let files = clap_files(dirs);
+    let files = plugin_files(dirs);
     if let Ok(mut f) = found.lock() {
         f.files.retain(|p, _| files.contains(p));
     }
@@ -514,5 +531,35 @@ fn scan_once(exe: &Path, dirs: &[PathBuf], found: &Mutex<Found>, stop: &AtomicBo
         if let Ok(mut f) = found.lock() {
             f.files.insert(file, (st, r));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_clap_files_and_vst3_bundles_without_descending_into_them() {
+        let root = std::env::temp_dir().join(format!("confluence-scan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("Nested")).unwrap();
+        std::fs::write(root.join("direct.clap"), b"x").unwrap();
+        std::fs::write(root.join("Nested").join("inside.CLAP"), b"x").unwrap();
+        let bundle = root.join("Effect.vst3");
+        let binary = bundle.join("Contents").join("x86_64-win").join("Effect.vst3");
+        std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        std::fs::write(&binary, b"x").unwrap();
+        std::fs::write(root.join("Single.vst3"), b"x").unwrap();
+        std::fs::write(root.join("notes.txt"), b"x").unwrap();
+
+        let found = plugin_files(std::slice::from_ref(&root));
+        let names: Vec<String> = found.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert!(names.contains(&"direct.clap".to_string()), "{names:?}");
+        assert!(names.contains(&"inside.CLAP".to_string()), "{names:?}");
+        assert!(names.contains(&"Single.vst3".to_string()), "{names:?}");
+        assert_eq!(names.iter().filter(|n| *n == "Effect.vst3").count(), 1, "the bundle is one entry: {names:?}");
+        assert!(!found.contains(&binary), "the bundle's binary is not listed again");
+        assert!(!names.contains(&"notes.txt".to_string()), "{names:?}");
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
