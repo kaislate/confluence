@@ -118,6 +118,9 @@ pub fn published_state(
         positions: devices.positions(engine),
         midi_curves: Vec::new(),
         widget_groups: Vec::new(),
+        action_lists: Vec::new(),
+        setlist: confluence_api::SetlistState::default(),
+        midi_monitor: Vec::new(),
     }
 }
 
@@ -162,6 +165,9 @@ mod tests {
             positions: Vec::new(),
             midi_curves: Vec::new(),
             widget_groups: Vec::new(),
+            action_lists: Vec::new(),
+            setlist: confluence_api::SetlistState::default(),
+            midi_monitor: Vec::new(),
         }
     }
 

@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::{Change, LoadedPlugin, PointState, SlotState, State};
+use crate::{Change, LoadedPlugin, MidiMonitorEntry, PointState, SlotState, State, MIDI_MONITOR_CAPACITY};
 
 /// The changes that turn `old` into `new`. Version and status are not compared.
 pub fn diff(old: &State, new: &State) -> Vec<Change> {
@@ -58,6 +58,12 @@ pub fn diff(old: &State, new: &State) -> Vec<Change> {
     if old.midi_curves != new.midi_curves || old.widget_groups != new.widget_groups {
         out.push(Change::WidgetsChanged(new.midi_curves.clone(), new.widget_groups.clone()));
     }
+    if old.action_lists != new.action_lists || old.setlist != new.setlist {
+        out.push(Change::ActionsChanged(new.action_lists.clone(), new.setlist.clone()));
+    }
+    if old.midi_monitor != new.midi_monitor {
+        out.push(monitor_change(&old.midi_monitor, &new.midi_monitor));
+    }
     if old.plugins != new.plugins || old.bad_plugins != new.bad_plugins {
         out.push(Change::PluginsChanged(new.plugins.clone(), new.bad_plugins.clone()));
     }
@@ -80,6 +86,25 @@ pub fn diff(old: &State, new: &State) -> Vec<Change> {
         out.push(Change::BusPluginRemoved { bus: *bus });
     }
     out
+}
+
+/// The change that turns `old` into `new` for the MIDI monitor, which is a
+/// ring: normally entries were only appended at the end and, once full, the
+/// oldest fell off the front, so only the tail is sent instead of the whole
+/// log at every publish. A clear or a wholesale replacement is sent whole.
+fn monitor_change(old: &[MidiMonitorEntry], new: &[MidiMonitorEntry]) -> Change {
+    if new.starts_with(old) {
+        return Change::MidiMonitorAppended(new[old.len()..].to_vec());
+    }
+    // Full on both sides: old entries fell off the front. The first overlap
+    // that starts `new` says how many; appending the rest and trimming to
+    // capacity reproduces `new` exactly (any matching overlap does).
+    if old.len() == MIDI_MONITOR_CAPACITY && new.len() == MIDI_MONITOR_CAPACITY {
+        if let Some(dropped) = (1..=old.len()).find(|k| new.starts_with(&old[*k..])) {
+            return Change::MidiMonitorAppended(new[old.len() - dropped..].to_vec());
+        }
+    }
+    Change::MidiMonitorChanged(new.to_vec())
 }
 
 /// Same plugin, status and parameter list; only values and their texts differ.
@@ -134,6 +159,16 @@ impl State {
                 Change::WidgetsChanged(curves, groups) => {
                     self.midi_curves = curves.clone();
                     self.widget_groups = groups.clone();
+                }
+                Change::ActionsChanged(lists, setlist) => {
+                    self.action_lists = lists.clone();
+                    self.setlist = setlist.clone();
+                }
+                Change::MidiMonitorChanged(entries) => self.midi_monitor = entries.clone(),
+                Change::MidiMonitorAppended(entries) => {
+                    self.midi_monitor.extend(entries.iter().cloned());
+                    let excess = self.midi_monitor.len().saturating_sub(MIDI_MONITOR_CAPACITY);
+                    self.midi_monitor.drain(..excess);
                 }
                 Change::PeersChanged(peers) => self.peers = peers.clone(),
                 Change::PositionsChanged(p) => self.positions = p.clone(),
@@ -224,6 +259,9 @@ mod tests {
             positions: Vec::new(),
             midi_curves: Vec::new(),
             widget_groups: Vec::new(),
+            action_lists: Vec::new(),
+            setlist: crate::SetlistState::default(),
+            midi_monitor: Vec::new(),
         }
     }
 
@@ -299,6 +337,139 @@ mod tests {
         let mut applied = a.clone();
         applied.apply(&changes);
         assert_eq!(applied, b);
+    }
+
+    #[test]
+    fn action_and_monitor_changes_are_found_and_applied() {
+        let a = state(vec![slot(1, true)], vec![]);
+        let mut b = a.clone();
+        b.action_lists = vec![crate::ActionList {
+            name: "Intro".into(),
+            trigger: crate::Trigger::Marker("Start".into()),
+            actions: vec![crate::Action::Wait { ms: 100 }],
+        }];
+        b.setlist = crate::SetlistState {
+            songs: vec![crate::Song { name: "One".into(), parts: vec!["Verse".into()] }],
+            song: Some("One".into()),
+            part: Some("Verse".into()),
+        };
+        b.midi_monitor = vec![crate::MidiMonitorEntry {
+            at_ms: 5,
+            device: "Pad".into(),
+            channel: 1,
+            kind: crate::MidiKind::NoteOn,
+            number: 36,
+            value: 100,
+        }];
+        let changes = diff(&a, &b);
+        assert_eq!(
+            changes,
+            vec![
+                Change::ActionsChanged(b.action_lists.clone(), b.setlist.clone()),
+                Change::MidiMonitorAppended(b.midi_monitor.clone()),
+            ]
+        );
+        let mut applied = a.clone();
+        applied.apply(&changes);
+        assert_eq!(applied, b);
+        assert!(diff(&b, &b).is_empty());
+    }
+
+    fn monitor_entry(i: u64) -> crate::MidiMonitorEntry {
+        crate::MidiMonitorEntry {
+            at_ms: i,
+            device: "Pad".into(),
+            channel: 1,
+            kind: crate::MidiKind::NoteOn,
+            number: 36,
+            value: i as u8,
+        }
+    }
+
+    #[test]
+    fn the_monitor_sends_only_its_new_tail() {
+        let mut a = state(vec![], vec![]);
+        a.midi_monitor = vec![monitor_entry(1), monitor_entry(2)];
+        let mut b = a.clone();
+        b.midi_monitor.extend([monitor_entry(3), monitor_entry(4)]);
+        let changes = diff(&a, &b);
+        assert_eq!(changes, vec![Change::MidiMonitorAppended(vec![monitor_entry(3), monitor_entry(4)])]);
+        a.apply(&changes);
+        assert_eq!(a.midi_monitor, b.midi_monitor);
+        assert_eq!(diff(&b, &b), Vec::new());
+    }
+
+    #[test]
+    fn a_full_monitor_sends_only_what_was_appended() {
+        let mut a = state(vec![], vec![]);
+        a.midi_monitor = (0..MIDI_MONITOR_CAPACITY as u64).map(monitor_entry).collect();
+        let mut b = a.clone();
+        b.midi_monitor.push(monitor_entry(MIDI_MONITOR_CAPACITY as u64 + 1));
+        b.midi_monitor.remove(0);
+        let changes = diff(&a, &b);
+        assert_eq!(
+            changes,
+            vec![Change::MidiMonitorAppended(vec![monitor_entry(MIDI_MONITOR_CAPACITY as u64 + 1)])],
+            "one entry fell off the front and one was added: only the new one is sent"
+        );
+        a.apply(&changes);
+        assert_eq!(a.midi_monitor, b.midi_monitor);
+    }
+
+    #[test]
+    fn clearing_the_monitor_is_sent_whole() {
+        let mut a = state(vec![], vec![]);
+        a.midi_monitor = vec![monitor_entry(1), monitor_entry(2)];
+        let mut b = a.clone();
+        b.midi_monitor.clear();
+        let changes = diff(&a, &b);
+        assert_eq!(changes, vec![Change::MidiMonitorChanged(Vec::new())]);
+        a.apply(&changes);
+        assert!(a.midi_monitor.is_empty());
+    }
+
+    #[test]
+    fn appended_state_fields_stay_at_the_end() {
+        let a = state(vec![slot(1, true)], vec![point(0, 0, 0.0)]);
+        let mut b = a.clone();
+        b.midi_curves = vec![crate::MidiCurve {
+            control: crate::MidiControl { device: "Pad".into(), channel: 1, cc: 7 },
+            curve: crate::ScaleCurve::SCurve,
+        }];
+        b.widget_groups = vec![crate::WidgetGroup::new(
+            "G",
+            crate::WidgetKind::Gang,
+            crate::WidgetMember::direct(crate::MidiControl { device: "Pad".into(), channel: 1, cc: 7 }),
+        )];
+        b.action_lists = vec![crate::ActionList {
+            name: "Intro".into(),
+            trigger: crate::Trigger::Marker("Start".into()),
+            actions: vec![crate::Action::Wait { ms: 100 }],
+        }];
+        b.setlist = crate::SetlistState {
+            songs: vec![crate::Song { name: "One".into(), parts: vec!["Verse".into()] }],
+            song: Some("One".into()),
+            part: Some("Verse".into()),
+        };
+        b.midi_monitor = vec![monitor_entry(5)];
+        let ea = postcard::to_allocvec(&a).unwrap();
+        let eb = postcard::to_allocvec(&b).unwrap();
+        // The fields added since are exactly the encoding's tail, in order,
+        // and everything before them encodes the same: an older client decodes
+        // its own fields and stops, a newer one reads the tail it knows.
+        let tail = postcard::to_allocvec(&(
+            a.midi_curves.clone(),
+            a.widget_groups.clone(),
+            a.action_lists.clone(),
+            a.setlist.clone(),
+            a.midi_monitor.clone(),
+        ))
+        .unwrap();
+        assert!(ea.ends_with(&tail), "the appended fields are the last bytes");
+        let old = ea.len() - tail.len();
+        assert_eq!(ea[..old], eb[..old], "the fields before them encode the same");
+        assert_eq!(postcard::from_bytes::<State>(&ea).unwrap(), a);
+        assert_eq!(postcard::from_bytes::<State>(&eb).unwrap(), b);
     }
 
     #[test]

@@ -106,6 +106,7 @@ impl Engine {
     /// otherwise each binding of that control sets its route's gain (mute and
     /// phase kept; a route that is gone is left alone), then scripts run.
     pub fn midi_event(&mut self, ev: &MidiEvent) -> Vec<Command> {
+        self.monitor.record(ev, std::time::Instant::now());
         let mut out = Vec::new();
         if let [status, number, value] = ev.bytes[..] {
             if status & 0xF0 == 0xB0 {

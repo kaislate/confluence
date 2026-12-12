@@ -378,6 +378,10 @@ mod app {
         let Some(mut hub) = s.midi.take() else {
             // Injected messages still produce feedback state; there is nowhere to send it.
             let _ = s.engine.midi_feedback();
+            s.engine.take_action_midi();
+            for f in s.engine.take_action_failures() {
+                eprintln!("confluence-engine: warning: action {:?} failed: {}", f.action, f.reason);
+            }
             return;
         };
         let opened = hub.tick(Instant::now());
@@ -395,6 +399,13 @@ mod app {
             if !hub.send(&device, &bytes) {
                 s.engine.midi_unsent(&device, bytes);
             }
+        }
+        // What action lists sent to MIDI outputs.
+        for (device, bytes) in s.engine.take_action_midi() {
+            hub.send(&device, &bytes);
+        }
+        for f in s.engine.take_action_failures() {
+            eprintln!("confluence-engine: warning: action {:?} failed: {}", f.action, f.reason);
         }
         s.midi = Some(hub);
     }
@@ -417,6 +428,10 @@ mod app {
         st.midi_learning = engine.midi_learning();
         st.midi_curves = engine.midi_curves();
         st.widget_groups = engine.widget_groups().to_vec();
+        st.action_lists = engine.action_lists().to_vec();
+        st.setlist = engine.setlist_state();
+        st.midi_monitor = engine.midi_monitor();
+        st.notices.extend(engine.action_notices());
         st.scripts = engine.script_infos();
         st.scenes = engine.scene_infos();
         st.current_scene = engine.current_scene().map(String::from);
@@ -716,6 +731,13 @@ mod app {
                     publish(&mut s);
                     return Response::Error(format!("applied but not saved: {e}"));
                 }
+                // What the trigger's action lists did, after the trigger itself.
+                for c in engine.take_action_commands() {
+                    if let Err(e) = journal.append(&journal_form(engine, &c)) {
+                        publish(&mut s);
+                        return Response::Error(format!("applied but not saved: {e}"));
+                    }
+                }
                 if cmd.is_mutation()
                     || matches!(
                         cmd,
@@ -736,6 +758,8 @@ mod app {
                         | Command::CancelMidiLearn
                         | Command::ShowEditor { .. }
                         | Command::HideEditor { .. }
+                        | Command::FireMarker { .. }
+                        | Command::ClearMidiMonitor
                 ) {
                     publish(&mut s);
                 }
@@ -781,6 +805,7 @@ mod app {
         out.extend(engine.scene_commands());
         out.extend(engine.midi_commands());
         out.extend(engine.widget_commands());
+        out.extend(engine.action_commands());
         out.extend(engine.script_commands());
         out.extend(engine.color_commands());
         out.extend(engine.label_commands());
@@ -850,6 +875,11 @@ mod app {
                 // At start-up a recall lands at once: no morph before audio runs.
                 Command::RecallScene { name } => {
                     let _ = engine.recall_scene_at(name, Instant::now(), true);
+                }
+                // The part is restored without running its action lists: the
+                // actions' own changes are in the journal after it.
+                Command::SetSongPart { song, part } => {
+                    let _ = engine.restore_song_part(song, part);
                 }
                 _ => {
                     engine.handle(cmd);
@@ -1009,6 +1039,12 @@ mod app {
             next_tick = advance(next_tick, now, TICK);
             let mut s = lock(&state);
             s.engine.tick();
+            // What action lists did on this tick (waits resumed, scenes recalled).
+            for c in s.engine.take_action_commands() {
+                if let Err(e) = s.journal.append(&c) {
+                    eprintln!("confluence-engine: warning: an action was not saved: {e}");
+                }
+            }
             for p in s.engine.take_returned_processors() {
                 s.plugin_thread.reclaim(p);
             }

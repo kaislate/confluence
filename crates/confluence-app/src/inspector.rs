@@ -135,6 +135,7 @@ pub fn show(
     history: Option<&VecDeque<Option<HealthSample>>>,
     editable: bool,
     plugin_ui: &PluginUi,
+    monitor: &mut crate::midi_monitor::MonitorUi,
 ) -> Vec<Action> {
     let mut actions = Vec::new();
     let Some(state) = &view.state else {
@@ -147,6 +148,9 @@ pub fn show(
         Selection::Slot(id) => slot_panel(ui, look, view, history, state, id, plugin_ui, &mut actions),
         Selection::Block { inputs, outputs } => block_panel(ui, state, inputs, outputs, &mut actions),
     });
+    for e in crate::midi_monitor::show(ui, state, monitor, editable) {
+        actions.push(Action::Edit(e));
+    }
     actions
 }
 
@@ -792,6 +796,9 @@ mod tests {
             positions: Vec::new(),
             midi_curves: Vec::new(),
             widget_groups: Vec::new(),
+            action_lists: Vec::new(),
+            setlist: confluence_api::SetlistState::default(),
+            midi_monitor: Vec::new(),
         };
         assert_eq!(routes_of(&state, &a), 2, "0→2 (its input) and 1→1 (both)");
         assert_eq!(routes_of(&state, &b), 2, "0→2 (its output) and 3→3");
@@ -853,6 +860,9 @@ mod display_tests {
                 positions: Vec::new(),
                 midi_curves: Vec::new(),
                 widget_groups: Vec::new(),
+                action_lists: Vec::new(),
+                setlist: confluence_api::SetlistState::default(),
+                midi_monitor: Vec::new(),
             }),
             conn: ConnState::Live,
             status: None,
@@ -925,7 +935,17 @@ mod display_tests {
         {
             let mut h = Harness::new_ui(|ui| {
                 let ui_state = PluginUi { pending: &pending, loading: None };
-                out.extend(show(ui, view, &look, &sel, None, None, true, &ui_state));
+                out.extend(show(
+                    ui,
+                    view,
+                    &look,
+                    &sel,
+                    None,
+                    None,
+                    true,
+                    &ui_state,
+                    &mut crate::midi_monitor::MonitorUi::default(),
+                ));
             });
             h.run();
             setup(&mut h);
@@ -965,7 +985,7 @@ mod display_tests {
         let sel = Selection::Slot(1);
         let mut h = Harness::new_ui(|ui| {
             let ui_state = PluginUi { pending: &pending, loading: None };
-            show(ui, &view, &look, &sel, None, None, true, &ui_state);
+            show(ui, &view, &look, &sel, None, None, true, &ui_state, &mut crate::midi_monitor::MonitorUi::default());
         });
         h.run();
         assert!(h.query_by_label("Packets 1200 · lost 3 · late 1 · reordered 7").is_some());
@@ -982,7 +1002,17 @@ mod display_tests {
         {
             let mut h = Harness::new_ui(|ui| {
                 let ui_state = PluginUi { pending: &pending, loading: None };
-                out.extend(show(ui, view, &look, &sel, None, None, true, &ui_state));
+                out.extend(show(
+                    ui,
+                    view,
+                    &look,
+                    &sel,
+                    None,
+                    None,
+                    true,
+                    &ui_state,
+                    &mut crate::midi_monitor::MonitorUi::default(),
+                ));
             });
             h.run();
             h.get_by_label(label).click();
@@ -1100,7 +1130,17 @@ mod display_tests {
         {
             let mut h = Harness::new_ui(|ui| {
                 let ui_state = PluginUi { pending: &pending, loading: None };
-                out.extend(show(ui, view, &look, &sel, pt.clone(), None, true, &ui_state));
+                out.extend(show(
+                    ui,
+                    view,
+                    &look,
+                    &sel,
+                    pt.clone(),
+                    None,
+                    true,
+                    &ui_state,
+                    &mut crate::midi_monitor::MonitorUi::default(),
+                ));
             });
             h.run();
             setup(&mut h);
@@ -1208,7 +1248,17 @@ mod display_tests {
         let pending = std::collections::HashMap::new();
         let mut h = Harness::new_ui(|ui| {
             let ui_state = PluginUi { pending: &pending, loading: None };
-            show(ui, &view, &look, &Selection::None, None, None, true, &ui_state);
+            show(
+                ui,
+                &view,
+                &look,
+                &Selection::None,
+                None,
+                None,
+                true,
+                &ui_state,
+                &mut crate::midi_monitor::MonitorUi::default(),
+            );
         });
         h.run();
         assert!(h.query_by_label("1 shaped control").is_some(), "linear is not shaped");
@@ -1237,7 +1287,17 @@ mod display_tests {
             let mut h = Harness::new_ui(|ui| {
                 let pending = std::collections::HashMap::new();
                 let plugin_ui = PluginUi { pending: &pending, loading: None };
-                out.extend(show(ui, &view, &look, &sel, None, None, true, &plugin_ui));
+                out.extend(show(
+                    ui,
+                    &view,
+                    &look,
+                    &sel,
+                    None,
+                    None,
+                    true,
+                    &plugin_ui,
+                    &mut crate::midi_monitor::MonitorUi::default(),
+                ));
             });
             h.run();
             assert!(h.query_by_label("From S, all inputs").is_some());
@@ -1278,7 +1338,17 @@ mod display_tests {
             let mut h = Harness::new_ui(|ui| {
                 let pending = std::collections::HashMap::new();
                 let plugin_ui = PluginUi { pending: &pending, loading: None };
-                out.extend(show(ui, &view, &look, &sel, None, None, true, &plugin_ui));
+                out.extend(show(
+                    ui,
+                    &view,
+                    &look,
+                    &sel,
+                    None,
+                    None,
+                    true,
+                    &plugin_ui,
+                    &mut crate::midi_monitor::MonitorUi::default(),
+                ));
             });
             h.run();
             h.get_by_label("Unfold outputs").click();
@@ -1302,7 +1372,17 @@ mod display_tests {
         let mut h = Harness::new_ui(|ui| {
             let pending = std::collections::HashMap::new();
             let plugin_ui = PluginUi { pending: &pending, loading: None };
-            for a in show(ui, &view, &look, &sel, Some(pt.clone()), None, true, &plugin_ui) {
+            for a in show(
+                ui,
+                &view,
+                &look,
+                &sel,
+                Some(pt.clone()),
+                None,
+                true,
+                &plugin_ui,
+                &mut crate::midi_monitor::MonitorUi::default(),
+            ) {
                 if let Action::Edit(e) = a {
                     sent.push(e);
                 }

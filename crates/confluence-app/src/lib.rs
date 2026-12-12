@@ -2,6 +2,7 @@
 //! engine, drawn from a live `StateStore` copy; edits go through a worker
 //! thread so the window never waits on the engine.
 
+pub mod actions;
 pub mod app;
 pub mod app_icon;
 pub mod arrange;
@@ -17,6 +18,7 @@ pub mod graph;
 pub mod grid_view;
 pub mod inspector;
 pub mod matrix;
+pub mod midi_monitor;
 pub mod minimap;
 pub mod names;
 pub mod notify;
