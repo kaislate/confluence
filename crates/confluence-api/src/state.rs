@@ -93,6 +93,9 @@ pub fn diff(old: &State, new: &State) -> Vec<Change> {
     for bus in old_bp.keys().filter(|b| !new.bus_plugins.iter().any(|p| p.bus == **b)) {
         out.push(Change::BusPluginRemoved { bus: *bus });
     }
+    if old.tail != new.tail {
+        out.push(Change::TailChanged(new.tail));
+    }
     out
 }
 
@@ -220,6 +223,7 @@ impl State {
                         }
                     }
                 }
+                Change::TailChanged(t) => self.tail = *t,
             }
         }
     }
@@ -297,6 +301,7 @@ mod tests {
             current_rig: None,
             scriptlets: Vec::new(),
             scriptlet_chain: Vec::new(),
+            tail: crate::TailState::default(),
         }
     }
 
@@ -327,6 +332,19 @@ mod tests {
                 read_only: false,
             }],
         }
+    }
+
+    #[test]
+    fn tail_changes_are_found_and_applied() {
+        let a = state(vec![], vec![]);
+        let mut b = a.clone();
+        b.tail = crate::TailState { enabled: false, timeout_ms: 2500 };
+        let changes = diff(&a, &b);
+        assert_eq!(changes, vec![Change::TailChanged(b.tail)]);
+        let mut applied = a;
+        applied.apply(&changes);
+        assert_eq!(applied, b);
+        assert!(diff(&b, &b).is_empty());
     }
 
     #[test]
@@ -535,6 +553,7 @@ mod tests {
             a.current_rig.clone(),
             a.scriptlets.clone(),
             a.scriptlet_chain.clone(),
+            a.tail,
         ))
         .unwrap();
         assert!(ea.ends_with(&tail), "the appended fields are the last bytes");

@@ -125,6 +125,7 @@ pub fn published_state(
         current_rig: None,
         scriptlets: Vec::new(),
         scriptlet_chain: Vec::new(),
+        tail: engine.tail(),
     }
 }
 
@@ -176,6 +177,7 @@ mod tests {
             current_rig: None,
             scriptlets: Vec::new(),
             scriptlet_chain: Vec::new(),
+            tail: confluence_api::TailState::default(),
         }
     }
 

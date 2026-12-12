@@ -991,6 +991,7 @@ fn ctrl_3_opens_settings_and_advanced_options_start_off() {
         "Red",
         "Reduce motion",
         "Short bay titles",
+        "Keep tails on scene changes",
     ] {
         assert!(h.query_by_label(label).is_some(), "{label}");
     }

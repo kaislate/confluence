@@ -202,7 +202,6 @@ impl BusProcessor for Processor {
             let _ = reported.try_send((id, value));
         }
         output_changes.clear();
-        input_events.clear();
         output_events.clear();
 
         context.projectTimeSamples = *steady;
@@ -227,6 +226,9 @@ impl BusProcessor for Processor {
         // storage owned by this struct, sized for `frames`.
         let result = unsafe { processor.process(&mut data) };
         *steady += frames as i64;
+        // Cleared after the plugin has seen them, so MIDI queued between
+        // blocks survives to the next one.
+        input_events.clear();
 
         // The first main output bus -> the bus returns; returns past it are
         // silent.
@@ -247,6 +249,21 @@ impl BusProcessor for Processor {
             Ok(())
         } else {
             Err(ProcessError)
+        }
+    }
+
+    fn midi(&mut self, msg: &[u8]) {
+        // Queued into this block's input events (fixed storage); the list is
+        // cleared after each block so they survive to the next one. VST3 has
+        // note events only, so other MIDI messages are dropped.
+        let Some(&status) = msg.first() else { return };
+        let Some(&key) = msg.get(1) else { return };
+        let velocity = msg.get(2).copied().unwrap_or(0);
+        let channel = status & 0x0F; // VST3 channels are 0-based
+        match status & 0xF0 {
+            0x90 if velocity > 0 => self.input_events.push_note(true, channel, key, velocity),
+            0x80 | 0x90 => self.input_events.push_note(false, channel, key, velocity),
+            _ => {}
         }
     }
 

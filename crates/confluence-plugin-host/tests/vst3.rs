@@ -55,6 +55,9 @@ fn a_real_vst3_plugin_loads_processes_and_round_trips_state() {
     sends.channel_mut(0).fill(0.1);
     sends.channel_mut(1).fill(0.1);
     assert_no_alloc::assert_no_alloc(|| {
+        processor.midi(&[0x90, 60, 100]);
+        processor.process(BusIo::new(&sends, 0, &mut returns, 0, 2)).unwrap();
+        processor.midi(&[0x80, 60, 0]);
         processor.process(BusIo::new(&sends, 0, &mut returns, 0, 2)).unwrap();
     });
     assert!(link.params().iter().all(|p| !p.text.is_empty() || !p.name.is_empty()));

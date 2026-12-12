@@ -194,6 +194,7 @@ mod tests {
             current_rig: None,
             scriptlets,
             scriptlet_chain: chain.into_iter().map(String::from).collect(),
+            tail: Default::default(),
         }
     }
 

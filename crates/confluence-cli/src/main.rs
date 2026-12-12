@@ -965,6 +965,9 @@ fn render_change(c: &Change) -> String {
         Change::ScriptletsChanged(scriptlets, chain) => {
             format!("{} scriptlets, chain of {}", scriptlets.len(), chain.len())
         }
+        Change::TailChanged(t) => {
+            format!("tail: {}, timeout {:.1} s", if t.enabled { "on" } else { "off" }, t.timeout_ms as f32 / 1000.0)
+        }
     }
 }
 
@@ -1261,6 +1264,7 @@ v7  slot #3 removed"
             current_rig: None,
             scriptlets: Vec::new(),
             scriptlet_chain: Vec::new(),
+            tail: Default::default(),
         };
         let text = render_midi(&st);
         assert!(text.contains("nanoKONTROL2"), "{text}");

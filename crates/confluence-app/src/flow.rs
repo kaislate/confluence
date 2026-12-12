@@ -1402,6 +1402,7 @@ mod tests {
             current_rig: None,
             scriptlets: Vec::new(),
             scriptlet_chain: Vec::new(),
+            tail: Default::default(),
         }
     }
 

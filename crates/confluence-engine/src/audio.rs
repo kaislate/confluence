@@ -54,6 +54,11 @@ pub(crate) struct StrictEntry {
     pub side: Box<dyn StrictSide>,
 }
 
+/// The level a tail must stay under to count as silent, in dBFS.
+pub(crate) const TAIL_SILENCE_DB: f32 = -90.0;
+/// How long a tail must stay under it before its path is suspended.
+pub(crate) const TAIL_SILENCE_S: f64 = 0.25;
+
 /// The audio-thread end of an insert bus: its channels and what it runs.
 pub(crate) struct BusEntry {
     pub id: u32,
@@ -68,12 +73,24 @@ pub(crate) struct BusEntry {
     pub faulted: bool,
     /// Pass nothing, even without a processor (a plugin that failed to load).
     pub silent: bool,
+    /// A rack that moved out of a scene: its inputs are muted and it keeps
+    /// running until its output is silent (or its timeout cuts it).
+    pub draining: bool,
+    /// A drained rack: instantiated but not processing until a scene needs it.
+    pub suspended: bool,
+    /// Frames since the drain began.
+    pub drain_frames: u64,
+    /// Frames the output has been under the silence level.
+    pub silent_frames: u64,
+    /// Which drain this is: a `RackDrained` carries it so a stale one (the
+    /// rack was activated and drained again since) is ignored.
+    pub drain_generation: u64,
 }
 
 impl BusEntry {
     fn run(&mut self, sends: &PlanarBuffer, returns: &mut PlanarBuffer) {
         let (fs, fr, ch) = (self.first_send, self.first_return, self.channels);
-        if self.faulted || self.silent {
+        if self.suspended || self.faulted || self.silent {
             BusIo::new(sends, fs, returns, fr, ch).silence();
             return;
         }
@@ -89,6 +106,54 @@ impl BusEntry {
             self.faults.fetch_add(1, Ordering::Relaxed);
             self.faulted = true;
         }
+    }
+
+    /// Measures a draining block's output; `Some(())` when the drain ends
+    /// (silent long enough, or past its timeout) and the rack is suspended.
+    /// No allocation, locking or freeing.
+    fn drain_block(
+        &mut self,
+        returns: &mut PlanarBuffer,
+        frames: usize,
+        enabled: bool,
+        timeout_frames: u64,
+        silence_frames: u64,
+        silence_level: f32,
+    ) -> Option<()> {
+        if enabled {
+            let mut peak = 0.0f32;
+            for ch in self.first_return..self.first_return + self.channels {
+                for &s in returns.channel(ch) {
+                    let a = s.abs();
+                    // A NaN is not silence.
+                    let a = if a.is_nan() { f32::INFINITY } else { a };
+                    if a > peak {
+                        peak = a;
+                    }
+                }
+            }
+            if peak.is_finite() && peak <= silence_level {
+                self.silent_frames += frames as u64;
+            } else {
+                self.silent_frames = 0;
+            }
+            self.drain_frames += frames as u64;
+            let silent = self.silent_frames >= silence_frames;
+            if !silent && self.drain_frames < timeout_frames {
+                return None;
+            }
+        }
+        // Done: stop calling it and give back silence, not the last tail block.
+        // The processor is not stopped here: `stop` may not be real-time safe
+        // (a CLAP host has to stop processing), and deactivation already
+        // happens on the plugin thread when the processor is replaced or
+        // removed. A suspended processor simply stays activated and idle.
+        self.draining = false;
+        self.suspended = true;
+        for ch in self.first_return..self.first_return + self.channels {
+            returns.channel_mut(ch).fill(0.0);
+        }
+        Some(())
     }
 }
 
@@ -115,6 +180,20 @@ pub(crate) enum AudioMsg {
     RemoveTap(u32),
     /// Replace the delay compensation; the old one is returned.
     SetDelays(Box<DelayBank>),
+    /// A short MIDI message for a bus's processor (held notes, patch persist).
+    Midi {
+        bus: u32,
+        bytes: [u8; 3],
+    },
+    /// The rack on this bus left the scene: mute its inputs and let it drain.
+    DrainBus(u32),
+    /// The rack on this bus is needed again: stop draining and process.
+    ActivateBus(u32),
+    /// How tails are handled from now on.
+    SetTail {
+        enabled: bool,
+        timeout_frames: u64,
+    },
 }
 
 /// Slot state handed back to the control side (never dropped on the audio thread).
@@ -127,6 +206,12 @@ pub(crate) enum Returned {
     MeterRanges(Box<MeterRanges>),
     Tap(Box<dyn TapSide>),
     Delays(Box<DelayBank>),
+    /// A draining rack ended: its tail ran out or its timeout cut it. `drain`
+    /// is which drain (a stale one is ignored by the control side).
+    RackDrained {
+        bus: u32,
+        drain: u64,
+    },
 }
 
 /// The slot channels the audio thread meters, as (first, count) ranges.
@@ -193,6 +278,14 @@ pub struct AudioEngine {
     pub(crate) master_ppm: Arc<AtomicU64>,
     pub(crate) load: LoadMeter,
     pub(crate) meters: Metering,
+    /// Keep the outgoing path of a scene change running until silent.
+    pub(crate) tail_enabled: bool,
+    /// Longest a tail may run, in frames.
+    pub(crate) tail_timeout_frames: u64,
+    /// How long a tail must stay silent before it ends, in frames.
+    pub(crate) tail_silence_frames: u64,
+    /// The linear level under which a tail counts as silent.
+    pub(crate) tail_silence_level: f32,
 }
 
 /// Smoothing time constant of the DSP load, in seconds.
@@ -264,8 +357,10 @@ impl AudioEngine {
         }
         self.router.begin_block();
         self.plan.begin_block();
+        let (tail_enabled, tail_timeout, tail_silence_frames, tail_silence_level) =
+            (self.tail_enabled, self.tail_timeout_frames, self.tail_silence_frames, self.tail_silence_level);
         {
-            let Self { router, plan, buses, inputs, outputs, delays, .. } = self;
+            let Self { router, plan, buses, inputs, outputs, delays, returns, .. } = self;
             let steps = plan.steps();
             // The plan mixes every bus send and runs every bus before the dry
             // mix, so PDC goes in at that boundary: sends are tapped undelayed
@@ -281,7 +376,30 @@ impl AudioEngine {
                     Step::Bus(id) => {
                         // A bus not (or no longer) here is skipped: its returns stay silent.
                         if let Some(b) = buses.iter_mut().find(|b| b.id == *id) {
+                            if b.draining {
+                                // The outgoing rack's inputs are muted; its
+                                // processor still runs on what is inside it.
+                                for ch in b.first_send..b.first_send + b.channels {
+                                    outputs.channel_mut(ch).fill(0.0);
+                                }
+                            }
                             b.run(outputs, inputs);
+                            if b.draining {
+                                let frames = outputs.frames();
+                                if b.drain_block(
+                                    inputs,
+                                    frames,
+                                    tail_enabled,
+                                    tail_timeout,
+                                    tail_silence_frames,
+                                    tail_silence_level,
+                                )
+                                .is_some()
+                                {
+                                    let _ = returns
+                                        .try_send(Returned::RackDrained { bus: b.id, drain: b.drain_generation });
+                                }
+                            }
                         }
                     }
                 }
@@ -347,6 +465,10 @@ impl AudioEngine {
                     if let Some(b) = self.buses.iter_mut().find(|b| b.id == bus) {
                         let old = std::mem::replace(&mut b.processor, processor);
                         b.faulted = false;
+                        b.draining = false;
+                        b.suspended = false;
+                        b.drain_frames = 0;
+                        b.silent_frames = 0;
                         if let Some(mut old) = old {
                             old.stop();
                             self.give_back(Returned::Processor(old));
@@ -368,6 +490,45 @@ impl AudioEngine {
                 AudioMsg::SetDelays(d) => {
                     let old = std::mem::replace(&mut self.delays, d);
                     self.give_back(Returned::Delays(old));
+                }
+                AudioMsg::Midi { bus, bytes } => {
+                    // Held notes keep reaching a draining (or suspended) rack:
+                    // its processor is still there to take the note-off.
+                    if let Some(b) = self.buses.iter_mut().find(|b| b.id == bus) {
+                        // A faulted plugin is not called at all, as for audio.
+                        if !b.faulted {
+                            if let Some(p) = b.processor.as_mut() {
+                                // A plugin that panics on MIDI faults like one
+                                // that panics on audio: it is not called again.
+                                let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.midi(&bytes)));
+                                if ran.is_err() {
+                                    b.faults.fetch_add(1, Ordering::Relaxed);
+                                    b.faulted = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                AudioMsg::DrainBus(bus) => {
+                    if let Some(b) = self.buses.iter_mut().find(|b| b.id == bus) {
+                        b.drain_generation += 1;
+                        b.draining = true;
+                        b.suspended = false;
+                        b.drain_frames = 0;
+                        b.silent_frames = 0;
+                    }
+                }
+                AudioMsg::ActivateBus(bus) => {
+                    if let Some(b) = self.buses.iter_mut().find(|b| b.id == bus) {
+                        b.draining = false;
+                        b.suspended = false;
+                        b.drain_frames = 0;
+                        b.silent_frames = 0;
+                    }
+                }
+                AudioMsg::SetTail { enabled, timeout_frames } => {
+                    self.tail_enabled = enabled;
+                    self.tail_timeout_frames = timeout_frames;
                 }
                 AudioMsg::AddTap(t) => {
                     if self.taps.len() < self.taps.capacity() {

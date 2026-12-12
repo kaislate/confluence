@@ -32,6 +32,7 @@ mod colours;
 mod labels;
 mod midi_map;
 mod monitor;
+mod racks;
 mod rigs;
 mod scenes;
 mod scripts;
@@ -162,6 +163,8 @@ pub enum EngineError {
     SetlistPart(String),
     #[error("no part {1} in song {0}")]
     NoSongPart(String, String),
+    #[error("the tail timeout is 0 to 60 s")]
+    TailTime,
 }
 
 /// The engine's handle on the plugin of an insert bus (its audio side runs as
@@ -458,6 +461,28 @@ pub struct Engine {
     next_tap_id: u32,
     /// Longest compensation last sent to the audio side (0: none).
     delay_max: usize,
+    /// How scene and rack changes treat an outgoing path's tail.
+    tail: confluence_api::TailState,
+    /// The rack state of each insert bus with a processor, by bus id.
+    racks: std::collections::BTreeMap<u32, RackState>,
+    /// The drain generation of each rack: a `RackDrained` for an older one is
+    /// stale (the rack was recalled back and out again since).
+    rack_drains: std::collections::BTreeMap<u32, u64>,
+    /// Held notes, by (device, channel 1-16, note): the buses that received
+    /// the note-on. A note-off goes to them even after a scene recall moved
+    /// new notes elsewhere (patch persist).
+    held_notes: std::collections::HashMap<(String, u8, u8), Vec<u32>>,
+}
+
+/// Where a rack (an insert bus and its processor) is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RackState {
+    /// In the current scene: processing its inputs.
+    Active,
+    /// Out of the scene: its inputs are muted and it rings out.
+    Draining,
+    /// Drained: instantiated, not processing, until a scene needs it again.
+    Suspended,
 }
 
 impl Engine {
@@ -502,6 +527,10 @@ impl Engine {
                 coeff: rms_coeff(cfg.block, cfg.sample_rate, RMS_TIME_CONSTANT_S),
                 ranges: None,
             },
+            tail_enabled: true,
+            tail_timeout_frames: (cfg.sample_rate * confluence_api::DEFAULT_TAIL_MS as f64 / 1000.0) as u64,
+            tail_silence_frames: (cfg.sample_rate * crate::audio::TAIL_SILENCE_S) as u64,
+            tail_silence_level: 10f32.powf(crate::audio::TAIL_SILENCE_DB / 20.0),
         };
         let engine = Engine {
             cfg,
@@ -542,6 +571,10 @@ impl Engine {
             taps: Vec::new(),
             next_tap_id: 1,
             delay_max: 0,
+            tail: confluence_api::TailState::default(),
+            racks: std::collections::BTreeMap::new(),
+            rack_drains: std::collections::BTreeMap::new(),
+            held_notes: std::collections::HashMap::new(),
         };
         (engine, audio)
     }
@@ -737,6 +770,7 @@ impl Engine {
         };
         let faults = Arc::new(AtomicU64::new(0));
         let id = self.next_id;
+        let has_processor = processor.is_some();
         let entry = Box::new(BusEntry {
             id,
             first_send: first_output as usize,
@@ -746,6 +780,11 @@ impl Engine {
             faults: faults.clone(),
             faulted: false,
             silent: false,
+            draining: false,
+            suspended: false,
+            drain_frames: 0,
+            silent_frames: 0,
+            drain_generation: 0,
         });
         if self.to_audio.try_send(AudioMsg::AddBus(entry)).is_err() {
             self.inputs.free(first_input, ch);
@@ -764,6 +803,9 @@ impl Engine {
         self.next_id += 1;
         self.buses += 1;
         self.plan_dirty = true;
+        if has_processor {
+            self.racks.insert(id, RackState::Active);
+        }
         let state = self.state(id, &spec.name, BUS_DEVICE, ClockRole::Strict, (first_input, ch), (first_output, ch));
         self.slots.push(SlotRecord { state, stats: SlotStats::Bus(faults), color_key: None });
         Ok(id)
@@ -774,7 +816,15 @@ impl Engine {
     /// [`take_returned_processors`](Self::take_returned_processors). Clears a fault.
     pub fn set_bus_processor(&mut self, bus: u32, processor: Option<Box<dyn Processor>>) -> Result<(), EngineError> {
         self.check_bus(bus)?;
-        self.to_audio.try_send(AudioMsg::SetProcessor { bus, processor }).map_err(|_| EngineError::Busy)
+        let has = processor.is_some();
+        self.to_audio.try_send(AudioMsg::SetProcessor { bus, processor }).map_err(|_| EngineError::Busy)?;
+        if has {
+            self.racks.insert(bus, RackState::Active);
+        } else {
+            // The bus stays: keep its drain generation for a processor later.
+            self.clear_rack(bus);
+        }
+        Ok(())
     }
 
     /// A silent bus passes nothing (a plugin that could not be loaded must not
@@ -1114,6 +1164,8 @@ impl Engine {
         if new && self.buses > 0 {
             self.plan_dirty = true;
         }
+        // A route change can bring a rack back or take it out of the path.
+        self.reconcile_racks();
         Ok(())
     }
 
@@ -1349,6 +1401,7 @@ impl Engine {
             self.plan_dirty = true;
             self.plugins.remove(&id);
             self.plugin_notices.remove(&id);
+            self.forget_rack(id);
         }
         // Routes on the slot's channels go: edges between buses may change.
         self.plan_dirty |= self.buses > 0;
@@ -1383,6 +1436,8 @@ impl Engine {
         self.advance_morph(now);
         self.advance_actions(now);
         self.matrix.tick();
+        // Routes moved (a morph, a script): racks follow without a recall.
+        self.reconcile_racks();
         self.send_meter_ranges();
         self.drain_returns();
     }
@@ -1510,6 +1565,15 @@ impl Engine {
                 Returned::MeterRanges(r) => drop(r),
                 Returned::Tap(t) => drop(t),
                 Returned::Delays(d) => drop(d),
+                Returned::RackDrained { bus, drain } => {
+                    // Only the drain in progress may end: one from before an
+                    // activate (or a newer drain) is stale.
+                    if self.racks.get(&bus) == Some(&RackState::Draining)
+                        && self.rack_drains.get(&bus).copied().unwrap_or(0) == drain
+                    {
+                        self.racks.insert(bus, RackState::Suspended);
+                    }
+                }
             }
         }
     }
@@ -1637,6 +1701,7 @@ impl Engine {
                 Ok(()) => {
                     self.plan_dirty |= self.buses > 0;
                     self.scenes.route_changed(input, output);
+                    self.reconcile_racks();
                     Response::Ok
                 }
                 Err(_) => Response::Error(EngineError::OutOfRange.to_string()),
@@ -1709,6 +1774,7 @@ impl Engine {
                 self.clear_midi_monitor();
                 Response::Ok
             }
+            Command::SetTail { .. } => self.rack_command(cmd),
             Command::SetSlotColor { id, color } => match self.color_key(id) {
                 Some(key) => self.colours.set(&key, color).map_or_else(Response::Error, |()| Response::Ok),
                 None => Response::Error(format!("there is no slot {id}")),
@@ -4310,5 +4376,383 @@ mod tests {
         let mut outs: Vec<u32> = e.settled_points().iter().map(|p| p.output).collect();
         outs.sort();
         assert_eq!(outs, vec![8, 9]);
+    }
+
+    /// A feedback delay: `y[n] = x[n] + feedback * y[n - delay]`. Counts its
+    /// calls and its stop, so a test can tell draining from suspended.
+    struct FeedbackDelay {
+        line: Vec<f32>,
+        at: usize,
+        feedback: f32,
+        calls: Arc<AtomicU64>,
+        stopped: Arc<AtomicU64>,
+    }
+
+    impl FeedbackDelay {
+        fn new(delay: usize, feedback: f32) -> Self {
+            FeedbackDelay {
+                line: vec![0.0; delay.max(1)],
+                at: 0,
+                feedback,
+                calls: Arc::new(AtomicU64::new(0)),
+                stopped: Arc::new(AtomicU64::new(0)),
+            }
+        }
+    }
+
+    impl Processor for FeedbackDelay {
+        fn process(&mut self, mut io: BusIo<'_>) -> Result<(), ProcessError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            let frames = io.frames();
+            for c in 0..io.channels() {
+                for i in 0..frames {
+                    let x = io.send(c)[i];
+                    let y = x + self.feedback * self.line[self.at];
+                    self.line[self.at] = y;
+                    self.at = (self.at + 1) % self.line.len();
+                    io.ret(c)[i] = y;
+                }
+            }
+            Ok(())
+        }
+
+        fn stop(&mut self) {
+            self.stopped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Emits a constant level, never silent: only a timeout ends it.
+    struct Constant {
+        level: f32,
+        calls: Arc<AtomicU64>,
+        stopped: Arc<AtomicU64>,
+    }
+
+    impl Processor for Constant {
+        fn process(&mut self, mut io: BusIo<'_>) -> Result<(), ProcessError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            for c in 0..io.channels() {
+                io.ret(c).fill(self.level);
+            }
+            Ok(())
+        }
+
+        fn stop(&mut self) {
+            self.stopped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Records every MIDI message its rack receives.
+    struct NoteSink {
+        notes: Arc<Mutex<Vec<[u8; 3]>>>,
+    }
+
+    impl Processor for NoteSink {
+        fn process(&mut self, _io: BusIo<'_>) -> Result<(), ProcessError> {
+            Ok(())
+        }
+
+        fn midi(&mut self, msg: &[u8]) {
+            self.notes.lock().unwrap().push([msg[0], msg[1], msg.get(2).copied().unwrap_or(0)]);
+        }
+    }
+
+    fn peak(a: &AudioEngine, ch: usize) -> f32 {
+        a.outputs().channel(ch).iter().fold(0.0f32, |m, &s| m.max(s.abs()))
+    }
+
+    #[test]
+    fn the_tail_setting_round_trips_and_is_checked() {
+        let (mut e, _a) = small();
+        assert_eq!(e.tail(), confluence_api::TailState::default());
+        assert_eq!(e.handle(&Command::SetTail { enabled: false, timeout_ms: 2500 }), Response::Ok);
+        assert_eq!(e.tail(), confluence_api::TailState { enabled: false, timeout_ms: 2500 });
+        let too_long = Command::SetTail { enabled: true, timeout_ms: confluence_api::MAX_TAIL_MS + 1 };
+        assert!(matches!(e.handle(&too_long), Response::Error(_)));
+        assert_eq!(e.tail().timeout_ms, 2500, "a refused value changes nothing");
+    }
+
+    /// A rack with a feedback tail, a scene that feeds it and one that does
+    /// not: recalling the second drains it to silence, then suspends it.
+    #[test]
+    fn a_recall_drains_a_rack_to_silence_and_suspends_it() {
+        let (mut e, mut a) = small();
+        let tail = FeedbackDelay::new(1, 0.9);
+        let (calls, stopped) = (tail.calls.clone(), tail.stopped.clone());
+        let b = e.add_bus_with(&bus_at("Verb", 1, 8), Some(Box::new(tail))).unwrap();
+        route(&mut e, 0, 8);
+        route(&mut e, 8, 3);
+        e.save_scene("on", 0).unwrap();
+        e.handle(&Command::SetPoint { input: 0, output: 8, gain_db: 0.0, mute: true, invert: false });
+        e.save_scene("off", 0).unwrap();
+        assert!(e.rack_state(b).is_some(), "a processor is a rack");
+
+        e.recall_scene_at("on", Instant::now(), true).unwrap();
+        e.tick();
+        a.inputs_mut().channel_mut(0)[0] = 1.0; // an impulse into the tail
+        a.process_block(0.0);
+        assert!(peak(&a, 3) > 0.0, "the tail is ringing");
+
+        e.recall_scene_at("off", Instant::now(), true).unwrap();
+        assert_eq!(e.rack_state(b), Some(RackState::Draining));
+        let before = calls.load(Ordering::Relaxed);
+        for n in 0..12 {
+            e.tick();
+            a.process_block(1.0 + n as f64 * 0.002);
+        }
+        assert!(calls.load(Ordering::Relaxed) > before, "it keeps processing while draining");
+        assert_eq!(e.rack_state(b), Some(RackState::Draining), "not cut yet");
+
+        for n in 0..400 {
+            e.tick();
+            a.process_block(2.0 + n as f64 * 0.002);
+        }
+        assert_eq!(e.rack_state(b), Some(RackState::Suspended), "silent long enough: suspended");
+        assert_eq!(stopped.load(Ordering::Relaxed), 0, "nothing is stopped on the audio thread");
+        assert_eq!(peak(&a, 3), 0.0, "a suspended rack sends nothing");
+        let after = calls.load(Ordering::Relaxed);
+        for n in 0..10 {
+            e.tick();
+            a.process_block(3.0 + n as f64 * 0.002);
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), after, "never called again until a scene needs it");
+    }
+
+    #[test]
+    fn a_tail_timeout_cuts_a_rack_that_never_goes_silent() {
+        let (mut e, mut a) = small();
+        let drone = Constant { level: 0.5, calls: Arc::new(AtomicU64::new(0)), stopped: Arc::new(AtomicU64::new(0)) };
+        let (calls, stopped) = (drone.calls.clone(), drone.stopped.clone());
+        let b = e.add_bus_with(&bus_at("Drone", 1, 8), Some(Box::new(drone))).unwrap();
+        route(&mut e, 0, 8);
+        route(&mut e, 8, 3);
+        e.save_scene("on", 0).unwrap();
+        e.handle(&Command::SetPoint { input: 0, output: 8, gain_db: 0.0, mute: true, invert: false });
+        e.save_scene("off", 0).unwrap();
+        assert_eq!(e.handle(&Command::SetTail { enabled: true, timeout_ms: 100 }), Response::Ok);
+        e.recall_scene_at("on", Instant::now(), true).unwrap();
+        e.recall_scene_at("off", Instant::now(), true).unwrap();
+        // 100 ms of 64-frame blocks at 48 kHz is 75 blocks.
+        for n in 0..120 {
+            e.tick();
+            a.process_block(n as f64 * 0.002);
+        }
+        assert_eq!(e.rack_state(b), Some(RackState::Suspended), "the timeout ended it");
+        assert!(calls.load(Ordering::Relaxed) <= 80, "cut at the timeout: {}", calls.load(Ordering::Relaxed));
+        assert_eq!(stopped.load(Ordering::Relaxed), 0, "nothing is stopped on the audio thread");
+        assert_eq!(peak(&a, 3), 0.0, "the cut leaves silence");
+    }
+
+    #[test]
+    fn tail_off_cuts_at_once() {
+        let (mut e, mut a) = small();
+        let drone = Constant { level: 0.5, calls: Arc::new(AtomicU64::new(0)), stopped: Arc::new(AtomicU64::new(0)) };
+        let calls = drone.calls.clone();
+        let b = e.add_bus_with(&bus_at("Drone", 1, 8), Some(Box::new(drone))).unwrap();
+        route(&mut e, 0, 8);
+        route(&mut e, 8, 3);
+        e.save_scene("on", 0).unwrap();
+        e.handle(&Command::SetPoint { input: 0, output: 8, gain_db: 0.0, mute: true, invert: false });
+        e.save_scene("off", 0).unwrap();
+        assert_eq!(e.handle(&Command::SetTail { enabled: false, timeout_ms: 10_000 }), Response::Ok);
+        e.recall_scene_at("on", Instant::now(), true).unwrap();
+        e.recall_scene_at("off", Instant::now(), true).unwrap();
+        e.tick();
+        a.process_block(0.0);
+        e.tick();
+        assert_eq!(e.rack_state(b), Some(RackState::Suspended), "one block with the tail off");
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_held_note_reaches_its_old_rack_after_a_recall_and_a_new_note_the_new_one() {
+        let (mut e, mut a) = small();
+        let a_notes = Arc::new(Mutex::new(Vec::new()));
+        let b_notes = Arc::new(Mutex::new(Vec::new()));
+        let a_bus = e.add_bus_with(&bus_at("A", 1, 8), Some(Box::new(NoteSink { notes: a_notes.clone() }))).unwrap();
+        let b_bus = e.add_bus_with(&bus_at("B", 1, 12), Some(Box::new(NoteSink { notes: b_notes.clone() }))).unwrap();
+        route(&mut e, 0, 8);
+        route(&mut e, 0, 12);
+        // Scene "a" feeds A; scene "b" feeds B (the other route is muted).
+        e.handle(&Command::SetPoint { input: 0, output: 12, gain_db: 0.0, mute: true, invert: false });
+        e.save_scene("a", 0).unwrap();
+        e.handle(&Command::SetPoint { input: 0, output: 8, gain_db: 0.0, mute: true, invert: false });
+        e.handle(&Command::SetPoint { input: 0, output: 12, gain_db: 0.0, mute: false, invert: false });
+        e.save_scene("b", 0).unwrap();
+        let note = |bytes: [u8; 3]| crate::midi::MidiEvent { device: "Keys".into(), bytes: bytes.to_vec() };
+        let run = |e: &mut Engine, a: &mut AudioEngine| {
+            e.tick();
+            a.process_block(0.0);
+        };
+
+        // Scene "a": only rack A is in it.
+        e.recall_scene_at("a", Instant::now(), true).unwrap();
+        run(&mut e, &mut a);
+        assert_eq!((e.rack_state(a_bus), e.rack_state(b_bus)), (Some(RackState::Active), Some(RackState::Draining)));
+        e.midi_event(&note([0x90, 60, 100]));
+        run(&mut e, &mut a);
+
+        // Recall "b" while 60 is held, then let go of it and play a new note.
+        e.recall_scene_at("b", Instant::now(), true).unwrap();
+        e.midi_event(&note([0x80, 60, 0]));
+        e.midi_event(&note([0x90, 61, 100]));
+        run(&mut e, &mut a);
+
+        assert_eq!(
+            *a_notes.lock().unwrap(),
+            vec![[0x90, 60, 100], [0x80, 60, 0]],
+            "the held note's off reaches the rack that got its on"
+        );
+        assert_eq!(*b_notes.lock().unwrap(), vec![[0x90, 61, 100]], "a new note reaches the new rack, not the old one");
+    }
+
+    #[test]
+    fn a_suspended_rack_revives_when_a_route_feeds_it_again() {
+        let (mut e, mut a) = small();
+        let drone = Constant { level: 0.5, calls: Arc::new(AtomicU64::new(0)), stopped: Arc::new(AtomicU64::new(0)) };
+        let b = e.add_bus_with(&bus_at("Drone", 1, 8), Some(Box::new(drone))).unwrap();
+        route(&mut e, 0, 8);
+        route(&mut e, 8, 3);
+        e.save_scene("on", 0).unwrap();
+        e.handle(&Command::SetPoint { input: 0, output: 8, gain_db: 0.0, mute: true, invert: false });
+        e.save_scene("off", 0).unwrap();
+        e.handle(&Command::SetTail { enabled: false, timeout_ms: 10_000 });
+        e.recall_scene_at("off", Instant::now(), true).unwrap();
+        e.tick();
+        a.process_block(0.0);
+        e.tick();
+        assert_eq!(e.rack_state(b), Some(RackState::Suspended), "drained and suspended");
+
+        // No recall: unmuting the route alone brings it back.
+        e.handle(&Command::SetPoint { input: 0, output: 8, gain_db: 0.0, mute: false, invert: false });
+        e.tick();
+        assert_eq!(e.rack_state(b), Some(RackState::Active), "fed again: active");
+        a.inputs_mut().channel_mut(0).fill(1.0);
+        a.process_block(0.0);
+        assert!(peak(&a, 3) > 0.0, "and audible");
+    }
+
+    #[test]
+    fn a_stale_drain_end_does_not_overwrite_a_live_rack() {
+        let (mut e, mut a) = small();
+        let drone = Constant { level: 0.5, calls: Arc::new(AtomicU64::new(0)), stopped: Arc::new(AtomicU64::new(0)) };
+        let b = e.add_bus_with(&bus_at("Drone", 1, 8), Some(Box::new(drone))).unwrap();
+        route(&mut e, 0, 8);
+        route(&mut e, 8, 3);
+        e.save_scene("on", 0).unwrap();
+        e.handle(&Command::SetPoint { input: 0, output: 8, gain_db: 0.0, mute: true, invert: false });
+        e.save_scene("off", 0).unwrap();
+        e.handle(&Command::SetTail { enabled: false, timeout_ms: 10_000 });
+        e.recall_scene_at("on", Instant::now(), true).unwrap();
+        e.recall_scene_at("off", Instant::now(), true).unwrap();
+        e.tick();
+        a.process_block(0.0); // the drain is cut: its end is on its way back
+        e.recall_scene_at("on", Instant::now(), true).unwrap();
+        e.tick(); // the stale end arrives after the recall back
+        assert_eq!(e.rack_state(b), Some(RackState::Active), "the stale end is ignored");
+    }
+
+    #[test]
+    fn a_morphing_recall_drains_when_the_morph_ends() {
+        let (mut e, _a) = small();
+        let drone = Constant { level: 0.5, calls: Arc::new(AtomicU64::new(0)), stopped: Arc::new(AtomicU64::new(0)) };
+        let b = e.add_bus_with(&bus_at("Drone", 1, 8), Some(Box::new(drone))).unwrap();
+        route(&mut e, 0, 8);
+        route(&mut e, 8, 3);
+        e.save_scene("on", 0).unwrap();
+        e.handle(&Command::SetPoint { input: 0, output: 8, gain_db: 0.0, mute: true, invert: false });
+        e.save_scene("off", 100).unwrap();
+        let now = Instant::now();
+        e.recall_scene_at("on", now, true).unwrap();
+        e.recall_scene_at("off", now, false).unwrap();
+        assert_eq!(e.rack_state(b), Some(RackState::Active), "a morph keeps feeding it");
+        e.advance_morph(now + std::time::Duration::from_millis(100));
+        e.tick();
+        assert_eq!(e.rack_state(b), Some(RackState::Draining), "drained at the morph's end");
+    }
+
+    #[test]
+    fn an_instrument_rack_with_only_an_output_route_enters_and_leaves_the_scene() {
+        let (mut e, _a) = small();
+        let notes = Arc::new(Mutex::new(Vec::new()));
+        let b = e.add_bus_with(&bus_at("Inst", 1, 8), Some(Box::new(NoteSink { notes }))).unwrap();
+        route(&mut e, 8, 3); // only its return is routed: an instrument
+        e.save_scene("on", 0).unwrap();
+        e.handle(&Command::SetPoint { input: 8, output: 3, gain_db: 0.0, mute: true, invert: false });
+        e.save_scene("off", 0).unwrap();
+        e.recall_scene_at("on", Instant::now(), true).unwrap();
+        e.tick();
+        assert_eq!(e.rack_state(b), Some(RackState::Active), "its output route puts it in the scene");
+        e.recall_scene_at("off", Instant::now(), true).unwrap();
+        assert_eq!(e.rack_state(b), Some(RackState::Draining), "its output route left the scene");
+    }
+
+    #[test]
+    fn a_scene_point_whose_route_is_gone_does_not_mark_a_bus_fed() {
+        let (mut e, _a) = small();
+        let notes = Arc::new(Mutex::new(Vec::new()));
+        let b = e.add_bus_with(&bus_at("A", 1, 8), Some(Box::new(NoteSink { notes }))).unwrap();
+        route(&mut e, 0, 8);
+        e.save_scene("x", 0).unwrap();
+        e.handle(&Command::RemovePoint { input: 0, output: 8 });
+        // The scene still holds the point; recalling it must not revive the rack.
+        e.recall_scene_at("x", Instant::now(), true).unwrap();
+        assert_eq!(e.rack_state(b), Some(RackState::Draining));
+    }
+
+    #[test]
+    fn closing_a_midi_input_releases_its_held_notes() {
+        let (mut e, mut a) = small();
+        let notes = Arc::new(Mutex::new(Vec::new()));
+        e.add_bus_with(&bus_at("A", 1, 8), Some(Box::new(NoteSink { notes: notes.clone() }))).unwrap();
+        route(&mut e, 0, 8);
+        e.set_midi_inputs(vec!["Keys".into()]);
+        let note = |bytes: [u8; 3]| crate::midi::MidiEvent { device: "Keys".into(), bytes: bytes.to_vec() };
+        e.midi_event(&note([0x90, 60, 100]));
+        e.set_midi_inputs(Vec::new());
+        e.tick();
+        a.process_block(0.0);
+        assert_eq!(*notes.lock().unwrap(), vec![[0x90, 60, 100], [0x80, 60, 0]]);
+    }
+
+    #[test]
+    fn all_notes_off_releases_held_notes_even_while_learning() {
+        let (mut e, mut a) = small();
+        let notes = Arc::new(Mutex::new(Vec::new()));
+        e.add_bus_with(&bus_at("A", 1, 8), Some(Box::new(NoteSink { notes: notes.clone() }))).unwrap();
+        route(&mut e, 0, 8);
+        e.learn_midi(0, 8).unwrap();
+        let msg = |bytes: [u8; 3]| crate::midi::MidiEvent { device: "Keys".into(), bytes: bytes.to_vec() };
+        e.midi_event(&msg([0x90, 60, 100]));
+        e.midi_event(&msg([0xB0, 123, 0]));
+        e.tick();
+        a.process_block(0.0);
+        assert_eq!(*notes.lock().unwrap(), vec![[0x90, 60, 100], [0x80, 60, 0]]);
+    }
+
+    #[test]
+    fn removing_a_bus_forgets_its_held_notes() {
+        let (mut e, _a) = small();
+        let notes = Arc::new(Mutex::new(Vec::new()));
+        let b = e.add_bus_with(&bus_at("A", 1, 8), Some(Box::new(NoteSink { notes }))).unwrap();
+        route(&mut e, 0, 8);
+        e.midi_event(&crate::midi::MidiEvent { device: "Keys".into(), bytes: vec![0x90, 60, 100] });
+        assert_eq!(e.held_notes.len(), 1);
+        e.remove_slot(b).unwrap();
+        assert!(e.held_notes.is_empty(), "nothing can release a note on a rack that is gone");
+    }
+
+    #[test]
+    fn held_notes_are_capped() {
+        let (mut e, _a) = small();
+        let notes = Arc::new(Mutex::new(Vec::new()));
+        e.add_bus_with(&bus_at("A", 1, 8), Some(Box::new(NoteSink { notes }))).unwrap();
+        route(&mut e, 0, 8);
+        for i in 0..4200u32 {
+            let device = format!("Keys{}", i / 128);
+            let bytes = vec![0x90, (i % 128) as u8, 100];
+            e.midi_event(&crate::midi::MidiEvent { device, bytes });
+        }
+        assert!(e.held_notes.len() <= 4096, "capped: {}", e.held_notes.len());
     }
 }

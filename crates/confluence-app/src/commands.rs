@@ -186,6 +186,11 @@ pub enum Edit {
         name: String,
     },
     ClearMidiMonitor,
+    /// Keep an outgoing path ringing after a scene change, and for how long.
+    SetTail {
+        enabled: bool,
+        timeout_ms: u32,
+    },
 }
 
 /// What a merged, rate-limited edit is about.
@@ -265,6 +270,7 @@ impl Edit {
             Edit::SetSongPart { song, part } => Command::SetSongPart { song: song.clone(), part: part.clone() },
             Edit::FireMarker { name } => Command::FireMarker { name: name.clone() },
             Edit::ClearMidiMonitor => Command::ClearMidiMonitor,
+            Edit::SetTail { enabled, timeout_ms } => Command::SetTail { enabled: *enabled, timeout_ms: *timeout_ms },
         }
     }
 

@@ -12,7 +12,7 @@ pub use positions::*;
 pub use state::diff;
 
 /// Protocol version. Bump the major part for incompatible changes.
-pub const API_VERSION: u16 = 25;
+pub const API_VERSION: u16 = 26;
 
 /// The oldest protocol this build speaks. The pipe serves any client in
 /// `MIN_API_VERSION..=API_VERSION` (a newer engine for an older client) and
@@ -448,6 +448,13 @@ pub enum Command {
     /// Reloads the scriptlet library from disk now (it also reloads by itself
     /// when a file changes). Runtime only.
     ReloadScriptlets,
+    /// How a scene or rack change lets the outgoing path ring out: keep it
+    /// running until it is silent (or the timeout cuts it), and how long that
+    /// may take. Saved like other settings.
+    SetTail {
+        enabled: bool,
+        timeout_ms: u32,
+    },
 }
 
 /// One channel of a slot: an input or an output, 0-based.
@@ -906,6 +913,7 @@ impl Command {
                 | Command::DeleteRig { .. }
                 | Command::PutRig { .. }
                 | Command::SetScriptletChain { .. }
+                | Command::SetTail { .. }
         )
     }
 }
@@ -1239,6 +1247,27 @@ pub struct EngineStatus {
     pub xruns: u64,
 }
 
+/// The default longest tail, in milliseconds.
+pub const DEFAULT_TAIL_MS: u32 = 10_000;
+/// The longest tail a user can set, in milliseconds.
+pub const MAX_TAIL_MS: u32 = 60_000;
+
+/// How a scene or rack change treats the outgoing path's tail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TailState {
+    /// Keep the outgoing path running until it is silent (or times out);
+    /// false cuts it at once.
+    pub enabled: bool,
+    /// Longest a tail may run, in milliseconds.
+    pub timeout_ms: u32,
+}
+
+impl Default for TailState {
+    fn default() -> Self {
+        TailState { enabled: true, timeout_ms: DEFAULT_TAIL_MS }
+    }
+}
+
 /// Everything a subscriber needs to rebuild the engine's state.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct State {
@@ -1304,6 +1333,9 @@ pub struct State {
     /// The scriptlet chain, in processing order: file names in the library.
     #[serde(default)]
     pub scriptlet_chain: Vec<String>,
+    /// Tail handling for scene and rack changes.
+    #[serde(default)]
+    pub tail: TailState,
 }
 
 /// One difference between two published states.
@@ -1358,6 +1390,8 @@ pub enum Change {
     RigsChanged(Vec<RigInfo>, Option<String>),
     /// The scriptlet library and the chain changed.
     ScriptletsChanged(Vec<ScriptletInfo>, Vec<String>),
+    /// The tail setting changed.
+    TailChanged(TailState),
 }
 
 impl Change {
@@ -1370,6 +1404,7 @@ impl Change {
             Change::ActionsChanged(..) | Change::MidiMonitorChanged(..) | Change::MidiMonitorAppended(..) => 23,
             Change::RigsChanged(..) => 24,
             Change::ScriptletsChanged(..) => 25,
+            Change::TailChanged(..) => 26,
             // Every other change is in the oldest supported client's enum.
             _ => 13,
         }
@@ -1706,7 +1741,7 @@ mod tests {
         assert!(!c.is_mutation(), "positions persist in devices.json");
         let s = PositionStatus::Disabled;
         assert_eq!(postcard::from_bytes::<PositionStatus>(&postcard::to_allocvec(&s).unwrap()).unwrap(), s);
-        assert_eq!(API_VERSION, 25, "bump once per batch of appended API");
+        assert_eq!(API_VERSION, 26, "bump once per batch of appended API");
         assert_eq!(MIN_API_VERSION, 13, "a change filtered by shape() keeps the window open");
     }
 
@@ -1820,6 +1855,7 @@ mod tests {
         let appended = Change::MidiMonitorAppended(Vec::new());
         let rigs = Change::RigsChanged(Vec::new(), None);
         let scriptlets = Change::ScriptletsChanged(Vec::new(), Vec::new());
+        let tail = Change::TailChanged(TailState::default());
         let all = || {
             vec![
                 point.clone(),
@@ -1829,6 +1865,7 @@ mod tests {
                 appended.clone(),
                 rigs.clone(),
                 scriptlets.clone(),
+                tail.clone(),
             ]
         };
         assert_eq!(
@@ -1844,7 +1881,32 @@ mod tests {
         assert_eq!(
             shape(event(all()), 23),
             event(vec![point.clone(), widgets.clone(), actions.clone(), monitor.clone(), appended.clone()]),
-            "a v23 client knows the actions and monitor but not the rigs or scriptlets"
+            "a v23 client knows the actions and monitor but not the rigs, scriptlets or tail"
+        );
+        assert_eq!(
+            shape(event(all()), 24),
+            event(vec![
+                point.clone(),
+                widgets.clone(),
+                actions.clone(),
+                monitor.clone(),
+                appended.clone(),
+                rigs.clone()
+            ]),
+            "a v24 client knows the rigs but not the scriptlets or tail"
+        );
+        assert_eq!(
+            shape(event(all()), 25),
+            event(vec![
+                point.clone(),
+                widgets.clone(),
+                actions.clone(),
+                monitor.clone(),
+                appended.clone(),
+                rigs.clone(),
+                scriptlets.clone()
+            ]),
+            "a v25 client knows the scriptlets but not the tail"
         );
         assert_eq!(shape(event(all()), API_VERSION), event(all()), "the current version knows them all");
     }
@@ -1859,13 +1921,15 @@ mod tests {
         let appended = postcard::to_allocvec(&Change::MidiMonitorAppended(Vec::new())).unwrap()[0];
         let rigs = postcard::to_allocvec(&Change::RigsChanged(Vec::new(), None)).unwrap()[0];
         let scriptlets = postcard::to_allocvec(&Change::ScriptletsChanged(Vec::new(), Vec::new())).unwrap()[0];
+        let tail = postcard::to_allocvec(&Change::TailChanged(TailState::default())).unwrap()[0];
         assert_eq!(
-            (widgets, actions, monitor, appended, rigs, scriptlets),
-            (param + 1, param + 2, param + 3, param + 4, param + 5, param + 6),
+            (widgets, actions, monitor, appended, rigs, scriptlets, tail),
+            (param + 1, param + 2, param + 3, param + 4, param + 5, param + 6, param + 7),
             "every change keeps its index: older events still decode"
         );
         assert_eq!((widgets_change().since(), actions_change().since(), rigs_change().since()), (22, 23, 24));
         assert_eq!(scriptlets_change().since(), 25);
+        assert_eq!(tail_change().since(), 26);
         for c in [
             widgets_change(),
             actions_change(),
@@ -1873,6 +1937,7 @@ mod tests {
             appended_change(),
             rigs_change(),
             scriptlets_change(),
+            tail_change(),
         ] {
             assert!(c.since() <= API_VERSION, "{c:?} must fit the current version");
         }
@@ -1895,6 +1960,9 @@ mod tests {
     }
     fn scriptlets_change() -> Change {
         Change::ScriptletsChanged(Vec::new(), Vec::new())
+    }
+    fn tail_change() -> Change {
+        Change::TailChanged(TailState::default())
     }
 
     #[test]
@@ -1980,9 +2048,16 @@ mod tests {
         }
         assert!(cmds[..4].iter().all(Command::is_mutation), "lists, setlist and part are saved");
         assert!(
-            cmds[4..].iter().all(|c| !c.is_mutation()),
+            !cmds[4].is_mutation() && !cmds[5].is_mutation(),
             "firing a marker or clearing the log changes no saved state"
         );
+        // The tail setting is the newest command: after every scriptlet one.
+        let reload = postcard::to_allocvec(&Command::ReloadScriptlets).unwrap()[0];
+        let tail = Command::SetTail { enabled: true, timeout_ms: DEFAULT_TAIL_MS };
+        let b = postcard::to_allocvec(&tail).unwrap();
+        assert_eq!(b[0], reload + 1, "appended after the scriptlet commands");
+        assert_eq!(postcard::from_bytes::<Command>(&b).unwrap(), tail);
+        assert!(tail.is_mutation(), "the tail setting is saved");
         let entry = MidiMonitorEntry {
             at_ms: 12,
             device: "Pad".into(),
@@ -2115,6 +2190,7 @@ mod tests {
             current_rig: None,
             scriptlets: Vec::new(),
             scriptlet_chain: Vec::new(),
+            tail: TailState::default(),
         };
         let mut b = a.clone();
         b.rigs = vec![RigInfo { name: "Main".into(), bindings: 2, curves: 1, groups: 0 }];
@@ -2164,6 +2240,7 @@ mod tests {
             current_rig: None,
             scriptlets: Vec::new(),
             scriptlet_chain: Vec::new(),
+            tail: TailState::default(),
         };
         let mut b = a.clone();
         let control = MidiControl { device: "Pad".into(), channel: 1, cc: 7 };
@@ -2336,7 +2413,7 @@ mod tests {
         let change = Change::ScriptletsChanged(vec![info.clone()], vec![info.file.clone()]);
         let bytes = postcard::to_allocvec(&change).unwrap();
         assert_eq!(postcard::from_bytes::<Change>(&bytes).unwrap(), change);
-        assert_eq!(change.since(), API_VERSION);
+        assert_eq!(change.since(), 25, "the scriptlet change came in v25, before the tail's v26");
         let status = ScriptletStatus::Running;
         assert_eq!(postcard::from_bytes::<ScriptletStatus>(&postcard::to_allocvec(&status).unwrap()).unwrap(), status);
     }

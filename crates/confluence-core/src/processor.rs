@@ -18,6 +18,12 @@ pub trait Processor: Any + Send {
     /// goes silent and stops calling this processor.
     fn process(&mut self, io: BusIo<'_>) -> Result<(), ProcessError>;
 
+    /// A short MIDI message (1 to 3 bytes) routed to this bus: a held note
+    /// keeps reaching the rack that received its note-on, even after a scene
+    /// recall moved new notes elsewhere (patch persist). Called on the audio
+    /// thread; it must not allocate, lock or block.
+    fn midi(&mut self, _msg: &[u8]) {}
+
     /// Called on the audio thread when the processor is taken off its bus.
     fn stop(&mut self) {}
 }
