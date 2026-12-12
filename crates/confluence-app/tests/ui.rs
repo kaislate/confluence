@@ -1677,6 +1677,82 @@ fn a_selected_crosspoint_and_its_two_channels_report_the_selection() {
 /// The inspector's route controls are a fader and two latches: the fader
 /// sets the gain along its taper, and Invert latches the phase.
 #[test]
+fn the_flow_screen_shows_the_path_its_issues_and_ranked_outputs() {
+    let d = EngineDir::new("flow");
+    let _engine = Engine::spawn(&d);
+    let mut c = client(&d);
+    let (i, o) = add_vasio(&mut c, 1);
+    let add = Command::AddBus { name: "Verb".into(), channels: 2, first_input: None, first_output: None };
+    let Response::Added { ids, .. } = c.call(add).unwrap() else { panic!() };
+    let bus_id = ids[0];
+    c.call(Command::SetPoint { input: i, output: o, gain_db: 0.0, mute: false, invert: false }).unwrap();
+    let vasio_id = slots(&mut c).into_iter().find(|s| s.name == "VASIO A").unwrap().id;
+    let mut h = harness_sized(app_for(&d), 1600.0, 1000.0);
+    pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+    h.get_by_label("Flow").click();
+    pump_until(&mut h, "the flow nodes", LONG, |h| h.query_by_label("Flow input VASIO A").is_some());
+    assert!(h.query_by_label("Flow bus Verb").is_some());
+    assert!(h.query_by_label("Flow output VASIO A").is_some());
+    // The bus's two issues, each with the action that shows it.
+    pump_until(&mut h, "the bus issues", LONG, |h| {
+        h.query_all_by_label_contains("nothing sends to it").next().is_some()
+    });
+    assert!(h.query_all_by_label_contains("its return goes nowhere").next().is_some());
+    // The outputs are ranked and the clock choice is stated.
+    assert!(h.query_by_label_contains("Ranked output 1").is_some());
+    assert!(h.query_by_label("MASTER CLOCK \u{b7} INTERNAL").is_some());
+    // Clicking a node selects its slot.
+    h.get_by_label("Flow input VASIO A").click();
+    settle(&mut h);
+    assert_eq!(h.state().selection(), confluence_app::matrix::Selection::Slot(vasio_id));
+    // The issue's action focuses the bus.
+    h.get_by_label("Show bus (Verb: nothing sends to it)").click();
+    settle(&mut h);
+    assert_eq!(h.state().selection(), confluence_app::matrix::Selection::Slot(bus_id));
+    c.call(Command::Shutdown).unwrap();
+}
+
+#[test]
+fn a_route_is_dragged_between_flow_ports() {
+    let d = EngineDir::new("flow-drag");
+    let _engine = Engine::spawn(&d);
+    let mut c = client(&d);
+    let (i, o) = add_vasio(&mut c, 1);
+    let mut h = harness_fast(app_for(&d));
+    pump_until(&mut h, "the rail", LONG, |h| h.query_by_label("Flow").is_some());
+    h.get_by_label("Flow").click();
+    let from = "Flow port VASIO A \u{b7} 1  DAW out 1";
+    let to = "Flow port VASIO A \u{b7} 1  DAW in 1";
+    pump_until(&mut h, "both ports", LONG, |h| h.query_by_label(from).is_some() && h.query_by_label(to).is_some());
+    settle(&mut h);
+    let (a, b) = (h.get_by_label(from).rect().center(), h.get_by_label(to).rect().center());
+    drag(&mut h, a, b);
+    pump_until(&mut h, "the route in the engine", LONG, |_| engine_points(&mut c).contains(&(i, o)));
+    c.call(Command::Shutdown).unwrap();
+}
+
+#[test]
+fn the_flow_master_choice_can_be_handed_back_to_the_internal_clock() {
+    let d = EngineDir::new("flow-master");
+    let _engine = Engine::spawn(&d);
+    let mut c = client(&d);
+    add_vasio(&mut c, 1);
+    let asio: confluence_api::PosId = "asio:1".parse().unwrap();
+    assert!(matches!(c.call(Command::SetMaster { pos: Some(asio) }).unwrap(), Response::Applied { .. }));
+    let mut h = harness_sized(app_for(&d), 1600.0, 1000.0);
+    pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+    h.get_by_label("Flow").click();
+    pump_until(&mut h, "the master clock", LONG, |h| h.query_by_label("MASTER CLOCK \u{b7} ASIO 1").is_some());
+    h.get_by_label("Use internal clock").click();
+    let master = || {
+        let (state, _sub) = confluence_client::Subscription::connect(&d.pipe, Duration::from_secs(5)).unwrap();
+        state.positions.iter().find(|p| p.master).map(|p| p.pos)
+    };
+    pump_until(&mut h, "the internal clock", LONG, |_| master().is_none());
+    c.call(Command::Shutdown).unwrap();
+}
+
+#[test]
 fn the_inspectors_fader_and_latches_edit_the_route() {
     use eframe::egui::accesskit::{Action as AkAction, ActionData, ActionRequest, Toggled};
     let d = EngineDir::new("fader");

@@ -211,6 +211,7 @@ pub fn rack_panel_width(window_w: f32) -> f32 {
 pub enum Screen {
     Matrix,
     Devices,
+    Flow,
     Pairing,
     Settings,
 }
@@ -250,6 +251,7 @@ pub struct ConfluenceApp {
     /// Which screen the central panel shows.
     screen: Screen,
     screen_state: crate::devices_screen::ScreenState,
+    flow_state: crate::flow::ScreenState,
     pairing_state: crate::pairing_screen::ScreenState,
     /// The plugin picker, while open.
     picker: Option<crate::plugins::Picker>,
@@ -341,6 +343,7 @@ impl ConfluenceApp {
             confirm_remove: None,
             screen: Screen::Matrix,
             screen_state: crate::devices_screen::ScreenState::default(),
+            flow_state: crate::flow::ScreenState::default(),
             pairing_state: crate::pairing_screen::ScreenState::default(),
             picker: None,
             param_pending: HashMap::new(),
@@ -550,9 +553,10 @@ impl ConfluenceApp {
 
         let graphs = self.inspector_open && matches!(self.selection, Selection::Slot(_));
         self.graphs_live.store(graphs, Ordering::Relaxed);
-        // Meters are on screen on the Devices screen and in the popped-out bridge.
+        // Meters are on screen on the Devices and Flow screens and in the
+        // popped-out bridge.
         self.meters_live.store(
-            matches!(self.screen, Screen::Devices | Screen::Matrix) || self.prefs.bridge.popped,
+            matches!(self.screen, Screen::Devices | Screen::Matrix | Screen::Flow) || self.prefs.bridge.popped,
             Ordering::Relaxed,
         );
         shell::edge_resize(&ctx);
@@ -585,6 +589,7 @@ impl ConfluenceApp {
                 Screen::Devices => {
                     self.devices_screen(ui, &view);
                 }
+                Screen::Flow => self.flow_screen(ui, &view),
                 Screen::Pairing => self.pairing_screen(ui, &view),
                 Screen::Settings => {}
             }
@@ -607,18 +612,19 @@ impl ConfluenceApp {
         self.motion.end_frame(&ctx);
     }
 
-    /// Ctrl+1 / Ctrl+2 / Ctrl+3 switch screens; Ctrl+0 fits the matrix.
+    /// Ctrl+1 / Ctrl+2 / Ctrl+3 / Ctrl+4 / Ctrl+5 switch screens; Ctrl+0 fits the matrix.
     fn shortcuts(&mut self, ui: &egui::Ui) {
         if ui.ctx().memory(|m| m.focused().is_some()) {
             return;
         }
-        let (one, two, three, four, zero) = ui.input(|i| {
+        let (one, two, three, four, five, zero) = ui.input(|i| {
             let c = i.modifiers.command;
             (
                 c && i.key_pressed(Key::Num1),
                 c && i.key_pressed(Key::Num2),
                 c && i.key_pressed(Key::Num3),
                 c && i.key_pressed(Key::Num4),
+                c && i.key_pressed(Key::Num5),
                 c && i.key_pressed(Key::Num0),
             )
         });
@@ -633,6 +639,9 @@ impl ConfluenceApp {
         }
         if four {
             self.screen = Screen::Pairing;
+        }
+        if five {
+            self.screen = Screen::Flow;
         }
         if zero {
             if let Some(state) = &self.view.state {
@@ -944,6 +953,51 @@ impl ConfluenceApp {
             match a {
                 crate::devices_screen::ScreenAction::Edit(e) => self.send(e),
                 crate::devices_screen::ScreenAction::Select(id) => self.selection = Selection::Slot(id),
+            }
+        }
+    }
+
+    /// The Flow screen: the signal path as a graph, the issues the state shows,
+    /// and the outputs ranked by health.
+    fn flow_screen(&mut self, ui: &mut egui::Ui, view: &StoreView) {
+        let editable = self.live();
+        let skin = self.skin();
+        let palette = self.look.skin.slot_colors.clone();
+        let selection = self.selection;
+        let actions = egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| {
+                paint::ground(ui.painter(), ui.max_rect(), &skin);
+                let Some(state) = &view.state else {
+                    paint::etched_text(
+                        ui.painter(),
+                        ui.max_rect().center(),
+                        Align2::CENTER_CENTER,
+                        "Waiting for the engine\u{2026}",
+                        &skin,
+                        skin.ground_ink,
+                        13.0,
+                        false,
+                        0.0,
+                        0.7,
+                    );
+                    return Vec::new();
+                };
+                let views = crate::flow::Views {
+                    state,
+                    health: &view.health,
+                    meters: view.meters.as_ref(),
+                    palette: &palette,
+                    selection,
+                };
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect()));
+                crate::flow::show(&mut child, &views, &skin, &mut self.flow_state, &mut self.motion, editable)
+            })
+            .inner;
+        for a in actions {
+            match a {
+                crate::flow::FlowAction::Edit(e) => self.send(e),
+                crate::flow::FlowAction::Select(s) => self.selection = s,
             }
         }
     }

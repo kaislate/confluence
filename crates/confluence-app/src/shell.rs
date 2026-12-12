@@ -236,6 +236,7 @@ pub fn segmented(ui: &mut egui::Ui, s: &GearSkin, screen: &mut Screen) {
     let labels = [
         (Screen::Matrix, "Matrix"),
         (Screen::Devices, "Devices"),
+        (Screen::Flow, "Flow"),
         (Screen::Pairing, "Pairing"),
         (Screen::Settings, "Settings"),
     ];
