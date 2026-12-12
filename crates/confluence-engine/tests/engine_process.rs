@@ -190,16 +190,10 @@ fn hello_reports_versions_and_capabilities() {
     };
     assert_eq!(w.version, confluence_api::API_VERSION);
     assert!(w.min_version <= w.version && w.version <= w.max_version, "{w:?}");
-    for cap in [
-        Capability::Meters,
-        Capability::Plugins,
-        Capability::Scenes,
-        Capability::Scripts,
-        Capability::Midi,
-        Capability::AudioTap,
-    ] {
-        assert!(w.capabilities.contains(&cap), "{cap:?} missing: {:?}", w.capabilities);
-    }
+    // The real list, not a copy: a capability added to the engine must be
+    // advertised (and this test must see it).
+    assert_eq!(w.capabilities, confluence_engine::handshake::CAPABILITIES);
+    assert!(w.capabilities.contains(&Capability::Scriptlets));
     // A client that cannot possibly share a version is refused, not ignored.
     assert!(matches!(c.call(Command::Hello { min_version: 1000, max_version: 2000 }).unwrap(), Response::Error(_)));
     shutdown(child, &mut c);

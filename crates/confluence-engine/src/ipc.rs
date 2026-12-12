@@ -385,6 +385,7 @@ mod tests {
     impl Service for Streaming {
         fn handle(&self, cmd: &Command) -> Response {
             match cmd {
+                Command::Hello { min_version, max_version } => crate::handshake::welcome(*min_version, *max_version),
                 Command::ListPoints => Response::Points(Vec::new()),
                 _ => Response::Error("unsupported".into()),
             }
@@ -454,7 +455,14 @@ mod tests {
     #[test]
     fn a_server_without_subscriptions_refuses_them() {
         let name = unique_name("nosub");
-        let server = PipeServer::start(&name, service_fn(|_| Response::Ok)).unwrap();
+        let server = PipeServer::start(
+            &name,
+            service_fn(|cmd| match cmd {
+                Command::Hello { min_version, max_version } => crate::handshake::welcome(*min_version, *max_version),
+                _ => Response::Ok,
+            }),
+        )
+        .unwrap();
         let err = confluence_client::Subscription::connect(&name, Duration::from_secs(5)).err().unwrap();
         assert!(matches!(err, confluence_client::ClientError::Refused(_)), "{err:?}");
         server.stop();

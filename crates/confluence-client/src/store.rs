@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use confluence_api::{Change, EngineStatus, Event, MeterFrame, SlotHealth, State};
+use confluence_api::{Capability, Change, EngineStatus, Event, MeterFrame, SlotHealth, State};
 
 use crate::Subscription;
 
@@ -113,6 +113,8 @@ pub struct StoreView {
     pub snapshots: u64,
     /// The latest meter levels (only when following with meters).
     pub meters: Option<MeterFrame>,
+    /// What the engine said it can do at the last connection (its Welcome).
+    pub capabilities: Vec<Capability>,
 }
 
 /// A versioned event that did not follow the last version.
@@ -146,11 +148,17 @@ impl Store {
                 last_event: None,
                 snapshots: 0,
                 meters: None,
+                capabilities: Vec::new(),
             },
             history: Arc::default(),
             gap_pending: false,
             ever_live: false,
         }
+    }
+
+    /// What the engine can do, from the connection's Welcome.
+    pub fn capabilities(&mut self, capabilities: Vec<Capability>) {
+        self.view.capabilities = capabilities;
     }
 
     /// A (re)subscription's snapshot: replaces the state entirely and drops
@@ -312,6 +320,7 @@ impl StateStore {
                 };
                 if let Ok((snapshot, mut sub)) = connected {
                     let began = Instant::now();
+                    store.capabilities(sub.capabilities().to_vec());
                     store.snapshot(snapshot, began);
                     update(&store, Update::State);
                     while let Ok(e) = sub.recv() {

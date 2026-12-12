@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use confluence_api::{ClockRole, Command, PointState, SlotHealth, SlotState};
+use confluence_api::{Capability, ClockRole, Command, PointState, SlotHealth, SlotState};
 use confluence_client::{ConnState, StateStore, StoreView, Update};
 use eframe::egui::{self, Align, Align2, Id, Key, Layout, Pos2, Rect, Vec2};
 
@@ -757,12 +757,14 @@ impl ConfluenceApp {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     // Latching toggles, not tabs: the lit accent stays with the
                     // current screen, the one primary thing on the rail.
-                    for (open, label) in [
-                        (actions_open, "Actions…"),
-                        (scripts, "Scripts…"),
-                        (scriptlets, "Scriptlets…"),
-                        (inspector, "Inspector"),
-                    ] {
+                    let mut toggles: Vec<(&mut bool, &str)> = vec![(actions_open, "Actions…"), (scripts, "Scripts…")];
+                    // Only offer what this engine can do: an old one cannot
+                    // decode the scriptlet commands.
+                    if view.capabilities.contains(&Capability::Scriptlets) {
+                        toggles.push((scriptlets, "Scriptlets…"));
+                    }
+                    toggles.push((inspector, "Inspector"));
+                    for (open, label) in toggles {
                         let resp = paint::pill_latched(ui, label, label, *open, &skin);
                         if resp.clicked() {
                             *open = !*open;
@@ -1148,6 +1150,9 @@ impl ConfluenceApp {
             for e in edits {
                 self.send(e);
             }
+        }
+        if !view.capabilities.contains(&Capability::Scriptlets) {
+            self.scriptlets_open = false;
         }
         if let (true, Some(state)) = (self.scriptlets_open, view.state.as_ref()) {
             let editable = self.live();

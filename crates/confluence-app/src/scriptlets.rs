@@ -30,97 +30,111 @@ fn display_name(state: &State, file: &str) -> String {
 pub fn show(ui: &mut egui::Ui, state: &State, skin: &GearSkin, editable: bool) -> Vec<Edit> {
     let mut edits = Vec::new();
     ui.add_enabled_ui(editable, |ui| {
-        desk::section(ui, "Chain");
-        ui.label(RichText::new("MIDI input runs through these in order.").weak());
-        if state.scriptlet_chain.is_empty() {
-            ui.label(RichText::new("Nothing in the chain yet: add a scriptlet below.").weak());
-        }
-        for (i, file) in state.scriptlet_chain.iter().enumerate() {
-            let name = display_name(state, file);
-            ui.horizontal(|ui| {
-                ui.label(format!("{}. {name}", i + 1));
-                let up = ui.add_enabled(i > 0, egui::Button::new("Up"));
-                up.widget_info(|| WidgetInfo::labeled(WidgetType::Button, i > 0, format!("Move {name} up")));
-                if up.clicked() {
-                    let mut chain = state.scriptlet_chain.clone();
-                    chain.swap(i, i - 1);
-                    edits.push(Edit::SetScriptletChain { chain });
-                }
-                let down = ui.add_enabled(i + 1 < state.scriptlet_chain.len(), egui::Button::new("Down"));
-                down.widget_info(|| {
-                    WidgetInfo::labeled(
-                        WidgetType::Button,
-                        i + 1 < state.scriptlet_chain.len(),
-                        format!("Move {name} down"),
-                    )
-                });
-                if down.clicked() {
-                    let mut chain = state.scriptlet_chain.clone();
-                    chain.swap(i, i + 1);
-                    edits.push(Edit::SetScriptletChain { chain });
-                }
-                let remove = ui.small_button("Remove");
-                remove.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, format!("Remove {name}")));
-                if remove.clicked() {
-                    let mut chain = state.scriptlet_chain.clone();
-                    chain.remove(i);
-                    edits.push(Edit::SetScriptletChain { chain });
-                }
-            });
-        }
-        ui.separator();
-        desk::section(ui, "Library");
-        ui.horizontal(|ui| {
-            let reload = paint::pill_labeled(ui, "Reload", "Reload scriptlets", skin);
-            if reload.clicked() {
-                edits.push(Edit::ReloadScriptlets);
+        // The library can grow long (each scriptlet with its log): scroll it.
+        egui::ScrollArea::vertical().id_salt("scriptlets-window").max_height(520.0).show(ui, |ui| {
+            desk::section(ui, "Chain");
+            ui.label(RichText::new("MIDI input runs through these in order.").weak());
+            if state.scriptlet_chain.is_empty() {
+                ui.label(RichText::new("Nothing in the chain yet: add a scriptlet below.").weak());
             }
-            ui.label(
-                RichText::new(
-                    "Scriptlets are files in the Confluence scriptlets folder; changes reload by themselves.",
-                )
-                .weak(),
-            );
-        });
-        if state.scriptlets.is_empty() {
-            ui.label(RichText::new("No scriptlets found. A scriptlet is a Luau file that processes MIDI.").weak());
-        }
-        for s in &state.scriptlets {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(&s.name).strong());
-                if !s.version.is_empty() || !s.author.is_empty() {
-                    let mut by = String::new();
-                    if !s.version.is_empty() {
-                        by.push_str(&format!("v{}", s.version));
-                    }
-                    if !s.author.is_empty() {
-                        if !by.is_empty() {
-                            by.push_str(" by ");
-                        }
-                        by.push_str(&s.author);
-                    }
-                    ui.label(RichText::new(by).weak());
-                }
-                let word = ui.label(status_word(&s.status));
-                if let ScriptletStatus::Stopped(why) = &s.status {
-                    word.on_hover_text(why);
-                }
-                if !state.scriptlet_chain.contains(&s.file) {
-                    let add = ui.small_button("Add");
-                    add.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, format!("Add {}", s.name)));
-                    if add.clicked() {
+            for (i, file) in state.scriptlet_chain.iter().enumerate() {
+                let name = display_name(state, file);
+                ui.horizontal(|ui| {
+                    ui.label(format!("{}. {name}", i + 1));
+                    let up = ui.add_enabled(i > 0, egui::Button::new("Up"));
+                    up.widget_info(|| WidgetInfo::labeled(WidgetType::Button, i > 0, format!("Move {name} up")));
+                    if up.clicked() {
                         let mut chain = state.scriptlet_chain.clone();
-                        chain.push(s.file.clone());
+                        chain.swap(i, i - 1);
                         edits.push(Edit::SetScriptletChain { chain });
                     }
-                } else {
-                    ui.label(RichText::new("in the chain").weak());
-                }
-            });
-            if !s.description.is_empty() {
-                ui.label(RichText::new(&s.description).small());
+                    let down = ui.add_enabled(i + 1 < state.scriptlet_chain.len(), egui::Button::new("Down"));
+                    down.widget_info(|| {
+                        WidgetInfo::labeled(
+                            WidgetType::Button,
+                            i + 1 < state.scriptlet_chain.len(),
+                            format!("Move {name} down"),
+                        )
+                    });
+                    if down.clicked() {
+                        let mut chain = state.scriptlet_chain.clone();
+                        chain.swap(i, i + 1);
+                        edits.push(Edit::SetScriptletChain { chain });
+                    }
+                    let remove = ui.small_button("Remove");
+                    remove.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, format!("Remove {name}")));
+                    if remove.clicked() {
+                        let mut chain = state.scriptlet_chain.clone();
+                        chain.remove(i);
+                        edits.push(Edit::SetScriptletChain { chain });
+                    }
+                });
             }
-        }
+            ui.separator();
+            desk::section(ui, "Library");
+            ui.horizontal(|ui| {
+                let reload = paint::pill_labeled(ui, "Reload", "Reload scriptlets", skin);
+                if reload.clicked() {
+                    edits.push(Edit::ReloadScriptlets);
+                }
+                ui.label(
+                    RichText::new(
+                        "Scriptlets are files in the Confluence scriptlets folder; changes reload by themselves.",
+                    )
+                    .weak(),
+                );
+            });
+            if state.scriptlets.is_empty() {
+                ui.label(RichText::new("No scriptlets found. A scriptlet is a Luau file that processes MIDI.").weak());
+            }
+            for s in &state.scriptlets {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&s.name).strong());
+                    if !s.version.is_empty() || !s.author.is_empty() {
+                        let mut by = String::new();
+                        if !s.version.is_empty() {
+                            by.push_str(&format!("v{}", s.version));
+                        }
+                        if !s.author.is_empty() {
+                            if !by.is_empty() {
+                                by.push_str(" by ");
+                            }
+                            by.push_str(&s.author);
+                        }
+                        ui.label(RichText::new(by).weak());
+                    }
+                    let word = ui.label(status_word(&s.status));
+                    if let ScriptletStatus::Stopped(why) = &s.status {
+                        word.on_hover_text(why);
+                    }
+                    if !state.scriptlet_chain.contains(&s.file) {
+                        let add = ui.small_button("Add");
+                        add.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, format!("Add {}", s.name)));
+                        if add.clicked() {
+                            let mut chain = state.scriptlet_chain.clone();
+                            chain.push(s.file.clone());
+                            edits.push(Edit::SetScriptletChain { chain });
+                        }
+                    } else {
+                        ui.label(RichText::new("in the chain").weak());
+                    }
+                });
+                if !s.description.is_empty() {
+                    ui.label(RichText::new(&s.description).small());
+                }
+                if !s.log.is_empty() {
+                    egui::ScrollArea::vertical()
+                        .id_salt(format!("scriptlet-log-{}", s.file))
+                        .max_height(120.0)
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            for line in &s.log {
+                                ui.label(RichText::new(line).monospace());
+                            }
+                        });
+                }
+            }
+        });
     });
     edits
 }
@@ -221,6 +235,16 @@ mod tests {
         h.get_by_label("Remove gone.luau (missing)").click();
         h.run();
         assert_eq!(h.state(), &vec![Edit::SetScriptletChain { chain: Vec::new() }]);
+    }
+
+    #[test]
+    fn a_scriptlets_log_is_shown() {
+        let mut i = info("talk.luau", "Talk", ScriptletStatus::Running);
+        i.log = vec!["got\t7".into(), "done".into()];
+        let mut h = harness(state(vec![i], Vec::new()));
+        h.run();
+        assert!(h.query_by_label("got\t7").is_some(), "log lines are rendered");
+        assert!(h.query_by_label("done").is_some());
     }
 
     #[test]

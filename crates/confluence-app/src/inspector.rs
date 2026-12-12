@@ -874,6 +874,7 @@ mod display_tests {
             last_event: None,
             snapshots: 1,
             meters: None,
+            capabilities: Vec::new(),
         }
     }
 

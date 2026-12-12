@@ -3277,9 +3277,32 @@ mod tests {
             "{:?}",
             info.status
         );
-        // MIDI is not dead: clearing the chain lets the same control through.
+        // MIDI is not dead: the stopped scriptlet is bypassed, so the same
+        // control reaches the binding on the next event.
+        assert_eq!(e.midi_event(&cc("Pad", 1, 7, 127)).len(), 1);
         e.handle(&Command::SetScriptletChain { chain: Vec::new() });
         assert_eq!(e.midi_event(&cc("Pad", 1, 7, 127)).len(), 1);
+    }
+
+    #[test]
+    fn learning_happens_after_the_scriptlet_chain() {
+        let (mut e, _a) = small();
+        set(&mut e, 0, 1, -6.0, false);
+        assert_eq!(e.handle(&Command::LearnMidi { input: 0, output: 1 }), Response::Ok);
+        let _dir = scriptlet_chain(
+            &mut e,
+            &[(
+                "drop.luau",
+                "return { process = function(ev) if ev.kind == 'cc' and ev.number == 7 then return {} end return { ev } end }",
+            )],
+        );
+        assert!(e.midi_event(&cc("Pad", 1, 7, 90)).is_empty(), "eaten by the chain: nothing to learn");
+        assert_eq!(e.midi_learning(), Some((0, 1)), "still waiting");
+        assert!(e.midi_bindings().is_empty());
+        e.handle(&Command::SetScriptletChain { chain: Vec::new() });
+        let recorded = e.midi_event(&cc("Pad", 1, 7, 90));
+        assert_eq!(recorded, vec![Command::SetMidiBinding { binding: binding("Pad", 1, 7, 0, 1) }]);
+        assert_eq!(e.midi_learning(), None);
     }
 
     #[test]

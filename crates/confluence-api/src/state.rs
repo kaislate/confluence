@@ -3,7 +3,9 @@
 
 use std::collections::BTreeMap;
 
-use crate::{Change, LoadedPlugin, MidiMonitorEntry, PointState, SlotState, State, MIDI_MONITOR_CAPACITY};
+use crate::{
+    Change, LoadedPlugin, MidiMonitorEntry, PointState, ScriptletInfo, SlotState, State, MIDI_MONITOR_CAPACITY,
+};
 
 /// The changes that turn `old` into `new`. Version and status are not compared.
 pub fn diff(old: &State, new: &State) -> Vec<Change> {
@@ -64,7 +66,7 @@ pub fn diff(old: &State, new: &State) -> Vec<Change> {
     if old.midi_monitor != new.midi_monitor {
         out.push(monitor_change(&old.midi_monitor, &new.midi_monitor));
     }
-    if old.scriptlets != new.scriptlets || old.scriptlet_chain != new.scriptlet_chain {
+    if !same_scriptlets(&old.scriptlets, &new.scriptlets) || old.scriptlet_chain != new.scriptlet_chain {
         out.push(Change::ScriptletsChanged(new.scriptlets.clone(), new.scriptlet_chain.clone()));
     }
     if old.plugins != new.plugins || old.bad_plugins != new.bad_plugins {
@@ -89,6 +91,21 @@ pub fn diff(old: &State, new: &State) -> Vec<Change> {
         out.push(Change::BusPluginRemoved { bus: *bus });
     }
     out
+}
+
+/// Scriptlets as the diff sees them: their logs are runtime noise (a line per
+/// MIDI event would resend the whole library), so only what a client draws
+/// from counts as a change.
+fn same_scriptlets(old: &[ScriptletInfo], new: &[ScriptletInfo]) -> bool {
+    old.len() == new.len()
+        && old.iter().zip(new).all(|(a, b)| {
+            a.file == b.file
+                && a.name == b.name
+                && a.description == b.description
+                && a.author == b.author
+                && a.version == b.version
+                && a.status == b.status
+        })
 }
 
 /// The change that turns `old` into `new` for the MIDI monitor, which is a
@@ -353,6 +370,15 @@ mod tests {
         applied.apply(&changes);
         assert_eq!(applied, b);
         assert!(diff(&b, &b).is_empty());
+        // A log line alone is not a state change: it would resend the library
+        // on every MIDI event.
+        let mut logged = b.clone();
+        logged.scriptlets[0].log = vec!["a line".into()];
+        assert!(diff(&b, &logged).is_empty());
+        // Its status still is.
+        let mut stopped = b.clone();
+        stopped.scriptlets[0].status = crate::ScriptletStatus::Stopped("boom".into());
+        assert_eq!(diff(&b, &stopped).len(), 1);
     }
 
     #[test]

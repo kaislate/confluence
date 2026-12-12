@@ -42,7 +42,9 @@ pub trait Routes {
 
 pub(crate) type Log = Arc<Mutex<VecDeque<String>>>;
 
-pub(crate) fn push_log(log: &Log, mut line: String) {
+/// `line` cut to at most [`LOG_LINE_BYTES`], with "…" when it was longer:
+/// log lines and the errors scriptlets keep as their status.
+pub(crate) fn cut_line(mut line: String) -> String {
     if line.len() > LOG_LINE_BYTES {
         let mut end = LOG_LINE_BYTES;
         while !line.is_char_boundary(end) {
@@ -51,6 +53,11 @@ pub(crate) fn push_log(log: &Log, mut line: String) {
         line.truncate(end);
         line.push('…');
     }
+    line
+}
+
+pub(crate) fn push_log(log: &Log, line: String) {
+    let line = cut_line(line);
     if let Ok(mut l) = log.lock() {
         if l.len() == LOG_LINES {
             l.pop_front();

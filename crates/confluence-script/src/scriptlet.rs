@@ -12,8 +12,8 @@
 //! `process` gets one event (`device`, `channel`, `kind`, `number`, `value`,
 //! and the raw `bytes`) and returns a list of events (`{}` drops it). Like
 //! scripts, each runs in its own sandbox with a memory limit and a time
-//! budget; a scriptlet that fails passes nothing on and is reported, and the
-//! rest of MIDI carries on.
+//! budget shared by the whole chain; a scriptlet that fails is stopped and
+//! reported, a stopped one is bypassed, and the rest of MIDI carries on.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -30,15 +30,21 @@ use crate::{push_log, Log, MidiMessage, BUSY_BUDGET, CALL_BUDGET, MEMORY_LIMIT};
 pub const MAX_SOURCE: usize = confluence_api::MAX_SCRIPT_BYTES;
 /// How often the library folder is checked for changes, while MIDI flows.
 pub const RELOAD: Duration = Duration::from_secs(1);
+/// Most events one MIDI message may produce on its way through the chain:
+/// a scriptlet call stops converting past this (a multiplying chain cannot
+/// outgrow it).
+pub const MAX_OUTPUTS: usize = 64;
+/// Longest device name kept on an event a scriptlet returns, in characters.
+pub const MAX_DEVICE: usize = 128;
 
-/// Example scriptlets, written into the library folder when it has none
-/// (a folder the user keeps scriptlets in is left alone).
+/// Example scriptlets, written into the library folder when it is first made
+/// (an existing folder is left as the user keeps it).
 pub const EXAMPLES: [(&str, &str); 2] = [("transpose.luau", TRANSPOSE), ("filter.luau", FILTER)];
 
 const TRANSPOSE: &str = r#"-- A scriptlet: a small MIDI processor. It returns a table with its manifest
 -- and its process function. process gets one event and returns a list of
 -- events ({} drops it), so the chain passes them on in order.
-local state = { semitones = 0 }
+local state = { semitones = 0, offsets = {} }
 
 return {
   name = "Transpose",
@@ -53,8 +59,16 @@ return {
       state.semitones = e.value - 64
       return {}
     end
-    if e.kind == "note_on" or e.kind == "note_off" then
-      e.number = math.max(0, math.min(127, e.number + state.semitones))
+    if e.kind == "note_on" then
+      -- The offset is remembered per note: a note-off follows its note-on
+      -- even when the control moved in between (or the note would hang).
+      local n = math.max(0, math.min(127, e.number + state.semitones))
+      state.offsets[e.number] = n - e.number
+      e.number = n
+    elseif e.kind == "note_off" then
+      local offset = state.offsets[e.number] or 0
+      state.offsets[e.number] = nil
+      e.number = math.max(0, math.min(127, e.number + offset))
     end
     return { e }
   end,
@@ -74,7 +88,9 @@ return {
       state.floor = e.value
       return {}
     end
-    if (e.kind == "note_on" or e.kind == "note_off") and e.number < state.floor then
+    -- Note-offs always pass: a note-on let through by an older floor must
+    -- still be able to end (or it would hang).
+    if e.kind == "note_on" and e.number < state.floor then
       return {}
     end
     return { e }
@@ -112,15 +128,14 @@ struct Scriptlet {
     process: Option<Function>,
     /// When the current call must stop: nanoseconds after `epoch`.
     deadline: Arc<AtomicU64>,
+    /// The host's clock: every scriptlet in a chain shares one, so one
+    /// deadline covers the whole chain.
     epoch: Instant,
-    /// Time used since `window` began (reset each second).
-    used: Duration,
-    window: Instant,
     stamp: Option<Stamp>,
 }
 
 impl Scriptlet {
-    fn new(file: &str, log: Log, stamp: Option<Stamp>) -> Scriptlet {
+    fn new(file: &str, log: Log, stamp: Option<Stamp>, epoch: Instant) -> Scriptlet {
         Scriptlet {
             file: file.to_string(),
             manifest: Manifest {
@@ -132,19 +147,21 @@ impl Scriptlet {
             lua: None,
             process: None,
             deadline: Arc::new(AtomicU64::new(0)),
-            epoch: Instant::now(),
-            used: Duration::ZERO,
-            window: Instant::now(),
+            epoch,
             stamp,
         }
     }
 
-    fn arm(&self) {
-        let until = self.epoch.elapsed() + CALL_BUDGET;
-        self.deadline.store(until.as_nanos() as u64, Ordering::Relaxed);
+    fn running(&self) -> bool {
+        self.lua.is_some() && self.process.is_some()
+    }
+
+    fn arm(&self, until: u64) {
+        self.deadline.store(until, Ordering::Relaxed);
     }
 
     fn stop(&mut self, why: String) {
+        let why = crate::cut_line(why);
         push_log(&self.log, format!("stopped: {why}"));
         self.lua = None;
         self.process = None;
@@ -198,7 +215,7 @@ impl Scriptlet {
         confluence.set("log", say.clone()).map_err(|e| e.to_string())?;
         lua.globals().set("print", say).map_err(|e| e.to_string())?;
         lua.globals().set("confluence", confluence).map_err(|e| e.to_string())?;
-        self.arm();
+        self.arm(self.epoch.elapsed().as_nanos() as u64 + CALL_BUDGET.as_nanos() as u64);
         let table: Table = lua.load(source).set_name(&self.file).eval().map_err(|e| e.to_string())?;
         let field = |name: &str| table.get::<Option<String>>(name).map_err(|e| e.to_string());
         if let Some(name) = clean(field("name")?, MAX_SCRIPTLET_NAME) {
@@ -215,25 +232,16 @@ impl Scriptlet {
     }
 
     /// Feeds one event through `process`; its outputs, or why it failed.
-    fn run(&mut self, msg: &MidiMessage) -> Result<Vec<MidiMessage>, String> {
-        if self.lua.is_none() || self.process.is_none() {
+    /// `until` is the chain's deadline, in nanoseconds after the shared epoch.
+    fn run(&mut self, msg: &MidiMessage, until: u64) -> Result<Vec<MidiMessage>, String> {
+        if !self.running() {
             return Ok(Vec::new());
         }
-        self.arm();
-        let started = Instant::now();
-        let r = match (&self.lua, &self.process) {
-            (Some(lua), Some(process)) => call_process(lua, process, msg),
+        self.arm(until);
+        match (&self.lua, &self.process) {
+            (Some(lua), Some(process)) => call_process(lua, process, msg).map_err(|e| e.to_string()),
             _ => Ok(Vec::new()),
-        };
-        if started.duration_since(self.window) >= Duration::from_secs(1) {
-            (self.window, self.used) = (started, Duration::ZERO);
         }
-        self.used += started.elapsed();
-        let out = r.map_err(|e| e.to_string())?;
-        if self.used > BUSY_BUDGET {
-            return Err(format!("the scriptlet used more than {} ms of a second", BUSY_BUDGET.as_millis()));
-        }
-        Ok(out)
     }
 }
 
@@ -276,6 +284,8 @@ fn event_message(t: &Table, original: &MidiMessage) -> mlua::Result<MidiMessage>
     let (channel, kind, number, value) = describe(&original.bytes);
     let device: Option<String> = t.get("device")?;
     let device = device.filter(|d| !d.trim().is_empty()).unwrap_or_else(|| original.device.clone());
+    // Scripts can build any string: keep a bounded name, like the manifest's.
+    let device: String = device.chars().take(MAX_DEVICE).collect();
     let named: Option<String> = t.get("kind")?;
     let named = named.unwrap_or_else(|| kind.to_string());
     let channel = t.get::<Option<i64>>("channel")?.unwrap_or(i64::from(channel)).clamp(1, 16) as u8;
@@ -307,14 +317,24 @@ fn call_process(lua: &Lua, process: &Function, msg: &MidiMessage) -> mlua::Resul
             return Err(mlua::Error::runtime(format!("process returns a list of events, not {}", other.type_name())))
         }
     };
-    // A single event table is accepted as well as a list of them.
+    // A single event table is accepted as well as a list of them: one that
+    // names its event, or an empty list with any event field set (an empty
+    // table is still "drop it").
     let kind: Value = t.get("kind")?;
     let bytes: Value = t.get("bytes")?;
-    if !matches!(kind, Value::Nil) || !matches!(bytes, Value::Nil) {
+    let fields = ["device", "channel", "number", "value"];
+    let mut named = false;
+    for field in fields {
+        named |= !matches!(t.raw_get::<Value>(field)?, Value::Nil);
+    }
+    if !matches!(kind, Value::Nil) || !matches!(bytes, Value::Nil) || (t.raw_len() == 0 && named) {
         return Ok(vec![event_message(&t, msg)?]);
     }
     let mut out = Vec::new();
     for i in 1..=t.raw_len() {
+        if out.len() == MAX_OUTPUTS {
+            break;
+        }
         let Value::Table(e) = t.get::<Value>(i)? else {
             return Err(mlua::Error::runtime(format!("event {i} is not a table")));
         };
@@ -324,13 +344,32 @@ fn call_process(lua: &Lua, process: &Function, msg: &MidiMessage) -> mlua::Resul
 }
 
 /// The scriptlet library and the chain, by file name.
-#[derive(Default)]
 pub struct ScriptletHost {
     library: Option<PathBuf>,
     scriptlets: BTreeMap<String, Scriptlet>,
     chain: Vec<String>,
     /// When the library was last checked.
     scanned: Option<Instant>,
+    /// The clock chain deadlines are measured on.
+    epoch: Instant,
+    /// Time the chain used since `busy_window` began (reset each second).
+    busy: Duration,
+    busy_window: Instant,
+}
+
+impl Default for ScriptletHost {
+    fn default() -> Self {
+        let now = Instant::now();
+        ScriptletHost {
+            library: None,
+            scriptlets: BTreeMap::new(),
+            chain: Vec::new(),
+            scanned: None,
+            epoch: now,
+            busy: Duration::ZERO,
+            busy_window: now,
+        }
+    }
 }
 
 impl ScriptletHost {
@@ -338,8 +377,10 @@ impl ScriptletHost {
         ScriptletHost::default()
     }
 
-    /// Uses `dir` as the library folder: it is made (with the example
-    /// scriptlets) the first time, then loaded. The chain is kept as it is.
+    /// Uses `dir` as the library folder: a new folder is made with the
+    /// example scriptlets in it; an existing one is left as the user keeps it
+    /// (deleted examples stay deleted). Then it is loaded. The chain is kept
+    /// as it is.
     pub fn open(&mut self, dir: &Path) -> Result<(), String> {
         if self.library.as_deref() != Some(dir) {
             self.scriptlets.clear();
@@ -348,15 +389,6 @@ impl ScriptletHost {
         }
         if !dir.exists() {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        }
-        // An empty library gets the examples; one with scriptlets in it is
-        // left as the user keeps it (deleted examples stay deleted).
-        let empty = std::fs::read_dir(dir).map(|entries| {
-            !entries.flatten().any(|e| {
-                matches!(e.path().extension().and_then(|x| x.to_str()), Some(x) if x.eq_ignore_ascii_case("luau") || x.eq_ignore_ascii_case("lua"))
-            })
-        });
-        if empty.unwrap_or(false) {
             for (name, source) in EXAMPLES {
                 let path = dir.join(name);
                 std::fs::write(&path, source).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -400,7 +432,7 @@ impl ScriptletHost {
                 continue;
             }
             let log = self.scriptlets.get(&file).map(|s| s.log.clone()).unwrap_or_default();
-            let mut s = Scriptlet::new(&file, log, stamp);
+            let mut s = Scriptlet::new(&file, log, stamp, self.epoch);
             s.load(&path);
             self.scriptlets.insert(file, s);
         }
@@ -456,18 +488,44 @@ impl ScriptletHost {
     }
 
     /// Runs one MIDI message through the chain, in order; each scriptlet gets
-    /// the events the one before it returned. A scriptlet that fails passes
-    /// nothing on, is stopped (its status says why), and the rest of MIDI is
-    /// untouched.
+    /// the events the one before it returned. One deadline covers the whole
+    /// chain, so its length cannot multiply the time a message takes. A
+    /// scriptlet that fails is stopped (its status says why) and the events so
+    /// far carry on to the rest; a stopped one is bypassed, its input passing
+    /// unchanged, so it never blackholes MIDI.
     pub fn process(&mut self, msg: &MidiMessage) -> Vec<MidiMessage> {
         self.reload_if_stale(Instant::now());
+        let now = Instant::now();
+        if now.duration_since(self.busy_window) >= Duration::from_secs(1) {
+            (self.busy_window, self.busy) = (now, Duration::ZERO);
+        }
+        let deadline = now + CALL_BUDGET;
+        let until = deadline.saturating_duration_since(self.epoch).as_nanos() as u64;
         let mut events = vec![msg.clone()];
-        for file in self.chain.clone() {
+        'chain: for file in self.chain.clone() {
+            if Instant::now() >= deadline {
+                break;
+            }
             let Some(s) = self.scriptlets.get_mut(&file) else { continue };
+            if !s.running() {
+                continue;
+            }
             let mut next = Vec::new();
             for e in &events {
-                match s.run(e) {
-                    Ok(mut out) => next.append(&mut out),
+                if Instant::now() >= deadline || next.len() >= MAX_OUTPUTS {
+                    break;
+                }
+                let started = Instant::now();
+                let r = s.run(e, until);
+                self.busy += started.elapsed();
+                match r {
+                    Ok(mut out) => {
+                        if self.busy > BUSY_BUDGET {
+                            s.stop(format!("the scriptlet used more than {} ms of a second", BUSY_BUDGET.as_millis()));
+                            break 'chain;
+                        }
+                        next.append(&mut out);
+                    }
                     Err(reason) => {
                         s.stop(reason);
                         break;
@@ -495,13 +553,19 @@ mod tests {
         MidiMessage { device: "Pad".into(), bytes: vec![0xB0, cc, value] }
     }
 
+    /// The library inside a test's folder: a new folder, so examples appear.
+    fn library(dir: &Path) -> PathBuf {
+        dir.join("library")
+    }
+
     fn write(dir: &Path, file: &str, source: &str) {
-        std::fs::write(dir.join(file), source).unwrap();
+        std::fs::create_dir_all(library(dir)).unwrap();
+        std::fs::write(library(dir).join(file), source).unwrap();
     }
 
     fn host(dir: &Path, chain: &[&str]) -> ScriptletHost {
         let mut h = ScriptletHost::new();
-        h.open(dir).unwrap();
+        h.open(&library(dir)).unwrap();
         h.set_chain(chain.iter().map(|s| s.to_string()).collect()).unwrap();
         h
     }
@@ -514,7 +578,7 @@ mod tests {
     fn an_example_library_is_made_and_a_passthrough_changes_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let mut h = ScriptletHost::new();
-        h.open(dir.path()).unwrap();
+        h.open(&library(dir.path())).unwrap();
         let files: Vec<String> = h.infos().into_iter().map(|s| s.file).collect();
         assert_eq!(files, ["filter.luau", "transpose.luau"]);
         assert!(h.infos().iter().all(|s| s.status == ScriptletStatus::Running));
@@ -617,7 +681,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         write(dir.path(), "up.luau", "return { process = function(e) e.number = e.number + 12 return { e } end }");
         let mut h = host(dir.path(), &["up.luau"]);
-        std::fs::remove_file(dir.path().join("up.luau")).unwrap();
+        std::fs::remove_file(library(dir.path()).join("up.luau")).unwrap();
         h.reload();
         assert!(h.infos().is_empty());
         assert_eq!(h.chain(), ["up.luau"], "the chain is kept");
@@ -634,7 +698,137 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(1));
         let info = &h.infos()[0];
         assert!(matches!(&info.status, ScriptletStatus::Stopped(why) if why.contains("too long")), "{:?}", info.status);
-        assert!(h.process(&note(61)).is_empty(), "not called again");
+        assert_eq!(notes(&h.process(&note(61))), [61], "not called again: bypassed, MIDI carries on");
+    }
+
+    #[test]
+    fn the_examples_keep_note_offs_paired() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = host(dir.path(), &["transpose.luau"]);
+        h.process(&cc(20, 64 + 12));
+        assert_eq!(notes(&h.process(&note(60))), [72]);
+        h.process(&cc(20, 64 - 24)); // the control moves between the on and the off
+        let off = MidiMessage { device: "Pad".into(), bytes: vec![0x80, 60, 0] };
+        assert_eq!(h.process(&off)[0].bytes[1], 72, "the off follows its on, not the new offset");
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = host(dir.path(), &["filter.luau"]);
+        h.process(&cc(21, 60));
+        assert!(h.process(&note(59)).is_empty(), "below the floor");
+        h.process(&cc(21, 0)); // the floor drops
+        let off = MidiMessage { device: "Pad".into(), bytes: vec![0x80, 59, 0] };
+        assert_eq!(h.process(&off).len(), 1, "a note-off always passes");
+    }
+
+    #[test]
+    fn a_stopped_scriptlet_is_bypassed_not_a_blackhole() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "boom.luau", "return { process = function(e) error('boom') end }");
+        write(dir.path(), "pass.luau", "return { process = function(e) return { e } end }");
+        let mut h = host(dir.path(), &["boom.luau", "pass.luau"]);
+        assert!(h.process(&note(60)).is_empty(), "the failing one passes nothing on its own event");
+        assert_eq!(notes(&h.process(&note(61))), [61], "once stopped it is bypassed: MIDI keeps flowing");
+    }
+
+    #[test]
+    fn a_broken_chained_file_recovers_in_place_when_fixed() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "up.luau", "return { process = function(e) e.number = e.number + 12 return { e } end }");
+        write(dir.path(), "pass.luau", "return { process = function(e) return { e } end }");
+        let mut h = host(dir.path(), &["up.luau", "pass.luau"]);
+        assert_eq!(notes(&h.process(&note(60))), [72]);
+        write(dir.path(), "up.luau", "return { process = function(e) error('broken') end }");
+        h.reload_if_stale(Instant::now() + RELOAD);
+        assert!(h.process(&note(60)).is_empty());
+        let up = h.infos().into_iter().find(|s| s.file == "up.luau").unwrap();
+        assert!(matches!(up.status, ScriptletStatus::Stopped(_)), "{:?}", up.status);
+        write(dir.path(), "up.luau", "return { process = function(e) e.number = e.number + 24 return { e } end }");
+        h.reload_if_stale(Instant::now() + RELOAD);
+        assert_eq!(notes(&h.process(&note(60))), [84], "the fixed file runs again, chain unchanged");
+    }
+
+    #[test]
+    fn a_multiplying_chain_is_capped() {
+        let dir = tempfile::tempdir().unwrap();
+        let many = "return { process = function(e) local out = {} for i = 1, 500 do out[i] = e end return out end }";
+        write(dir.path(), "a.luau", many);
+        write(dir.path(), "b.luau", many);
+        let mut h = host(dir.path(), &["a.luau", "b.luau"]);
+        let started = Instant::now();
+        let out = h.process(&note(60));
+        assert_eq!(out.len(), MAX_OUTPUTS, "one message never becomes more than the cap");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(h.infos()[0].status, ScriptletStatus::Running, "capping is not a failure");
+    }
+
+    #[test]
+    fn a_hostile_device_name_is_truncated() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "big.luau",
+            "return { process = function(e) e.device = string.rep('x', 100000) return { e } end }",
+        );
+        let mut h = host(dir.path(), &["big.luau"]);
+        assert_eq!(h.process(&note(60))[0].device.chars().count(), MAX_DEVICE);
+    }
+
+    #[test]
+    fn one_deadline_covers_the_whole_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let busy = "return { process = function(e) local t = os.clock() while os.clock() - t < 0.015 do end return { e } end }";
+        let files: Vec<String> = (0..64).map(|i| format!("busy{i}.luau")).collect();
+        for file in &files {
+            write(dir.path(), file, busy);
+        }
+        let chain: Vec<&str> = files.iter().map(String::as_str).collect();
+        let mut h = host(dir.path(), &chain);
+        let started = Instant::now();
+        h.process(&note(60));
+        // Per-scriptlet budgets would be 64 x 15 ms; one chain deadline is not.
+        assert!(started.elapsed() < Duration::from_millis(500), "{:?}", started.elapsed());
+        assert!(h
+            .infos()
+            .iter()
+            .any(|s| matches!(&s.status, ScriptletStatus::Stopped(why) if why.contains("too long"))));
+    }
+
+    #[test]
+    fn a_single_event_with_only_fields_set_is_one_event() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "n.luau", "return { process = function(e) return { number = 60 } end }");
+        let mut h = host(dir.path(), &["n.luau"]);
+        assert_eq!(h.process(&note(50)), [note(60)], "a lone table is one event, other fields kept");
+        write(dir.path(), "drop.luau", "return { process = function(e) return {} end }");
+        h.reload();
+        h.set_chain(vec!["drop.luau".into()]).unwrap();
+        assert!(h.process(&note(50)).is_empty(), "an empty table still drops it");
+    }
+
+    #[test]
+    fn a_huge_error_is_cut_like_a_log_line() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "big.luau", "return { process = function(e) error(string.rep('x', 100000)) end }");
+        let mut h = host(dir.path(), &["big.luau"]);
+        h.process(&note(60));
+        let info = &h.infos()[0];
+        let ScriptletStatus::Stopped(why) = &info.status else { panic!("{:?}", info.status) };
+        assert!(why.chars().count() <= crate::LOG_LINE_BYTES + 1, "{}", why.chars().count());
+        assert!(why.ends_with('…'));
+    }
+
+    #[test]
+    fn deleted_examples_stay_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = ScriptletHost::new();
+        h.open(&library(dir.path())).unwrap();
+        assert_eq!(h.infos().len(), EXAMPLES.len());
+        for (name, _) in EXAMPLES {
+            std::fs::remove_file(library(dir.path()).join(name)).unwrap();
+        }
+        let mut again = ScriptletHost::new();
+        again.open(&library(dir.path())).unwrap();
+        assert!(again.infos().is_empty(), "an existing folder is left as it is");
     }
 
     #[test]
@@ -679,7 +873,7 @@ mod tests {
             "return { description = 'd', author = 'a', version = '2', process = function(e) return { e } end }",
         );
         let mut h = ScriptletHost::new();
-        h.open(dir.path()).unwrap();
+        h.open(&library(dir.path())).unwrap();
         let info = h.infos().into_iter().find(|s| s.file == "anon.luau").unwrap();
         assert_eq!(
             (info.name.as_str(), info.description.as_str(), info.author.as_str(), info.version.as_str()),
