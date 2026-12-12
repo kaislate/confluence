@@ -111,23 +111,27 @@ impl Engine {
         &self.midi.inputs
     }
 
-    /// Handles a message from a MIDI input; returns what to journal. While
-    /// learning, the first control change binds (and goes no further);
-    /// otherwise each binding of that control sets its route's gain (mute and
-    /// phase kept; a route that is gone is left alone), then scripts run.
+    /// Handles a message from a MIDI input; returns what to journal. The
+    /// scriptlet chain processes it first; then each event it returns can
+    /// bind (while learning: the first control change binds and goes no
+    /// further), drive the bindings of its control (mute and phase kept; a
+    /// route that is gone is left alone) and run the scripts. Learning after
+    /// the chain means a learned control is one the chain lets through.
     pub fn midi_event(&mut self, ev: &MidiEvent) -> Vec<Command> {
         self.monitor.record(ev, std::time::Instant::now());
         let mut out = Vec::new();
-        if let [status, number, value] = ev.bytes[..] {
-            if status & 0xF0 == 0xB0 {
-                let control: Control = (ev.device.clone(), (status & 0x0F) + 1, number);
-                if let Some(learned) = self.midi_learned(&control) {
-                    return vec![learned];
+        for ev in self.scriptlets_on_midi(ev) {
+            if let [status, number, value] = ev.bytes[..] {
+                if status & 0xF0 == 0xB0 {
+                    let control: Control = (ev.device.clone(), (status & 0x0F) + 1, number);
+                    if let Some(learned) = self.midi_learned(&control) {
+                        return vec![learned];
+                    }
+                    out.extend(self.midi_control(control, value & 0x7F));
                 }
-                out = self.midi_control(control, value & 0x7F);
             }
+            out.extend(self.scripts_on_midi(&ev));
         }
-        out.extend(self.scripts_on_midi(ev));
         out
     }
 

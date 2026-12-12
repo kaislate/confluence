@@ -962,6 +962,9 @@ fn render_change(c: &Change) -> String {
         Change::RigsChanged(rigs, current) => {
             format!("{} rigs, current: {}", rigs.len(), current.as_deref().unwrap_or("none"))
         }
+        Change::ScriptletsChanged(scriptlets, chain) => {
+            format!("{} scriptlets, chain of {}", scriptlets.len(), chain.len())
+        }
     }
 }
 
@@ -1256,6 +1259,8 @@ v7  slot #3 removed"
             midi_monitor: Vec::new(),
             rigs: Vec::new(),
             current_rig: None,
+            scriptlets: Vec::new(),
+            scriptlet_chain: Vec::new(),
         };
         let text = render_midi(&st);
         assert!(text.contains("nanoKONTROL2"), "{text}");

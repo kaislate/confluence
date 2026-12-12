@@ -126,6 +126,12 @@ pub enum Edit {
     DeleteScript {
         name: String,
     },
+    /// The whole scriptlet chain, in order (adding, reordering and removing
+    /// are all one edit).
+    SetScriptletChain {
+        chain: Vec<String>,
+    },
+    ReloadScriptlets,
     SetSlotColor {
         id: u32,
         color: Option<confluence_api::Rgb>,
@@ -228,6 +234,8 @@ impl Edit {
                 Command::SetScript { name: name.clone(), source: source.clone(), enabled: *enabled }
             }
             Edit::DeleteScript { name } => Command::DeleteScript { name: name.clone() },
+            Edit::SetScriptletChain { chain } => Command::SetScriptletChain { chain: chain.clone() },
+            Edit::ReloadScriptlets => Command::ReloadScriptlets,
             Edit::SetSlotColor { id, color } => Command::SetSlotColor { id: *id, color: *color },
             Edit::SetSceneMorph { name, morph_ms } => {
                 Command::SetSceneMorph { name: name.clone(), morph_ms: *morph_ms }
@@ -612,6 +620,18 @@ mod tests {
         assert_eq!(Edit::SaveRig { name: "Main".into() }.command(), Command::SaveRig { name: "Main".into() });
         assert_eq!(Edit::RecallRig { name: "Main".into() }.command(), Command::RecallRig { name: "Main".into() });
         assert_eq!(Edit::DeleteRig { name: "Main".into() }.command(), Command::DeleteRig { name: "Main".into() });
+    }
+
+    #[test]
+    fn scriptlet_edits_become_their_commands() {
+        let chain = Edit::SetScriptletChain { chain: vec!["transpose.luau".into(), "filter.luau".into()] };
+        assert_eq!(
+            chain.command(),
+            Command::SetScriptletChain { chain: vec!["transpose.luau".into(), "filter.luau".into()] }
+        );
+        assert_eq!(Edit::ReloadScriptlets.command(), Command::ReloadScriptlets);
+        assert_eq!(chain.point(), None);
+        assert!(!chain.is_slow());
     }
 
     #[test]

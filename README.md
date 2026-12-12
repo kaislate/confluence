@@ -68,6 +68,10 @@ A restore refuses while the engine runs, keeps the replaced files as `.previous`
 
 Front ends subscribe to the engine: they get a snapshot, then versioned change events and 10 Hz telemetry. `confluence-client`'s `StateStore` keeps a live local copy and reconnects by itself.
 
+### Scriptlets
+
+Scriptlets are small Luau MIDI processors chained on the MIDI input path. Each file in `%LOCALAPPDATA%\Confluence\scriptlets` returns a table with a manifest and a `process(event)` function; the chain, edited in the Scriptlets window, runs every MIDI input event through them in order. The folder starts with `transpose.luau` and `filter.luau`; a changed file reloads by itself, and a failing scriptlet passes nothing on and is reported without stopping MIDI.
+
 ### Taps
 
 A tap is a read-only copy of engine channels for another program (a visualizer, a recorder, a streamer), carried over the shared-memory protocol in `confluence-shm`:

@@ -159,6 +159,8 @@ mod tests {
             midi_monitor: entries,
             rigs: Vec::new(),
             current_rig: None,
+            scriptlets: Vec::new(),
+            scriptlet_chain: Vec::new(),
         }
     }
 

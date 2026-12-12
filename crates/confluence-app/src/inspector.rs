@@ -854,6 +854,8 @@ mod tests {
             midi_monitor: Vec::new(),
             rigs: Vec::new(),
             current_rig: None,
+            scriptlets: Vec::new(),
+            scriptlet_chain: Vec::new(),
         };
         assert_eq!(routes_of(&state, &a), 2, "0→2 (its input) and 1→1 (both)");
         assert_eq!(routes_of(&state, &b), 2, "0→2 (its output) and 3→3");
@@ -920,6 +922,8 @@ mod display_tests {
                 midi_monitor: Vec::new(),
                 rigs: Vec::new(),
                 current_rig: None,
+                scriptlets: Vec::new(),
+                scriptlet_chain: Vec::new(),
             }),
             conn: ConnState::Live,
             status: None,
@@ -927,6 +931,7 @@ mod display_tests {
             last_event: None,
             snapshots: 1,
             meters: None,
+            capabilities: Vec::new(),
         }
     }
 

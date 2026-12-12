@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use confluence_api::{ClockRole, Command, PointState, SlotHealth, SlotState};
+use confluence_api::{Capability, ClockRole, Command, PointState, SlotHealth, SlotState};
 use confluence_client::{ConnState, StateStore, StoreView, Update};
 use eframe::egui::{self, Align, Align2, Id, Key, Layout, Pos2, Rect, Vec2};
 
@@ -267,6 +267,7 @@ pub struct ConfluenceApp {
     monitor: crate::midi_monitor::MonitorUi,
     scripts_open: bool,
     scripts: crate::scripts::ScriptsUi,
+    scriptlets_open: bool,
     /// The gear finish (Settings), and the one egui's widgets were last styled for.
     finish: Finish,
     styled_for: Option<Finish>,
@@ -359,6 +360,7 @@ impl ConfluenceApp {
             monitor: crate::midi_monitor::MonitorUi::default(),
             scripts_open: false,
             scripts: crate::scripts::ScriptsUi::default(),
+            scriptlets_open: false,
             finish: Finish::default(),
             styled_for: None,
             prefs: crate::prefs::ViewPrefs::default(),
@@ -700,8 +702,8 @@ impl ConfluenceApp {
         }
         let motion = &mut self.motion;
         let screen = &mut self.screen;
-        let (inspector, scripts, actions_open) =
-            (&mut self.inspector_open, &mut self.scripts_open, &mut self.actions_open);
+        let (inspector, scripts, scriptlets, actions_open) =
+            (&mut self.inspector_open, &mut self.scripts_open, &mut self.scriptlets_open, &mut self.actions_open);
         egui::Panel::top("top-bar").frame(egui::Frame::NONE).exact_size(shell::RAIL_H).show_separator_line(false).show(
             ui,
             |ui| {
@@ -755,8 +757,14 @@ impl ConfluenceApp {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     // Latching toggles, not tabs: the lit accent stays with the
                     // current screen, the one primary thing on the rail.
-                    for (open, label) in [(actions_open, "Actions…"), (scripts, "Scripts…"), (inspector, "Inspector")]
-                    {
+                    let mut toggles: Vec<(&mut bool, &str)> = vec![(actions_open, "Actions…"), (scripts, "Scripts…")];
+                    // Only offer what this engine can do: an old one cannot
+                    // decode the scriptlet commands.
+                    if view.capabilities.contains(&Capability::Scriptlets) {
+                        toggles.push((scriptlets, "Scriptlets…"));
+                    }
+                    toggles.push((inspector, "Inspector"));
+                    for (open, label) in toggles {
                         let resp = paint::pill_latched(ui, label, label, *open, &skin);
                         if resp.clicked() {
                             *open = !*open;
@@ -1137,6 +1145,22 @@ impl ConfluenceApp {
                 .open(&mut self.scripts_open)
                 .default_width(520.0)
                 .show(ctx, |ui| crate::scripts::show(ui, state, scripts, editable))
+                .and_then(|r| r.inner)
+                .unwrap_or_default();
+            for e in edits {
+                self.send(e);
+            }
+        }
+        if !view.capabilities.contains(&Capability::Scriptlets) {
+            self.scriptlets_open = false;
+        }
+        if let (true, Some(state)) = (self.scriptlets_open, view.state.as_ref()) {
+            let editable = self.live();
+            let skin = self.skin();
+            let edits = egui::Window::new("Scriptlets")
+                .open(&mut self.scriptlets_open)
+                .default_width(520.0)
+                .show(ctx, |ui| crate::scriptlets::show(ui, state, &skin, editable))
                 .and_then(|r| r.inner)
                 .unwrap_or_default();
             for e in edits {

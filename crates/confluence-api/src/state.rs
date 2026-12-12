@@ -3,7 +3,9 @@
 
 use std::collections::BTreeMap;
 
-use crate::{Change, LoadedPlugin, MidiMonitorEntry, PointState, SlotState, State, MIDI_MONITOR_CAPACITY};
+use crate::{
+    Change, LoadedPlugin, MidiMonitorEntry, PointState, ScriptletInfo, SlotState, State, MIDI_MONITOR_CAPACITY,
+};
 
 /// The changes that turn `old` into `new`. Version and status are not compared.
 pub fn diff(old: &State, new: &State) -> Vec<Change> {
@@ -67,6 +69,9 @@ pub fn diff(old: &State, new: &State) -> Vec<Change> {
     if old.rigs != new.rigs || old.current_rig != new.current_rig {
         out.push(Change::RigsChanged(new.rigs.clone(), new.current_rig.clone()));
     }
+    if !same_scriptlets(&old.scriptlets, &new.scriptlets) || old.scriptlet_chain != new.scriptlet_chain {
+        out.push(Change::ScriptletsChanged(new.scriptlets.clone(), new.scriptlet_chain.clone()));
+    }
     if old.plugins != new.plugins || old.bad_plugins != new.bad_plugins {
         out.push(Change::PluginsChanged(new.plugins.clone(), new.bad_plugins.clone()));
     }
@@ -89,6 +94,21 @@ pub fn diff(old: &State, new: &State) -> Vec<Change> {
         out.push(Change::BusPluginRemoved { bus: *bus });
     }
     out
+}
+
+/// Scriptlets as the diff sees them: their logs are runtime noise (a line per
+/// MIDI event would resend the whole library), so only what a client draws
+/// from counts as a change.
+fn same_scriptlets(old: &[ScriptletInfo], new: &[ScriptletInfo]) -> bool {
+    old.len() == new.len()
+        && old.iter().zip(new).all(|(a, b)| {
+            a.file == b.file
+                && a.name == b.name
+                && a.description == b.description
+                && a.author == b.author
+                && a.version == b.version
+                && a.status == b.status
+        })
 }
 
 /// The change that turns `old` into `new` for the MIDI monitor, which is a
@@ -176,6 +196,10 @@ impl State {
                 Change::RigsChanged(rigs, current) => {
                     self.rigs = rigs.clone();
                     self.current_rig = current.clone();
+                }
+                Change::ScriptletsChanged(scriptlets, chain) => {
+                    self.scriptlets = scriptlets.clone();
+                    self.scriptlet_chain = chain.clone();
                 }
                 Change::PeersChanged(peers) => self.peers = peers.clone(),
                 Change::PositionsChanged(p) => self.positions = p.clone(),
@@ -271,6 +295,8 @@ mod tests {
             midi_monitor: Vec::new(),
             rigs: Vec::new(),
             current_rig: None,
+            scriptlets: Vec::new(),
+            scriptlet_chain: Vec::new(),
         }
     }
 
@@ -331,6 +357,37 @@ mod tests {
         let mut applied = a.clone();
         applied.apply(&changes);
         assert_eq!(applied, b);
+    }
+
+    #[test]
+    fn scriptlet_changes_are_found_and_applied() {
+        let a = state(vec![slot(1, true)], vec![]);
+        let mut b = a.clone();
+        b.scriptlets = vec![crate::ScriptletInfo {
+            file: "transpose.luau".into(),
+            name: "Transpose".into(),
+            description: "Moves notes".into(),
+            author: "Confluence".into(),
+            version: "1.0.0".into(),
+            status: crate::ScriptletStatus::Running,
+            log: Vec::new(),
+        }];
+        b.scriptlet_chain = vec!["transpose.luau".into()];
+        let changes = diff(&a, &b);
+        assert_eq!(changes, vec![Change::ScriptletsChanged(b.scriptlets.clone(), b.scriptlet_chain.clone())]);
+        let mut applied = a.clone();
+        applied.apply(&changes);
+        assert_eq!(applied, b);
+        assert!(diff(&b, &b).is_empty());
+        // A log line alone is not a state change: it would resend the library
+        // on every MIDI event.
+        let mut logged = b.clone();
+        logged.scriptlets[0].log = vec!["a line".into()];
+        assert!(diff(&b, &logged).is_empty());
+        // Its status still is.
+        let mut stopped = b.clone();
+        stopped.scriptlets[0].status = crate::ScriptletStatus::Stopped("boom".into());
+        assert_eq!(diff(&b, &stopped).len(), 1);
     }
 
     #[test]
@@ -476,6 +533,8 @@ mod tests {
             a.midi_monitor.clone(),
             a.rigs.clone(),
             a.current_rig.clone(),
+            a.scriptlets.clone(),
+            a.scriptlet_chain.clone(),
         ))
         .unwrap();
         assert!(ea.ends_with(&tail), "the appended fields are the last bytes");

@@ -123,6 +123,8 @@ pub fn published_state(
         midi_monitor: Vec::new(),
         rigs: Vec::new(),
         current_rig: None,
+        scriptlets: Vec::new(),
+        scriptlet_chain: Vec::new(),
     }
 }
 
@@ -172,6 +174,8 @@ mod tests {
             midi_monitor: Vec::new(),
             rigs: Vec::new(),
             current_rig: None,
+            scriptlets: Vec::new(),
+            scriptlet_chain: Vec::new(),
         }
     }
 
