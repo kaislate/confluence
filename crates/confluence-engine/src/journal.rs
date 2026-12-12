@@ -44,6 +44,34 @@ pub fn collapse_params(cmds: Vec<Command>) -> Vec<Command> {
     cmds.into_iter().zip(keep).filter_map(|(c, k)| k.then_some(c)).collect()
 }
 
+/// Drops every soundboard record a later one for the same pad overrides,
+/// before replay: a journaled edit is the whole pad (stored as `PutSoundPad`),
+/// so a long editing session leaves hundreds, each of which would decode the
+/// file again and queue another clip for an audio side that does not run yet
+/// (a full mailbox drops them, leaving pads that look loaded and are silent).
+/// What a pad ends as is its last record, a load or a removal; ducking keeps
+/// its last setting too.
+pub fn collapse_soundboard(cmds: Vec<Command>) -> Vec<Command> {
+    use std::collections::HashSet;
+    let mut seen: HashSet<u32> = HashSet::new();
+    let mut ducking = false;
+    let mut keep = vec![true; cmds.len()];
+    for (i, c) in cmds.iter().enumerate().rev() {
+        match c {
+            Command::LoadSoundClip { pad } | Command::PutSoundPad { pad } | Command::EditSoundPad { pad }
+                if !seen.insert(pad.id) =>
+            {
+                keep[i] = false;
+            }
+            Command::RemoveSoundClip { id } if !seen.insert(*id) => keep[i] = false,
+            Command::SetDucking { .. } if ducking => keep[i] = false,
+            Command::SetDucking { .. } => ducking = true,
+            _ => {}
+        }
+    }
+    cmds.into_iter().zip(keep).filter_map(|(c, k)| k.then_some(c)).collect()
+}
+
 pub struct Journal {
     path: PathBuf,
     file: File,
@@ -167,6 +195,27 @@ mod tests {
             collapse_params(cmds),
             vec![load(8), p(8, 2, 0.5), p(4, 1, -7.0), p(8, 1, -3.0), load(8), p(8, 1, -5.0)]
         );
+    }
+
+    /// Hundreds of edits of one pad replay as one load: the last state wins.
+    #[test]
+    fn runs_of_soundboard_edits_collapse_to_their_last_state() {
+        use confluence_api::{DuckSettings, SoundPad};
+        let pad = |id, name: &str| Command::PutSoundPad {
+            pad: Box::new(SoundPad { id, name: name.into(), path: "x.wav".into(), ..SoundPad::default() }),
+        };
+        let mut cmds = vec![pad(1, "one"), pad(2, "two")];
+        for i in 0..300 {
+            cmds.push(pad(1, &format!("one {i}")));
+        }
+        cmds.push(Command::SetDucking { ducking: DuckSettings::default() });
+        cmds.push(Command::SetDucking { ducking: DuckSettings { depth_db: -6.0, ..DuckSettings::default() } });
+        cmds.push(Command::RemoveSoundClip { id: 2 });
+        let out = collapse_soundboard(cmds);
+        assert_eq!(out.len(), 3, "{out:?}");
+        assert!(matches!(&out[0], Command::PutSoundPad { pad } if pad.id == 1 && pad.name == "one 299"));
+        assert!(matches!(&out[1], Command::SetDucking { ducking } if ducking.depth_db == -6.0));
+        assert_eq!(out[2], Command::RemoveSoundClip { id: 2 });
     }
 
     #[test]

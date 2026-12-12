@@ -31,6 +31,10 @@ pub struct SoundboardUi {
     pub path: String,
     /// The pad being edited, as the user has changed it (sent as one edit).
     draft: Option<SoundPad>,
+    /// The engine state the draft was last brought in line with: a field the
+    /// user has not touched since follows the engine (a MIDI learn, another
+    /// client), one they have keeps their value.
+    base: Option<SoundPad>,
     /// Loaded pad images, by path (`None`: it did not load).
     textures: HashMap<String, Option<TextureHandle>>,
 }
@@ -40,6 +44,7 @@ impl SoundboardUi {
     pub fn select(&mut self, pad: &SoundPad) {
         self.selected = Some(pad.id);
         self.draft = Some(pad.clone());
+        self.base = Some(pad.clone());
     }
 
     /// The draft being edited, if any.
@@ -120,6 +125,43 @@ fn rgb(c: Color32) -> [u8; 3] {
     [c.r(), c.g(), c.b()]
 }
 
+/// Brings a draft in line with the engine for every field the user has not
+/// changed since `base`: a MIDI learn (or another client's edit) is not
+/// undone by the next widget change, which sends the whole draft.
+fn resync(draft: &mut SoundPad, base: &mut SoundPad, now: &SoundPad) {
+    fn follow<T: Clone + PartialEq>(draft: &mut T, base: &T, now: &T) {
+        if draft == base {
+            *draft = now.clone();
+        }
+    }
+    follow(&mut draft.name, &base.name, &now.name);
+    follow(&mut draft.path, &base.path, &now.path);
+    follow(&mut draft.emoji, &base.emoji, &now.emoji);
+    follow(&mut draft.image, &base.image, &now.image);
+    follow(&mut draft.category, &base.category, &now.category);
+    follow(&mut draft.color, &base.color, &now.color);
+    follow(&mut draft.gain_db, &base.gain_db, &now.gain_db);
+    follow(&mut draft.pan, &base.pan, &now.pan);
+    follow(&mut draft.fade_in_ms, &base.fade_in_ms, &now.fade_in_ms);
+    follow(&mut draft.fade_out_ms, &base.fade_out_ms, &now.fade_out_ms);
+    follow(&mut draft.start_frame, &base.start_frame, &now.start_frame);
+    follow(&mut draft.end_frame, &base.end_frame, &now.end_frame);
+    follow(&mut draft.mode, &base.mode, &now.mode);
+    follow(&mut draft.channel, &base.channel, &now.channel);
+    follow(&mut draft.shortcut, &base.shortcut, &now.shortcut);
+    follow(&mut draft.midi, &base.midi, &now.midi);
+    follow(&mut draft.send_bus, &base.send_bus, &now.send_bus);
+    follow(&mut draft.send_db, &base.send_db, &now.send_db);
+    follow(&mut draft.speed, &base.speed, &now.speed);
+    follow(&mut draft.duck, &base.duck, &now.duck);
+    // The clip's shape is the engine's alone: never sent back from the draft.
+    draft.frames = now.frames;
+    if draft.peaks != now.peaks {
+        draft.peaks = now.peaks.clone();
+    }
+    *base = now.clone();
+}
+
 /// Draws the soundboard window's contents; returns what the user asked for.
 pub fn show(ui: &mut egui::Ui, state: &State, sb: &mut SoundboardUi, skin: &GearSkin, editable: bool) -> Vec<Edit> {
     let mut edits = Vec::new();
@@ -135,6 +177,13 @@ pub fn show(ui: &mut egui::Ui, state: &State, sb: &mut SoundboardUi, skin: &Gear
                 sb.select(p);
             }
         }
+    }
+    // Fields the user has not touched follow the engine (a learned MIDI
+    // control is not erased by the next edit of another field).
+    if let (Some(draft), Some(base), Some(now)) =
+        (sb.draft.as_mut(), sb.base.as_mut(), sb.selected.and_then(|id| board.pads.iter().find(|p| p.id == id)))
+    {
+        resync(draft, base, now);
     }
 
     // A file dropped on the window becomes a pad.
@@ -429,10 +478,16 @@ pub fn show(ui: &mut egui::Ui, state: &State, sb: &mut SoundboardUi, skin: &Gear
     }
     if changed {
         edits.push(Edit::EditSoundPad { pad: Box::new(draft.clone()) });
+        // What was sent is the new baseline: later engine changes to these
+        // fields are the user's own edit coming back, not someone else's.
+        if let Some(base) = sb.base.as_mut() {
+            *base = draft.clone();
+        }
     }
     if removed {
         sb.selected = None;
         sb.draft = None;
+        sb.base = None;
     }
     edits
 }
@@ -611,5 +666,28 @@ mod tests {
         assert!(pad_line(&p).contains("Horn"));
         assert_eq!(click_mode(PlayMode::Queue), "Queue");
         assert_eq!(control_label(&MidiControl { device: "Pad".into(), channel: 2, cc: 7 }), "CC 7 · ch 2 · Pad");
+    }
+
+    #[test]
+    fn an_untouched_field_follows_the_engine_but_an_edited_one_does_not() {
+        let mut ui = SoundboardUi::default();
+        let p = pad(7, "Horn", "Funnies");
+        ui.select(&p);
+        let control = MidiControl { device: "Pad".into(), channel: 1, cc: 36 };
+        // The engine learned a MIDI control while the user turns the pan.
+        let mut now = p.clone();
+        now.midi = Some(control.clone());
+        let draft = ui.draft.as_mut().unwrap();
+        draft.pan = 0.5;
+        resync(draft, ui.base.as_mut().unwrap(), &now);
+        assert_eq!(draft.midi, Some(control.clone()), "the learned control is not erased");
+        assert_eq!(draft.pan, 0.5, "the user's edit stays");
+        // That edit landed; another client now moves the pan: it follows.
+        now.pan = 0.5;
+        resync(ui.draft.as_mut().unwrap(), ui.base.as_mut().unwrap(), &now);
+        now.pan = -0.25;
+        resync(ui.draft.as_mut().unwrap(), ui.base.as_mut().unwrap(), &now);
+        assert_eq!(ui.draft().unwrap().pan, -0.25);
+        assert_eq!(ui.draft().unwrap().midi, Some(control));
     }
 }

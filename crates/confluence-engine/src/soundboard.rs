@@ -8,11 +8,11 @@
 //! ending a clip never allocates, locks or frees. A clip that is removed goes
 //! back to the control side to be dropped there.
 
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 use confluence_api::{
-    DuckSettings, MidiControl, PlayMode, SoundPad, SoundboardState, MAX_SOUND_CATEGORY, MAX_SOUND_NAME, MAX_SOUND_PADS,
-    SOUNDBOARD_CHANNELS,
+    Command, DuckSettings, MidiControl, PlayMode, SoundPad, SoundboardState, MAX_SOUND_CATEGORY, MAX_SOUND_NAME,
+    MAX_SOUND_PADS, SOUNDBOARD_CHANNELS,
 };
 use confluence_core::buffer::PlanarBuffer;
 use confluence_core::mailbox::Sender;
@@ -26,12 +26,61 @@ pub const CHANNELS: usize = SOUNDBOARD_CHANNELS as usize;
 pub const MAX_VOICES: usize = 64;
 /// Longest clip kept, in engine-rate frames (twenty minutes at 48 kHz).
 pub const MAX_CLIP_FRAMES: u64 = 48_000 * 60 * 20;
+/// PCM the whole soundboard keeps, in bytes: interleaved stereo `f32`, so
+/// eight bytes a frame. Every loaded pad counts against it, and a clip that
+/// would go over is refused before it is decoded into memory.
+pub const MAX_PCM_BYTES: u64 = 512 * 1024 * 1024;
+/// The same budget in `f32` samples.
+const MAX_PCM_SAMPLES: u64 = MAX_PCM_BYTES / 4;
 /// Peak buckets in a pad's waveform.
 pub const PEAKS: usize = 256;
 /// Longest fade a pad can set, in milliseconds.
 pub const MAX_FADE_MS: u32 = 10_000;
 /// Longest duck attack or release, in milliseconds.
 pub const MAX_DUCK_MS: u32 = 5_000;
+
+/// Windows device names open the device, not a file, wherever they appear.
+const DEVICE_NAMES: [&str; 22] = [
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2",
+    "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+/// Confines a clip path to an ordinary file: absolute, with no device or
+/// verbatim prefix (which bypass normal path handling), no Windows device
+/// name, and resolved (so `.`/`..`, links and the current directory cannot
+/// point it somewhere else) to a regular file. Returns the resolved path.
+fn checked_path(path: &str) -> Result<PathBuf, String> {
+    let shown = path.trim();
+    let p = Path::new(shown);
+    if shown.is_empty() {
+        return Err("the clip path is empty".into());
+    }
+    if !p.is_absolute() {
+        return Err(format!("{}: the clip path must be absolute", p.display()));
+    }
+    for c in p.components() {
+        // A disk or a share is a place; a device or verbatim prefix is not.
+        #[cfg(windows)]
+        if let Component::Prefix(prefix) = c {
+            match prefix.kind() {
+                std::path::Prefix::Disk(_) | std::path::Prefix::UNC(_, _) | std::path::Prefix::VerbatimUNC(_, _) => {}
+                _ => return Err(format!("{}: not a file path", p.display())),
+            }
+        }
+        if let Component::Normal(name) = c {
+            let name = name.to_string_lossy();
+            let stem = name.split('.').next().unwrap_or("").trim_end_matches([' ', '.']).to_uppercase();
+            if DEVICE_NAMES.contains(&stem.as_str()) {
+                return Err(format!("{}: not a file path", p.display()));
+            }
+        }
+    }
+    let full = p.canonicalize().map_err(|e| format!("{}: {e}", p.display()))?;
+    if !full.is_file() {
+        return Err(format!("{}: not a file", p.display()));
+    }
+    Ok(full)
+}
 
 /// A decoded clip: interleaved stereo at the engine rate, and its waveform.
 #[derive(Clone, Debug, PartialEq)]
@@ -47,6 +96,10 @@ pub struct DecodedClip {
 /// no unsafe code of ours; WMA has no decoder there and is refused by name.
 /// Everything happens on the control side, once per load: the audio thread
 /// only ever sees finished PCM at its own rate.
+///
+/// The limits are on the *output*: the file is capped at [`MAX_CLIP_FRAMES`]
+/// engine-rate frames and [`MAX_PCM_BYTES`] of PCM, checked from the source
+/// rate before the stereo conversion and resampling allocate anything.
 pub fn decode_clip(path: &str, target_rate: f64) -> Result<DecodedClip, String> {
     use symphonia::core::audio::SampleBuffer;
     use symphonia::core::codecs::DecoderOptions;
@@ -56,11 +109,24 @@ pub fn decode_clip(path: &str, target_rate: f64) -> Result<DecodedClip, String> 
     use symphonia::core::meta::MetadataOptions;
     use symphonia::core::probe::Hint;
 
-    let p = Path::new(path);
+    if !target_rate.is_finite() || target_rate <= 0.0 {
+        return Err("the engine's sample rate is 0".into());
+    }
+    let p = checked_path(path)?;
     if p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("wma")) {
         return Err("WMA is not supported: convert it to another format".into());
     }
-    let file = std::fs::File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    // A WAV header with a 0 sample rate makes symphonia panic while it builds
+    // the track's time base, before its codec parameters can be checked: the
+    // header is read here first.
+    if p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("wav")) {
+        if let Some(rate) = wav_rate(&p) {
+            if rate == 0 {
+                return Err(format!("{}: the file's sample rate is 0", p.display()));
+            }
+        }
+    }
+    let file = std::fs::File::open(&p).map_err(|e| format!("{}: {e}", p.display()))?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
     if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
@@ -73,6 +139,16 @@ pub fn decode_clip(path: &str, target_rate: f64) -> Result<DecodedClip, String> 
     let track = format.default_track().ok_or("the file has no audio track")?;
     let track_id = track.id;
     let src_rate = track.codec_params.sample_rate.ok_or("the file does not say its sample rate")? as f64;
+    // A 0 Hz file (a malformed WAV header) divided the ratio below by zero,
+    // and symphonia panicked on it: it is refused before any decoder sees it.
+    if !src_rate.is_finite() || src_rate <= 0.0 {
+        return Err(format!("{}: the file's sample rate is 0", p.display()));
+    }
+    let ratio = target_rate / src_rate;
+    // What the output would be at most, from the source rate alone: reading
+    // stops as soon as the file cannot fit, so a long low-rate file is not
+    // decoded to the end first.
+    let max_src_frames = (MAX_CLIP_FRAMES as f64 / ratio).ceil().max(1.0) as u64 + 1;
     let mut decoder = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
         .map_err(|e| format!("{}: {e}", p.display()))?;
@@ -94,8 +170,9 @@ pub fn decode_clip(path: &str, target_rate: f64) -> Result<DecodedClip, String> 
                 src_channels = spec.channels.count();
                 let mut samples = SampleBuffer::<f32>::new(buf.capacity() as u64, spec);
                 samples.copy_interleaved_ref(buf);
-                if raw.len() as u64 + samples.samples().len() as u64 > MAX_CLIP_FRAMES * 2 {
-                    return Err(format!("the clip is longer than {MAX_CLIP_FRAMES} frames"));
+                let budget = MAX_PCM_SAMPLES.min(max_src_frames.saturating_mul(src_channels as u64));
+                if raw.len() as u64 + samples.samples().len() as u64 > budget {
+                    return Err(format!("the clip is longer than {MAX_CLIP_FRAMES} frames at the engine rate"));
                 }
                 raw.extend_from_slice(samples.samples());
             }
@@ -109,6 +186,12 @@ pub fn decode_clip(path: &str, target_rate: f64) -> Result<DecodedClip, String> 
         return Err("the file holds no audio".into());
     }
     let src_frames = raw.len() / src_channels;
+    // The output length is known before anything is converted: refusing here
+    // keeps a low-rate file from growing six times over in memory first.
+    let out_frames = ((src_frames as f64) * ratio).round().max(1.0) as u64;
+    if out_frames > MAX_CLIP_FRAMES {
+        return Err(format!("the clip is longer than {MAX_CLIP_FRAMES} frames at the engine rate"));
+    }
     // To stereo: mono is centred, the first two channels of a wider file are
     // kept (a clip, not a mix).
     let mut stereo: Vec<f32> = Vec::with_capacity(src_frames * 2);
@@ -119,8 +202,7 @@ pub fn decode_clip(path: &str, target_rate: f64) -> Result<DecodedClip, String> 
         stereo.push(l);
         stereo.push(r);
     }
-    let ratio = target_rate / src_rate;
-    let out = if (ratio - 1.0).abs() < 1e-9 { stereo } else { resample(&stereo, ratio) };
+    let out = if (ratio - 1.0).abs() < 1e-9 { stereo } else { resample(&stereo, ratio, out_frames as usize) };
     let frames = out.len() / 2;
     if frames == 0 {
         return Err("the file holds no audio".into());
@@ -129,11 +211,40 @@ pub fn decode_clip(path: &str, target_rate: f64) -> Result<DecodedClip, String> 
     Ok(DecodedClip { frames: frames as u64, samples: out.into_boxed_slice(), peaks })
 }
 
-/// Linear-interpolation resampling of interleaved stereo. It runs once per
-/// load on the control side; playback then sees plain engine-rate PCM.
-fn resample(stereo: &[f32], ratio: f64) -> Vec<f32> {
+/// The sample rate a RIFF/WAVE header declares, if it is one. Only the head of
+/// the file is read; anything that does not parse is left to symphonia.
+fn wav_rate(path: &Path) -> Option<u32> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut head = [0u8; 4096];
+    let n = file.read(&mut head).ok()?;
+    let b = &head[..n];
+    if !b.starts_with(b"RIFF") || b.get(8..12) != Some(b"WAVE".as_slice()) {
+        return None;
+    }
+    let mut at = 12usize;
+    while at + 8 <= b.len() {
+        let size = u32::from_le_bytes([*b.get(at + 4)?, *b.get(at + 5)?, *b.get(at + 6)?, *b.get(at + 7)?]) as usize;
+        if b[at..].starts_with(b"fmt ") {
+            // audio format (2), channels (2), then the sample rate (4).
+            return Some(u32::from_le_bytes([*b.get(at + 12)?, *b.get(at + 13)?, *b.get(at + 14)?, *b.get(at + 15)?]));
+        }
+        at = at.checked_add(8 + size + (size & 1))?;
+    }
+    None
+}
+
+/// Linear-interpolation resampling of interleaved stereo to `out_frames`
+/// frames. It runs once per load on the control side; playback then sees
+/// plain engine-rate PCM.
+///
+/// Linear interpolation has no low-pass before it, so when it *downsamples*
+/// (ratio below 1) frequencies above the new Nyquist fold back as aliasing.
+/// That is a knowing trade here: a one-off load, pure and cheap, on material
+/// that is usually a short effect; the streaming resamplers (`asrc`) are the
+/// band-limited ones, for the audio path.
+fn resample(stereo: &[f32], ratio: f64, out_frames: usize) -> Vec<f32> {
     let src_frames = stereo.len() / 2;
-    let out_frames = ((src_frames as f64) * ratio).round().max(1.0) as usize;
     let mut out = Vec::with_capacity(out_frames * 2);
     for i in 0..out_frames {
         let pos = (i as f64 / ratio).min((src_frames - 1) as f64);
@@ -191,6 +302,9 @@ pub(crate) struct SoundClipEntry {
 /// One sounding clip.
 struct Voice {
     pad: u32,
+    /// The play request it came from, reported with its end so the control
+    /// side can tell voices of a pad apart.
+    gen: u64,
     /// Source frame, fractional for speed.
     pos: f64,
     /// Output frames rendered (fade-in).
@@ -223,7 +337,7 @@ pub(crate) struct DuckAudio {
 }
 
 impl DuckAudio {
-    pub(crate) fn new(d: &DuckSettings, first_limit: usize) -> DuckAudio {
+    pub(crate) fn new(d: &DuckSettings, first_limit: usize, rate: f64) -> DuckAudio {
         let first = (d.first_input as usize).min(first_limit.saturating_sub(1));
         let channels = (d.channels as usize).clamp(1, 64).min(first_limit.saturating_sub(first).max(1));
         DuckAudio {
@@ -231,8 +345,8 @@ impl DuckAudio {
             first,
             channels,
             depth: db_to_gain(d.depth_db.clamp(-60.0, 0.0)),
-            attack: coeff(d.attack_ms),
-            release: coeff(d.release_ms),
+            attack: coeff(d.attack_ms, rate),
+            release: coeff(d.release_ms, rate),
             gain: 1.0,
         }
     }
@@ -260,14 +374,15 @@ impl DuckAudio {
     }
 }
 
-/// A one-pole coefficient: a step is about 63 % done after `ms`.
-fn coeff(ms: u32) -> f32 {
+/// A one-pole coefficient at `rate`: a step is 63 % done after `ms`.
+fn coeff(ms: u32, rate: f64) -> f32 {
     if ms == 0 {
         1.0
     } else {
-        // The envelope is a feel, not a measure: a rate-free approximation
-        // (the engine runs 44.1 to 192 kHz).
-        (1.0 / (ms as f32 * 0.048)).min(1.0)
+        // One sample covers 1/rate of a second; over `ms` the time constant is
+        // ms/1000*rate samples, so the per-sample step is 1 - e^(-1/that).
+        let samples = ms as f64 / 1000.0 * rate;
+        (1.0 - (-1.0 / samples.max(1.0)).exp()) as f32
     }
 }
 
@@ -280,19 +395,26 @@ pub(crate) struct SoundboardAudio {
     #[allow(clippy::vec_box)]
     clips: Vec<Box<SoundClipEntry>>,
     voices: Vec<Voice>,
-    queue: Vec<u32>,
+    /// Pads waiting for a queue voice to end, with their play generation.
+    queue: Vec<(u32, u64)>,
     duck: DuckAudio,
 }
 
 impl SoundboardAudio {
-    pub(crate) fn new(first_channel: usize, channels: usize, ducking: &DuckSettings, duck_limit: usize) -> Self {
+    pub(crate) fn new(
+        first_channel: usize,
+        channels: usize,
+        ducking: &DuckSettings,
+        duck_limit: usize,
+        rate: f64,
+    ) -> Self {
         SoundboardAudio {
             first_channel,
             channels,
             clips: Vec::with_capacity(MAX_SOUND_PADS),
             voices: Vec::with_capacity(MAX_VOICES),
             queue: Vec::with_capacity(MAX_SOUND_PADS),
-            duck: DuckAudio::new(ducking, duck_limit),
+            duck: DuckAudio::new(ducking, duck_limit, rate),
         }
     }
 
@@ -342,7 +464,7 @@ impl SoundboardAudio {
     /// voices end without a fade (the clip's samples go away with it).
     pub(crate) fn remove_clip(&mut self, pad: u32) -> Option<Box<SoundClipEntry>> {
         self.voices.retain(|v| v.pad != pad);
-        self.queue.retain(|q| *q != pad);
+        self.queue.retain(|(q, _)| *q != pad);
         match self.clips.binary_search_by_key(&pad, |c| c.pad) {
             Ok(i) => Some(self.clips.remove(i)),
             Err(_) => None,
@@ -366,11 +488,17 @@ impl SoundboardAudio {
         self.voices.iter().any(|v| v.pad == pad && !v.stopping)
     }
 
-    fn kill(&mut self, pad: u32) {
+    /// Drops a pad's voices at once (a restart), telling the control side they
+    /// ended: it would otherwise show the pad playing forever.
+    fn kill(&mut self, pad: u32, returns: &mut Sender<Returned>) {
+        let gen = self.voices.iter().filter(|v| v.pad == pad).map(|v| v.gen).max();
         self.voices.retain(|v| v.pad != pad);
+        if let Some(gen) = gen {
+            let _ = returns.try_send(Returned::SoundFinished { pad, gen, remaining: 0 });
+        }
     }
 
-    fn start(&mut self, pad: u32, queued: bool) -> bool {
+    fn start(&mut self, pad: u32, queued: bool, gen: u64) -> bool {
         if self.voices.len() >= self.voices.capacity() {
             return false;
         }
@@ -385,6 +513,7 @@ impl SoundboardAudio {
         let looped = c.mode == PlayMode::Loop;
         self.voices.push(Voice {
             pad,
+            gen,
             pos: c.start as f64,
             rendered: 0,
             stop_gain: 1.0,
@@ -402,13 +531,33 @@ impl SoundboardAudio {
         true
     }
 
-    /// A pad was triggered: what its mode says.
-    pub(crate) fn play(&mut self, pad: u32) {
-        let Some(mode) = self.clip(pad).map(|c| c.mode) else { return };
+    /// Tells the control side a voice started: only then does the pad show as
+    /// playing (a queued or refused request does not).
+    fn started(returns: &mut Sender<Returned>, pad: u32, gen: u64) {
+        let _ = returns.try_send(Returned::SoundStarted { pad, gen });
+    }
+
+    /// Tells the control side a request ended without a voice: it was refused,
+    /// or a restart killed the old one and could not start another.
+    fn failed(&self, returns: &mut Sender<Returned>, pad: u32, gen: u64) {
+        let remaining = self.voices.iter().filter(|v| v.pad == pad).count() as u16;
+        let _ = returns.try_send(Returned::SoundFinished { pad, gen, remaining });
+    }
+
+    /// A pad was triggered: what its mode says. The control side learns what
+    /// happened from the returned started/finished notices.
+    pub(crate) fn play(&mut self, pad: u32, gen: u64, returns: &mut Sender<Returned>) {
+        let Some(mode) = self.clip(pad).map(|c| c.mode) else {
+            return self.failed(returns, pad, gen);
+        };
         match mode {
             PlayMode::OneShot => {
                 if !self.has_voice(pad) {
-                    self.start(pad, false);
+                    if self.start(pad, false, gen) {
+                        Self::started(returns, pad, gen);
+                    } else {
+                        self.failed(returns, pad, gen);
+                    }
                 }
             }
             PlayMode::PlayStop | PlayMode::Loop => {
@@ -416,24 +565,36 @@ impl SoundboardAudio {
                     for v in self.voices.iter_mut().filter(|v| v.pad == pad) {
                         v.stopping = true;
                     }
+                } else if self.start(pad, false, gen) {
+                    Self::started(returns, pad, gen);
                 } else {
-                    self.start(pad, false);
+                    self.failed(returns, pad, gen);
                 }
             }
             PlayMode::Restart => {
-                self.kill(pad);
-                self.start(pad, false);
+                self.kill(pad, returns);
+                if self.start(pad, false, gen) {
+                    Self::started(returns, pad, gen);
+                } else {
+                    self.failed(returns, pad, gen);
+                }
             }
             PlayMode::Overlap => {
-                self.start(pad, false);
+                if self.start(pad, false, gen) {
+                    Self::started(returns, pad, gen);
+                } else {
+                    self.failed(returns, pad, gen);
+                }
             }
             PlayMode::Queue => {
                 if self.voices.iter().any(|v| v.queued) || !self.queue.is_empty() {
-                    if !self.queue.contains(&pad) && self.queue.len() < self.queue.capacity() {
-                        self.queue.push(pad);
+                    if !self.queue.iter().any(|(q, _)| *q == pad) && self.queue.len() < self.queue.capacity() {
+                        self.queue.push((pad, gen));
                     }
+                } else if self.start(pad, true, gen) {
+                    Self::started(returns, pad, gen);
                 } else {
-                    self.start(pad, true);
+                    self.failed(returns, pad, gen);
                 }
             }
         }
@@ -441,7 +602,7 @@ impl SoundboardAudio {
 
     /// Stops a pad's voices (they fade out) and takes it out of the queue.
     pub(crate) fn stop(&mut self, pad: u32) {
-        self.queue.retain(|q| *q != pad);
+        self.queue.retain(|(q, _)| *q != pad);
         for v in self.voices.iter_mut().filter(|v| v.pad == pad) {
             v.stopping = true;
         }
@@ -530,10 +691,11 @@ impl SoundboardAudio {
             }
             if finished {
                 let pad = v.pad;
+                let gen = v.gen;
                 let queued = v.queued;
                 voices.swap_remove(i);
                 let remaining = voices.iter().filter(|v| v.pad == pad).count() as u16;
-                let _ = returns.try_send(Returned::SoundFinished { pad, remaining });
+                let _ = returns.try_send(Returned::SoundFinished { pad, gen, remaining });
                 queue_finished |= queued;
             } else {
                 i += 1;
@@ -541,9 +703,13 @@ impl SoundboardAudio {
         }
         // A queued clip ended: the next one starts where it left off.
         if queue_finished {
-            if let Some(next) = self.queue.first().copied() {
+            if let Some((next, gen)) = self.queue.first().copied() {
                 self.queue.remove(0);
-                self.start(next, true);
+                if self.start(next, true, gen) {
+                    Self::started(returns, next, gen);
+                } else {
+                    self.failed(returns, next, gen);
+                }
             }
         }
         self.duck.apply(inputs, ducking);
@@ -553,7 +719,10 @@ impl SoundboardAudio {
 /// The control side's soundboard: pads, what plays, ducking and MIDI learn.
 pub(crate) struct Soundboard {
     pads: Vec<SoundPad>,
+    /// Pads with a voice sounding, sorted: what the audio side reported
+    /// started and has not reported finished.
     playing: Vec<u32>,
+    next_gen: u64,
     ducking: DuckSettings,
     learning: Option<u32>,
     next_id: u32,
@@ -567,6 +736,7 @@ impl Soundboard {
         Soundboard {
             pads: Vec::new(),
             playing: Vec::new(),
+            next_gen: 1,
             ducking: DuckSettings::default(),
             learning: None,
             next_id: 1,
@@ -612,11 +782,25 @@ impl Soundboard {
         out
     }
 
-    /// A finished voice: the pad stops showing as playing once its last one is
-    /// gone.
-    pub(crate) fn finished(&mut self, pad: u32, remaining: u16) {
+    /// The audio side started a voice: only now does the pad show as playing.
+    pub(crate) fn started(&mut self, pad: u32, _gen: u64) {
+        if !self.playing.contains(&pad) {
+            self.playing.push(pad);
+            self.playing.sort_unstable();
+        }
+    }
+
+    /// A voice ended. `remaining` is how many voices of the pad were left when
+    /// it ended, counted by the audio side after the removal: the last one
+    /// takes the pad out of "playing", and a finish that still has voices
+    /// behind it cannot clear a newer start. Notices arrive in the order the
+    /// audio side sent them, so a start after this one is applied after it.
+    pub(crate) fn finished(&mut self, pad: u32, _gen: u64, remaining: u16) {
         if remaining == 0 {
             self.playing.retain(|p| *p != pad);
+        } else if !self.playing.contains(&pad) {
+            self.playing.push(pad);
+            self.playing.sort_unstable();
         }
     }
 
@@ -672,13 +856,26 @@ impl Soundboard {
         pad
     }
 
+    /// An id for a new pad: the next one, skipping ids still in use. The
+    /// counter wraps at u32::MAX instead of overflowing.
+    fn take_id(&mut self) -> u32 {
+        let mut id = self.next_id.max(1);
+        for _ in 0..=MAX_SOUND_PADS {
+            if !self.pads.iter().any(|p| p.id == id) {
+                self.next_id = id.wrapping_add(1).max(1);
+                return id;
+            }
+            id = id.wrapping_add(1).max(1);
+        }
+        id
+    }
+
     /// Stores a pad by id, sorted; returns the pad it replaced.
     fn store(&mut self, mut pad: SoundPad) -> Option<SoundPad> {
         if pad.id == 0 {
-            pad.id = self.next_id;
-            self.next_id = self.next_id.wrapping_add(1).max(1);
+            pad.id = self.take_id();
         } else {
-            self.next_id = self.next_id.max(pad.id + 1);
+            self.next_id = self.next_id.max(pad.id.saturating_add(1));
         }
         match self.pads.binary_search_by_key(&pad.id, |p| p.id) {
             Ok(i) => Some(std::mem::replace(&mut self.pads[i], pad)),
@@ -689,12 +886,27 @@ impl Soundboard {
         }
     }
 
-    /// Loads a pad: decodes its file and hands the PCM to the audio side.
+    /// Keeps a pad whose clip could not be loaded: silent, with a notice, for
+    /// when the file returns. A clip an earlier record loaded goes too, so a
+    /// stale one does not hold its memory or play under the wrong pad.
+    fn keep_silent(&mut self, mut pad: SoundPad, why: String, to_audio: &mut Sender<AudioMsg>) -> SoundPad {
+        self.notices.retain(|n| !n.starts_with(&format!("{}:", pad.name)));
+        self.notices.push(format!("{}: {why}", pad.name));
+        pad.frames = 0;
+        pad.peaks = Vec::new();
+        let _ = to_audio.try_send(AudioMsg::RemoveSoundClip(pad.id));
+        let _ = self.store(pad.clone());
+        pad
+    }
+
+    /// Loads a pad: decodes its file (or uses the clip already decoded outside
+    /// the state lock) and hands the PCM to the audio side.
     /// `strict`: a file that cannot be read is an error (a person asked); at
     /// replay it is a notice and the pad is kept, silent, for when it returns.
     pub(crate) fn put(
         &mut self,
         pad: SoundPad,
+        decoded: Option<Result<DecodedClip, String>>,
         to_audio: &mut Sender<AudioMsg>,
         strict: bool,
     ) -> Result<SoundPad, EngineError> {
@@ -706,23 +918,22 @@ impl Soundboard {
         // The id is fixed before the clip is built: the audio side finds a
         // clip by the pad id it plays.
         if pad.id == 0 {
-            pad.id = self.next_id;
-            self.next_id = self.next_id.wrapping_add(1).max(1);
+            pad.id = self.take_id();
         }
-        let clip = match decode_clip(&pad.path, self.rate) {
+        let clip = match decoded.unwrap_or_else(|| decode_clip(&pad.path, self.rate)) {
             Ok(c) => c,
             Err(why) if strict => return Err(EngineError::SoundFile(why)),
-            Err(why) => {
-                self.notices.retain(|n| !n.starts_with(&format!("{}:", pad.name)));
-                self.notices.push(format!("{}: {why}", pad.name));
-                // The pad is still kept (its shortcut and place survive the
-                // file being away), but nothing is sent to play.
-                pad.frames = 0;
-                pad.peaks = Vec::new();
-                let _ = self.store(pad.clone());
-                return Ok(pad);
-            }
+            Err(why) => return Ok(self.keep_silent(pad, why, to_audio)),
         };
+        // The PCM budget spans every pad: a replacement gives back what it
+        // held, and a clip that would go over is refused before it is kept.
+        let held: u64 = self.pads.iter().filter(|p| p.id != pad.id).map(|p| p.frames * 8).sum();
+        if held + clip.frames * 8 > MAX_PCM_BYTES {
+            if strict {
+                return Err(EngineError::SoundMemory);
+            }
+            return Ok(self.keep_silent(pad, "the soundboard's clip memory is full".into(), to_audio));
+        }
         pad.frames = clip.frames;
         pad.peaks = clip.peaks;
         if pad.end_frame.is_none() || pad.end_frame.is_some_and(|e| e > clip.frames) {
@@ -730,10 +941,10 @@ impl Soundboard {
         }
         pad.start_frame = pad.start_frame.min(clip.frames.saturating_sub(1));
         let entry = self.entry(&pad, clip.samples);
+        // The audio side must take it before the pad says it is loaded: a
+        // dropped message would leave a pad that looks loaded and is silent.
+        to_audio.try_send(AudioMsg::SetSoundClip(Box::new(entry))).map_err(|_| EngineError::Busy)?;
         let _ = self.store(pad.clone());
-        if to_audio.try_send(AudioMsg::SetSoundClip(Box::new(entry))).is_err() {
-            return Err(EngineError::Busy);
-        }
         Ok(pad)
     }
 
@@ -758,8 +969,15 @@ impl Soundboard {
         }
     }
 
-    /// Changes a loaded pad's settings without decoding again.
-    pub(crate) fn edit(&mut self, pad: SoundPad, to_audio: &mut Sender<AudioMsg>) -> Result<(), EngineError> {
+    /// Changes a loaded pad's settings without decoding again (unless its file
+    /// changed: then it is a load, with `decoded` if it was done outside the
+    /// state lock).
+    pub(crate) fn edit(
+        &mut self,
+        pad: SoundPad,
+        decoded: Option<Result<DecodedClip, String>>,
+        to_audio: &mut Sender<AudioMsg>,
+    ) -> Result<(), EngineError> {
         let pad = Self::clean(pad);
         Self::check(&pad)?;
         let Some(old) = self.pads.iter().find(|p| p.id == pad.id).cloned() else {
@@ -767,7 +985,7 @@ impl Soundboard {
         };
         if pad.path != old.path {
             // A new file is a load, not an edit.
-            self.put(pad, to_audio, true)?;
+            self.put(pad, decoded, to_audio, true)?;
             return Ok(());
         }
         let mut pad = pad;
@@ -803,13 +1021,13 @@ impl Soundboard {
         if pad.frames == 0 {
             return Err(EngineError::SoundFile(format!("{}: the clip is not loaded", pad.name)));
         }
-        if to_audio.try_send(AudioMsg::PlaySoundClip(id)).is_err() {
+        let gen = self.next_gen;
+        self.next_gen = self.next_gen.wrapping_add(1);
+        if to_audio.try_send(AudioMsg::PlaySoundClip { id, gen }).is_err() {
             return Err(EngineError::Busy);
         }
-        if !self.playing.contains(&id) {
-            self.playing.push(id);
-            self.playing.sort_unstable();
-        }
+        // `playing` follows the audio side's start notice, not this request:
+        // a queued or refused play is not playing.
         Ok(())
     }
 
@@ -818,13 +1036,13 @@ impl Soundboard {
             return Err(EngineError::NoSoundPad(id));
         }
         let _ = to_audio.try_send(AudioMsg::StopSoundClip(id));
-        self.playing.retain(|p| *p != id);
+        // The pad stays "playing" until its voices' fade ends and the audio
+        // side says so.
         Ok(())
     }
 
     pub(crate) fn stop_all(&mut self, to_audio: &mut Sender<AudioMsg>) {
         let _ = to_audio.try_send(AudioMsg::StopAllSounds);
-        self.playing.clear();
     }
 
     pub(crate) fn set_ducking(
@@ -842,7 +1060,7 @@ impl Soundboard {
         {
             return Err(EngineError::SoundDucking);
         }
-        if to_audio.try_send(AudioMsg::SetDucking(DuckAudio::new(&ducking, limit))).is_err() {
+        if to_audio.try_send(AudioMsg::SetDucking(DuckAudio::new(&ducking, limit, self.rate))).is_err() {
             return Err(EngineError::Busy);
         }
         self.ducking = ducking;
@@ -861,20 +1079,30 @@ impl Soundboard {
         self.learning = None;
     }
 
-    /// A control change: a learned one binds to the pad being learned (as the
-    /// journal record), else a pad's trigger plays or stops it.
+    /// A control change: a learned one binds to the pad being learned (as
+    /// journal records), else a pad's trigger plays or stops it. `Some` means
+    /// the soundboard took the control: the commands to journal (possibly
+    /// none), and it goes no further (it does not move routes too).
     pub(crate) fn midi(
         &mut self,
         control: &MidiControl,
         value: u8,
         to_audio: &mut Sender<AudioMsg>,
-    ) -> Option<confluence_api::Command> {
+    ) -> Option<Vec<Command>> {
         if let Some(id) = self.learning.take() {
+            let mut out = Vec::new();
+            // A control triggers one pad: every other pad lets it go.
+            for pad in self.pads.iter_mut().filter(|p| p.id != id) {
+                if pad.midi.as_ref() == Some(control) {
+                    pad.midi = None;
+                    out.push(Command::PutSoundPad { pad: Box::new(pad.clone()) });
+                }
+            }
             if let Some(pad) = self.pads.iter_mut().find(|p| p.id == id) {
                 pad.midi = Some(control.clone());
-                return Some(confluence_api::Command::PutSoundPad { pad: Box::new(pad.clone()) });
+                out.push(Command::PutSoundPad { pad: Box::new(pad.clone()) });
             }
-            return None;
+            return Some(out);
         }
         let id = self.pads.iter().find(|p| p.midi.as_ref() == Some(control)).map(|p| p.id)?;
         if value > 0 {
@@ -882,7 +1110,20 @@ impl Soundboard {
         } else {
             let _ = self.stop(id, to_audio);
         }
-        None
+        Some(Vec::new())
+    }
+
+    /// The bus at `column` is gone: pads sending to it forget it (their route
+    /// goes with the bus, so a compacted journal cannot recreate it).
+    pub(crate) fn clear_send(&mut self, column: u32) -> usize {
+        let mut n = 0;
+        for pad in &mut self.pads {
+            if pad.send_bus == Some(column) {
+                pad.send_bus = None;
+                n += 1;
+            }
+        }
+        n
     }
 
     /// Where the soundboard's channels start.
@@ -949,6 +1190,37 @@ mod tests {
     }
 
     #[test]
+    fn a_zero_hz_wav_is_refused_not_a_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("zero.wav");
+        write_wav(&path, 0, 1, &[1, 2, 3, 4]);
+        let err = decode_clip(path.to_str().unwrap(), 48_000.0).unwrap_err();
+        assert!(err.contains("sample rate"), "{err}");
+    }
+
+    /// The cap is on what is kept (engine-rate stereo frames), not on the
+    /// source samples: 1.2 M frames at 1 kHz become more than twenty minutes
+    /// at 48 kHz, and the refusal comes before the resampling allocates them.
+    #[test]
+    fn a_low_rate_clip_is_capped_at_the_engine_rate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = ramp_wav(dir.path(), 1_000, 1_200_001);
+        let err = decode_clip(path.to_str().unwrap(), 48_000.0).unwrap_err();
+        assert!(err.contains("longer than"), "{err}");
+    }
+
+    #[test]
+    fn a_clip_path_is_confined_to_a_plain_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = ramp_wav(dir.path(), 48_000, 8);
+        assert!(checked_path(path.to_str().unwrap()).is_ok());
+        assert!(checked_path("clip.wav").is_err(), "relative");
+        assert!(checked_path(dir.path().to_str().unwrap()).is_err(), "a directory");
+        assert!(checked_path("C:/CON").is_err(), "a device name");
+        assert!(checked_path("").is_err());
+    }
+
+    #[test]
     fn a_stereo_clip_keeps_its_two_channels() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("stereo.wav");
@@ -992,21 +1264,33 @@ mod tests {
         })
     }
 
+    /// The finish notices received so far, as (pad, generation, remaining);
+    /// start notices are passed over.
+    fn finishes(rx: &mut mailbox::Receiver<Returned>) -> Vec<(u32, u64, u16)> {
+        let mut out = Vec::new();
+        while let Some(r) = rx.try_recv() {
+            if let Returned::SoundFinished { pad, gen, remaining } = r {
+                out.push((pad, gen, remaining));
+            }
+        }
+        out
+    }
+
     #[test]
     fn one_shot_plays_once_and_reports_its_end() {
         let (mut tx, mut rx) = mailbox::channel::<Returned>(8);
         let mut buf = PlanarBuffer::new(CHANNELS, 64);
         buf.set_frames(64);
-        let mut sb = SoundboardAudio::new(0, CHANNELS, &DuckSettings::default(), 8);
+        let mut sb = SoundboardAudio::new(0, CHANNELS, &DuckSettings::default(), 8, 48_000.0);
         assert!(sb.set_clip(clip(1, PlayMode::OneShot, 100, false)).is_none());
-        sb.play(1);
+        sb.play(1, 1, &mut tx);
         sb.process(&mut buf, &mut tx);
         assert!(buf.channel(0).iter().any(|s| s.abs() > 0.1), "it sounds");
         sb.process(&mut buf, &mut tx);
-        assert!(matches!(rx.try_recv(), Some(Returned::SoundFinished { pad: 1, remaining: 0 })));
+        assert_eq!(finishes(&mut rx), [(1, 1, 0)]);
         sb.process(&mut buf, &mut tx);
         assert!(buf.channel(0).iter().all(|s| *s == 0.0), "it is over");
-        sb.play(1);
+        sb.play(1, 1, &mut tx);
         sb.process(&mut buf, &mut tx);
         assert!(buf.channel(0).iter().any(|s| s.abs() > 0.1), "and can play again");
     }
@@ -1016,23 +1300,23 @@ mod tests {
         let (mut tx, _rx) = mailbox::channel::<Returned>(8);
         let mut buf = PlanarBuffer::new(CHANNELS, 64);
         buf.set_frames(64);
-        let mut sb = SoundboardAudio::new(0, CHANNELS, &DuckSettings::default(), 8);
+        let mut sb = SoundboardAudio::new(0, CHANNELS, &DuckSettings::default(), 8, 48_000.0);
         sb.set_clip(clip(1, PlayMode::PlayStop, 100_000, false));
-        sb.play(1);
+        sb.play(1, 1, &mut tx);
         sb.process(&mut buf, &mut tx);
         assert!(buf.channel(0)[0] > 0.1);
-        sb.play(1); // stop
+        sb.play(1, 1, &mut tx); // stop
         sb.process(&mut buf, &mut tx);
         assert!(buf.channel(0).iter().all(|s| *s == 0.0), "stopped");
 
         sb.set_clip(clip(2, PlayMode::Restart, 512, true));
-        sb.play(2);
+        sb.play(2, 2, &mut tx);
         for _ in 0..4 {
             sb.process(&mut buf, &mut tx);
         }
         let late = buf.channel(0)[0];
         assert!(late > 0.1);
-        sb.play(2);
+        sb.play(2, 2, &mut tx);
         sb.process(&mut buf, &mut tx);
         assert!(buf.channel(0)[0] < late, "restart went back to the start: {} then {}", late, buf.channel(0)[0]);
     }
@@ -1042,12 +1326,12 @@ mod tests {
         let (mut tx, _rx) = mailbox::channel::<Returned>(8);
         let mut buf = PlanarBuffer::new(CHANNELS, 64);
         buf.set_frames(64);
-        let mut sb = SoundboardAudio::new(0, CHANNELS, &DuckSettings::default(), 8);
+        let mut sb = SoundboardAudio::new(0, CHANNELS, &DuckSettings::default(), 8, 48_000.0);
         sb.set_clip(clip(1, PlayMode::Overlap, 100_000, false));
-        sb.play(1);
+        sb.play(1, 1, &mut tx);
         sb.process(&mut buf, &mut tx);
         let one = buf.channel(0)[0];
-        sb.play(1);
+        sb.play(1, 1, &mut tx);
         sb.process(&mut buf, &mut tx);
         let two = buf.channel(0)[0];
         assert!(two > one * 1.7, "two copies: {one} then {two}");
@@ -1055,12 +1339,12 @@ mod tests {
         sb.process(&mut buf, &mut tx);
 
         sb.set_clip(clip(2, PlayMode::Loop, 100, false));
-        sb.play(2);
+        sb.play(2, 2, &mut tx);
         for _ in 0..4 {
             sb.process(&mut buf, &mut tx);
         }
         assert!(buf.channel(0).iter().any(|s| s.abs() > 0.1), "still playing after its end");
-        sb.play(2); // stop
+        sb.play(2, 2, &mut tx); // stop
         sb.process(&mut buf, &mut tx);
         assert!(buf.channel(0).iter().all(|s| *s == 0.0));
     }
@@ -1070,18 +1354,18 @@ mod tests {
         let (mut tx, mut rx) = mailbox::channel::<Returned>(8);
         let mut buf = PlanarBuffer::new(CHANNELS, 64);
         buf.set_frames(64);
-        let mut sb = SoundboardAudio::new(0, CHANNELS, &DuckSettings::default(), 8);
+        let mut sb = SoundboardAudio::new(0, CHANNELS, &DuckSettings::default(), 8, 48_000.0);
         sb.set_clip(clip(1, PlayMode::Queue, 64, false));
         sb.set_clip(clip(2, PlayMode::Queue, 64, false));
-        sb.play(1);
-        sb.play(2); // waits behind 1
+        sb.play(1, 1, &mut tx);
+        sb.play(2, 2, &mut tx); // waits behind 1
         sb.process(&mut buf, &mut tx); // 1 plays its 64 frames
         sb.process(&mut buf, &mut tx); // 1 ends, 2 starts
-        assert!(matches!(rx.try_recv(), Some(Returned::SoundFinished { pad: 1, .. })));
+        assert_eq!(finishes(&mut rx), [(1, 1, 0)]);
         sb.process(&mut buf, &mut tx);
         assert!(buf.channel(0).iter().any(|s| s.abs() > 0.1), "2 took over");
         sb.process(&mut buf, &mut tx);
-        assert!(matches!(rx.try_recv(), Some(Returned::SoundFinished { pad: 2, .. })));
+        assert_eq!(finishes(&mut rx), [(2, 2, 0)]);
     }
 
     #[test]
@@ -1089,11 +1373,11 @@ mod tests {
         let (mut tx, _rx) = mailbox::channel::<Returned>(8);
         let mut buf = PlanarBuffer::new(CHANNELS, 64);
         buf.set_frames(64);
-        let mut sb = SoundboardAudio::new(0, CHANNELS, &DuckSettings::default(), 8);
+        let mut sb = SoundboardAudio::new(0, CHANNELS, &DuckSettings::default(), 8, 48_000.0);
         let mut c = clip(1, PlayMode::OneShot, 100_000, false);
         c.pair = 3;
         sb.set_clip(c);
-        sb.play(1);
+        sb.play(1, 1, &mut tx);
         sb.process(&mut buf, &mut tx);
         for ch in 0..CHANNELS {
             let loud = buf.channel(ch).iter().any(|s| s.abs() > 0.1);
@@ -1107,14 +1391,14 @@ mod tests {
         // The ducked input is a device channel, before the soundboard's.
         let mut buf = PlanarBuffer::new(CHANNELS * 2, 64);
         buf.set_frames(64);
-        let mut sb = SoundboardAudio::new(CHANNELS, CHANNELS, &DuckSettings::default(), 8);
+        let mut sb = SoundboardAudio::new(CHANNELS, CHANNELS, &DuckSettings::default(), 8, 48_000.0);
         let duck =
             DuckSettings { enabled: true, first_input: 0, channels: 1, depth_db: -40.0, attack_ms: 1, release_ms: 1 };
-        sb.set_duck(DuckAudio::new(&duck, 8));
+        sb.set_duck(DuckAudio::new(&duck, 8, 48_000.0));
         let mut c = clip(1, PlayMode::Loop, 100, false);
         c.duck = true;
         sb.set_clip(c);
-        sb.play(1);
+        sb.play(1, 1, &mut tx);
         for _ in 0..100 {
             buf.channel_mut(0).fill(1.0);
             sb.process(&mut buf, &mut tx);
@@ -1131,7 +1415,7 @@ mod tests {
 
     #[test]
     fn a_removed_clip_comes_back_to_the_control_side() {
-        let mut sb = SoundboardAudio::new(0, CHANNELS, &DuckSettings::default(), 8);
+        let mut sb = SoundboardAudio::new(0, CHANNELS, &DuckSettings::default(), 8, 48_000.0);
         sb.set_clip(clip(1, PlayMode::OneShot, 10, false));
         let back = sb.remove_clip(1).unwrap();
         assert_eq!(back.pad, 1);
@@ -1148,13 +1432,33 @@ mod tests {
         let _ = s.store(pad);
         let control = MidiControl { device: "Pad".into(), channel: 1, cc: 36 };
         s.learn(7).unwrap();
-        let cmd = s.midi(&control, 127, &mut to_audio).unwrap();
-        assert!(matches!(cmd, Command::PutSoundPad { .. }));
+        let cmds = s.midi(&control, 127, &mut to_audio).unwrap();
+        assert!(matches!(cmds[0], Command::PutSoundPad { .. }));
         assert_eq!(s.pad(7).unwrap().midi, Some(control.clone()));
-        assert!(s.midi(&control, 127, &mut to_audio).is_none());
-        assert!(matches!(inbox.try_recv(), Some(AudioMsg::PlaySoundClip(7))));
+        // The pad's control is not a fader: it is taken, with nothing to journal.
+        assert!(s.midi(&control, 127, &mut to_audio).unwrap().is_empty());
+        assert!(matches!(inbox.try_recv(), Some(AudioMsg::PlaySoundClip { id: 7, .. })));
         s.midi(&control, 0, &mut to_audio);
         assert!(matches!(inbox.try_recv(), Some(AudioMsg::StopSoundClip(7))));
+    }
+
+    #[test]
+    fn learning_a_control_takes_it_from_every_other_pad() {
+        let (mut to_audio, _inbox) = mailbox::channel::<AudioMsg>(16);
+        let mut s = Soundboard::new(48_000.0, 0);
+        let control = MidiControl { device: "Pad".into(), channel: 1, cc: 36 };
+        let mut first = SoundPad::new("First", "a.wav");
+        first.id = 1;
+        first.midi = Some(control.clone());
+        let mut second = SoundPad::new("Second", "b.wav");
+        second.id = 2;
+        let _ = s.store(first);
+        let _ = s.store(second);
+        s.learn(2).unwrap();
+        let cmds = s.midi(&control, 127, &mut to_audio).unwrap();
+        assert_eq!(cmds.len(), 2, "one pad lets it go, one takes it");
+        assert_eq!(s.pad(1).unwrap().midi, None);
+        assert_eq!(s.pad(2).unwrap().midi, Some(control));
     }
 
     #[test]
@@ -1191,6 +1495,30 @@ mod tests {
     }
 
     #[test]
+    fn a_clip_decoded_outside_the_lock_is_applied() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = ramp_wav(dir.path(), 48_000, 400);
+        let (mut engine, _audio) = crate::Engine::new(confluence_engine_cfg());
+        let pad = SoundPad::new("Horn", path.to_str().unwrap());
+        let decoded = decode_clip(&pad.path, 48_000.0);
+        let cmd = Command::LoadSoundClip { pad: Box::new(pad) };
+        assert_eq!(engine.handle_decoded(&cmd, Some(decoded)), Response::Ok);
+        assert_eq!(engine.soundboard_pads()[0].frames, 400);
+    }
+
+    #[test]
+    fn an_id_at_the_top_of_the_range_does_not_overflow() {
+        let mut s = Soundboard::new(48_000.0, 0);
+        let mut top = SoundPad::new("Top", "x.wav");
+        top.id = u32::MAX;
+        let _ = s.store(top);
+        let _ = s.store(SoundPad::new("Next", "y.wav"));
+        assert_eq!(s.pads.len(), 2);
+        assert_eq!(s.pads.iter().filter(|p| p.id == u32::MAX).count(), 1);
+        assert_eq!(s.pads[0].id, 1, "the next id wraps to a free one");
+    }
+
+    #[test]
     fn a_missing_clip_replays_as_a_silent_kept_pad() {
         let (mut engine, _audio) = crate::Engine::new(confluence_engine_cfg());
         let pad = SoundPad::new("Gone", "Z:/nowhere/gone.wav");
@@ -1207,7 +1535,7 @@ mod tests {
     #[test]
     fn a_pad_plays_into_its_channel_and_reaches_the_output() {
         let dir = tempfile::tempdir().unwrap();
-        let path = ramp_wav(dir.path(), 48_000, 64);
+        let path = ramp_wav(dir.path(), 48_000, 4_800);
         let (mut engine, mut audio) = crate::Engine::new(confluence_engine_cfg());
         let mut pad = SoundPad::new("Horn", path.to_str().unwrap());
         pad.channel = 1;
@@ -1221,12 +1549,14 @@ mod tests {
         );
         engine.tick();
         assert_eq!(engine.handle(&Command::PlaySoundClip { id }), Response::Ok);
-        assert!(engine.soundboard_state().playing.contains(&id));
+        assert!(!engine.soundboard_state().playing.contains(&id), "not playing until the audio side starts it");
         let mut heard = 0.0f32;
         for _ in 0..4 {
             audio.process_block(0.0);
             heard = heard.max(audio.outputs().channel(0).iter().fold(0.0, |a, s| a.max(s.abs())));
         }
+        engine.tick();
+        assert!(engine.soundboard_state().playing.contains(&id), "the audio side took it");
         assert!(heard > 0.01, "the clip reached the output: {heard}");
     }
 
@@ -1234,7 +1564,7 @@ mod tests {
     /// nothing is allocated or freed on the audio thread.
     #[test]
     fn setting_a_clip_does_not_allocate() {
-        let mut sb = SoundboardAudio::new(0, CHANNELS, &DuckSettings::default(), 8);
+        let mut sb = SoundboardAudio::new(0, CHANNELS, &DuckSettings::default(), 8, 48_000.0);
         let c = clip(1, PlayMode::OneShot, 32, false);
         assert_no_alloc::assert_no_alloc(|| {
             sb.set_clip(c);
@@ -1246,18 +1576,18 @@ mod tests {
         let (mut tx, mut rx) = mailbox::channel::<Returned>(8);
         let mut buf = PlanarBuffer::new(CHANNELS, 64);
         buf.set_frames(64);
-        let mut sb = SoundboardAudio::new(0, CHANNELS, &DuckSettings::default(), 8);
+        let mut sb = SoundboardAudio::new(0, CHANNELS, &DuckSettings::default(), 8, 48_000.0);
         let mut c = clip(1, PlayMode::OneShot, 1000, false);
         c.speed = 2.0;
         sb.set_clip(c);
-        sb.play(1);
+        sb.play(1, 1, &mut tx);
         for n in 0..8 {
             sb.process(&mut buf, &mut tx);
             if n < 7 {
-                assert!(rx.try_recv().is_none(), "500 frames at speed 2 need eight blocks of 64");
+                assert!(finishes(&mut rx).is_empty(), "500 frames at speed 2 need eight blocks of 64");
             }
         }
-        assert!(matches!(rx.try_recv(), Some(Returned::SoundFinished { pad: 1, .. })));
+        assert_eq!(finishes(&mut rx), [(1, 1, 0)]);
     }
 
     #[test]
@@ -1288,5 +1618,161 @@ mod tests {
         let id = engine.soundboard_pads()[0].id;
         assert_eq!(engine.handle(&Command::RemoveSoundClip { id }), Response::Ok);
         assert!(engine.soundboard_pads().is_empty());
+    }
+
+    #[test]
+    fn a_send_to_something_that_is_not_a_bus_makes_no_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = ramp_wav(dir.path(), 48_000, 400);
+        let (mut engine, _audio) = crate::Engine::new(confluence_engine_cfg());
+        let mut pad = SoundPad::new("Horn", path.to_str().unwrap());
+        pad.send_bus = Some(9_999);
+        assert_eq!(engine.handle(&Command::LoadSoundClip { pad: Box::new(pad) }), Response::Ok);
+        let Response::Points(points) = engine.handle(&Command::ListPoints) else { panic!() };
+        assert!(points.iter().all(|p| p.output != 9_999), "no phantom route");
+    }
+
+    #[test]
+    fn removing_a_bus_clears_the_pads_sending_to_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = ramp_wav(dir.path(), 48_000, 400);
+        let (mut engine, _audio) = crate::Engine::new(confluence_engine_cfg());
+        let bus = engine
+            .add_bus(&crate::BusSpec { name: "Verb".into(), channels: 2, first_input: None, first_output: None })
+            .unwrap();
+        let send = engine.slots().into_iter().find(|s| s.id == bus).unwrap().first_output;
+        let mut pad = SoundPad::new("Horn", path.to_str().unwrap());
+        pad.send_bus = Some(send);
+        assert_eq!(engine.handle(&Command::LoadSoundClip { pad: Box::new(pad) }), Response::Ok);
+        assert_eq!(engine.handle(&Command::RemoveSlot { id: bus }), Response::Ok);
+        assert_eq!(engine.soundboard_pads()[0].send_bus, None, "the pad no longer names the gone bus");
+        let Response::Points(points) = engine.handle(&Command::ListPoints) else { panic!() };
+        assert!(points.iter().all(|p| p.output != send));
+    }
+
+    #[test]
+    fn the_duck_envelope_follows_its_attack_time() {
+        let rate = 48_000.0;
+        let duck = DuckSettings {
+            enabled: true,
+            first_input: 0,
+            channels: 1,
+            depth_db: -60.0,
+            attack_ms: 50,
+            release_ms: 300,
+        };
+        let mut d = DuckAudio::new(&duck, 8, rate);
+        let mut buf = PlanarBuffer::new(1, 64);
+        buf.set_frames(64);
+        // Fifty milliseconds is the time constant: 63 % of the way down, not
+        // all of it (the old rate-free formula was a hundred times too fast).
+        for _ in 0..(rate as usize * 50 / 1000 / 64) {
+            d.apply(&mut buf, true);
+        }
+        let reached = d.gain;
+        assert!((reached - 0.37).abs() < 0.02, "after 50 ms: {reached}");
+    }
+
+    #[test]
+    fn a_finish_with_voices_left_does_not_clear_a_newer_start() {
+        let mut s = Soundboard::new(48_000.0, 0);
+        s.started(1, 5);
+        s.started(1, 6);
+        assert!(s.playing.contains(&1));
+        // The older voice ends first; the audio side counts the newer one.
+        s.finished(1, 5, 1);
+        assert!(s.playing.contains(&1), "a voice still sounds");
+        s.finished(1, 6, 0);
+        assert!(!s.playing.contains(&1));
+        // A start after the last finish shows again.
+        s.started(1, 7);
+        assert!(s.playing.contains(&1));
+    }
+
+    #[test]
+    fn a_restart_with_no_room_reports_the_pad_stopped() {
+        let (mut tx, mut rx) = mailbox::channel::<Returned>(256);
+        let mut buf = PlanarBuffer::new(CHANNELS, 64);
+        buf.set_frames(64);
+        let mut sb = SoundboardAudio::new(0, CHANNELS, &DuckSettings::default(), 8, 48_000.0);
+        sb.set_clip(clip(1, PlayMode::Restart, 1_000, false));
+        sb.set_clip(clip(2, PlayMode::Overlap, 1_000, false));
+        for _ in 0..MAX_VOICES {
+            sb.play(2, 1, &mut tx);
+        }
+        sb.play(1, 9, &mut tx);
+        let ended = finishes(&mut rx);
+        assert!(ended.contains(&(1, 9, 0)), "a restart that could not start says it ended: {ended:?}");
+    }
+
+    #[test]
+    fn a_full_return_mailbox_drops_a_notice_without_allocating() {
+        let (mut tx, _rx) = mailbox::channel::<Returned>(1);
+        assert!(tx.try_send(Returned::SoundStarted { pad: 99, gen: 1 }).is_ok());
+        let mut buf = PlanarBuffer::new(CHANNELS, 64);
+        buf.set_frames(64);
+        let mut sb = SoundboardAudio::new(0, CHANNELS, &DuckSettings::default(), 8, 48_000.0);
+        sb.set_clip(clip(1, PlayMode::OneShot, 8, false));
+        sb.play(1, 1, &mut tx);
+        assert_no_alloc::assert_no_alloc(|| {
+            for _ in 0..3 {
+                sb.process(&mut buf, &mut tx);
+            }
+        });
+        assert!(sb.voices.is_empty(), "the voice still ran to its end");
+    }
+
+    #[test]
+    fn the_pcm_budget_spans_the_pads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = ramp_wav(dir.path(), 48_000, 8);
+        let mut s = Soundboard::new(48_000.0, 0);
+        // A pad that already holds the whole budget (stored directly: a real
+        // one that big is not needed to check the sum).
+        let mut big = SoundPad::new("Big", "x.wav");
+        big.id = 1;
+        big.frames = MAX_PCM_BYTES / 8;
+        let _ = s.store(big);
+        let (mut tx, _rx) = mailbox::channel::<AudioMsg>(8);
+        let err = s.put(SoundPad::new("New", path.to_str().unwrap()), None, &mut tx, true).unwrap_err();
+        assert!(matches!(err, EngineError::SoundMemory), "{err:?}");
+    }
+
+    /// A journal of one load and hundreds of edits replays (collapsed) and
+    /// every pad still has its clip on the audio side: a drain after replay
+    /// takes every message, so none is dropped.
+    #[test]
+    fn hundreds_of_edits_replay_and_every_pad_still_plays() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = ramp_wav(dir.path(), 48_000, 4_800);
+        let mut records = Vec::new();
+        for id in 1..=8u32 {
+            let mut pad = SoundPad::new(format!("Pad {id}"), path.to_str().unwrap());
+            pad.id = id;
+            records.push(Command::PutSoundPad { pad: Box::new(pad.clone()) });
+            for i in 0..100 {
+                pad.gain_db = (i % 20) as f32 - 10.0;
+                records.push(Command::PutSoundPad { pad: Box::new(pad.clone()) });
+            }
+        }
+        let (mut engine, mut audio) = crate::Engine::new(confluence_engine_cfg());
+        let route = Command::SetPoint { input: 16, output: 0, gain_db: 0.0, mute: false, invert: false };
+        assert_eq!(engine.handle(&route), Response::Ok);
+        engine.tick();
+        for c in crate::journal::collapse_soundboard(records) {
+            engine.handle(&c);
+        }
+        audio.drain_messages();
+        for pad in engine.soundboard_pads().to_vec() {
+            assert_eq!(engine.handle(&Command::PlaySoundClip { id: pad.id }), Response::Ok);
+            let mut heard = 0.0f32;
+            for _ in 0..2 {
+                audio.process_block(0.0);
+                heard = heard.max(audio.outputs().channel(0).iter().fold(0.0, |a, s| a.max(s.abs())));
+            }
+            assert!(heard > 0.01, "pad {} still plays: {heard}", pad.id);
+            assert_eq!(engine.handle(&Command::StopSoundClip { id: pad.id }), Response::Ok);
+            audio.process_block(0.0);
+        }
     }
 }

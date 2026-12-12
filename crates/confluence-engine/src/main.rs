@@ -716,13 +716,25 @@ mod app {
                 }
                 _ => {}
             }
+            // Decoding a clip can take seconds: do it without the lock, so MIDI
+            // and every other client keep being served.
+            let decoded = match cmd {
+                Command::LoadSoundClip { .. } | Command::PutSoundPad { .. } | Command::EditSoundPad { .. } => {
+                    let (rate, path) = {
+                        let s = lock(state);
+                        (s.engine.config().sample_rate, s.engine.sound_decode_path(cmd))
+                    };
+                    path.map(|path| confluence_engine::soundboard::decode_clip(&path, rate))
+                }
+                _ => None,
+            };
             let mut s = lock(state);
             let State { engine, devices, journal, net_addr, .. } = &mut *s;
             let mut resp = match pair_command(devices, cmd, net_addr) {
                 Some(resp) => resp,
                 None => match devices.handle(engine, cmd) {
                     Some(resp) => resp,
-                    None => engine.handle(cmd),
+                    None => engine.handle_decoded(cmd, decoded),
                 },
             };
             devices.annotate(&mut resp);
@@ -899,7 +911,7 @@ mod app {
             Some((_, dev)) => (dev.info().sample_rate, dev.info().preferred_block.max(1) as usize),
             None => (args.rate, args.block),
         };
-        let (mut engine, audio) = Engine::new(EngineConfig::new(rate, block));
+        let (mut engine, mut audio) = Engine::new(EngineConfig::new(rate, block));
         // Scriptlets live next to the journal; the chain itself is in it.
         let scriptlet_dir = journal_path.parent().unwrap_or(std::path::Path::new(".")).join("scriptlets");
         if let Err(e) = engine.open_scriptlets(&scriptlet_dir) {
@@ -908,6 +920,9 @@ mod app {
         let plugin_thread = PluginThread::start()?;
         let exe = std::env::current_exe()?;
         let replay = confluence_engine::journal::collapse_params(replay);
+        // Edits of one pad replay as its last state: hundreds would each decode
+        // the file again and queue another clip.
+        let replay = confluence_engine::journal::collapse_soundboard(replay);
         for cmd in &replay {
             match cmd {
                 Command::LoadPlugin { bus, path, plugin_id } => {
@@ -927,6 +942,10 @@ mod app {
                 }
             }
         }
+        // The audio side does not run during replay: apply what the replayed
+        // commands queued for it now, before the mailbox fills and drops
+        // (a dropped clip message leaves a pad that looks loaded and is silent).
+        audio.drain_messages();
         // Groups replay before the points they govern: a radio set may have
         // been left with several members on, so settle it once at the end.
         engine.settle_radios();

@@ -200,7 +200,12 @@ pub(crate) enum AudioMsg {
     /// A loaded clip's settings changed (its PCM stays).
     UpdateSoundClip(Box<SoundClipEntry>),
     RemoveSoundClip(u32),
-    PlaySoundClip(u32),
+    /// Start pad `id`; `gen` labels the request so its notices can be told
+    /// from an older voice's.
+    PlaySoundClip {
+        id: u32,
+        gen: u64,
+    },
     StopSoundClip(u32),
     StopAllSounds,
     /// New ducking settings.
@@ -225,10 +230,17 @@ pub(crate) enum Returned {
     },
     /// A removed or replaced soundboard clip, to be dropped on the control side.
     SoundClip(Box<SoundClipEntry>),
-    /// A clip voice ended (one-shot, queue or a stop's fade); `remaining` is
-    /// how many voices of that pad still play.
+    /// A clip voice started: the pad shows as playing only from here.
+    SoundStarted {
+        pad: u32,
+        gen: u64,
+    },
+    /// A clip request ended (one-shot, queue, a stop's fade, or a restart that
+    /// could not start); `remaining` is how many voices of that pad still
+    /// play, and `gen` which request it was.
     SoundFinished {
         pad: u32,
+        gen: u64,
         remaining: u16,
     },
 }
@@ -454,6 +466,12 @@ impl AudioEngine {
         self.outputs.frames()
     }
 
+    /// Applies the messages queued for the audio side without running a block
+    /// (used after journal replay, before the engine starts).
+    pub fn drain_messages(&mut self) {
+        self.apply_messages();
+    }
+
     fn apply_messages(&mut self) {
         while let Some(msg) = self.inbox.try_recv() {
             match msg {
@@ -568,7 +586,7 @@ impl AudioEngine {
                         self.give_back(Returned::SoundClip(old));
                     }
                 }
-                AudioMsg::PlaySoundClip(id) => self.soundboard.play(id),
+                AudioMsg::PlaySoundClip { id, gen } => self.soundboard.play(id, gen, &mut self.returns),
                 AudioMsg::StopSoundClip(id) => self.soundboard.stop(id),
                 AudioMsg::StopAllSounds => self.soundboard.stop_all(),
                 AudioMsg::SetDucking(d) => self.soundboard.set_duck(d),

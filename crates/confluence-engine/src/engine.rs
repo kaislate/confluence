@@ -179,6 +179,8 @@ pub enum EngineError {
     TooManySoundPads,
     #[error("the clip could not be read: {0}")]
     SoundFile(String),
+    #[error("the soundboard's clip memory is full")]
+    SoundMemory,
     #[error("no sound pad with id {0}")]
     NoSoundPad(u32),
     #[error("ducking: depth -60 to 0 dB, attack and release 0 to 5 s, 1 to 64 channels inside the input space")]
@@ -540,6 +542,7 @@ impl Engine {
                 crate::soundboard::CHANNELS,
                 &confluence_api::DuckSettings::default(),
                 cfg.max_inputs,
+                cfg.sample_rate,
             ),
             delays: Box::default(),
             plan: plan_run,
@@ -553,7 +556,9 @@ impl Engine {
             meters: Metering {
                 inputs: meters_in.clone(),
                 outputs: meters_out.clone(),
-                ms_in: vec![0.0; cfg.max_inputs].into_boxed_slice(),
+                // The soundboard's rows are metered too: they are part of the
+                // engine's input space, after every device channel.
+                ms_in: vec![0.0; total_inputs].into_boxed_slice(),
                 ms_out: vec![0.0; cfg.max_outputs].into_boxed_slice(),
                 coeff: rms_coeff(cfg.block, cfg.sample_rate, RMS_TIME_CONSTANT_S),
                 ranges: None,
@@ -1429,12 +1434,16 @@ impl Engine {
             self.strict -= 1;
         }
         if matches!(rec.stats, SlotStats::Bus(_)) {
+            let column = rec.state.first_output;
             self.to_audio.try_send(AudioMsg::Remove(id)).map_err(|_| EngineError::Busy)?;
             self.buses -= 1;
             self.plan_dirty = true;
             self.plugins.remove(&id);
             self.plugin_notices.remove(&id);
             self.forget_rack(id);
+            // Pads that sent to it forget it: its send column is gone, and a
+            // compacted journal must not bring a phantom route back.
+            self.soundboard.clear_send(column);
         }
         // Routes on the slot's channels go: edges between buses may change.
         self.plan_dirty |= self.buses > 0;
@@ -1611,7 +1620,8 @@ impl Engine {
                     }
                 }
                 Returned::SoundClip(c) => drop(c),
-                Returned::SoundFinished { pad, remaining } => self.soundboard.finished(pad, remaining),
+                Returned::SoundStarted { pad, gen } => self.soundboard.started(pad, gen),
+                Returned::SoundFinished { pad, gen, remaining } => self.soundboard.finished(pad, gen, remaining),
             }
         }
     }
@@ -1735,17 +1745,27 @@ impl Engine {
 
     /// Loads a pad: its PCM goes to the audio side and its send route follows.
     /// `strict`: a missing or unreadable file is an error (a person asked);
-    /// at replay the pad is kept silent instead.
-    fn load_sound_pad(&mut self, pad: SoundPad, strict: bool) -> Result<SoundPad, EngineError> {
+    /// at replay the pad is kept silent instead. `decoded`: the clip, already
+    /// decoded outside the state lock.
+    fn load_sound_pad(
+        &mut self,
+        pad: SoundPad,
+        strict: bool,
+        decoded: Option<Result<crate::soundboard::DecodedClip, String>>,
+    ) -> Result<SoundPad, EngineError> {
         let old = self.soundboard.pad(pad.id).cloned();
-        let saved = self.soundboard.put(pad, &mut self.to_audio, strict)?;
+        let saved = self.soundboard.put(pad, decoded, &mut self.to_audio, strict)?;
         self.sync_sound_send(old.as_ref(), Some(&saved));
         Ok(saved)
     }
 
-    fn edit_sound_pad(&mut self, pad: SoundPad) -> Result<(), EngineError> {
+    fn edit_sound_pad(
+        &mut self,
+        pad: SoundPad,
+        decoded: Option<Result<crate::soundboard::DecodedClip, String>>,
+    ) -> Result<(), EngineError> {
         let old = self.soundboard.pad(pad.id).cloned();
-        self.soundboard.edit(pad, &mut self.to_audio)?;
+        self.soundboard.edit(pad, decoded, &mut self.to_audio)?;
         let now = old.as_ref().and_then(|p| self.soundboard.pad(p.id)).cloned();
         self.sync_sound_send(old.as_ref(), now.as_ref());
         Ok(())
@@ -1762,7 +1782,11 @@ impl Engine {
     /// the bus's first send column: the sound reaches the plugin like any
     /// other source. The old one is removed when it moves or goes.
     fn sync_sound_send(&mut self, old: Option<&SoundPad>, new: Option<&SoundPad>) {
-        let point = |p: &SoundPad| p.send_bus.map(|bus| (self.soundboard.pad_input(p), bus));
+        // Only a live bus's send column is a target: a pad pointing at a
+        // column that is not one gets no route (and no phantom one returns
+        // from the journal).
+        let is_bus = |column: u32| self.slots.iter().any(|s| s.state.is_bus() && s.state.first_output == column);
+        let point = |p: &SoundPad| p.send_bus.filter(|c| is_bus(*c)).map(|bus| (self.soundboard.pad_input(p), bus));
         let before = old.and_then(point);
         let after = new.and_then(point);
         if before == after {
@@ -1848,6 +1872,43 @@ impl Engine {
     /// Clips that could not be read at replay, and why.
     pub fn soundboard_notices(&self) -> Vec<String> {
         self.soundboard.notices().to_vec()
+    }
+
+    /// The file a sound command would decode, for decoding outside the state
+    /// lock (a long clip takes seconds, and MIDI and every other client wait
+    /// on that lock): the request's path, or an edit's new path only when it
+    /// changed.
+    pub fn sound_decode_path(&self, cmd: &Command) -> Option<String> {
+        match cmd {
+            Command::LoadSoundClip { pad } | Command::PutSoundPad { pad } => Some(pad.path.clone()),
+            Command::EditSoundPad { pad } => {
+                let old = self.soundboard.pad(pad.id)?;
+                (old.path != pad.path).then(|| pad.path.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// [`Engine::handle`] for a sound command whose file was already decoded
+    /// outside the state lock (`decoded` is that clip, or why it failed).
+    pub fn handle_decoded(
+        &mut self,
+        cmd: &Command,
+        decoded: Option<Result<crate::soundboard::DecodedClip, String>>,
+    ) -> Response {
+        match cmd {
+            Command::LoadSoundClip { pad } => self
+                .load_sound_pad((**pad).clone(), true, decoded)
+                .map_or_else(|e| Response::Error(e.to_string()), |_| Response::Ok),
+            Command::PutSoundPad { pad } => match self.load_sound_pad((**pad).clone(), false, decoded) {
+                Ok(_) => Response::Ok,
+                Err(e) => Response::Error(e.to_string()),
+            },
+            Command::EditSoundPad { pad } => self
+                .edit_sound_pad((**pad).clone(), decoded)
+                .map_or_else(|e| Response::Error(e.to_string()), |()| Response::Ok),
+            _ => self.handle(cmd),
+        }
     }
 
     /// Executes one Control API command. Device commands (`ListDevices`,
@@ -1945,15 +2006,8 @@ impl Engine {
                 Response::Ok
             }
             Command::SetTail { .. } => self.rack_command(cmd),
-            Command::LoadSoundClip { ref pad } => self
-                .load_sound_pad((**pad).clone(), true)
-                .map_or_else(|e| Response::Error(e.to_string()), |_| Response::Ok),
-            Command::PutSoundPad { ref pad } => match self.load_sound_pad((**pad).clone(), false) {
-                Ok(_) => Response::Ok,
-                Err(e) => Response::Error(e.to_string()),
-            },
-            Command::EditSoundPad { ref pad } => {
-                self.edit_sound_pad((**pad).clone()).map_or_else(|e| Response::Error(e.to_string()), |()| Response::Ok)
+            Command::LoadSoundClip { .. } | Command::PutSoundPad { .. } | Command::EditSoundPad { .. } => {
+                self.handle_decoded(cmd, None)
             }
             Command::RemoveSoundClip { id } => {
                 self.remove_sound_pad(id).map_or_else(|e| Response::Error(e.to_string()), |()| Response::Ok)
@@ -3637,6 +3691,23 @@ mod tests {
             e.midi_event(&cc("Pad", 1, 7, v));
         }
         assert_eq!(level(&mut e, 0, 1).0, confluence_api::taper::cc_to_db(100), "the last value wins");
+    }
+
+    #[test]
+    fn a_soundboard_pad_takes_its_midi_control_from_the_routes() {
+        let (mut e, _a) = small();
+        set(&mut e, 0, 1, -6.0, false);
+        e.set_midi_binding(binding("Pad", 1, 7, 0, 1));
+        let pad = SoundPad::new("Horn", "Z:/nowhere/horn.wav");
+        assert_eq!(e.handle(&Command::PutSoundPad { pad: Box::new(pad) }), Response::Ok);
+        let id = e.soundboard_pads()[0].id;
+        assert_eq!(e.handle(&Command::LearnSoundMidi { id }), Response::Ok);
+        let recorded = e.midi_event(&cc("Pad", 1, 7, 100));
+        assert!(recorded.iter().any(|c| matches!(c, Command::PutSoundPad { .. })), "{recorded:?}");
+        assert_eq!(level(&mut e, 0, 1).0, -6.0, "the learned control did not move the route");
+        // Triggering it stays the pad's: the route is not moved either.
+        e.midi_event(&cc("Pad", 1, 7, 127));
+        assert_eq!(level(&mut e, 0, 1).0, -6.0);
     }
 
     fn widget_control(device: &str, channel: u8, cc: u8) -> confluence_api::MidiControl {

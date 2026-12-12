@@ -203,6 +203,58 @@ fn soundboard_blocks_do_not_allocate() {
             audio.process_block(0.5 + n as f64 * 0.005);
         }
     });
+
+    // An edit in place (UpdateSoundClip), a reload that replaces the PCM
+    // (SetSoundClip's replace branch), all 64 voices, and a looping clip that
+    // wraps its short PCM over and over.
+    let mut overlap = engine.soundboard_pads()[1].clone();
+    overlap.mode = PlayMode::Overlap;
+    engine.handle(&Command::EditSoundPad { pad: Box::new(overlap) });
+    for _ in 0..64 {
+        engine.handle(&Command::PlaySoundClip { id: ids[1] });
+    }
+    let mut looping = engine.soundboard_pads()[0].clone();
+    looping.mode = PlayMode::Loop;
+    engine.handle(&Command::EditSoundPad { pad: Box::new(looping) });
+    engine.handle(&Command::PlaySoundClip { id: ids[0] });
+    let mut edited = engine.soundboard_pads()[0].clone();
+    edited.gain_db = -9.0;
+    engine.handle(&Command::EditSoundPad { pad: Box::new(edited) });
+    let mut replaced = engine.soundboard_pads()[1].clone();
+    replaced.gain_db = -3.0;
+    engine.handle(&Command::LoadSoundClip { pad: Box::new(replaced) });
+    assert_no_alloc(|| {
+        for n in 0..100 {
+            audio.process_block(1.0 + n as f64 * 0.005);
+        }
+    });
+}
+
+/// A return mailbox with no room left leaks the clip instead of freeing it on
+/// the audio thread; that path allocates nothing either.
+#[test]
+fn a_full_return_mailbox_does_not_allocate() {
+    use confluence_api::SoundPad;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("clip.wav");
+    write_wav(&path, 48_000, 32);
+    let mut cfg = EngineConfig::new(48_000.0, 256);
+    cfg.max_inputs = 16;
+    cfg.max_outputs = 16;
+    let (mut engine, mut audio) = Engine::new(cfg);
+    engine.handle(&Command::LoadSoundClip { pad: Box::new(SoundPad::new("One", path.to_str().unwrap())) });
+    let pad = engine.soundboard_pads()[0].clone();
+    // Reloading the same pad returns the old PCM every block; the returns are
+    // never taken (no tick), so the queue fills and further ones are forgotten.
+    for n in 0..600 {
+        engine.handle(&Command::LoadSoundClip { pad: Box::new(pad.clone()) });
+        audio.process_block(n as f64 * 0.005);
+    }
+    for n in 0..10 {
+        engine.handle(&Command::LoadSoundClip { pad: Box::new(pad.clone()) });
+        assert_no_alloc(|| audio.process_block(3.0 + n as f64 * 0.005));
+    }
 }
 
 /// A processor that writes silence and holds no allocation: a drain ends
