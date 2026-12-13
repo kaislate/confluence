@@ -7,7 +7,7 @@
 //! that band's centre, so the carrier has energy everywhere the envelope might
 //! be painted. Formant shifts where each output band's envelope comes from:
 //! positive shifts move the input's formants up the carrier, negative down.
-//! Bands sets how many of the sixteen bands are summed.
+//! Bands crossfades how many of the sixteen bands are summed.
 //!
 //! Everything is preallocated when the effect is made (the sine table, the
 //! filter states, the phases), the envelope is bounded, and the wet sum is
@@ -220,9 +220,16 @@ struct Channel {
     filters: [Biquad; BANDS],
     env: [f32; BANDS],
     phase: [f32; BANDS],
-    /// Per filter: the envelope index its output band reads.
+    /// Per band: the envelope index its carrier reads, and the smoothed
+    /// target it glides toward.
     source: [f32; BANDS],
-    active: [bool; BANDS],
+    target_source: [f32; BANDS],
+    /// Per band: how much its carrier is part of the sum, and its target.
+    /// Bands entering or leaving crossfade instead of switching.
+    weight: [f32; BANDS],
+    target_weight: [f32; BANDS],
+    /// The one-pole coefficient of that crossfade.
+    crossfade: f32,
 }
 
 impl Channel {
@@ -232,7 +239,10 @@ impl Channel {
             env: [0.0; BANDS],
             phase: [0.0; BANDS],
             source: [0.0; BANDS],
-            active: [false; BANDS],
+            target_source: [0.0; BANDS],
+            weight: [0.0; BANDS],
+            target_weight: [0.0; BANDS],
+            crossfade: one_pole_ms(5.0, rate),
         }
     }
 
@@ -248,15 +258,18 @@ impl Channel {
         s: &Settings,
     ) {
         // Which carrier bands are summed, and where each one's envelope
-        // comes from after the formant shift.
-        self.active.fill(false);
+        // comes from after the formant shift. The set is crossfaded: a band
+        // entering or leaving the sum ramps instead of switching.
+        let mut wanted = [false; BANDS];
         for b in 0..bands {
-            let fi = b * (BANDS - 1) / (bands - 1);
-            let target = centers[fi] / s.ratio;
+            wanted[b * (BANDS - 1) / (bands - 1)] = true;
+        }
+        for band in 0..BANDS {
+            let target = centers[band] / s.ratio;
             let src =
                 ((target / LOW_HZ).ln() / (HIGH_HZ / LOW_HZ).ln() * (BANDS - 1) as f32).clamp(0.0, (BANDS - 1) as f32);
-            self.source[fi] = src;
-            self.active[fi] = true;
+            self.target_source[band] = src;
+            self.target_weight[band] = if wanted[band] { 1.0 } else { 0.0 };
         }
         for (i, raw) in send.iter().enumerate() {
             let x = if raw.is_finite() { *raw } else { 0.0 };
@@ -277,7 +290,9 @@ impl Channel {
             for (band, inc) in increments.iter().enumerate() {
                 let osc = table_read(table, self.phase[band]);
                 self.phase[band] = (self.phase[band] + *inc).fract();
-                if !self.active[band] {
+                self.weight[band] += (self.target_weight[band] - self.weight[band]) * self.crossfade;
+                self.source[band] += (self.target_source[band] - self.source[band]) * self.crossfade;
+                if self.weight[band] < 1.0e-4 {
                     continue;
                 }
                 let src = self.source[band].clamp(0.0, (BANDS - 1) as f32);
@@ -285,7 +300,7 @@ impl Channel {
                 let f = src - lo as f32;
                 let hi = (lo + 1).min(BANDS - 1);
                 let env = self.env[lo] + (self.env[hi] - self.env[lo]) * f;
-                wet += osc * env;
+                wet += osc * env * self.weight[band];
             }
             let wet = (wet * 0.1).tanh();
             ret[i] = flush_denormal((x * (1.0 - s.mix) + wet * s.mix) * s.gain);
@@ -358,6 +373,39 @@ mod tests {
 
     fn rms(x: &[f32]) -> f32 {
         (x.iter().map(|v| v * v).sum::<f32>() / x.len().max(1) as f32).sqrt()
+    }
+
+    fn sine(hz: f32, n: usize) -> Vec<f32> {
+        (0..n).map(|i| (TAU * hz * i as f32 / RATE).sin()).collect()
+    }
+
+    #[test]
+    fn a_bands_sweep_does_not_click() {
+        // A tone at the centre of a band that only some band counts include:
+        // switching the set in or out moves a loud carrier, so an instant
+        // switch would step the output.
+        let input = sine(416.0, 24_000);
+        let max_step = |sweep: bool| {
+            let (mut e, values) = mimic();
+            let mut out = Vec::with_capacity(input.len());
+            for (i, chunk) in input.chunks(BLOCK).enumerate() {
+                if sweep {
+                    values.set(P_BANDS, if i % 2 == 0 { 4.0 } else { 5.0 }).unwrap();
+                }
+                let n = chunk.len();
+                let mut sends = PlanarBuffer::new(1, n);
+                let mut rets = PlanarBuffer::new(1, n);
+                sends.set_frames(n);
+                rets.set_frames(n);
+                sends.channel_mut(0).copy_from_slice(chunk);
+                e.process(BusIo::new(&sends, 0, &mut rets, 0, 1)).unwrap();
+                out.extend_from_slice(rets.channel(0));
+            }
+            out[8192..].windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max)
+        };
+        let steady = max_step(false);
+        let swept = max_step(true);
+        assert!(swept < steady * 2.0, "a bands sweep stays as smooth as a static bank: {steady} -> {swept}");
     }
 
     /// A 100 Hz harmonic series under a formant around `hz`.

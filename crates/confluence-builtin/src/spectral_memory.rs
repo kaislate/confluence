@@ -7,8 +7,9 @@
 //! low ones, so a frozen chord melts from the top. Decay sets the base time,
 //! Blur smooths each bin's magnitude toward its neighbours (keeping phase),
 //! and Hologram shifts every bin individually in time: bin `k` reads the
-//! memory from up to a second-of-frames earlier, so the spectrum turns into a
-//! stack of moments instead of one frozen slice.
+//! memory from up to `HISTORY - 1` frames earlier (63 hops: 336 ms at 48 kHz,
+//! 84 ms at 192 kHz), so the spectrum turns into a stack of moments instead of
+//! one frozen slice.
 //!
 //! Everything is preallocated when the effect is made: the transform, the
 //! spectrum history and the overlap-add ring. Every stored value is checked
@@ -420,6 +421,22 @@ mod tests {
             chunks += 1;
         }
         total / chunks.max(1) as f32
+    }
+
+    #[test]
+    fn with_freeze_off_and_no_colour_it_is_unity_gain_at_its_latency() {
+        let (mut e, values) = spectral();
+        for (p, v) in [(P_MIX, 100.0), (P_FREEZE, 0.0), (P_DECAY, 0.0), (P_BLUR, 0.0), (P_HOLOGRAM, 0.0)] {
+            values.set(p, v).unwrap();
+        }
+        let input = noise(24_000);
+        let out = run(&mut e, &input);
+        // The wet path is one transform behind (LATENCY = FFT_SIZE - 1);
+        // skip the first transform while the overlap-add ring fills.
+        for (i, o) in out.iter().enumerate().skip(LATENCY + FFT_SIZE) {
+            let expected = input[i - LATENCY];
+            assert!((o - expected).abs() < 1.0e-3, "sample {i}: {o} vs the input {expected} delayed by {LATENCY}");
+        }
     }
 
     #[test]

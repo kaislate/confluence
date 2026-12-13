@@ -8,9 +8,11 @@
 //! top. Grains overlap with a Hann window, so Density is heard as texture
 //! thickness, not as clicks.
 //!
-//! The pool is fixed at construction and a spawn only fills a free (or the
-//! oldest) slot: no grain ever allocates. The wet sum is soft-limited, so any
-//! combination of settings stays bounded.
+//! The pool is fixed at construction: a spawn fills a free slot, and when the
+//! pool is full the grain closest to its end is moved to a small tail pool
+//! where it fades out over a few milliseconds instead of being cut. No grain
+//! ever allocates. The wet sum is soft-limited, so any combination of settings
+//! stays bounded.
 
 use std::f32::consts::PI;
 use std::sync::Arc;
@@ -59,6 +61,10 @@ pub(crate) const PARAMS: &[ParamSpec] = &[
 
 /// The most grains ringing at once.
 const MAX_GRAINS: usize = 64;
+/// Stolen grains fade out here while their slot starts a new one.
+const MAX_TAILS: usize = 8;
+/// How long a stolen grain takes to fade out, in seconds.
+const TAIL_FADE_S: f32 = 0.005;
 /// How much input history grains read from, in seconds.
 const HISTORY_S: f32 = 2.0;
 /// The golden-ratio step that walks a grain along its pattern.
@@ -121,6 +127,10 @@ struct Grain {
     coeff: f32,
     tilt: f32,
     amp: f32,
+    /// Extra gain: 1 while the grain lives, falling to 0 after it is stolen.
+    fade: f32,
+    /// How much `fade` falls per sample (0 for a grain that was not stolen).
+    fade_step: f32,
 }
 
 impl Grain {
@@ -135,6 +145,8 @@ impl Grain {
         coeff: 1.0,
         tilt: 0.0,
         amp: 1.0,
+        fade: 1.0,
+        fade_step: 0.0,
     };
 }
 
@@ -144,6 +156,8 @@ pub struct GrainConstellation {
     block: usize,
     values: Arc<ParamValues>,
     grains: [Grain; MAX_GRAINS],
+    /// Stolen grains fading out after their slot was reused.
+    tails: [Grain; MAX_TAILS],
     /// The rolling input history and the next slot to write.
     history: Vec<f32>,
     write: usize,
@@ -167,6 +181,7 @@ impl GrainConstellation {
             block,
             values,
             grains: [Grain::IDLE; MAX_GRAINS],
+            tails: [Grain::IDLE; MAX_TAILS],
             history: vec![0.0; history],
             write: 0,
             spawn: 0.0,
@@ -196,7 +211,8 @@ impl GrainConstellation {
         history[i] + (history[j] - history[i]) * f
     }
 
-    /// Fills a grain slot: a free one, or the one closest to its end.
+    /// Fills a grain slot: a free one, or the one closest to its end, which
+    /// keeps ringing in a tail while it fades out.
     fn spawn_grain(&mut self, settings: &Settings) {
         let slot = match self.grains.iter().position(|g| !g.active) {
             Some(i) => i,
@@ -209,6 +225,23 @@ impl GrainConstellation {
                         oldest = i;
                     }
                 }
+                // The stolen grain may still be loud: fade it out in a tail
+                // slot instead of cutting it (a cut is a click).
+                let tail = match self.tails.iter().position(|g| !g.active) {
+                    Some(i) => i,
+                    None => {
+                        let mut quietest = 0;
+                        for (i, g) in self.tails.iter().enumerate() {
+                            if g.fade < self.tails[quietest].fade {
+                                quietest = i;
+                            }
+                        }
+                        quietest
+                    }
+                };
+                let mut stolen = self.grains[oldest];
+                stolen.fade_step = 1.0 / (TAIL_FADE_S * self.rate);
+                self.tails[tail] = stolen;
                 oldest
             }
         };
@@ -233,8 +266,47 @@ impl GrainConstellation {
             coeff: one_pole(PIVOT_HZ, self.rate),
             tilt,
             amp: 0.6 / overlap.sqrt(),
+            fade: 1.0,
+            fade_step: 0.0,
         };
         self.spawned += 1;
+    }
+
+    /// How many grains are sounding right now, including stolen grains that
+    /// are still fading out.
+    #[cfg(test)]
+    fn audible(&self) -> usize {
+        self.grains.iter().chain(&self.tails).filter(|g| g.active && g.fade > 0.0).count()
+    }
+
+    /// Renders and advances one grain into the stereo sum.
+    fn render_grain(grain: &mut Grain, history: &[f32], write: usize, l: &mut f32, r: &mut f32) {
+        if !grain.active {
+            return;
+        }
+        let x = Self::read(history, write, grain.age);
+        grain.lp += (x - grain.lp) * grain.coeff;
+        grain.lp = flush_denormal(grain.lp);
+        // A tilt around the pivot: negative leans dark (toward the
+        // lowpass), positive leans bright (away from it).
+        let tilted = x + grain.tilt * (x - grain.lp);
+        let window = (PI * grain.phase).sin();
+        let y = tilted * window * window * grain.amp * grain.fade;
+        let angle = (grain.pan + 1.0) * 0.25 * PI;
+        *l += y * angle.cos();
+        *r += y * angle.sin();
+        grain.age = (grain.age + 1.0 - grain.rate).max(0.0);
+        grain.phase += grain.increment;
+        if grain.fade_step > 0.0 {
+            grain.fade -= grain.fade_step;
+            if grain.fade <= 0.0 {
+                grain.fade = 0.0;
+                grain.active = false;
+            }
+        }
+        if grain.phase >= 1.0 {
+            grain.active = false;
+        }
     }
 }
 
@@ -274,27 +346,9 @@ impl Processor for GrainConstellation {
             let mut l = 0.0;
             let mut r = 0.0;
             let write = self.write;
-            let (grains, history) = (&mut self.grains, &self.history);
-            for grain in grains {
-                if !grain.active {
-                    continue;
-                }
-                let x = Self::read(history, write, grain.age);
-                grain.lp += (x - grain.lp) * grain.coeff;
-                grain.lp = flush_denormal(grain.lp);
-                // A tilt around the pivot: negative leans dark (toward the
-                // lowpass), positive leans bright (away from it).
-                let tilted = x + grain.tilt * (x - grain.lp);
-                let window = (PI * grain.phase).sin();
-                let y = tilted * window * window * grain.amp;
-                let angle = (grain.pan + 1.0) * 0.25 * PI;
-                l += y * angle.cos();
-                r += y * angle.sin();
-                grain.age = (grain.age + 1.0 - grain.rate).max(0.0);
-                grain.phase += grain.increment;
-                if grain.phase >= 1.0 {
-                    grain.active = false;
-                }
+            let (grains, tails, history) = (&mut self.grains, &mut self.tails, &self.history);
+            for grain in grains.iter_mut().chain(tails.iter_mut()) {
+                Self::render_grain(grain, history, write, &mut l, &mut r);
             }
             // The soft limit keeps any density and size bounded.
             self.wet_l[n] = l.tanh();
@@ -506,17 +560,75 @@ mod tests {
     }
 
     #[test]
-    fn density_sets_how_many_grains_spawn() {
-        let spawned = |density: f64| {
+    fn density_sets_how_many_grains_sound() {
+        // Count grains that are actually audible, not spawns: a spawn that
+        // steals a slot does not add a voice.
+        let audible = |density: f64| {
             let (mut e, values) = constellation();
             values.set(P_DENSITY, density).unwrap();
             let input = noise(24_000);
-            run(&mut e, &input, &input);
-            e.spawned
+            let mut total = 0usize;
+            let mut blocks = 0usize;
+            for chunk in input.chunks(BLOCK) {
+                let n = chunk.len();
+                let mut sends = PlanarBuffer::new(2, n);
+                let mut rets = PlanarBuffer::new(2, n);
+                sends.set_frames(n);
+                rets.set_frames(n);
+                sends.channel_mut(0).copy_from_slice(chunk);
+                sends.channel_mut(1).copy_from_slice(chunk);
+                e.process(BusIo::new(&sends, 0, &mut rets, 0, 2)).unwrap();
+                total += e.audible();
+                blocks += 1;
+            }
+            total as f32 / blocks as f32
         };
-        let sparse = spawned(5.0);
-        let dense = spawned(100.0);
-        assert!(dense > sparse * 10, "more density is more grains: {sparse} -> {dense}");
+        let sparse = audible(5.0);
+        let dense = audible(100.0);
+        assert!(dense > sparse * 5.0 + 1.0, "more density is more audible grains: {sparse} -> {dense}");
+    }
+
+    #[test]
+    fn stealing_a_loud_grain_fades_it_instead_of_cutting_it() {
+        let (mut e, _values) = constellation();
+        // Every slot at its loudest point: a steal here would step the sum by
+        // a whole grain.
+        for g in &mut e.grains {
+            *g = Grain {
+                active: true,
+                phase: 0.5,
+                increment: 0.0,
+                age: 0.0,
+                rate: 1.0,
+                pan: 0.0,
+                lp: 0.0,
+                coeff: 1.0,
+                tilt: 0.0,
+                amp: 0.1,
+                fade: 1.0,
+                fade_step: 0.0,
+            };
+        }
+        let settings = Settings { size: 0.5, density: 200.0, pitch: 1.0, tilt: 0.0, pattern: 0, scatter: 0.0 };
+        e.spawn_grain(&settings);
+        let tail = e.tails.iter().find(|g| g.active).expect("the stolen grain keeps sounding in a tail");
+        assert!(tail.fade > 0.9 && tail.fade_step > 0.0, "the stolen grain fades out");
+        assert_eq!(e.grains.iter().filter(|g| g.active).count(), MAX_GRAINS, "the new grain took its slot");
+    }
+
+    #[test]
+    fn a_full_pool_at_extreme_density_stays_click_free() {
+        let (mut e, values) = constellation();
+        for (p, v) in [(P_SIZE, 500.0), (P_DENSITY, 200.0), (P_SCATTER, 0.0)] {
+            values.set(p, v).unwrap();
+        }
+        let input = sine(220.0, 48_000);
+        let (l, r) = run(&mut e, &input, &input);
+        // 500 ms at 200 grains/s wants 100 grains of overlap for 64 slots,
+        // so every spawn after the first second steals.
+        assert_eq!(e.grains.iter().filter(|g| g.active).count(), MAX_GRAINS, "the pool is full");
+        let step = |x: &[f32]| x[24_000..].windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+        assert!(step(&l) < 0.08 && step(&r) < 0.08, "no click on steal: {} / {}", step(&l), step(&r));
     }
 
     #[test]

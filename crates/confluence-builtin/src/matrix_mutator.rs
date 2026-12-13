@@ -3,11 +3,13 @@
 //! Four short delay lines are patched back into each other through an editable
 //! 4×4 gain matrix, so a bus can hold a small feedback network: a line can feed
 //! itself, two lines can trade energy, or a chain can rotate through all four.
-//! The matrix is normalized by its largest row sum before it is applied, so a
-//! loop can never amplify on its own, and every write is soft-clipped as a
-//! second, hard bound: even every crosspoint at maximum with Feedback at 100%
-//! settles instead of running away. `Feedback` scales the whole loop, `Mix`
-//! crosses to the dry input and `Output` is the final gain.
+//! The matrix is normalized by its largest row sum before it is applied, so it
+//! is non-expansive in the infinity norm: a loop cannot grow through the matrix
+//! alone. The hard bound is the tanh on every write; at Feedback near 100% the
+//! loop can still ring indefinitely (bounded, but not decaying). The per-lane
+//! DC blockers keep an offset from integrating, but their l1 gain is 2, so the
+//! wet output itself is not hard-bounded by 1. `Feedback` scales the whole
+//! loop, `Mix` crosses to the dry input and `Output` is the final gain.
 //!
 //! Everything is preallocated when the effect is made: the process path only
 //! reads atomics, does arithmetic and pushes into fixed delay lines.
@@ -18,7 +20,7 @@ use confluence_core::dsp::{flush_denormal, DelayLine, Smoothed};
 use confluence_core::processor::{BusIo, ProcessError, Processor};
 
 use crate::params::{Instance, ParamSpec, ParamValues};
-use crate::util::db_to_gain;
+use crate::util::{db_to_gain, read_frac};
 use crate::EffectInfo;
 
 pub(crate) const NAME: &str = "matrix-mutator";
@@ -178,8 +180,8 @@ impl MatrixMutator {
             }
         }
         // Normalize by the largest row sum: every row then sums to at most
-        // one, so the loop is a contraction in the infinity norm even with
-        // every crosspoint at maximum.
+        // one, so the matrix is non-expansive in the infinity norm even with
+        // every crosspoint at maximum. The tanh on write is the hard bound.
         let largest = self.matrix.iter().map(|row| row.iter().map(|g| g.abs()).sum::<f32>()).fold(0.0f32, f32::max);
         if largest > 1.0 {
             let scale = 1.0 / largest;
@@ -206,7 +208,9 @@ impl Processor for MatrixMutator {
         for n in 0..frames {
             let mut y = [0.0f32; LANES];
             for (i, out) in y.iter_mut().enumerate() {
-                let raw = self.lines[i].get(self.delays[i]).unwrap_or(0.0);
+                // `get` counts from the oldest sample and the lines are kept
+                // full, so read a delay back from the newest instead.
+                let raw = read_frac(&self.lines[i], self.delays[i] as f32);
                 let raw = if raw.is_finite() { raw } else { 0.0 };
                 // A DC blocker on each lane: a closed loop would otherwise
                 // keep any offset alive forever.
@@ -222,9 +226,10 @@ impl Processor for MatrixMutator {
                 }
                 let input = io.send(i % channels)[n];
                 let input = if input.is_finite() { input } else { 0.0 };
-                // The soft clip is the final bound: the normalized matrix is
-                // already a contraction, this catches any rounding or a
-                // crosspoint sum that lands just over it.
+                // The soft clip is the hard bound on what enters the lines:
+                // the normalized matrix is non-expansive, and tanh catches
+                // rounding or a sum that lands just over it. The wet output
+                // is not bounded by it: the DC blocker has l1 gain 2.
                 self.lines[i].push((sum * feedback + input * 0.5).tanh());
             }
             for c in 0..channels {
@@ -293,6 +298,58 @@ mod tests {
         (x.iter().map(|v| v * v).sum::<f32>() / x.len().max(1) as f32).sqrt()
     }
 
+    /// Runs four independent channels through the matrix in blocks of
+    /// `block`, returning each channel's output.
+    fn run4(m: &mut MatrixMutator, input: &[f32], block: usize) -> Vec<Vec<f32>> {
+        let mut out: Vec<Vec<f32>> = (0..LANES).map(|_| Vec::with_capacity(input.len())).collect();
+        for start in (0..input.len()).step_by(block) {
+            let n = (input.len() - start).min(block);
+            let mut sends = PlanarBuffer::new(LANES, n);
+            let mut rets = PlanarBuffer::new(LANES, n);
+            sends.set_frames(n);
+            rets.set_frames(n);
+            let chunk = &input[start..start + n];
+            for c in 0..LANES {
+                sends.channel_mut(c).copy_from_slice(chunk);
+            }
+            m.process(BusIo::new(&sends, 0, &mut rets, 0, LANES)).unwrap();
+            for (c, channel) in out.iter_mut().enumerate() {
+                channel.extend_from_slice(rets.channel(c));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_line_lengths_are_the_delays_at_any_block_size() {
+        // Identity matrix, no feedback: each lane is one delay line, so an
+        // impulse in every channel comes back exactly one line length later.
+        let at = |block: usize| {
+            let values = Arc::new(ParamValues::new(PARAMS));
+            let mut m = MatrixMutator::new(RATE, block, LANES, values.clone());
+            values.set(P_FEEDBACK, 0.0).unwrap();
+            let mut input = vec![0.0f32; 12_000];
+            input[4_800] = 1.0;
+            let out = run4(&mut m, &input, block);
+            let first: Vec<usize> =
+                out.iter().map(|x| x.iter().position(|v| v.abs() > 1.0e-3).unwrap_or(usize::MAX)).collect();
+            (first, m.delays)
+        };
+        let (first64, delays) = at(64);
+        let (first1024, _) = at(1024);
+        for lane in 0..LANES {
+            assert!(first64[lane] >= 4_800, "lane {lane} responded before the impulse");
+            // The line is read before the write, so the impulse surfaces one
+            // sample after the line length.
+            let measured = first64[lane] - 4_800;
+            assert_eq!(measured, delays[lane] + 1, "lane {lane} reads its own line length");
+            let ms = measured as f32 * 1_000.0 / RATE;
+            let expected = DELAY_S[lane] * 1_000.0;
+            assert!((ms - expected).abs() < 0.05, "lane {lane}: {ms} ms, expected {expected}");
+            assert_eq!(first1024[lane], first64[lane], "lane {lane} does not depend on the host block size");
+        }
+    }
+
     #[test]
     fn an_impulse_echoes_through_the_feedback_loop() {
         let (mut m, values) = mutator(2);
@@ -314,9 +371,12 @@ mod tests {
             values.set(cell, 0.0).unwrap();
         }
         values.set(4, 100.0).unwrap(); // row 1, column 0: 1→2
-        values.set(P_FEEDBACK, 0.0).unwrap();
-        let mut input = vec![0.0; 8_000];
-        input[100] = 1.0;
+        values.set(P_FEEDBACK, 60.0).unwrap();
+        // The impulse comes long after the 20 ms smoothing has settled, so
+        // this proves the routing rather than the transient from the
+        // defaults.
+        let mut input = vec![0.0; 24_000];
+        input[4_800] = 1.0;
         let (l, r) = run(&mut m, &input, &vec![0.0; input.len()]);
         let first = |x: &[f32]| x.iter().position(|v| v.abs() > 0.01).unwrap_or(usize::MAX);
         assert!(first(&r) < usize::MAX, "the left impulse reaches the right lane");
