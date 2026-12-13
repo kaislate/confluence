@@ -186,13 +186,15 @@ impl Channel {
         let g2 = big_g * big_g;
         let g3 = g2 * big_g;
         let g4 = g2 * g2;
-        // The ladder's states at this instant, weighted by the stages between
-        // them and the input: solving y4 = G⁴·(u) with u = x − k·y4 gives the
-        // zero-delay feedback in one step.
-        let states = self.s1 * g3 + self.s2 * g2 + self.s3 * big_g + self.s4;
+        // Each TPT stage passes (1−G) of its state on, so the stages' output
+        // at this instant is (1−G)·(G³s1 + G²s2 + G·s3 + s4). The feedback
+        // solve needs that true output, not the states scaled up by 1/(1−G):
+        // at high cutoff the unweighted sum would feed back far too much.
+        let state_out = (1.0 - big_g) * (self.s1 * g3 + self.s2 * g2 + self.s3 * big_g + self.s4);
         // Circuit bend: a phase twist that mixes the stage difference into the
-        // feedback, pushing the loop past its stable limit.
-        let twisted = states + s.bend * 0.35 * (self.s1 - self.s3);
+        // feedback, pushing the loop past its stable limit. It is scaled with
+        // the state term so the bend keeps its character at every cutoff.
+        let twisted = state_out + (1.0 - big_g) * s.bend * 0.1 * (self.s3 - self.s4);
         let feedback = s.k * soft_clip(twisted);
         let u = (driven - feedback) / (1.0 + s.k * g4);
 
@@ -203,10 +205,13 @@ impl Channel {
 
         let lp = y4;
         let bp = 2.0 * (y1 - y2);
-        let hp = driven - 4.0 * y1 + 6.0 * y2 - 4.0 * y3 + (1.0 - s.k) * y4;
-        // The notch numerator (L² − L + ½)·2 cancels exactly at the cutoff and
-        // is unity at DC and Nyquist.
-        let notch = 2.0 * (y2 - y1) + (driven - s.k * y4);
+        // The highpass and notch are built from the ladder's input `u` (what
+        // the stages see), not from `driven`: they are exact only when the
+        // solve is exact, and `u` already includes the saturated feedback.
+        let hp = u - 4.0 * y1 + 6.0 * y2 - 4.0 * y3 + y4;
+        // The notch numerator cancels at the cutoff and is unity at DC and
+        // Nyquist.
+        let notch = u - 2.0 * (y1 - y2);
         let wet = morph(lp, bp, hp, notch, s.morph);
         *out = flush_denormal((x * (1.0 - s.mix) + wet * s.mix) * s.gain);
     }
@@ -217,7 +222,9 @@ fn tpt(state: &mut f32, x: f32, big_g: f32) -> f32 {
     let v = (x - *state) * big_g;
     let y = (v + *state).clamp(-LIMIT, LIMIT);
     let next = (y + v).clamp(-LIMIT, LIMIT);
-    *state = if next.is_finite() { next } else { 0.0 };
+    // Flush the state itself, not just the output: subnormal stage states keep
+    // the feedback loop slow long after the sound has gone.
+    *state = if next.is_finite() { flush_denormal(next) } else { 0.0 };
     y
 }
 
@@ -341,6 +348,76 @@ mod tests {
         values.set(P_MORPH, morph).unwrap();
         let out = run(&mut e, &noise(48_000));
         out[16_000..].to_vec()
+    }
+
+    fn rms(x: &[f32]) -> f32 {
+        (x.iter().map(|v| v * v).sum::<f32>() / x.len().max(1) as f32).sqrt()
+    }
+
+    /// Resonance lifts the band around the cutoff, at every cutoff: the
+    /// states feed back at their true (1−G)-weighted size, not 1/(1−G) too
+    /// large.
+    #[test]
+    fn resonance_boosts_the_cutoff_band_at_every_cutoff() {
+        for cutoff in [200.0f32, 1_000.0, 5_000.0] {
+            let band = |resonance: f64| {
+                let (mut e, values) = ladder();
+                values.set(P_CUTOFF, cutoff as f64).unwrap();
+                values.set(P_RESONANCE, resonance).unwrap();
+                let out = run(&mut e, &noise(48_000));
+                band_energy(&out[16_000..], cutoff * 0.8, cutoff * 1.25)
+            };
+            let low = band(30.0);
+            let high = band(100.0);
+            assert!(high > low * 2.0, "cutoff {cutoff}: res 100 {high} vs res 30 {low}");
+        }
+    }
+
+    /// Full resonance is the edge of stability, not past it: once the input
+    /// stops the tail must decay away instead of self-oscillating. The state
+    /// must not be left as subnormal dust either.
+    #[test]
+    fn maximum_resonance_decays_to_silence() {
+        for cutoff in [200.0f32, 1_000.0, 5_000.0, 10_000.0] {
+            let (mut e, values) = ladder();
+            values.set(P_CUTOFF, cutoff as f64).unwrap();
+            values.set(P_RESONANCE, 100.0).unwrap();
+            run(&mut e, &noise(48_000));
+            let tail = run(&mut e, &vec![0.0; 144_000]);
+            let late = rms(&tail[96_000..]);
+            assert!(late < 1.0e-3, "cutoff {cutoff}: the ladder still rings at {late}");
+            let c = &e.channels[0];
+            for (name, state) in [("s1", c.s1), ("s2", c.s2), ("s3", c.s3), ("s4", c.s4)] {
+                assert!(
+                    state == 0.0 || state.abs() >= confluence_core::dsp::denormal::DENORMAL_FLOOR,
+                    "cutoff {cutoff}: {name} left at {state}"
+                );
+            }
+        }
+    }
+
+    /// Bend is the circuit-bend mode: it pushes the loop past its stable limit
+    /// into a bounded self-oscillation that keeps singing, near the cutoff,
+    /// after the input has gone.
+    #[test]
+    fn bend_self_oscillates_near_the_cutoff() {
+        for cutoff in [200.0f32, 1_000.0, 5_000.0] {
+            let (mut e, values) = ladder();
+            values.set(P_CUTOFF, cutoff as f64).unwrap();
+            values.set(P_RESONANCE, 100.0).unwrap();
+            values.set(P_BEND, 100.0).unwrap();
+            run(&mut e, &noise(24_000));
+            let tail = run(&mut e, &vec![0.0; 96_000]);
+            assert!(tail.iter().all(|x| x.is_finite()), "cutoff {cutoff}: no NaN escapes");
+            let peak = tail.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+            assert!(peak < 10.0, "cutoff {cutoff}: the bent ladder stays bounded: {peak}");
+            let late = &tail[48_000..];
+            let level = rms(late);
+            assert!(level > 0.1, "cutoff {cutoff}: Bend decayed to silence: {level}");
+            let crossings = late.windows(2).filter(|w| (w[0] < 0.0) != (w[1] < 0.0)).count();
+            let hz = crossings as f32 / 2.0 / (late.len() as f32 / RATE);
+            assert!(hz > cutoff * 0.5 && hz < cutoff * 1.5, "cutoff {cutoff}: it sings at {hz} Hz");
+        }
     }
 
     #[test]

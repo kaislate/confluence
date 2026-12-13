@@ -210,7 +210,7 @@ impl Channel {
         for _ in 0..cap {
             line.push(0.0);
         }
-        Channel { index, line, voices: std::array::from_fn(Voice::new), level: 1.0, tick: 0 }
+        Channel { index, line, voices: std::array::from_fn(|k| Voice::new(k, index)), level: 1.0, tick: 0 }
     }
 
     fn process(&mut self, send: &[f32], ret: &mut [f32], s: &Settings, rate: f32) {
@@ -221,12 +221,12 @@ impl Channel {
             self.line.push(x);
             self.tick += 1;
             let new_target = wander_period > 0 && self.tick.is_multiple_of(wander_period);
-            self.level += (level_target - self.level) * s.level_coeff;
+            self.level = flush_denormal(self.level + (level_target - self.level) * s.level_coeff);
             let mut sum = 0.0;
             for (k, v) in self.voices.iter_mut().enumerate() {
                 v.tick(k, s, rate, self.index, new_target);
                 let active = if k < s.voices { 1.0 } else { 0.0 };
-                v.gain += (active - v.gain) * s.gain_coeff;
+                v.gain = flush_denormal(v.gain + (active - v.gain) * s.gain_coeff);
                 let delay = v.delay.clamp(2.0, self.line.capacity() as f32 - 2.0);
                 let dry = read_frac(&self.line, delay);
                 let band = v.svf.band(dry, &s.svf[k]);
@@ -256,12 +256,17 @@ struct Voice {
 }
 
 impl Voice {
-    fn new(k: usize) -> Self {
+    fn new(k: usize, channel: usize) -> Self {
+        // The voice's seed mixes in its channel too: two channels singing the
+        // same voice must not share one drift stream, or the stereo image is
+        // an illusion.
+        let seed =
+            0x9e37_79b9 ^ (k as u32 + 1).wrapping_mul(0x85eb_ca6b) ^ (channel as u32 + 1).wrapping_mul(0xc2b2_ae35);
         Voice {
             phase: 0.0,
             wander: 0.0,
             target: 0.0,
-            seed: 0x9e37_79b9 ^ (k as u32 + 1).wrapping_mul(0x85eb_ca6b),
+            seed,
             delay: 0.0,
             gain: if k == 0 { 1.0 } else { 0.0 },
             svf: Svf::default(),
@@ -310,8 +315,10 @@ impl Svf {
         if !self.ic2.is_finite() {
             self.ic2 = 0.0;
         }
-        self.ic1 = self.ic1.clamp(-LIMIT, LIMIT);
-        self.ic2 = self.ic2.clamp(-LIMIT, LIMIT);
+        // Flush the state, not just the output: subnormal filter states keep
+        // the choir slow long after the singers stop.
+        self.ic1 = flush_denormal(self.ic1.clamp(-LIMIT, LIMIT));
+        self.ic2 = flush_denormal(self.ic2.clamp(-LIMIT, LIMIT));
         v1 * FORMANT_K
     }
 }
@@ -407,6 +414,92 @@ mod tests {
                 (state as f32 / u32::MAX as f32) * 2.0 - 1.0
             })
             .collect()
+    }
+
+    fn max_step(x: &[f32]) -> f32 {
+        x.windows(2).fold(0.0f32, |m, w| m.max((w[1] - w[0]).abs()))
+    }
+
+    fn run_stereo(e: &mut ChoirOfOne, input: &[f32]) -> (Vec<f32>, Vec<f32>) {
+        let mut left = Vec::with_capacity(input.len());
+        let mut right = Vec::with_capacity(input.len());
+        for chunk in input.chunks(BLOCK) {
+            let n = chunk.len();
+            let mut sends = PlanarBuffer::new(2, n);
+            let mut rets = PlanarBuffer::new(2, n);
+            sends.set_frames(n);
+            rets.set_frames(n);
+            sends.channel_mut(0).copy_from_slice(chunk);
+            sends.channel_mut(1).copy_from_slice(chunk);
+            e.process(BusIo::new(&sends, 0, &mut rets, 0, 2)).unwrap();
+            left.extend_from_slice(rets.channel(0));
+            right.extend_from_slice(rets.channel(1));
+        }
+        (left, right)
+    }
+
+    /// Each channel's voices must drift on their own random stream; sharing
+    /// one stream per voice makes the stereo image fake.
+    #[test]
+    fn each_channel_drifts_on_its_own() {
+        let (mut e, values) = choir();
+        values.set(P_DRIFT, 100.0).unwrap();
+        run(&mut e, &noise(9_600));
+        let mut differs = 0;
+        for k in 0..MAX_VOICES {
+            if (e.channels[0].voices[k].wander - e.channels[1].voices[k].wander).abs() > 1.0e-3 {
+                differs += 1;
+            }
+        }
+        assert!(differs >= MAX_VOICES / 2, "the channels share their drift: {differs} voices differ");
+    }
+
+    /// Spread pushes the channels apart, so their outputs are not a copy of
+    /// one another.
+    #[test]
+    fn spread_decorrelates_the_channels() {
+        let (mut e, values) = choir();
+        values.set(P_SPREAD, 100.0).unwrap();
+        values.set(P_MIX, 100.0).unwrap();
+        let input = noise(24_000);
+        let (left, right) = run_stereo(&mut e, &input);
+        let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>();
+        let corr = dot(&left, &right) / (dot(&left, &left) * dot(&right, &right)).sqrt().max(1.0e-12);
+        assert!(corr < 0.9, "the channels are one signal: correlation {corr}");
+    }
+
+    /// Voices and Rate are smoothed: changing them while the choir sings must
+    /// not step the output.
+    #[test]
+    fn voice_and_rate_changes_do_not_click() {
+        let (mut e, values) = choir();
+        values.set(P_VOICES, 1.0).unwrap();
+        values.set(P_RATE, 2.0).unwrap();
+        values.set(P_MIX, 100.0).unwrap();
+        let input = sine(300.0, 24_000);
+        let before = run(&mut e, &input);
+        let steady = max_step(&before[12_000..]);
+        values.set(P_VOICES, 8.0).unwrap();
+        let voices = run(&mut e, &input[..4_800]);
+        assert!(max_step(&voices) < steady * 4.0, "a Voices change clicks: {} vs {steady}", max_step(&voices));
+        values.set(P_RATE, 8.0).unwrap();
+        let rate = run(&mut e, &input[..4_800]);
+        assert!(max_step(&rate) < steady * 4.0, "a Rate change clicks: {} vs {steady}", max_step(&rate));
+    }
+
+    /// Subnormal state is flushed at the source, not left to slow the filters
+    /// down after the sound has gone.
+    #[test]
+    fn subnormal_state_is_flushed() {
+        let (mut e, values) = choir();
+        values.set(P_VOICES, 1.0).unwrap();
+        e.channels[0].voices[0].svf.ic1 = 1.0e-30;
+        e.channels[0].voices[0].svf.ic2 = -1.0e-30;
+        e.channels[0].voices[1].gain = 1.0e-30;
+        run(&mut e, &vec![0.0; 256]);
+        assert_eq!(e.channels[0].voices[0].svf.ic1, 0.0);
+        assert_eq!(e.channels[0].voices[0].svf.ic2, 0.0);
+        assert_eq!(e.channels[0].voices[1].gain, 0.0);
     }
 
     /// Eight copies of one LFO would share a phase, a rate and a random

@@ -1,11 +1,13 @@
 //! INFINITY COMB: through-zero flanging with negative feedback, and a bank of
 //! tuned combs that ring like a physical string.
 //!
-//! The flanger reads one delay line at a fixed position (the dry tap) and a
-//! second at `base + depth·LFO`: as the LFO swings negative the wet tap passes
-//! through the dry one and comes out ahead of it, the through-zero sweep that
-//! gives flanging its jet-plane whoosh. Its feedback is inverted, and the loop
-//! is both soft-clipped and capped below unity so it cannot run away.
+//! The flanger mixes the dry input with one modulated delay line at
+//! `manual + depth·LFO`: as the LFO swings negative the wet tap passes through
+//! zero delay and crosses the dry one, the through-zero sweep that gives
+//! flanging its jet-plane whoosh. The dry tap never moves (a Depth sweep must
+//! not pitch-bend it), so the effect adds no latency. Its feedback is inverted,
+//! and the loop is both soft-clipped and capped below unity so it cannot run
+//! away.
 //!
 //! The comb bank is a short Karplus-Strong string per harmonic: the input
 //! excites a delay line whose feedback is a lowpass (the tone control), so the
@@ -67,7 +69,7 @@ pub(crate) const PARAMS: &[ParamSpec] = &[
 
 /// The most the sweep reaches either side of the centre, in seconds.
 const MAX_DEPTH_S: f32 = 0.005;
-/// The longest delay the flanger reads, in seconds (manual 10 ms + two depths).
+/// The longest delay the flanger reads, in seconds (manual 10 ms + depth).
 const MAX_DELAY_S: f32 = 0.02;
 /// The comb loop's gain: just under one, so a string rings for about a second.
 const COMB_LOOP: f32 = 0.999_95;
@@ -75,6 +77,8 @@ const COMB_LOOP: f32 = 0.999_95;
 const MAX_COMBS: usize = 8;
 /// How loud the comb bank is at 100%.
 const COMB_GAIN: f32 = 2.0;
+/// How long a comb takes to fade in or out when Comb Count changes, in seconds.
+const COMB_FADE_S: f32 = 0.005;
 
 fn latency(_rate: f64) -> u32 {
     0
@@ -124,7 +128,7 @@ impl InfinityComb {
         let rate_hz = self.smooth.rate.step().max(0.0);
         let depth = self.smooth.depth.step().clamp(0.0, 100.0) * 0.01 * MAX_DEPTH_S * self.rate;
         let manual = self.smooth.manual.step() * 0.001 * self.rate;
-        let base = (manual + depth).clamp(2.0, self.max_delay);
+        let base = manual.clamp(2.0, self.max_delay);
         let tune = self.smooth.comb_tune.step().max(1.0);
         Settings {
             phase_step: rate_hz / self.rate,
@@ -135,6 +139,8 @@ impl InfinityComb {
             comb_count,
             comb_level: self.smooth.comb_level.step().clamp(0.0, 100.0) * 0.01,
             comb_damp,
+            comb_fade: one_pole(COMB_FADE_S, self.rate),
+            spread: self.smooth.spread.step().clamp(0.0, 100.0) * 0.01,
             mix: self.smooth.mix.step().clamp(0.0, 100.0) * 0.01,
             gain: self.smooth.output.step(),
         }
@@ -152,12 +158,11 @@ impl Processor for InfinityComb {
         let tone = self.values.get_f32(P_COMB_TONE).clamp(0.0, 100.0) / 100.0;
         let comb_damp = one_pole(300.0 + tone * 11_700.0, self.rate);
         let comb_count = (self.values.get(P_COMB_COUNT).round().max(1.0) as usize).min(MAX_COMBS);
-        let spread = self.values.get_f32(P_SPREAD).clamp(0.0, 100.0) / 100.0;
         for n in 0..frames {
             let s = self.settings(comb_count, comb_damp);
             for c in 0..channels.min(self.channels.len()) {
                 let (send, ret) = io.split(c);
-                self.channels[c].tick(send[n], &mut ret[n], &s, spread);
+                self.channels[c].tick(send[n], &mut ret[n], &s);
             }
         }
         Ok(())
@@ -180,17 +185,19 @@ struct Settings {
     comb_count: usize,
     comb_level: f32,
     comb_damp: f32,
+    /// Per-sample one-pole for a comb's fade when Comb Count changes.
+    comb_fade: f32,
+    /// Stereo offset, 0..1.
+    spread: f32,
     mix: f32,
     gain: f32,
 }
 
-/// One channel: the flanger's two taps and its own comb bank.
+/// One channel: the flanger's wet tap and its own comb bank.
 struct Channel {
     index: usize,
     /// The wet (modulated) tap's line, carrying the inverted feedback.
     wet: DelayLine,
-    /// The dry tap's line, clean input delayed to the centre.
-    dry: DelayLine,
     phase: f32,
     combs: [Comb; MAX_COMBS],
 }
@@ -198,50 +205,52 @@ struct Channel {
 impl Channel {
     fn new(index: usize, flanger_cap: usize, comb_cap: usize) -> Self {
         let mut wet = DelayLine::new(flanger_cap);
-        let mut dry = DelayLine::new(flanger_cap);
-        // Full lines make every fractional read well defined from the first
+        // A full line makes every fractional read well defined from the first
         // sample.
         for _ in 0..flanger_cap {
             wet.push(0.0);
-            dry.push(0.0);
         }
-        Channel { index, wet, dry, phase: 0.0, combs: std::array::from_fn(|_| Comb::new(comb_cap)) }
+        Channel { index, wet, phase: 0.0, combs: std::array::from_fn(|_| Comb::new(comb_cap)) }
     }
 
-    fn tick(&mut self, input: f32, out: &mut f32, s: &Settings, spread: f32) {
+    fn tick(&mut self, input: f32, out: &mut f32, s: &Settings) {
         let x = if input.is_finite() { input } else { 0.0 };
         // Spread offsets each channel's LFO phase (and detunes its combs), so
-        // a stereo bus sweeps wide instead of moving as one.
-        let phase = (self.phase + spread * 0.5 * self.index as f32).fract();
+        // a stereo bus sweeps wide instead of moving as one. It is smoothed
+        // like every other parameter: a step here would jump the sweep.
+        let phase = (self.phase + s.spread * 0.5 * self.index as f32).fract();
         let lfo = (TAU * phase).sin();
         self.phase = (self.phase + s.phase_step).fract();
 
         let wet_delay = (s.base + s.depth * lfo).clamp(0.0, self.wet.capacity() as f32 - 2.0);
         let wet = read_frac(&self.wet, wet_delay);
-        let dry = read_frac(&self.dry, s.base);
         // Inverted feedback, soft-clipped: the loop compresses instead of
         // growing without bound.
         let feedback = -s.feedback * soft_clip(wet);
         self.wet.push(flush_denormal(x + feedback));
-        self.dry.push(x);
 
-        let detune = 1.0 + spread * 0.01 * self.index as f32;
+        // Every comb keeps running, so a comb switched back in continues from
+        // the string's real state; its contribution fades in and out instead
+        // of stepping the sum. The weighted average keeps the level steady
+        // while the count changes.
+        let detune = 1.0 + s.spread * 0.01 * self.index as f32;
         let mut comb_sum = 0.0;
-        let mut count = 0.0;
-        for k in 0..s.comb_count.min(MAX_COMBS) {
-            let c = &mut self.combs[k];
+        let mut weight = 0.0;
+        for (k, c) in self.combs.iter_mut().enumerate() {
             let delay = (s.comb_delay * detune / (k + 1) as f32).clamp(1.0, c.line.capacity() as f32 - 2.0);
             let y = read_frac(&c.line, delay);
             // The loop's lowpass is the string's damping: bright harmonics
             // ring on, dark ones die away.
             c.lp = flush_denormal(c.lp + (y - c.lp) * s.comb_damp);
             c.line.push(flush_denormal(soft_clip(x * 0.5 + c.lp * COMB_LOOP)));
-            comb_sum += y;
-            count += 1.0;
+            let active = if k < s.comb_count { 1.0 } else { 0.0 };
+            c.gain += (active - c.gain) * s.comb_fade;
+            comb_sum += y * c.gain;
+            weight += c.gain;
         }
-        let comb = if count > 0.0 { comb_sum / count } else { 0.0 };
+        let comb = if weight > 1.0e-4 { comb_sum / weight } else { 0.0 };
         let wet = wet + comb * s.comb_level * COMB_GAIN;
-        *out = flush_denormal((dry * (1.0 - s.mix) + wet * s.mix) * s.gain);
+        *out = flush_denormal((x * (1.0 - s.mix) + wet * s.mix) * s.gain);
     }
 }
 
@@ -249,6 +258,8 @@ impl Channel {
 struct Comb {
     line: DelayLine,
     lp: f32,
+    /// Fade-in/out weight, so Comb Count never steps the bank.
+    gain: f32,
 }
 
 impl Comb {
@@ -257,7 +268,7 @@ impl Comb {
         for _ in 0..cap {
             line.push(0.0);
         }
-        Comb { line, lp: 0.0 }
+        Comb { line, lp: 0.0, gain: 0.0 }
     }
 }
 
@@ -269,6 +280,7 @@ struct Smooth {
     feedback: Smoothed,
     comb_tune: Smoothed,
     comb_level: Smoothed,
+    spread: Smoothed,
     mix: Smoothed,
     output: Smoothed,
 }
@@ -282,6 +294,7 @@ impl Smooth {
             feedback: Smoothed::new(55.0),
             comb_tune: Smoothed::new(220.0),
             comb_level: Smoothed::new(30.0),
+            spread: Smoothed::new(60.0),
             mix: Smoothed::new(50.0),
             output: Smoothed::new(1.0),
         };
@@ -292,6 +305,7 @@ impl Smooth {
             &mut s.feedback,
             &mut s.comb_tune,
             &mut s.comb_level,
+            &mut s.spread,
             &mut s.mix,
             &mut s.output,
         ] {
@@ -307,6 +321,7 @@ impl Smooth {
         self.feedback.set_target(values.get_f32(P_FEEDBACK));
         self.comb_tune.set_target(values.get_f32(P_COMB_TUNE));
         self.comb_level.set_target(values.get_f32(P_COMB_LEVEL));
+        self.spread.set_target(values.get_f32(P_SPREAD));
         self.mix.set_target(values.get_f32(P_MIX));
         self.output.set_target(db_to_gain(values.get_f32(P_OUTPUT)));
     }
@@ -361,12 +376,36 @@ mod tests {
         (0..n).map(|i| (TAU * hz * i as f32 / RATE).sin()).collect()
     }
 
+    fn max_step(x: &[f32]) -> f32 {
+        x.windows(2).fold(0.0f32, |m, w| m.max((w[1] - w[0]).abs()))
+    }
+
+    fn run_stereo(e: &mut InfinityComb, input: &[f32]) -> (Vec<f32>, Vec<f32>) {
+        let mut left = Vec::with_capacity(input.len());
+        let mut right = Vec::with_capacity(input.len());
+        for chunk in input.chunks(BLOCK) {
+            let n = chunk.len();
+            let mut sends = PlanarBuffer::new(2, n);
+            let mut rets = PlanarBuffer::new(2, n);
+            sends.set_frames(n);
+            rets.set_frames(n);
+            sends.channel_mut(0).copy_from_slice(chunk);
+            sends.channel_mut(1).copy_from_slice(chunk);
+            e.process(BusIo::new(&sends, 0, &mut rets, 0, 2)).unwrap();
+            left.extend_from_slice(rets.channel(0));
+            right.extend_from_slice(rets.channel(1));
+        }
+        (left, right)
+    }
+
     /// The wet tap passes through the dry one: at the frozen peak of the sweep
-    /// the two taps are `depth` samples apart, so a tone at `rate / (2·depth)`
-    /// cancels while one at twice that reinforces.
+    /// the wet tap trails the dry input by `manual + depth` samples, so a tone
+    /// at `rate / (2·(manual + depth))` cancels while one at twice that
+    /// reinforces. At the bottom of the sweep the wet tap reaches zero delay
+    /// and the two taps coincide.
     #[test]
     fn through_zero_sweep_combs_the_spectrum() {
-        let level_at = |hz: f32| {
+        let frozen = |phase: f32| {
             let (mut e, values) = comb();
             values.set(P_RATE, 0.0).unwrap();
             values.set(P_DEPTH, 100.0).unwrap();
@@ -375,15 +414,120 @@ mod tests {
             values.set(P_COMB_LEVEL, 0.0).unwrap();
             values.set(P_MIX, 50.0).unwrap();
             for ch in &mut e.channels {
-                ch.phase = 0.25; // the LFO at its peak
+                ch.phase = phase;
             }
+            e
+        };
+        let level_at = |phase: f32, hz: f32| {
+            let mut e = frozen(phase);
             let input = sine(hz, 24_000);
             let out = run(&mut e, &input);
             rms(&out[12_000..])
         };
-        let notch = level_at(100.0);
-        let peak = level_at(200.0);
+        // 1 ms manual + 5 ms depth at 100%: 288 samples behind the dry tap.
+        let apart = 48.0 + 240.0;
+        let notch = level_at(0.25, RATE / (2.0 * apart));
+        let peak = level_at(0.25, RATE / apart);
         assert!(peak > notch * 10.0 + 1.0e-3, "notch {notch} vs peak {peak}");
+        // At the bottom of the sweep the tap is clamped to zero: it is the
+        // dry input again, whatever the tone.
+        let input = sine(300.0, 24_000);
+        let mut e = frozen(0.75);
+        let out = run(&mut e, &input);
+        let want = rms(&input[12_000..]);
+        let got = rms(&out[12_000..]);
+        assert!((got - want).abs() < 0.02, "zero delay should pass through: {got} vs {want}");
+    }
+
+    /// With the LFO actually running, the sweep crosses the dry tap twice a
+    /// cycle, so a steady tone is combed and uncombed instead of sitting at
+    /// one frozen phase.
+    #[test]
+    fn a_running_lfo_actually_crosses() {
+        let (mut e, values) = comb();
+        values.set(P_RATE, 2.0).unwrap();
+        values.set(P_DEPTH, 100.0).unwrap();
+        values.set(P_MANUAL, 1.0).unwrap();
+        values.set(P_FEEDBACK, 0.0).unwrap();
+        values.set(P_COMB_LEVEL, 0.0).unwrap();
+        values.set(P_MIX, 50.0).unwrap();
+        // 500 Hz: half a period is 48 samples, exactly the manual delay, so a
+        // crossing cancels it.
+        let out = run(&mut e, &sine(500.0, 24_000));
+        let window = 100;
+        let levels: Vec<f32> = out[12_000..].chunks_exact(window).map(rms).collect();
+        let min = levels.iter().fold(f32::MAX, |m, x| m.min(*x));
+        let max = levels.iter().fold(0.0f32, |m, x| m.max(*x));
+        assert!(max > 0.3, "the tone is heard: {max}");
+        assert!(min < max * 0.4, "the crossing combs the tone: min {min} vs max {max}");
+    }
+
+    /// Comb Count changes while the bank rings: the new combs fade in (they
+    /// were already running) instead of stepping the mix. Measured against the
+    /// same ring left alone, so the natural decay slope is not the yardstick.
+    #[test]
+    fn a_comb_count_change_while_ringing_fades_instead_of_stepping() {
+        let ring = |change: bool| {
+            let (mut e, values) = comb();
+            values.set(P_COMB_LEVEL, 100.0).unwrap();
+            values.set(P_COMB_TUNE, 220.0).unwrap();
+            values.set(P_COMB_COUNT, 1.0).unwrap();
+            values.set(P_MIX, 100.0).unwrap();
+            let mut strike = vec![0.0; 24_000];
+            strike[0] = 1.0;
+            run(&mut e, &strike);
+            if change {
+                values.set(P_COMB_COUNT, 8.0).unwrap();
+            }
+            let after = run(&mut e, &vec![0.0; 4_800]);
+            assert!(after.iter().all(|x| x.is_finite()));
+            max_step(&after[..1_200])
+        };
+        let control = ring(false);
+        let changed = ring(true);
+        assert!(changed < control * 4.0, "the count change clicks: {changed} vs {control}");
+    }
+
+    /// Spread shifts the LFO phase and the comb detune; a step in it would
+    /// jump both. It is smoothed, so changing it does not click.
+    #[test]
+    fn a_spread_change_does_not_click() {
+        let (mut e, values) = comb();
+        values.set(P_RATE, 2.0).unwrap();
+        values.set(P_DEPTH, 80.0).unwrap();
+        values.set(P_MANUAL, 5.0).unwrap();
+        values.set(P_FEEDBACK, 40.0).unwrap();
+        values.set(P_COMB_LEVEL, 50.0).unwrap();
+        values.set(P_MIX, 70.0).unwrap();
+        let input = sine(200.0, 9_600);
+        let (mut left, mut right) = run_stereo(&mut e, &input);
+        let steady = max_step(&right[4_800..]).max(max_step(&left[4_800..]));
+        values.set(P_SPREAD, 100.0).unwrap();
+        let (l2, r2) = run_stereo(&mut e, &input);
+        left.extend_from_slice(&l2);
+        right.extend_from_slice(&r2);
+        let during = max_step(&right[9_600..10_800]).max(max_step(&left[9_600..10_800]));
+        assert!(during < steady * 4.0, "spread change clicks: {during} vs {steady}");
+    }
+
+    /// Mix 0 is the dry input itself: the dry tap is not delayed, so the
+    /// reported zero latency is honest, and a Depth sweep cannot pitch-bend
+    /// it.
+    #[test]
+    fn mix_zero_is_the_input_and_depth_never_moves_it() {
+        let (mut e, values) = comb();
+        values.set(P_MIX, 0.0).unwrap();
+        let input = sine(220.0, 19_200);
+        let first = run(&mut e, &input);
+        values.set(P_DEPTH, 100.0).unwrap();
+        let second = run(&mut e, &input);
+        // Skip the 20 ms mix smoothing, then the dry path must be exact.
+        for (name, out) in [("depth 0", &first), ("depth 100", &second)] {
+            for (n, (o, i)) in out.iter().zip(&input).enumerate().skip(9_600) {
+                assert!((o - i).abs() < 1.0e-3, "{name}: sample {n} is {o}, input {i}");
+            }
+        }
+        assert_eq!(latency(RATE as f64), 0, "the dry path is undelayed");
     }
 
     #[test]
