@@ -93,3 +93,35 @@ fn impact_process_does_not_allocate() {
     // A full hit and body shape with a punchy follower.
     no_alloc_after_warmup("impact", &[(0, 90.0), (1, 70.0), (2, 90.0), (3, 3_000.0)], 32);
 }
+
+#[test]
+fn matrix_mutator_process_does_not_allocate() {
+    // Every crosspoint open, a hot feedback loop and a wet-only output.
+    no_alloc_after_warmup(
+        "matrix-mutator",
+        &[(0, 80.0), (1, -60.0), (4, 70.0), (7, 40.0), (10, -30.0), (13, 90.0), (16, 90.0), (17, 100.0)],
+        32,
+    );
+}
+
+#[test]
+fn grain_constellation_process_does_not_allocate() {
+    // Dense grains spawning, pitched, tilted and scattered across the field.
+    no_alloc_after_warmup(
+        "grain-constellation",
+        &[(0, 200.0), (1, 120.0), (2, 7.0), (3, 60.0), (4, 2.0), (5, 80.0)],
+        32,
+    );
+}
+
+#[test]
+fn spectral_memory_process_does_not_allocate() {
+    // Frozen, blurred and holographic, so every frame path runs.
+    no_alloc_after_warmup("spectral-memory", &[(0, 1.0), (1, 70.0), (2, 80.0), (3, 90.0)], 32);
+}
+
+#[test]
+fn mimic_process_does_not_allocate() {
+    // A full bank with the formant shifted and a fast envelope.
+    no_alloc_after_warmup("mimic", &[(0, 12.0), (1, 7.0), (2, 5.0), (3, 120.0)], 32);
+}

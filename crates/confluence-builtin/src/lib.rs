@@ -4,14 +4,18 @@
 //! their parameters reach the inspector through the same control surface.
 
 mod choir_of_one;
+mod grain_constellation;
 mod impact;
 mod infinity_comb;
+mod matrix_mutator;
 mod membrane;
+mod mimic;
 mod morphing_ladder;
 mod orbit;
 pub mod params;
 mod prism;
 mod shards;
+mod spectral_memory;
 mod tesseract;
 mod util;
 mod variable_tape;
@@ -68,6 +72,10 @@ pub const EFFECTS: &[EffectInfo] = &[
     variable_tape::VARIABLE_TAPE,
     shards::SHARDS,
     impact::IMPACT,
+    matrix_mutator::MATRIX_MUTATOR,
+    grain_constellation::GRAIN_CONSTELLATION,
+    spectral_memory::SPECTRAL_MEMORY,
+    mimic::MIMIC,
 ];
 
 /// Every built-in effect.
