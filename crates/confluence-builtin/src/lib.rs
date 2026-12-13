@@ -3,7 +3,10 @@
 //! audio thread through the same `Processor` interface as a hosted plugin;
 //! their parameters reach the inspector through the same control surface.
 
+mod choir_of_one;
+mod infinity_comb;
 mod membrane;
+mod morphing_ladder;
 mod orbit;
 pub mod params;
 mod prism;
@@ -51,7 +54,15 @@ impl EffectInfo {
 }
 
 /// Every built-in effect, in the order a picker shows them.
-pub const EFFECTS: &[EffectInfo] = &[prism::PRISM_SHIFTER, membrane::MEMBRANE, tesseract::TESSERACT, orbit::ORBIT];
+pub const EFFECTS: &[EffectInfo] = &[
+    prism::PRISM_SHIFTER,
+    membrane::MEMBRANE,
+    tesseract::TESSERACT,
+    orbit::ORBIT,
+    infinity_comb::INFINITY_COMB,
+    choir_of_one::CHOIR_OF_ONE,
+    morphing_ladder::MORPHING_LADDER,
+];
 
 /// Every built-in effect.
 pub fn effects() -> &'static [EffectInfo] {

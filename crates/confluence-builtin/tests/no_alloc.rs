@@ -53,3 +53,21 @@ fn orbit_process_does_not_allocate() {
     // Doppler and air absorption on a fast orbit.
     no_alloc_after_warmup("orbit-spatial", &[(0, 0.5), (1, 5.0), (3, 100.0), (4, 80.0)], 32);
 }
+
+#[test]
+fn infinity_comb_process_does_not_allocate() {
+    // A deep sweep with feedback and the whole comb bank ringing.
+    no_alloc_after_warmup("infinity-comb", &[(0, 2.0), (1, 90.0), (3, 85.0), (5, 8.0), (6, 80.0), (8, 100.0)], 32);
+}
+
+#[test]
+fn choir_of_one_process_does_not_allocate() {
+    // All eight voices, drifting, formant-shaped and spread.
+    no_alloc_after_warmup("choir-of-one", &[(1, 90.0), (2, 90.0), (3, 100.0), (4, 3.0)], 32);
+}
+
+#[test]
+fn morphing_ladder_process_does_not_allocate() {
+    // A bent, driven ladder morphing toward the notch.
+    no_alloc_after_warmup("morphing-ladder", &[(0, 5_000.0), (1, 95.0), (2, 80.0), (3, 90.0), (4, 80.0)], 32);
+}

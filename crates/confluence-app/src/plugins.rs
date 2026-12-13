@@ -135,7 +135,15 @@ mod tests {
 
     #[test]
     fn every_builtin_effect_is_offered_by_the_picker() {
-        for name in ["prism-shifter", "membrane-reverb", "tesseract-delay", "orbit-spatial"] {
+        for name in [
+            "prism-shifter",
+            "membrane-reverb",
+            "tesseract-delay",
+            "orbit-spatial",
+            "infinity-comb",
+            "choir-of-one",
+            "morphing-ladder",
+        ] {
             let e = confluence_builtin::effect(name).unwrap_or_else(|| panic!("{name} is registered"));
             assert!(matches_filter(e.display, e.vendor, ""), "{name} shows with no filter");
             assert!(matches_filter(e.display, e.vendor, "confluence"), "{name} shows under its vendor");

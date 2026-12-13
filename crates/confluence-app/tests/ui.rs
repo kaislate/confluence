@@ -467,6 +467,12 @@ fn a_plugin_is_loaded_from_the_picker_and_its_gain_set() {
     // The picker follows the engine's scan, which may still be running.
     pump_until(&mut h, "the plugin in the picker", LONG, |h| h.query_by_label("Load Confluence Test Gain").is_some());
     settle(&mut h);
+    // Every built-in effect is listed above the scanned plugins, so the
+    // plugin's row can sit below the picker's scroll view: filter to it (its
+    // own name, not its vendor, which every built-in shares).
+    h.get_by(|n| n.placeholder() == Some("Filter")).click();
+    h.get_by(|n| n.placeholder() == Some("Filter")).type_text("Test Gain");
+    settle(&mut h);
     h.get_by_label("Load Confluence Test Gain").click();
     pump_until(&mut h, "the plugin on the bus", LONG, |h| h.query_by_label("Confluence Test Gain").is_some());
     pump_until(&mut h, "the Gain slider", LONG, |h| h.query_by_label("Gain").is_some());
