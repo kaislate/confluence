@@ -11,12 +11,16 @@ pub struct Picker {
     pub filter: String,
 }
 
+/// Whether a plugin or built-in effect named `name` by `vendor` matches
+/// `filter` (any case, name or vendor).
+fn matches_filter(name: &str, vendor: &str, filter: &str) -> bool {
+    let f = filter.trim().to_lowercase();
+    f.is_empty() || name.to_lowercase().contains(&f) || vendor.to_lowercase().contains(&f)
+}
+
 /// The plugins whose name or vendor contains `filter` (any case).
 pub fn matching<'a>(all: &'a [PluginInfo], filter: &str) -> Vec<&'a PluginInfo> {
-    let f = filter.trim().to_lowercase();
-    all.iter()
-        .filter(|p| f.is_empty() || p.name.to_lowercase().contains(&f) || p.vendor.to_lowercase().contains(&f))
-        .collect()
+    all.iter().filter(|p| matches_filter(&p.name, &p.vendor, filter)).collect()
 }
 
 /// What the user did in the picker this frame.
@@ -35,10 +39,7 @@ pub fn show(ctx: &egui::Context, state: &State, picker: &mut Picker, builtins: b
         ui.heading("Load a plugin");
         ui.add(TextEdit::singleline(&mut picker.filter).hint_text("Filter").desired_width(f32::INFINITY));
         ui.add_space(4.0);
-        let matches = |name: &str, vendor: &str| {
-            let f = picker.filter.trim().to_lowercase();
-            f.is_empty() || name.to_lowercase().contains(&f) || vendor.to_lowercase().contains(&f)
-        };
+        let matches = |name: &str, vendor: &str| matches_filter(name, vendor, &picker.filter);
         egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
             let builtins: Vec<_> = if builtins {
                 confluence_builtin::effects().iter().filter(|e| matches(e.display, e.vendor)).collect()
@@ -130,5 +131,16 @@ mod tests {
         assert_eq!(names("fab"), ["Pro-Q"]);
         assert_eq!(names("  ROOM "), ["Valhalla Room"]);
         assert!(names("nothing").is_empty());
+    }
+
+    #[test]
+    fn every_builtin_effect_is_offered_by_the_picker() {
+        for name in ["prism-shifter", "membrane-reverb", "tesseract-delay", "orbit-spatial"] {
+            let e = confluence_builtin::effect(name).unwrap_or_else(|| panic!("{name} is registered"));
+            assert!(matches_filter(e.display, e.vendor, ""), "{name} shows with no filter");
+            assert!(matches_filter(e.display, e.vendor, "confluence"), "{name} shows under its vendor");
+            assert!(matches_filter(e.display, e.vendor, &e.display.to_lowercase()), "{name} shows under its name");
+            assert!(!e.description.is_empty(), "{name} has a description");
+        }
     }
 }

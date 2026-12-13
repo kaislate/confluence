@@ -65,6 +65,9 @@ impl ParamSpec {
             "dB" => format!("{value:+.1} dB"),
             "st" => format!("{value:+.1} st"),
             "%" => format!("{value:.0}%"),
+            "Hz" => format!("{value:.2} Hz"),
+            "ms" => format!("{value:.0} ms"),
+            "m" => format!("{value:.1} m"),
             _ if self.stepped => format!("{value:.0}"),
             _ => format!("{value:.2}"),
         }

@@ -3,8 +3,12 @@
 //! audio thread through the same `Processor` interface as a hosted plugin;
 //! their parameters reach the inspector through the same control surface.
 
+mod membrane;
+mod orbit;
 pub mod params;
 mod prism;
+mod tesseract;
+mod util;
 
 use confluence_api::PluginInfo;
 use confluence_core::processor::Processor;
@@ -47,7 +51,7 @@ impl EffectInfo {
 }
 
 /// Every built-in effect, in the order a picker shows them.
-pub const EFFECTS: &[EffectInfo] = &[prism::PRISM_SHIFTER];
+pub const EFFECTS: &[EffectInfo] = &[prism::PRISM_SHIFTER, membrane::MEMBRANE, tesseract::TESSERACT, orbit::ORBIT];
 
 /// Every built-in effect.
 pub fn effects() -> &'static [EffectInfo] {
