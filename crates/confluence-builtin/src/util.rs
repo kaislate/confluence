@@ -24,7 +24,11 @@ pub(crate) fn one_pole(cutoff_hz: f32, rate: f32) -> f32 {
     if rate <= 0.0 {
         return 1.0;
     }
-    let c = (-std::f32::consts::TAU * cutoff_hz.clamp(1.0, rate * 0.45) / rate).exp();
+    // Below Nyquist, but with a lower bound that cannot exceed the upper one:
+    // at sample rates under ~2 Hz there is no room for a 1 Hz cutoff.
+    let max = (rate * 0.45).max(1.0);
+    let cutoff = cutoff_hz.clamp(1.0f32.min(max), max);
+    let c = (-std::f32::consts::TAU * cutoff / rate).exp();
     (1.0 - c).clamp(0.0, 1.0)
 }
 
@@ -72,5 +76,15 @@ mod tests {
         let a = one_pole(1000.0, 48_000.0);
         assert!(a > 0.0 && a < 1.0, "{a}");
         assert_eq!(one_pole(1000.0, 0.0), 1.0);
+    }
+
+    #[test]
+    fn a_one_pole_coefficient_survives_tiny_sample_rates() {
+        // Under ~2.2 Hz the 1 Hz floor is above Nyquist: the clamp must not
+        // panic, and the coefficient stays a usable fraction.
+        for rate in [0.001, 1.0, 2.0, 2.22, 8_000.0, 48_000.0] {
+            let a = one_pole(1000.0, rate);
+            assert!(a.is_finite() && (0.0..=1.0).contains(&a), "rate {rate}: {a}");
+        }
     }
 }

@@ -177,10 +177,10 @@ impl OrbitSpatial {
         let dry_l = if self.in_l[n].is_finite() { self.in_l[n] } else { 0.0 };
         let dry_r = if self.in_r[n].is_finite() { self.in_r[n] } else { 0.0 };
         let mono = 0.5 * (dry_l + dry_r);
-        self.delay.push(mono);
+        self.delay.push(flush_denormal(mono));
         // The propagation delay: shrinking as the source approaches (pitch
         // up), growing as it recedes (pitch down).
-        let delay_samples = (doppler * 0.01).clamp(0.0, 1.0) * dist / SOUND * rate;
+        let delay_samples = doppler.clamp(0.0, 1.0) * dist / SOUND * rate;
         let delayed = read_frac(&self.delay, delay_samples);
 
         // Air absorption: the further away, the darker.
@@ -293,6 +293,55 @@ mod tests {
         (x.iter().map(|v| v * v).sum::<f32>() / x.len().max(1) as f32).sqrt()
     }
 
+    /// The frequency of a clean tone, from its upward zero crossings.
+    fn frequency(x: &[f32]) -> f32 {
+        let mut count = 0usize;
+        let mut first = 0.0f32;
+        let mut last = 0.0f32;
+        for (i, w) in x.windows(2).enumerate() {
+            if w[0] <= 0.0 && w[1] > 0.0 {
+                let t = i as f32 + w[0].abs() / (w[0].abs() + w[1].abs()).max(1.0e-9);
+                if count == 0 {
+                    first = t;
+                }
+                last = t;
+                count += 1;
+            }
+        }
+        if count < 3 {
+            return 0.0;
+        }
+        (count - 1) as f32 * RATE / (last - first)
+    }
+
+    /// The Doppler shift is real: at 0.5 Hz the source approaches over the
+    /// first quarter orbit and recedes over the second, so the same tone must
+    /// come out sharp and then flat.
+    #[test]
+    fn an_approaching_source_plays_sharp_and_a_receding_one_flat() {
+        let tone = |doppler: f64| {
+            let (mut o, values) = orbit(1);
+            values.set(P_RATE, 0.5).unwrap();
+            values.set(P_RADIUS, 8.0).unwrap();
+            values.set(P_HEIGHT, 0.0).unwrap();
+            values.set(P_AIR, 0.0).unwrap();
+            values.set(P_DOPPLER, doppler).unwrap();
+            values.set(P_MIX, 100.0).unwrap();
+            let input = sine(440.0, 48_000 * 2);
+            let (l, r) = run(&mut o, &input, &input);
+            // The pan silences one side at the extremes; the mono sum never
+            // does.
+            let mono: Vec<f32> = l.iter().zip(&r).map(|(a, b)| a + b).collect();
+            (frequency(&mono[9600..19_200]), frequency(&mono[28_800..38_400]))
+        };
+        let (approach, recede) = tone(100.0);
+        assert!(approach > 444.0, "approaching is sharp: {approach}");
+        assert!(recede < 436.0, "receding is flat: {recede}");
+        let (approach, recede) = tone(0.0);
+        assert!((approach - 440.0).abs() < 2.0, "no Doppler, no shift: {approach}");
+        assert!((recede - 440.0).abs() < 2.0, "no Doppler, no shift: {recede}");
+    }
+
     /// The image must travel: a steady tone comes out swinging from one side
     /// to the other as the source orbits.
     #[test]
@@ -352,7 +401,12 @@ mod tests {
         let input = noise(48_000 * 5);
         let (l, r) = run(&mut o, &input, &input);
         assert!(l.iter().chain(&r).all(|x| x.is_finite()));
-        assert!(l.iter().chain(&r).all(|x| x.abs() < 100.0));
+        // The line holds the input (1), the air filter cannot exceed it, the
+        // distance gain is below one and the pan is a unit vector: with +12 dB
+        // output nothing can pass ~4.
+        let peak = l.iter().chain(&r).fold(0.0f32, |a, x| a.max(x.abs()));
+        assert!(peak < 5.0, "peak {peak}");
+        assert!(rms(&l) > 0.01, "and it still sounds");
     }
 
     #[test]

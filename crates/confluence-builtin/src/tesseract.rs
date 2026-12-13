@@ -8,7 +8,7 @@
 //! played: with `Re-time` high the read head jumps to the new timing at once
 //! (deja vu), with it low the timing glides like tape.
 
-use std::f32::consts::PI;
+use std::f32::consts::TAU;
 use std::sync::Arc;
 
 use confluence_core::dsp::{flush_denormal, DelayLine, Smoothed};
@@ -72,8 +72,12 @@ const PATTERNS: &[&[(f32, f32)]] = &[
 
 /// How much history the lines keep: enough to re-time what already played.
 const DEJA_VU_S: f32 = 10.0;
-/// How far a pitched tap sweeps before it wraps (and fades).
+/// How far a pitched tap sweeps before its grains wrap.
 const SPAN_S: f32 = 2.0;
+/// How long a tap takes to crossfade back to (or away from) the plain read,
+/// and how long a re-time jump takes to crossfade to its new position.
+const PITCH_FADE_S: f32 = 0.02;
+const RETIME_FADE_S: f32 = 0.01;
 
 fn latency(_rate: f64) -> u32 {
     0
@@ -103,16 +107,31 @@ fn tap_ratio(pitch: f32, tap: usize) -> f32 {
     2f32.powf(pitch * step / 12.0)
 }
 
-/// One tap's read age and window for this sample: at pitch 0 exactly `base`
-/// samples back; otherwise a head sweeps `span` samples, windowed so the wrap
-/// is silent.
-fn tap_read(phase: &mut f32, base: f32, ratio: f32, span: f32) -> (f32, f32) {
-    if (ratio - 1.0).abs() < 1.0e-6 {
-        *phase = 0.0;
-        return (base, 1.0);
+/// A Hann window: two of them, half a cycle apart, sum to exactly one.
+fn hann(phase: f32) -> f32 {
+    0.5 - 0.5 * (TAU * phase).cos()
+}
+
+/// One tap's read of both lines. Two half-overlapped Hann grains sweep `span`
+/// samples so a pitched tap sustains at constant level (a single window would
+/// pulse at the wrap); as the pitch returns to zero the grains crossfade back
+/// to the plain read at `base`, so there is no jump.
+fn read_tap(lines: &[DelayLine; 2], base: f32, phase: f32, unpitch: f32, span: f32) -> (f32, f32) {
+    if unpitch >= 1.0 {
+        return (read_frac(&lines[0], base), read_frac(&lines[1], base));
     }
-    *phase = (*phase + (1.0 - ratio) / span).rem_euclid(1.0);
-    (base + *phase * span, (PI * *phase).sin())
+    let p0 = phase.rem_euclid(1.0);
+    let p1 = (p0 + 0.5).rem_euclid(1.0);
+    let (w0, w1) = (hann(p0), hann(p1));
+    let (a0, a1) = (base + p0 * span, base + p1 * span);
+    let l = w0 * read_frac(&lines[0], a0) + w1 * read_frac(&lines[0], a1);
+    let r = w0 * read_frac(&lines[1], a0) + w1 * read_frac(&lines[1], a1);
+    if unpitch > 0.0 {
+        let (pl, pr) = (read_frac(&lines[0], base), read_frac(&lines[1], base));
+        (l + (pl - l) * unpitch, r + (pr - r) * unpitch)
+    } else {
+        (l, r)
+    }
 }
 
 /// The effect itself: two stereo lines, four taps and a deja vu buffer (the
@@ -125,11 +144,21 @@ pub struct TesseractDelay {
     time: f32,
     /// The target spacing, in samples (set once per block).
     time_target: f32,
-    /// Per-sample coefficient for the spacing glide.
+    /// Where a re-time jump started, and how far the crossfade has got: at
+    /// `retime_blend` 0 the taps read `time_from`, at 1 they read `time`.
+    time_from: f32,
+    retime_blend: f32,
+    retime_step: f32,
+    /// Per-sample coefficient for the tape glide, and the fastest it may move
+    /// a read head (one sample per sample: the tape stops, it never reverses).
     time_coeff: f32,
+    max_glide: f32,
     pattern: usize,
     /// Per-tap sweep position for the pitch.
     phase: [f32; TAPS],
+    /// Per-tap crossfade from the pitched grains (0) to the plain read (1).
+    unpitch: [f32; TAPS],
+    pitch_step: f32,
     /// Per-tap, per-line lowpass state: each tap of the grid has its own
     /// filter colour, and later taps are darker.
     tap_lp: [[f32; 2]; TAPS],
@@ -162,9 +191,15 @@ impl TesseractDelay {
             lines: [line(), line()],
             time,
             time_target: time,
+            time_from: time,
+            retime_blend: 1.0,
+            retime_step: 1.0 / (RETIME_FADE_S * rate),
             time_coeff: 0.0,
+            max_glide: 1.0,
             pattern: 0,
             phase: [0.0; TAPS],
+            unpitch: [1.0; TAPS],
+            pitch_step: 1.0 / (PITCH_FADE_S * rate),
             tap_lp: [[0.0; 2]; TAPS],
             tap_damp: [1.0; TAPS],
             smooth: Smooth::new(rate),
@@ -192,11 +227,12 @@ impl Processor for TesseractDelay {
         }
         self.smooth.target(&self.values);
         self.pattern = (self.values.get(P_PATTERN).round().max(0.0) as usize).min(PATTERNS.len() - 1);
-        // Re-time decides how fast a Time change moves the read heads: at 100
-        // they jump (and re-read the buffer) at once, at 0 they glide.
-        let retime = self.values.get_f32(P_RETIME) / 100.0;
-        let tau = lerp(0.15, 0.002, retime.clamp(0.0, 1.0));
-        self.time_coeff = 1.0 - (-1.0 / (tau * self.rate)).exp();
+        // Re-time decides how a Time change moves the read heads: at 0 they
+        // glide like tape (the head slows to a stop, never reverses); at 100
+        // they jump to the new position and crossfade, re-reading at once.
+        let retime = (self.values.get_f32(P_RETIME) / 100.0).clamp(0.0, 1.0);
+        let glide_tau = lerp(0.15, 0.05, retime.min(0.5) * 2.0);
+        self.time_coeff = 1.0 - (-1.0 / (glide_tau * self.rate)).exp();
         // Each tap's own filter: the grid gets darker tap by tap.
         let tone = self.smooth.tone.advance(frames);
         let cutoff = 200.0 + tone * 17_800.0;
@@ -205,7 +241,17 @@ impl Processor for TesseractDelay {
         }
         let span = ((SPAN_S * self.rate) as usize).min(self.lines[0].capacity() / 4);
         let max_time = (self.lines[0].capacity() - span - 8) as f32;
-        self.time_target = (self.values.get_f32(P_TIME) * 0.001 * self.rate).clamp(1.0, max_time);
+        let target = (self.values.get_f32(P_TIME) * 0.001 * self.rate).clamp(1.0, max_time);
+        if (target - self.time_target).abs() > 1.0e-3 {
+            if retime >= 0.5 {
+                // Start the crossfade from wherever the head is right now.
+                self.time_from += (self.time - self.time_from) * self.retime_blend;
+                self.time = target;
+                self.retime_blend = 0.0;
+                self.retime_step = 1.0 / (lerp(0.05, 0.005, retime) * self.rate);
+            }
+            self.time_target = target;
+        }
         for n in 0..frames {
             self.tick(n, span);
         }
@@ -229,28 +275,48 @@ impl TesseractDelay {
         let mix = self.smooth.mix.step();
         let gain = self.smooth.output.step();
 
-        self.time += (self.time_target - self.time) * self.time_coeff;
+        let step = ((self.time_target - self.time) * self.time_coeff).clamp(-self.max_glide, self.max_glide);
+        self.time += step;
+        if self.retime_blend < 1.0 {
+            self.retime_blend = (self.retime_blend + self.retime_step).min(1.0);
+        }
         let x_l = if self.in_l[n].is_finite() { self.in_l[n] } else { 0.0 };
         let x_r = if self.in_r[n].is_finite() { self.in_r[n] } else { 0.0 };
 
+        let span_f = span as f32;
+        let max_age = (self.lines[0].capacity() - span - 4) as f32;
         let taps = PATTERNS[self.pattern];
         let mut wet_l = 0.0;
         let mut wet_r = 0.0;
         let mut fb_l = 0.0;
         let mut fb_r = 0.0;
         for (k, &(pos, tap_gain)) in taps.iter().enumerate().take(TAPS) {
-            let base = (self.time * pos).min((self.lines[0].capacity() - span - 4) as f32);
             let ratio = tap_ratio(pitch, k);
-            let (age, window) = tap_read(&mut self.phase[k], base, ratio, span as f32);
-            let l = read_frac(&self.lines[0], age) * window;
-            let r = read_frac(&self.lines[1], age) * window;
+            if (ratio - 1.0).abs() > 1.0e-6 {
+                // Sweeping grains: fade the plain read out first.
+                self.unpitch[k] = (self.unpitch[k] - self.pitch_step).max(0.0);
+                self.phase[k] = (self.phase[k] + (1.0 - ratio) / span_f).rem_euclid(1.0);
+            } else {
+                // Pitch back at zero: fade to the plain read (no phase reset).
+                self.unpitch[k] = (self.unpitch[k] + self.pitch_step).min(1.0);
+            }
+            let base = (self.time * pos).min(max_age);
+            let (mut l, mut r) = read_tap(&self.lines, base, self.phase[k], self.unpitch[k], span_f);
+            if self.retime_blend < 1.0 {
+                // A re-time jump: crossfade from the old read position.
+                let from = (self.time_from * pos).min(max_age);
+                let (fl, fr) = read_tap(&self.lines, from, self.phase[k], self.unpitch[k], span_f);
+                let blend = 1.0 - self.retime_blend;
+                l += (fl - l) * blend;
+                r += (fr - r) * blend;
+            }
             wet_l += tap_gain * l;
             wet_r += tap_gain * r;
             // Each tap returns through its own filter, and a pitched tap can
             // duplicate energy: compensate its return.
             let a = self.tap_damp[k];
-            self.tap_lp[k][0] += (l - self.tap_lp[k][0]) * a;
-            self.tap_lp[k][1] += (r - self.tap_lp[k][1]) * a;
+            self.tap_lp[k][0] = flush_denormal(self.tap_lp[k][0] + (l - self.tap_lp[k][0]) * a);
+            self.tap_lp[k][1] = flush_denormal(self.tap_lp[k][1] + (r - self.tap_lp[k][1]) * a);
             let fb_gain = tap_gain / ratio.max(1.0);
             fb_l += fb_gain * self.tap_lp[k][0];
             fb_r += fb_gain * self.tap_lp[k][1];
@@ -351,6 +417,154 @@ mod tests {
         (x.iter().map(|v| v * v).sum::<f32>() / x.len().max(1) as f32).sqrt()
     }
 
+    fn sine(hz: f32, n: usize) -> Vec<f32> {
+        (0..n).map(|i| (TAU * hz * i as f32 / RATE).sin()).collect()
+    }
+
+    /// The largest sample-to-sample jump: what a click looks like.
+    fn max_step(x: &[f32]) -> f32 {
+        x.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max)
+    }
+
+    /// The frequency of a clean tone, from its upward zero crossings.
+    fn frequency(x: &[f32]) -> f32 {
+        let mut count = 0usize;
+        let mut first = 0.0f32;
+        let mut last = 0.0f32;
+        for (i, w) in x.windows(2).enumerate() {
+            if w[0] <= 0.0 && w[1] > 0.0 {
+                let t = i as f32 + w[0].abs() / (w[0].abs() + w[1].abs()).max(1.0e-9);
+                if count == 0 {
+                    first = t;
+                }
+                last = t;
+                count += 1;
+            }
+        }
+        if count < 3 {
+            return 0.0;
+        }
+        (count - 1) as f32 * RATE / (last - first)
+    }
+
+    /// One tap's grain reader on a line holding `hz`, for `samples`.
+    fn grain_run(ratio: f32, hz: f32, samples: usize) -> Vec<f32> {
+        let span = (SPAN_S * RATE) as usize;
+        let mut lines = [DelayLine::new(span * 3), DelayLine::new(1)];
+        let mut write = 0usize;
+        for _ in 0..span * 3 {
+            lines[0].push((TAU * hz * write as f32 / RATE).sin());
+            write += 1;
+        }
+        let mut phase = 0.0f32;
+        (0..samples)
+            .map(|_| {
+                lines[0].push((TAU * hz * write as f32 / RATE).sin());
+                write += 1;
+                phase = (phase + (1.0 - ratio) / span as f32).rem_euclid(1.0);
+                read_tap(&lines, span as f32, phase, 0.0, span as f32).0
+            })
+            .collect()
+    }
+
+    /// A pitched tap plays at its ratio: measure the tone it produces.
+    #[test]
+    fn a_pitched_tap_reads_at_its_ratio() {
+        for ratio in [1.06, 1.19, 0.84] {
+            let out = grain_run(ratio, 440.0, 24_000);
+            let measured = frequency(&out[2400..]);
+            let expected = 440.0 * ratio;
+            assert!(
+                (measured - expected).abs() < expected * 0.01,
+                "ratio {ratio}: measured {measured}, want {expected}"
+            );
+        }
+    }
+
+    /// The old single window faded each pitched tap to silence once per sweep.
+    /// Two half-overlapped Hann grains sum to one, so the level is constant.
+    #[test]
+    fn a_pitched_tap_sustains_instead_of_pulsing() {
+        let span = (SPAN_S * RATE) as usize;
+        let mut line = DelayLine::new(span * 3);
+        for _ in 0..span * 3 {
+            line.push(1.0);
+        }
+        let lines = [line, DelayLine::new(1)];
+        let ratio = 1.19f32;
+        let mut phase = 0.0f32;
+        let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+        // A full sweep cycle: the period the old window nulled in.
+        let cycle = (span as f32 / (ratio - 1.0)) as usize;
+        for _ in 0..cycle {
+            phase = (phase + (1.0 - ratio) / span as f32).rem_euclid(1.0);
+            let x = read_tap(&lines, span as f32, phase, 0.0, span as f32).0;
+            lo = lo.min(x);
+            hi = hi.max(x);
+        }
+        assert!(lo > 0.99, "no null in the sweep: {lo}");
+        assert!(hi < 1.01, "no peak in the sweep: {hi}");
+    }
+
+    /// Bringing Tap Pitch back to zero crossfades to the plain read; it must
+    /// not reset the sweep and jump the window to one.
+    #[test]
+    fn returning_tap_pitch_to_zero_does_not_click() {
+        let (mut t, values) = tesseract(1);
+        values.set(P_TIME, 250.0).unwrap();
+        values.set(P_MIX, 100.0).unwrap();
+        values.set(P_PITCH, 7.0).unwrap();
+        let input = sine(330.0, 96_000);
+        let (settle, _) = run(&mut t, &input[..48_000], &input[..48_000]);
+        let steady = max_step(&settle[24_000..]);
+        values.set(P_PITCH, 0.0).unwrap();
+        let (back, _) = run(&mut t, &input[48_000..], &input[48_000..]);
+        let during = max_step(&back[..4800]);
+        assert!(steady > 0.0, "the taps sound");
+        assert!(during < steady * 4.0, "returning to zero clicks: {during} vs {steady}");
+    }
+
+    /// Re-time 100 means the read head is at the new timing at once (after a
+    /// short crossfade); 0 means it glides there like tape.
+    #[test]
+    fn retime_zero_glides_and_hundred_jumps() {
+        let position_after = |retime: f64| {
+            let (mut t, values) = tesseract(1);
+            values.set(P_TIME, 100.0).unwrap();
+            values.set(P_RETIME, retime).unwrap();
+            let silence = vec![0.0; 4800];
+            run(&mut t, &silence, &silence);
+            values.set(P_TIME, 300.0).unwrap();
+            run(&mut t, &silence, &silence);
+            t.time
+        };
+        let old = 100.0 * 0.001 * RATE;
+        let new = 300.0 * 0.001 * RATE;
+        let jumped = position_after(100.0);
+        let glided = position_after(0.0);
+        assert!((jumped - new).abs() < 1.0, "100 jumps at once: {jumped} vs {new}");
+        assert!(glided > old, "0 moves toward the target: {glided} vs {old}");
+        assert!(glided < new - 100.0, "0 has not jumped after 100 ms: {glided} vs {new}");
+    }
+
+    /// The jump crossfades, so the output does not step when the timing is
+    /// re-set.
+    #[test]
+    fn a_retime_jump_does_not_click() {
+        let (mut t, values) = tesseract(1);
+        values.set(P_TIME, 100.0).unwrap();
+        values.set(P_RETIME, 100.0).unwrap();
+        values.set(P_MIX, 100.0).unwrap();
+        let input = sine(330.0, 96_000);
+        let (settle, _) = run(&mut t, &input[..48_000], &input[..48_000]);
+        let steady = max_step(&settle[24_000..]);
+        values.set(P_TIME, 300.0).unwrap();
+        let (jump, _) = run(&mut t, &input[48_000..], &input[48_000..]);
+        let during = max_step(&jump[..4800]);
+        assert!(steady > 0.0, "the taps sound");
+        assert!(during < steady * 4.0, "the jump clicks: {during} vs {steady}");
+    }
+
     /// The peak within `±slack` of `at`, and where it actually is.
     fn peak_near(x: &[f32], at: usize, slack: usize) -> (usize, f32) {
         let lo = at.saturating_sub(slack);
@@ -429,12 +643,17 @@ mod tests {
         input[0] = 1.0;
         let (l, r) = run(&mut t, &input, &input);
         assert!(l.iter().chain(&r).all(|x| x.is_finite()));
-        assert!(l.iter().chain(&r).all(|x| x.abs() < 100.0));
+        // The line holds at most the input (1) plus the soft-clipped return
+        // (1); four taps with gains summing 2.15 and +12 dB output reach ~17.
+        let peak = l.iter().chain(&r).fold(0.0f32, |a, x| a.max(x.abs()));
+        assert!(peak < 25.0, "peak {peak}");
+        assert!(rms(&l) > 0.01, "and it still sounds");
         // And the other extreme, pitched down.
         values.set(P_PITCH, -12.0).unwrap();
         values.set(P_TIME, 10.0).unwrap();
         let (l, r) = run(&mut t, &input, &input);
-        assert!(l.iter().chain(&r).all(|x| x.is_finite() && x.abs() < 100.0));
+        let peak = l.iter().chain(&r).fold(0.0f32, |a, x| a.max(x.abs()));
+        assert!(l.iter().chain(&r).all(|x| x.is_finite()) && peak < 25.0, "peak {peak}");
     }
 
     #[test]
