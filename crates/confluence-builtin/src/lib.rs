@@ -4,14 +4,17 @@
 //! their parameters reach the inspector through the same control surface.
 
 mod choir_of_one;
+mod impact;
 mod infinity_comb;
 mod membrane;
 mod morphing_ladder;
 mod orbit;
 pub mod params;
 mod prism;
+mod shards;
 mod tesseract;
 mod util;
+mod variable_tape;
 
 use confluence_api::PluginInfo;
 use confluence_core::processor::Processor;
@@ -62,6 +65,9 @@ pub const EFFECTS: &[EffectInfo] = &[
     infinity_comb::INFINITY_COMB,
     choir_of_one::CHOIR_OF_ONE,
     morphing_ladder::MORPHING_LADDER,
+    variable_tape::VARIABLE_TAPE,
+    shards::SHARDS,
+    impact::IMPACT,
 ];
 
 /// Every built-in effect.

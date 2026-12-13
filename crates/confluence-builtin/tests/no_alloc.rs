@@ -71,3 +71,25 @@ fn morphing_ladder_process_does_not_allocate() {
     // A bent, driven ladder morphing toward the notch.
     no_alloc_after_warmup("morphing-ladder", &[(0, 5_000.0), (1, 95.0), (2, 80.0), (3, 90.0), (4, 80.0)], 32);
 }
+
+#[test]
+fn variable_tape_process_does_not_allocate() {
+    // Saturated, wobbling and mid motor-stop.
+    no_alloc_after_warmup(
+        "variable-tape",
+        &[(0, 100.0), (1, 60.0), (2, 80.0), (3, 70.0), (4, 300.0), (5, 1.0), (6, 80.0), (7, 100.0), (8, 6.0)],
+        32,
+    );
+}
+
+#[test]
+fn shards_process_does_not_allocate() {
+    // All eight fold stages with the spectral scatter fully open.
+    no_alloc_after_warmup("shards", &[(0, 80.0), (1, 60.0), (2, 8.0), (3, 100.0), (4, 30.0)], 32);
+}
+
+#[test]
+fn impact_process_does_not_allocate() {
+    // A full hit and body shape with a punchy follower.
+    no_alloc_after_warmup("impact", &[(0, 90.0), (1, 70.0), (2, 90.0), (3, 3_000.0)], 32);
+}
