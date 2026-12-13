@@ -282,6 +282,24 @@ mod tests {
         out
     }
 
+    /// Two channels at once, as a stereo bus runs them.
+    fn run_stereo(e: &mut Impact, left: &[f32], right: &[f32]) -> (Vec<f32>, Vec<f32>) {
+        let (mut out_l, mut out_r) = (Vec::with_capacity(left.len()), Vec::with_capacity(right.len()));
+        for (cl, cr) in left.chunks(BLOCK).zip(right.chunks(BLOCK)) {
+            let n = cl.len();
+            let mut sends = PlanarBuffer::new(2, n);
+            let mut rets = PlanarBuffer::new(2, n);
+            sends.set_frames(n);
+            rets.set_frames(n);
+            sends.channel_mut(0).copy_from_slice(cl);
+            sends.channel_mut(1).copy_from_slice(cr);
+            e.process(BusIo::new(&sends, 0, &mut rets, 0, 2)).unwrap();
+            out_l.extend_from_slice(rets.channel(0));
+            out_r.extend_from_slice(rets.channel(1));
+        }
+        (out_l, out_r)
+    }
+
     fn sine(hz: f32, n: usize) -> Vec<f32> {
         (0..n).map(|i| (std::f32::consts::TAU * hz * i as f32 / RATE).sin()).collect()
     }
@@ -375,5 +393,47 @@ mod tests {
         two.load_state(&state).unwrap();
         assert_eq!(two.params(), one.params());
         assert!(two.load_state(b"junk").is_err());
+    }
+
+    /// A hit in one channel must not move the other: the envelopes are per
+    /// channel, so the stereo image does not shift.
+    #[test]
+    fn a_hit_in_one_channel_does_not_shift_the_other() {
+        let values = Arc::new(ParamValues::new(PARAMS));
+        for (p, v) in [(P_ATTACK, 100.0), (P_SUSTAIN, 0.0), (P_PUNCH, 100.0)] {
+            values.set(p, v).unwrap();
+        }
+        let mut hit = vec![0.0; 24_000];
+        hit[1000] = 1.0;
+        let quiet = vec![0.0; 24_000];
+        let tone = sine(220.0, 24_000);
+        let (mut one, mut two) =
+            (Impact::new(RATE, BLOCK, 2, values.clone()), Impact::new(RATE, BLOCK, 2, values.clone()));
+        let (left, right_with_hit) = run_stereo(&mut one, &hit, &tone);
+        let (_, right_without) = run_stereo(&mut two, &quiet, &tone);
+        assert_eq!(right_with_hit, right_without, "the left hit moves the right channel");
+        let peak = left[990..1100].iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        assert!(peak > 1.2, "the hit is boosted: {peak}");
+    }
+
+    /// CFB2 carries parameters only: loading one keeps the running DSP state
+    /// (filter memory and the four envelope followers) exactly as it was.
+    #[test]
+    fn a_state_load_keeps_the_envelopes() {
+        let values = Arc::new(ParamValues::new(PARAMS));
+        let mut e = Impact::new(RATE, BLOCK, 1, values.clone());
+        let mut instance = Instance::new(NAME, DISPLAY, VENDOR, 0, values.clone());
+        run(&mut e, &noise(8_192));
+        let c = &e.channels[0];
+        let before = (c.low, c.peak_low, c.ref_low, c.peak_high, c.ref_high);
+        let state = instance.save_state();
+        values.set(P_ATTACK, 10.0).unwrap();
+        instance.load_state(&state).unwrap();
+        let c = &e.channels[0];
+        assert_eq!(
+            before,
+            (c.low, c.peak_low, c.ref_low, c.peak_high, c.ref_high),
+            "a state load resets the envelopes"
+        );
     }
 }

@@ -4,10 +4,12 @@
 //! transport's speed, so the tape is a short delay whose spacing the motor
 //! changes. Wow and flutter wobble that speed; `Stop` glides the motor to zero
 //! with inertia, so the pitch slides down and the material stretches instead
-//! of being faded out. A capstan servo winds the read head back to its nominal
-//! spacing when the motor spins up again, so a restart is bounded and
-//! click-free. The read signal is saturated (asymmetric bias included), toned
-//! and mixed with the dry path. Every state is bounded and NaN-guarded.
+//! of being faded out. A capstan servo keeps the spacing near nominal with a
+//! tiny authority while the tape is heard (a restart never overshoots the
+//! pitch); once the line saturates the wet fades to silence and the spacing
+//! snaps back while nothing is heard. The read signal is saturated (asymmetric
+//! bias included), toned and mixed with the dry path. Every state is bounded
+//! and NaN-guarded.
 
 use std::f32::consts::TAU;
 use std::sync::Arc;
@@ -69,6 +71,18 @@ const WOW_HZ: f32 = 0.6;
 const FLUTTER_HZ: f32 = 6.5;
 /// The capstan servo's pull toward the nominal spacing.
 const SERVO_GAIN: f32 = 0.1;
+/// The servo's authority while the tape is heard: at most a percent of
+/// pitch, so winding a long spacing back never overshoots the input pitch.
+const SERVO_LIMIT: f32 = 0.01;
+/// The spacing (a multiple of nominal) beyond which a silent tape snaps back.
+const SNAP_FACTOR: f32 = 2.0;
+/// The wet fades out over this long before the line saturates.
+const WET_FADE_S: f32 = 0.05;
+/// The fade reaches zero this long before saturation, so its smoother has
+/// settled by the time the read head clamps.
+const WET_MARGIN_S: f32 = 0.01;
+/// The wet fade's smoothing time.
+const WET_TAU_S: f32 = 0.002;
 /// The fastest the read head may move (this tape never reverses).
 const MAX_READ_SPEED: f32 = 2.0;
 
@@ -112,6 +126,10 @@ pub struct VariableTape {
     base_delay: f32,
     /// The longest spacing the line can hold.
     max_delay: f32,
+    /// How much of the wet is heard: 1 normally, 0 once the line saturates.
+    wet: f32,
+    /// Per-sample smoothing of the wet fade.
+    wet_coeff: f32,
 }
 
 impl VariableTape {
@@ -143,6 +161,8 @@ impl VariableTape {
             delay: base_delay,
             base_delay,
             max_delay: (MAX_DELAY_S * rate).min((cap - 2) as f32),
+            wet: 1.0,
+            wet_coeff: 1.0 - (-1.0 / (WET_TAU_S * rate)).exp(),
         }
     }
 
@@ -174,12 +194,29 @@ impl VariableTape {
 
         // The capstan servo: a spacing longer than nominal reads faster to
         // catch up, a shorter one reads slower to fall back. Its authority
-        // scales with the motor's spin, so a stopping motor is never sped back
-        // up to nominal: the stop wins until the motor is running again.
-        let servo = ((self.delay - nominal) / nominal * SERVO_GAIN).clamp(-0.5, 1.0);
+        // while the tape is heard is a fraction of a percent, so a restart
+        // cannot overshoot the pitch; a saturated line is silent and snaps
+        // back instead (below).
+        let servo = ((self.delay - nominal) / nominal * SERVO_GAIN).clamp(-SERVO_LIMIT, SERVO_LIMIT);
         let read_speed = (self.spin * (1.0 + servo * self.spin) * (1.0 + wobble)).clamp(0.0, MAX_READ_SPEED);
         let delay = (self.delay + 1.0 - read_speed).clamp(0.0, self.max_delay);
         self.delay = if delay.is_finite() { delay } else { nominal };
+
+        // Once the line has saturated, the read head would otherwise advance
+        // with the write head and the tape would play again at normal pitch.
+        // The wet is silent by then, so the spacing can snap back to nominal
+        // without a click.
+        if !stopped && self.wet < 1.0e-3 && self.delay > nominal * SNAP_FACTOR {
+            self.delay = nominal;
+        }
+
+        // Fade the wet out before the line saturates, so a stop longer than
+        // the line ends in silence instead of a jump back to normal pitch.
+        let fade = WET_FADE_S * self.rate;
+        let margin = WET_MARGIN_S * self.rate;
+        let wet_target = ((self.max_delay - self.delay - margin) / fade).clamp(0.0, 1.0);
+        self.wet += (wet_target - self.wet) * self.wet_coeff;
+        self.wet = self.wet.clamp(0.0, 1.0);
 
         let bias = (bias / 100.0).clamp(-1.0, 1.0) * 2.0;
         Settings {
@@ -190,6 +227,7 @@ impl VariableTape {
             tone: one_pole(300.0 + tone * 180.0, self.rate),
             mix: mix.clamp(0.0, 1.0),
             gain,
+            wet: self.wet,
         }
     }
 }
@@ -230,7 +268,7 @@ impl Channel {
         let sat = driven.tanh() - s.bias_dc;
         self.lp += (sat - self.lp) * s.tone;
         self.lp = flush_denormal(self.lp);
-        flush_denormal((x * (1.0 - s.mix) + self.lp * s.mix) * s.gain)
+        flush_denormal((x * (1.0 - s.mix) + self.lp * s.mix * s.wet) * s.gain)
     }
 }
 
@@ -244,6 +282,7 @@ struct Settings {
     tone: f32,
     mix: f32,
     gain: f32,
+    wet: f32,
 }
 
 /// The continuous parameters, smoothed per sample.
@@ -426,12 +465,76 @@ mod tests {
         let input = sine(440.0, 24_000);
         run(&mut t, &input);
         values.set(P_STOP, 1.0).unwrap();
-        run(&mut t, &input);
+        let stopping = run(&mut t, &input);
         values.set(P_STOP, 0.0).unwrap();
         let out = run(&mut t, &input);
         assert!(out.iter().all(|x| x.is_finite()));
-        assert!(max_step(&out) < 0.2, "the restart clicks: {}", max_step(&out));
+        // The step across the toggle boundary counts too: the last stretch of
+        // the stop and the whole restart are one continuous signal.
+        let mut joined = stopping[stopping.len() - 1024..].to_vec();
+        joined.extend_from_slice(&out);
+        assert!(max_step(&joined) < 0.2, "the restart clicks: {}", max_step(&joined));
         assert!(rms(&out[12_000..]) > 0.1, "the tape is playing again");
+    }
+
+    /// A stop longer than the line used to clamp the read head, after which
+    /// the tape played again at normal pitch. It now fades to silence, at
+    /// both a slow and a fast tape.
+    #[test]
+    fn a_stop_longer_than_the_line_fades_to_silence() {
+        for speed in [25.0, 400.0] {
+            let (mut t, values) = tape();
+            values.set(P_DRIVE, 0.0).unwrap();
+            values.set(P_WOW, 0.0).unwrap();
+            values.set(P_FLUTTER, 0.0).unwrap();
+            values.set(P_SPEED, speed).unwrap();
+            let input = sine(440.0, 48_000 * 2);
+            run(&mut t, &input);
+            values.set(P_STOP, 1.0).unwrap();
+            let stopped = run(&mut t, &sine(440.0, 48_000 * 4));
+            let tail = rms(&stopped[stopped.len() - 24_000..]);
+            assert!(tail < 1.0e-3, "speed {speed}: the stop does not fade out: {tail}");
+            assert!(t.delay <= t.max_delay, "speed {speed}: the spacing stays inside the line");
+            // And the tape comes back.
+            values.set(P_STOP, 0.0).unwrap();
+            let back = run(&mut t, &sine(440.0, 48_000));
+            assert!(rms(&back[24_000..]) > 0.05, "speed {speed}: the tape plays again");
+        }
+    }
+
+    /// A restart winds back the spacing without overshooting the pitch.
+    #[test]
+    fn a_restart_does_not_overshoot_the_pitch() {
+        let (mut t, values) = tape();
+        values.set(P_DRIVE, 0.0).unwrap();
+        values.set(P_WOW, 0.0).unwrap();
+        values.set(P_FLUTTER, 0.0).unwrap();
+        let input = sine(440.0, 48_000);
+        run(&mut t, &input);
+        values.set(P_STOP, 1.0).unwrap();
+        run(&mut t, &input[..24_000]);
+        values.set(P_STOP, 0.0).unwrap();
+        let out = run(&mut t, &input);
+        let peak = out.chunks_exact(4800).map(crossing_hz).fold(0.0, f32::max);
+        assert!(peak <= 450.0, "the restart overshoots the pitch: {peak} Hz");
+        assert!(rms(&out[24_000..]) > 0.1, "the tape is playing again");
+    }
+
+    #[test]
+    fn rapid_stop_toggling_stays_clean() {
+        let (mut t, values) = tape();
+        values.set(P_DRIVE, 0.0).unwrap();
+        values.set(P_WOW, 0.0).unwrap();
+        values.set(P_FLUTTER, 0.0).unwrap();
+        let input = sine(440.0, 48_000 * 3);
+        let mut out = Vec::new();
+        for (i, chunk) in input.chunks(2400).enumerate() {
+            values.set(P_STOP, if i % 2 == 0 { 1.0 } else { 0.0 }).unwrap();
+            out.extend(run(&mut t, chunk));
+        }
+        assert!(out.iter().all(|x| x.is_finite()), "no NaN or infinity escapes");
+        assert!(max_step(&out) < 0.2, "toggling clicks: {}", max_step(&out));
+        assert!(t.delay >= 0.0 && t.delay <= t.max_delay, "the spacing stays inside the line: {}", t.delay);
     }
 
     #[test]
@@ -489,5 +592,26 @@ mod tests {
         two.load_state(&state).unwrap();
         assert_eq!(two.params(), one.params());
         assert!(two.load_state(b"junk").is_err());
+    }
+
+    /// CFB2 carries parameters only: loading one keeps the running DSP state
+    /// (the tape contents, the motor's spin and the filter memory) exactly as
+    /// it was.
+    #[test]
+    fn a_state_load_keeps_the_tape_state() {
+        let values = Arc::new(ParamValues::new(PARAMS));
+        let mut t = VariableTape::new(RATE, BLOCK, 1, values.clone());
+        let mut instance = Instance::new(NAME, DISPLAY, VENDOR, 0, values.clone());
+        values.set(P_STOP, 1.0).unwrap();
+        run(&mut t, &sine(440.0, 12_000));
+        let (delay, spin, lp) = (t.delay, t.spin, t.channels[0].lp);
+        let line: Vec<f32> = (0..t.channels[0].line.len()).map(|i| t.channels[0].line.get(i).unwrap_or(0.0)).collect();
+        let state = instance.save_state();
+        values.set(P_STOP, 0.0).unwrap();
+        values.set(P_SPEED, 300.0).unwrap();
+        instance.load_state(&state).unwrap();
+        assert_eq!((t.delay, t.spin, t.channels[0].lp), (delay, spin, lp), "a state load resets the transport");
+        let after: Vec<f32> = (0..t.channels[0].line.len()).map(|i| t.channels[0].line.get(i).unwrap_or(0.0)).collect();
+        assert_eq!(line, after, "a state load resets the tape contents");
     }
 }

@@ -10,12 +10,18 @@
 //! reported latency never changes with a parameter. The result is toned,
 //! soft-limited and mixed with the delayed dry path.
 //!
+//! The fold is a nonlinearity, so it runs at twice the rate around the
+//! existing halfband oversampler: a stage change also crossfades between
+//! adjacent stage counts instead of stepping. At the extreme (all eight
+//! stages at full fold) the spectrum is dense enough that some aliasing is
+//! left; that grit is a deliberate part of the effect's character.
+//!
 //! Everything is preallocated when the effect is made: the process path only
 //! reads atomics, does arithmetic and runs preallocated FFTs.
 
 use std::sync::Arc;
 
-use confluence_core::dsp::{flush_denormal, Complex, DelayLine, Fft, Smoothed};
+use confluence_core::dsp::{flush_denormal, Complex, DelayLine, Fft, Oversampler2x, Smoothed};
 use confluence_core::processor::{BusIo, ProcessError, Processor};
 
 use crate::params::{Instance, ParamSpec, ParamValues};
@@ -62,6 +68,9 @@ const LOW_HZ: f32 = 40.0;
 const HIGH_HZ: f32 = 20_000.0;
 /// The most fold stages a setting can run.
 const MAX_STAGES: usize = 8;
+/// How long a stage-count change takes to glide (a time constant, so the
+/// crossfade is complete in a few of these).
+const STAGE_FADE_TAU_S: f32 = 0.002;
 /// The wet path is one transform behind the dry: the frame for a sample is
 /// complete only after the input has reached the end of its window.
 const LATENCY: usize = FFT_SIZE - 1;
@@ -91,6 +100,26 @@ fn make(rate: f64, block: usize, channels: usize) -> (Instance, Box<dyn Processo
 fn fold(x: f32) -> f32 {
     let p = (x * 0.25 + 0.25).rem_euclid(1.0);
     1.0 - 4.0 * (p - 0.5).abs()
+}
+
+/// The fold chain at a (possibly fractional) stage count: `n` whole stages,
+/// crossfaded with one more, so a stage change is a glide rather than a step.
+fn fold_mix(x: f32, pos: f32, s: &Settings) -> f32 {
+    let n = (pos.floor() as usize).clamp(1, MAX_STAGES);
+    let f = (pos - n as f32).clamp(0.0, 1.0);
+    let mut y = x;
+    for stage in 0..n {
+        // The bias alternates sign, so the fold is asymmetric without walking
+        // the whole waveform off to one side.
+        let bias = if stage.is_multiple_of(2) { s.bias } else { -s.bias };
+        y = fold(y * s.fold + bias);
+    }
+    if f > 0.0 && n < MAX_STAGES {
+        let bias = if n.is_multiple_of(2) { s.bias } else { -s.bias };
+        let next = fold(y * s.fold + bias);
+        y += (next - y) * f;
+    }
+    y
 }
 
 /// The effect itself: the fold stages and one spectral stage per channel.
@@ -149,8 +178,9 @@ impl Processor for Shards {
             bias,
             stages,
             spread,
-            // Low Tone leans the scatter toward the highs, high Tone toward
-            // the lows; at Spread 0 the tilt is not applied at all.
+            // Low Tone leans the scatter toward the lows (it also closes the
+            // post lowpass), high Tone toward the highs; at Spread 0 the tilt
+            // is not applied at all.
             tilt: (0.5 - tone) * 0.5,
             tone: one_pole(300.0 + tone * 17_700.0, self.rate),
             mix,
@@ -195,6 +225,13 @@ struct Channel {
     band_count: Vec<u32>,
     band_of: Vec<usize>,
     lp: f32,
+    /// The fold runs oversampled; these are its scratch buffers.
+    oversampler: Oversampler2x,
+    up: Vec<f32>,
+    folded: Vec<f32>,
+    /// The crossfaded stage count: a stage change glides instead of stepping.
+    stage_pos: f32,
+    stage_coeff: f32,
 }
 
 impl Channel {
@@ -220,20 +257,37 @@ impl Channel {
             band_count: vec![0; BANDS],
             band_of,
             lp: 0.0,
+            oversampler: Oversampler2x::new(),
+            up: vec![0.0; block.max(1) * 2],
+            folded: vec![0.0; block.max(1)],
+            stage_pos: 3.0,
+            stage_coeff: if rate > 0.0 { 1.0 - (-1.0 / (STAGE_FADE_TAU_S * 2.0 * rate)).exp() } else { 1.0 },
         }
     }
 
     fn process(&mut self, send: &[f32], ret: &mut [f32], fft: &mut Fft, window: &[f32], ola_norm: f32, s: &Settings) {
-        for (n, &raw) in send.iter().enumerate() {
-            let x = if raw.is_finite() { raw } else { 0.0 };
-            let mut y = x;
-            for stage in 0..s.stages {
-                // The bias alternates sign, so the fold is asymmetric without
-                // walking the whole waveform off to one side.
-                let bias = if stage % 2 == 0 { s.bias } else { -s.bias };
-                y = fold(y * s.fold + bias);
+        // The fold is a nonlinearity, so it runs at twice the rate and is
+        // filtered back down: its harmonics stop folding around Nyquist.
+        let n = send.len();
+        self.oversampler.upsample(&send[..n], &mut self.up[..2 * n]);
+        let target = s.stages as f32;
+        let mut pos = self.stage_pos;
+        for v in &mut self.up[..2 * n] {
+            // The stage count glides: adjacent counts are crossfaded, so a
+            // stage change cannot step the waveform.
+            pos += (target - pos) * self.stage_coeff;
+            if (target - pos).abs() < 1.0e-4 {
+                pos = target;
             }
-            self.input.push(y);
+            pos = pos.clamp(1.0, MAX_STAGES as f32);
+            *v = fold_mix(*v, pos, s);
+        }
+        self.stage_pos = pos;
+        self.oversampler.downsample(&self.up[..2 * n], &mut self.folded[..n]);
+
+        for (i, &raw) in send.iter().enumerate() {
+            let x = if raw.is_finite() { raw } else { 0.0 };
+            self.input.push(self.folded[i]);
             self.dry.push(x);
             while self.input.len() >= FFT_SIZE && self.output.room() >= HOP {
                 self.run_frame(fft, window, ola_norm, s);
@@ -251,7 +305,7 @@ impl Channel {
             // The soft limit keeps the scattered spectrum bounded however
             // many bands a harmonic lands in.
             let wet = self.lp.tanh();
-            ret[n] = flush_denormal((dry * (1.0 - s.mix) + wet * s.mix) * s.gain);
+            ret[i] = flush_denormal((dry * (1.0 - s.mix) + wet * s.mix) * s.gain);
         }
     }
 
@@ -392,6 +446,11 @@ mod tests {
         (x.iter().map(|v| v * v).sum::<f32>() / x.len().max(1) as f32).sqrt()
     }
 
+    /// The largest sample-to-sample jump: what a click looks like.
+    fn max_step(x: &[f32]) -> f32 {
+        x.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max)
+    }
+
     /// Average energy in `lo..hi` Hz (Hann-windowed 2048-point periodograms,
     /// so a neighbouring harmonic does not leak into the measured band).
     fn band_energy(x: &[f32], lo: f32, hi: f32) -> f32 {
@@ -507,5 +566,95 @@ mod tests {
         two.load_state(&state).unwrap();
         assert_eq!(two.params(), one.params());
         assert!(two.load_state(b"junk").is_err());
+    }
+
+    /// CFB2 carries parameters only: loading one keeps the running DSP state
+    /// (the analysis and overlap buffers, the stage crossfade, the tone
+    /// filter) exactly as it was.
+    #[test]
+    fn a_state_load_keeps_the_shards_state() {
+        let values = Arc::new(ParamValues::new(PARAMS));
+        let mut e = Shards::new(RATE, BLOCK, 1, values.clone());
+        let mut instance = Instance::new(NAME, DISPLAY, VENDOR, LATENCY as u32, values.clone());
+        values.set(P_SPREAD, 60.0).unwrap();
+        run(&mut e, &noise(16_384));
+        let c = &e.channels[0];
+        let before = (c.ola_pos, c.stage_pos, c.lp, c.ola.clone());
+        let input: Vec<f32> = (0..c.input.len()).map(|i| c.input.get(i).unwrap_or(0.0)).collect();
+        let state = instance.save_state();
+        values.set(P_FOLD, 90.0).unwrap();
+        instance.load_state(&state).unwrap();
+        let c = &e.channels[0];
+        assert_eq!((c.ola_pos, c.stage_pos, c.lp, c.ola.clone()), before, "a state load resets the DSP state");
+        let after: Vec<f32> = (0..c.input.len()).map(|i| c.input.get(i).unwrap_or(0.0)).collect();
+        assert_eq!(input, after, "a state load resets the analysis buffer");
+    }
+
+    /// A stage or spread change is a glide, not a step: the stage count moves
+    /// through the crossfade, and the loudest sample-to-sample jump around
+    /// either change stays near the waveform's own.
+    #[test]
+    fn stage_and_spread_changes_do_not_click() {
+        let (mut e, values) = shards();
+        for (p, v) in [(P_FOLD, 40.0), (P_BIAS, 20.0), (P_SPREAD, 0.0), (P_TONE, 100.0)] {
+            values.set(p, v).unwrap();
+        }
+        let input = sine(220.0, 48_000 * 5);
+        values.set(P_SHARDS, 1.0).unwrap();
+        run(&mut e, &input[..48_000]);
+        values.set(P_SHARDS, 8.0).unwrap();
+        // A short block in: the count is part way, not snapped to eight.
+        run(&mut e, &input[48_000..48_128]);
+        let pos = e.channels[0].stage_pos;
+        assert!(pos > 1.0 && pos < 8.0, "the stage count glides: {pos}");
+        let changed = run(&mut e, &input[48_128..96_128]);
+        let stage_step = max_step(&changed);
+        let steady = run(&mut e, &input[96_128..144_128]);
+        let steady_step = max_step(&steady);
+        values.set(P_SPREAD, 100.0).unwrap();
+        let spread = run(&mut e, &input[144_128..192_128]);
+        let spread_step = max_step(&spread);
+        let spread_steady = run(&mut e, &input[192_128..]);
+        let spread_steady_step = max_step(&spread_steady);
+        assert!(stage_step < steady_step * 1.1 + 0.05, "the stage change clicks: {steady_step} -> {stage_step}");
+        assert!(
+            spread_step < spread_steady_step * 1.1 + 0.05,
+            "the spread change clicks: {spread_steady_step} -> {spread_step}"
+        );
+    }
+
+    /// One fold stage of a 5 kHz tone: 2x oversampling puts the alias floor
+    /// far below the fundamental instead of around it.
+    #[test]
+    fn the_oversampled_fold_does_not_alias() {
+        let (mut e, values) = shards();
+        for (p, v) in
+            [(P_FOLD, 40.0), (P_BIAS, 0.0), (P_SHARDS, 1.0), (P_SPREAD, 0.0), (P_TONE, 100.0), (P_OUTPUT, -12.0)]
+        {
+            values.set(p, v).unwrap();
+        }
+        let input = sine(5000.0, 24_000);
+        let out = run(&mut e, &input);
+        let tail = &out[SETTLE..];
+        let alias = band_energy(tail, 100.0, 4000.0) / band_energy(tail, 4900.0, 5100.0).max(1.0e-12);
+        let db = 10.0 * alias.log10();
+        assert!(db < -20.0, "the fold aliases back into the lows: {db:+.1} dB");
+    }
+
+    /// Eight stages at full gain make a dense spectrum whose aliasing is part
+    /// of the effect's character (see the module docs); it still stays
+    /// bounded and finite.
+    #[test]
+    fn extreme_folding_stays_bounded() {
+        let (mut e, values) = shards();
+        for (p, v) in [(P_FOLD, 100.0), (P_BIAS, 0.0), (P_SHARDS, 8.0), (P_SPREAD, 0.0), (P_TONE, 100.0)] {
+            values.set(p, v).unwrap();
+        }
+        let input = sine(5000.0, 24_000);
+        let out = run(&mut e, &input);
+        assert!(out.iter().all(|x| x.is_finite()), "no NaN or infinity escapes");
+        let peak = out.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        assert!(peak < 2.0, "peak {peak}");
+        assert!(rms(&out[SETTLE..]) > 0.01, "and it still sounds");
     }
 }
