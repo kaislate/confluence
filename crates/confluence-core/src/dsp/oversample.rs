@@ -122,12 +122,15 @@ mod tests {
         let mut down = vec![0.0; input.len()];
         let mut os = Oversampler2x::new();
         os.upsample(&input, &mut up);
-        assert!((crossings(&up) - 1000.0 / 48_000.0).abs() < 0.01, "{}", crossings(&up));
+        // `up` runs at twice the rate: the same 1 kHz is half the cycles per sample.
+        let up_want = 1000.0 / 96_000.0;
+        assert!((crossings(&up) - up_want).abs() < 1.0e-3, "{} vs {up_want}", crossings(&up));
         os.downsample(&up, &mut down);
         // Ignore the filter's start-up transient.
         let (tail_in, tail_out) = (&input[512..], &down[512..]);
         assert!((rms(tail_out) / rms(tail_in) - 1.0).abs() < 0.05, "{}", rms(tail_out) / rms(tail_in));
-        assert!((crossings(tail_out) - 1000.0 / 48_000.0).abs() < 0.01);
+        let down_want = 1000.0 / 48_000.0;
+        assert!((crossings(tail_out) - down_want).abs() < 1.0e-3, "{} vs {down_want}", crossings(tail_out));
     }
 
     #[test]

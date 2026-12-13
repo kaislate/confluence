@@ -1,16 +1,18 @@
 //! Crash-safe persistence of mutating commands.
 //!
 //! The journal is a file of framed `Envelope<Command>`s. On open it is replayed;
-//! a torn final frame (crash mid-write) is cut off. `compact` rewrites it
-//! atomically (temp file + rename) as the minimal commands for the current state.
-//! A journal has exactly one writer: `open` takes an exclusive lock file first
-//! and holds it until the `Journal` is dropped.
+//! a torn final frame (crash mid-write) is cut off. A complete record written by
+//! a newer engine that this build cannot decode (a command added after it) is
+//! skipped and kept on disk, so rolling back does not lose what follows it.
+//! `compact` rewrites it atomically (temp file + rename) as the minimal commands
+//! for the current state. A journal has exactly one writer: `open` takes an
+//! exclusive lock file first and holds it until the `Journal` is dropped.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use confluence_api::{read_envelope_since, write_frame, Command, Envelope, FrameError};
+use confluence_api::{read_frame, write_frame, Command, Envelope, FrameError, API_VERSION};
 
 /// The journal's own record format version. It changes only when a journaled
 /// command's encoding changes, not with every Control API bump, so an older
@@ -114,27 +116,43 @@ impl Journal {
         let lock = lock(path)?;
         let mut file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
         let mut commands = Vec::new();
-        let mut good_len = 0u64;
+        // Every complete record, decoded or not: the next append's id.
+        let mut records = 0u32;
+        // The end of the last complete record: a torn tail is cut back to it.
+        let mut complete_len = 0u64;
         {
             let mut reader = BufReader::new(&mut file);
             loop {
                 // Records from older engines, and from engines that tagged them
-                // with their API version, are all valid commands.
-                match read_envelope_since::<_, Command>(&mut reader, 1) {
+                // with their API version, are all valid commands. A record this
+                // build cannot decode (a newer engine's command, e.g.
+                // LoadBuiltin in a v27 build) is skipped rather than taken for
+                // the end: the records after it are still good. Only a torn
+                // frame stops the replay.
+                match read_frame::<_, Envelope<Command>>(&mut reader) {
                     Ok(Some(env)) => {
-                        commands.push(env.body);
-                        good_len = reader.stream_position()?;
+                        complete_len = reader.stream_position()?;
+                        records = records.wrapping_add(1);
+                        if (1..=API_VERSION).contains(&env.version) {
+                            commands.push(env.body);
+                        }
                     }
                     Ok(None) => break,
                     Err(FrameError::Io(e)) if e.kind() != io::ErrorKind::UnexpectedEof => return Err(e),
-                    // Torn or corrupt tail: keep everything before it.
-                    Err(_) => break,
+                    // A torn tail, or a length that cannot be trusted.
+                    Err(FrameError::Io(_)) | Err(FrameError::TooLarge(_)) => break,
+                    // The frame was read whole but its body did not decode:
+                    // keep it (a newer engine may still read it) and go on.
+                    Err(FrameError::Decode(_)) | Err(FrameError::Version(_)) => {
+                        complete_len = reader.stream_position()?;
+                        records = records.wrapping_add(1);
+                    }
                 }
             }
         }
-        file.set_len(good_len)?;
+        file.set_len(complete_len)?;
         file.seek(SeekFrom::End(0))?;
-        let next_id = commands.len() as u32;
+        let next_id = records;
         Ok((Journal { path: path.to_path_buf(), file, next_id, _lock: lock }, commands))
     }
 
@@ -281,6 +299,36 @@ mod tests {
         }
         let (_, replay) = Journal::open(&path).unwrap();
         assert_eq!(replay, vec![set(1), Command::RemovePoint { input: 1, output: 1 }]);
+    }
+
+    /// A v27 engine (or any older one) meeting a newer record it cannot
+    /// decode must skip it, not cut the journal there. `LoadBuiltin` is
+    /// exactly such a record for a v27 decoder: it was appended to `Command`.
+    #[test]
+    fn an_undecodable_record_is_skipped_not_a_torn_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("j.bin");
+        let before = Envelope { version: 1, id: 0, body: set(1) };
+        let after = Envelope { version: 1, id: 2, body: set(2) };
+        let mut f = File::create(&path).unwrap();
+        write_frame(&mut f, &before).unwrap();
+        // A well-formed frame whose Command variant an older build does not
+        // know: version 1, id 1, variant 200 (a v27 build has no LoadBuiltin).
+        let envelope = [1u8, 1, 200, 1];
+        f.write_all(&(envelope.len() as u32).to_le_bytes()).unwrap();
+        f.write_all(&envelope).unwrap();
+        write_frame(&mut f, &after).unwrap();
+        let len = fs::metadata(&path).unwrap().len();
+        f.flush().unwrap();
+        drop(f);
+
+        let (mut j, replay) = Journal::open(&path).unwrap();
+        assert_eq!(replay, vec![set(1), set(2)], "the record after the unknown one survives");
+        assert_eq!(fs::metadata(&path).unwrap().len(), len, "the unknown record is kept, not truncated");
+        j.append(&set(3)).unwrap();
+        drop(j);
+        let (_, replay) = Journal::open(&path).unwrap();
+        assert_eq!(replay, vec![set(1), set(2), set(3)]);
     }
 
     #[test]

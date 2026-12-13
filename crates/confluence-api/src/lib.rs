@@ -45,6 +45,8 @@ pub enum Capability {
     Scriptlets,
     /// The soundboard: clip pads mixed into their own matrix input channels.
     Soundboard,
+    /// First-party built-in effects loaded with `LoadBuiltin`.
+    BuiltinEffects,
 }
 
 impl Capability {
@@ -63,6 +65,7 @@ impl Capability {
             Capability::AudioTap => 14,
             Capability::Scriptlets => 25,
             Capability::Soundboard => 27,
+            Capability::BuiltinEffects => 28,
         }
     }
 }
@@ -2786,5 +2789,17 @@ b", "", 0
         assert_eq!(b[0], last + 1, "appended: older journals and clients still read");
         assert_eq!(postcard::from_bytes::<Command>(&b).unwrap(), load);
         assert!(load.is_mutation(), "a loaded built-in is part of the saved state");
+        assert_eq!(Capability::BuiltinEffects.since(), 28, "an engine must announce it");
+        let welcome = Welcome {
+            version: API_VERSION,
+            min_version: MIN_API_VERSION,
+            max_version: API_VERSION,
+            capabilities: vec![Capability::Soundboard, Capability::BuiltinEffects],
+        };
+        let old = match shape(Response::Welcome(welcome), 27) {
+            Response::Welcome(w) => w,
+            other => panic!("not a welcome: {other:?}"),
+        };
+        assert_eq!(old.capabilities, [Capability::Soundboard], "a v27 client is not told about built-ins");
     }
 }

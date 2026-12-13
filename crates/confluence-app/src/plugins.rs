@@ -25,8 +25,10 @@ pub enum Choice {
     Close,
 }
 
-/// Draws the picker; `None` while it stays open.
-pub fn show(ctx: &egui::Context, state: &State, picker: &mut Picker) -> Option<Choice> {
+/// Draws the picker; `None` while it stays open. `builtins` is false when the
+/// connected engine is too old to load them (it does not announce the
+/// capability), so only what it can host is offered.
+pub fn show(ctx: &egui::Context, state: &State, picker: &mut Picker, builtins: bool) -> Option<Choice> {
     let mut choice = None;
     let modal = egui::Modal::new(egui::Id::new("plugin-picker")).show(ctx, |ui| {
         ui.set_min_width(420.0);
@@ -38,8 +40,11 @@ pub fn show(ctx: &egui::Context, state: &State, picker: &mut Picker) -> Option<C
             f.is_empty() || name.to_lowercase().contains(&f) || vendor.to_lowercase().contains(&f)
         };
         egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-            let builtins: Vec<_> =
-                confluence_builtin::effects().iter().filter(|e| matches(e.display, e.vendor)).collect();
+            let builtins: Vec<_> = if builtins {
+                confluence_builtin::effects().iter().filter(|e| matches(e.display, e.vendor)).collect()
+            } else {
+                Vec::new()
+            };
             if !builtins.is_empty() {
                 ui.label(RichText::new("Built-in effects").strong());
                 for e in builtins {

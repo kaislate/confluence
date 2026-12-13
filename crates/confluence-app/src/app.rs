@@ -1235,7 +1235,8 @@ impl ConfluenceApp {
             }
         }
         if let (Some(picker), Some(state)) = (self.picker.as_mut(), view.state.as_ref()) {
-            match crate::plugins::show(ctx, state, picker) {
+            let builtins = view.capabilities.contains(&Capability::BuiltinEffects);
+            match crate::plugins::show(ctx, state, picker, builtins) {
                 Some(crate::plugins::Choice::Load(edit)) => {
                     self.picker = None;
                     self.send(edit);

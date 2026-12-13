@@ -6,7 +6,7 @@ use confluence_api::{Capability, Response, Welcome, API_VERSION, MIN_API_VERSION
 /// What every engine can do beyond the base protocol. Only what is always
 /// there: a capability that depends on how the process started (network
 /// audio, say) belongs here only once `Welcome` can see that.
-pub const CAPABILITIES: [Capability; 8] = [
+pub const CAPABILITIES: [Capability; 9] = [
     Capability::Meters,
     Capability::Plugins,
     Capability::Scenes,
@@ -15,6 +15,7 @@ pub const CAPABILITIES: [Capability; 8] = [
     Capability::AudioTap,
     Capability::Scriptlets,
     Capability::Soundboard,
+    Capability::BuiltinEffects,
 ];
 
 /// The answer to [`confluence_api::Command::Hello`], or why the two cannot talk.

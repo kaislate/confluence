@@ -1,15 +1,18 @@
 //! PRISM SHIFTER: a formant-preserving spectral pitch shifter.
 //!
-//! Each channel runs a short-time Fourier transform (Hann window, 2048 points,
-//! 75% overlap). Every frame is analysed for its instantaneous frequency per
-//! bin, its spectral envelope (cepstral liftering) and its fundamental (the
+//! Each channel runs a short-time Fourier transform (Hann window, 2048 points
+//! at 48 kHz and scaled with the sample rate so the window stays ~43 ms, 75%
+//! overlap). Every frame is analysed for its instantaneous frequency per bin,
+//! its spectral envelope (cepstral liftering) and its fundamental (the
 //! cepstral peak). The spectrum is then rebuilt from three source bands with
 //! independent semitone ratios, each bin's phase advanced by its true
-//! frequency so a shifted sine stays a sine. Formant preservation corrects each
-//! bin by the ratio of the envelope at its destination to the envelope at its
-//! source, so a shifted voice keeps its formants instead of turning into a
-//! chipmunk. A harmony latch follows the held note and adds chord tones built
-//! from the shifted spectrum.
+//! frequency so a shifted sine stays a sine. A band is spread into the output
+//! with a crossover crossfade, so overlapping bands sum instead of one
+//! replacing the other. Formant preservation corrects each bin by the ratio of
+//! the envelope at its destination to the envelope at its source, so a shifted
+//! voice keeps its formants instead of turning into a chipmunk. A harmony
+//! latch follows the held note and adds chord tones built from the shifted
+//! spectrum.
 //!
 //! Everything is preallocated when the effect is made: the process path only
 //! reads atomics, does arithmetic and runs preallocated FFTs.
@@ -64,24 +67,38 @@ pub(crate) const PARAMS: &[ParamSpec] = &[
     ParamSpec::new(P_OUTPUT, "Output", -24.0, 12.0, 0.0).unit("dB"),
 ];
 
-/// The transform size: about 43 ms at 48 kHz, 23 Hz per bin.
-const FFT_SIZE: usize = 2048;
+/// The transform at the reference rate: about 43 ms, 23 Hz per bin at 48 kHz.
+const BASE_FFT: usize = 2048;
+/// The rate the transform is sized for.
+const BASE_RATE: f32 = 48_000.0;
 /// A quarter of the transform per frame (75% overlap, Hann sums cleanly).
-const HOP: usize = FFT_SIZE / 4;
-/// Positive-frequency bins, DC included.
-const BINS: usize = FFT_SIZE / 2 + 1;
+const OVERLAP: usize = 4;
 /// Bands the spectrum is split into.
 const BANDS: usize = 3;
 /// Where the low band ends and the mid band starts, in Hz (source spectrum).
 const CROSSOVER_1: f32 = 800.0;
 /// Where the mid band ends and the high band starts.
 const CROSSOVER_2: f32 = 3500.0;
+/// The crossfade around each crossover: bands overlap rather than switch.
+const CROSSOVER_WIDTH_1: f32 = 300.0;
+const CROSSOVER_WIDTH_2: f32 = 1000.0;
 /// Longest cepstral quefrency kept for the envelope, in seconds (a ~330 Hz
 /// resolution: enough for formants, well short of a 100 Hz pitch period).
 const ENVELOPE_S: f32 = 0.003;
 
-fn latency(_rate: f64) -> u32 {
-    FFT_SIZE as u32
+/// The transform size at `rate`: the same ~43 ms window as 2048 points at
+/// 48 kHz, so pitch tracking reaches the same notes at any sample rate (a
+/// fixed 2048-point cepstrum cannot resolve 60 Hz above 48 kHz).
+fn fft_size(rate: f32) -> usize {
+    let rate = if rate > 0.0 { rate } else { BASE_RATE };
+    let scaled = (BASE_FFT as f32 * (rate / BASE_RATE).max(1.0)) as usize;
+    scaled.next_power_of_two().clamp(BASE_FFT, 8 * BASE_FFT)
+}
+
+/// The effect's latency: one transform. The wet path is padded to exactly the
+/// transform length and the dry path is delayed to match.
+fn latency(rate: f64) -> u32 {
+    fft_size(rate as f32) as u32
 }
 
 pub(crate) const PRISM_SHIFTER: EffectInfo = EffectInfo {
@@ -120,8 +137,29 @@ fn ratio(semitones: f32) -> f32 {
     2f32.powf(semitones / 12.0)
 }
 
+/// A smooth 0..1 step across `center`, 0 below `center - width/2` and 1 above
+/// `center + width/2`.
+fn crossfade(f: f32, center: f32, width: f32) -> f32 {
+    let t = ((f - (center - 0.5 * width)) / width).clamp(0.0, 1.0);
+    0.5 - 0.5 * (std::f32::consts::PI * t).cos()
+}
+
+/// How much band `b` takes of a source frequency `f`. The three weights always
+/// sum to one, so the bands crossfade instead of switching.
+fn band_weight(b: usize, f: f32) -> f32 {
+    let low_mid = crossfade(f, CROSSOVER_1, CROSSOVER_WIDTH_1);
+    let mid_high = crossfade(f, CROSSOVER_2, CROSSOVER_WIDTH_2);
+    match b {
+        0 => 1.0 - low_mid,
+        1 => low_mid * (1.0 - mid_high),
+        _ => low_mid * mid_high,
+    }
+}
+
 /// The effect itself: one independent STFT shifter per bus channel.
 pub struct PrismShifter {
+    fft_size: usize,
+    hop: usize,
     window: Vec<f32>,
     /// What the overlap-add sum of squared windows divides by.
     ola_norm: f32,
@@ -132,19 +170,24 @@ pub struct PrismShifter {
 
 impl PrismShifter {
     fn new(rate: f32, block: usize, channels: usize, values: Arc<ParamValues>) -> Self {
-        let rate = if rate > 0.0 { rate } else { 48_000.0 };
-        let window: Vec<f32> = (0..FFT_SIZE).map(|n| 0.5 - 0.5 * (TAU * n as f32 / FFT_SIZE as f32).cos()).collect();
-        let overlap = FFT_SIZE / HOP;
-        let sum: f32 = (0..overlap).map(|j| window[(j * HOP) % FFT_SIZE].powi(2)).sum();
+        let rate = if rate > 0.0 { rate } else { BASE_RATE };
+        let fft_size = fft_size(rate);
+        let hop = fft_size / OVERLAP;
+        let window: Vec<f32> = (0..fft_size).map(|n| 0.5 - 0.5 * (TAU * n as f32 / fft_size as f32).cos()).collect();
+        let overlap = fft_size / hop;
+        let sum: f32 = (0..overlap).map(|j| window[(j * hop) % fft_size].powi(2)).sum();
         // The inverse transform is unnormalized and only the positive half of
-        // the spectrum is rebuilt: a real signal is the real part times 2/N.
-        let ola_norm = if sum > 0.0 { 2.0 / (sum * FFT_SIZE as f32) } else { 1.0 };
+        // the spectrum is rebuilt: a real signal is the real part times 2/N
+        // (DC and Nyquist excepted: they are their own mirror, see run_frame).
+        let ola_norm = if sum > 0.0 { 2.0 / (sum * fft_size as f32) } else { 1.0 };
         PrismShifter {
+            fft_size,
+            hop,
             window,
             ola_norm,
-            fft: Fft::new(FFT_SIZE),
+            fft: Fft::new(fft_size),
             values,
-            channels: (0..channels.max(1)).map(|_| Channel::new(rate, block)).collect(),
+            channels: (0..channels.max(1)).map(|_| Channel::new(rate, block, fft_size, hop)).collect(),
         }
     }
 }
@@ -152,10 +195,11 @@ impl PrismShifter {
 impl Processor for PrismShifter {
     fn process(&mut self, mut io: BusIo<'_>) -> Result<(), ProcessError> {
         let values = &self.values;
-        let (channels, fft, window, norm) = (&mut self.channels, &mut self.fft, &self.window, self.ola_norm);
+        let (channels, fft, window, norm, fft_size, hop) =
+            (&mut self.channels, &mut self.fft, &self.window, self.ola_norm, self.fft_size, self.hop);
         for c in 0..io.channels().min(channels.len()) {
             let (send, ret) = io.split(c);
-            channels[c].process(send, ret, values, fft, window, norm);
+            channels[c].process(send, ret, values, fft, window, norm, fft_size, hop);
         }
         Ok(())
     }
@@ -164,10 +208,17 @@ impl Processor for PrismShifter {
 /// One channel's STFT state and parameters.
 struct Channel {
     rate: f32,
+    fft_size: usize,
+    hop: usize,
+    /// Positive-frequency bins, DC included.
+    bins: usize,
     input: DelayLine,
     output: DelayLine,
     /// The same delay as the wet path, for the dry half of Mix.
     dry: DelayLine,
+    /// Pads the wet path by half a hop: the overlap-add reconstructs half a
+    /// hop early, so this makes wet and dry both exactly one transform late.
+    wet_pad: DelayLine,
     ola: Vec<f32>,
     ola_pos: usize,
     frame: Vec<f32>,
@@ -180,39 +231,61 @@ struct Channel {
     env: Vec<f32>,
     out_mag: Vec<f32>,
     out_freq: Vec<f32>,
+    /// Per output bin and band: the phase to synthesize at. Every band is
+    /// advanced every frame, so a band that leaves and re-enters a bin does not
+    /// resume a stale phase.
     band_phase: Vec<[f32; BANDS]>,
+    /// Per source bin and band: the crossover weight of that source frequency.
+    band_gain: Vec<[f32; BANDS]>,
     harm_phase: Vec<[f32; MAX_HARMONY]>,
     smooth: Smooth,
     latch: Latch,
 }
 
 impl Channel {
-    fn new(rate: f32, block: usize) -> Self {
-        let cap = FFT_SIZE + block.max(1) + HOP;
+    fn new(rate: f32, block: usize, fft_size: usize, hop: usize) -> Self {
+        let bins = fft_size / 2 + 1;
+        let cap = fft_size + block.max(1) + hop;
+        let band_gain = (0..bins)
+            .map(|i| {
+                let f = i as f32 * rate / fft_size as f32;
+                let mut g = [0.0; BANDS];
+                for (b, slot) in g.iter_mut().enumerate() {
+                    *slot = band_weight(b, f);
+                }
+                g
+            })
+            .collect();
         Channel {
             rate,
+            fft_size,
+            hop,
+            bins,
             input: DelayLine::new(cap),
-            output: DelayLine::new(block.max(1) + FFT_SIZE + HOP),
-            dry: DelayLine::new(FFT_SIZE + block.max(1)),
-            ola: vec![0.0; FFT_SIZE],
+            output: DelayLine::new(block.max(1) + fft_size + hop),
+            dry: DelayLine::new(fft_size + block.max(1)),
+            wet_pad: DelayLine::new(hop / 2 + 1),
+            ola: vec![0.0; fft_size],
             ola_pos: 0,
-            frame: vec![0.0; FFT_SIZE],
-            spec: vec![Complex::default(); FFT_SIZE],
-            out_spec: vec![Complex::default(); FFT_SIZE],
-            cep: vec![Complex::default(); FFT_SIZE],
-            prev_phase: vec![0.0; BINS],
-            true_freq: vec![0.0; BINS],
-            mag: vec![0.0; BINS],
-            env: vec![0.0; BINS],
-            out_mag: vec![0.0; BINS],
-            out_freq: vec![0.0; BINS],
-            band_phase: vec![[0.0; BANDS]; BINS],
-            harm_phase: vec![[0.0; MAX_HARMONY]; BINS],
+            frame: vec![0.0; fft_size],
+            spec: vec![Complex::default(); fft_size],
+            out_spec: vec![Complex::default(); fft_size],
+            cep: vec![Complex::default(); fft_size],
+            prev_phase: vec![0.0; bins],
+            true_freq: vec![0.0; bins],
+            mag: vec![0.0; bins],
+            env: vec![0.0; bins],
+            out_mag: vec![0.0; bins],
+            out_freq: vec![0.0; bins],
+            band_phase: vec![[0.0; BANDS]; bins],
+            band_gain,
+            harm_phase: vec![[0.0; MAX_HARMONY]; bins],
             smooth: Smooth::new(rate),
             latch: Latch::new(),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn process(
         &mut self,
         send: &[f32],
@@ -221,120 +294,185 @@ impl Channel {
         fft: &mut Fft,
         window: &[f32],
         ola_norm: f32,
+        fft_size: usize,
+        hop: usize,
     ) {
         self.smooth.target(values);
         for &x in send {
+            // One NaN or infinity would otherwise sit in the delay lines for
+            // good and silence the channel forever.
+            let x = if x.is_finite() { x } else { 0.0 };
             self.input.push(x);
             self.dry.push(x);
         }
-        while self.input.len() >= FFT_SIZE && self.output.room() >= HOP {
+        while self.input.len() >= fft_size && self.output.room() >= hop {
             for (i, f) in self.frame.iter_mut().enumerate() {
                 *f = self.input.get(i).unwrap_or(0.0) * window[i];
             }
             self.run_frame(values, fft, window, ola_norm);
-            for _ in 0..HOP {
+            for _ in 0..hop {
                 self.input.pop();
             }
-            self.smooth.advance(HOP);
+            self.smooth.advance(hop);
         }
         let (mix, gain) = (self.smooth.mix.value(), self.smooth.output.value());
         for x in ret.iter_mut() {
             let wet = self.output.pop().unwrap_or(0.0);
             // Only once the line holds a full transform's worth is its oldest
             // sample the one the wet path is now playing.
-            let dry = if self.dry.len() > FFT_SIZE { self.dry.pop().unwrap_or(0.0) } else { 0.0 };
+            let dry = if self.dry.len() > fft_size { self.dry.pop().unwrap_or(0.0) } else { 0.0 };
             *x = flush_denormal((dry * (1.0 - mix) + wet * mix) * gain);
         }
     }
 
     /// One analysis frame in, one synthesis frame out (and its hop of output).
     fn run_frame(&mut self, values: &ParamValues, fft: &mut Fft, window: &[f32], ola_norm: f32) {
-        let half = BINS - 1;
-        let bin_hz = self.rate / FFT_SIZE as f32;
+        let half = self.bins - 1;
+        let bin_hz = self.rate / self.fft_size as f32;
         fft.forward_real(&self.frame, &mut self.spec);
         // Instantaneous frequency per bin from the phase difference.
-        for k in 0..BINS {
+        for k in 0..self.bins {
             let re = self.spec[k].re;
             let im = self.spec[k].im;
             let mag = (re * re + im * im).sqrt();
             let phase = im.atan2(re);
-            let expected = TAU * k as f32 * HOP as f32 / FFT_SIZE as f32;
+            let expected = TAU * k as f32 * self.hop as f32 / self.fft_size as f32;
             let mut d = phase - self.prev_phase[k] - expected;
             d -= TAU * (d / TAU).round();
             self.prev_phase[k] = phase;
             self.mag[k] = mag;
-            self.true_freq[k] = (k as f32 + d * FFT_SIZE as f32 / (TAU * HOP as f32)) * bin_hz;
+            self.true_freq[k] = (k as f32 + d * self.fft_size as f32 / (TAU * self.hop as f32)) * bin_hz;
         }
         // Cepstral envelope: log magnitude, inverse transform, keep the low
         // quefrencies, transform back.
-        for k in 0..FFT_SIZE {
-            let source = if k <= half { k } else { FFT_SIZE - k };
+        for k in 0..self.fft_size {
+            let source = if k <= half { k } else { self.fft_size - k };
             self.cep[k] = Complex::new(self.mag[source].max(1.0e-12).ln(), 0.0);
         }
         fft.inverse(&mut self.cep);
         // The inverse is unnormalized; the cepstrum is the log magnitude's
         // inverse transform, so scale it back.
-        let inv_n = 1.0 / FFT_SIZE as f32;
+        let inv_n = 1.0 / self.fft_size as f32;
         for c in &mut self.cep {
             *c *= inv_n;
         }
         let candidate = self.pitch_candidate();
-        let kept = ((self.rate * ENVELOPE_S) as usize).clamp(2, FFT_SIZE / 2);
+        let kept = ((self.rate * ENVELOPE_S) as usize).clamp(2, self.fft_size / 2);
         for (i, c) in self.cep.iter_mut().enumerate().skip(1) {
-            if i.min(FFT_SIZE - i) > kept {
+            if i.min(self.fft_size - i) > kept {
                 *c = Complex::default();
             }
         }
         fft.forward(&mut self.cep);
-        for k in 0..BINS {
+        for k in 0..self.bins {
             self.env[k] = self.cep[k].re.exp().clamp(1.0e-6, 1.0e6);
         }
-        let seconds = HOP as f32 / self.rate;
+        let seconds = self.hop as f32 / self.rate;
         self.latch.update(candidate, seconds, values.get(P_LATCH) >= 0.5);
-        // Rebuild the spectrum from the three bands.
-        for s in &mut self.out_spec {
-            *s = Complex::default();
-        }
         let ratios = [
             ratio(self.smooth.shift[0].value()),
             ratio(self.smooth.shift[1].value()),
             ratio(self.smooth.shift[2].value()),
         ];
-        let formant = self.smooth.formant.value();
-        let nyquist = self.rate / 2.0;
-        for k in 0..BINS {
-            let f_out = k as f32 * bin_hz;
-            let mut chosen = None;
+        // Advance every band's phase at every output bin, whether or not the
+        // band contributes there this frame: a band that re-enters resumes
+        // where it would have been, not where it left off.
+        for k in 0..self.bins {
             for (b, r) in ratios.iter().enumerate() {
-                let src = f_out / r;
-                let (lo, hi) = match b {
-                    0 => (0.0, CROSSOVER_1),
-                    1 => (CROSSOVER_1, CROSSOVER_2),
-                    _ => (CROSSOVER_2, nyquist),
+                let s = k as f32 / r;
+                let f_out = if s <= half as f32 {
+                    let i = s as usize;
+                    let frac = s - i as f32;
+                    let j = (i + 1).min(half);
+                    lerp(self.true_freq[i], self.true_freq[j], frac) * r
+                } else {
+                    k as f32 * bin_hz
                 };
-                if src >= lo && src < hi {
-                    chosen = Some((b, src, *r));
-                    break;
+                self.band_phase[k][b] = wrap(self.band_phase[k][b] + TAU * f_out * self.hop as f32 / self.rate);
+            }
+        }
+        // Rebuild the spectrum from the three bands, summing their overlaps.
+        for s in &mut self.out_spec {
+            *s = Complex::default();
+        }
+        self.out_mag.fill(0.0);
+        self.out_freq.fill(0.0);
+        let formant = self.smooth.formant.value();
+        for (b, r) in ratios.iter().enumerate() {
+            let r = *r;
+            if r >= 1.0 {
+                // Expanded: every output bin reads its source (interpolated),
+                // so no output bin is left empty.
+                for k in 0..self.bins {
+                    let s = k as f32 / r;
+                    if s > half as f32 {
+                        continue;
+                    }
+                    let i = s as usize;
+                    let frac = s - i as f32;
+                    let j = (i + 1).min(half);
+                    let w = lerp(self.band_gain[i][b], self.band_gain[j][b], frac);
+                    if w <= 1.0e-4 {
+                        continue;
+                    }
+                    let mag = lerp(self.mag[i], self.mag[j], frac);
+                    if mag <= 1.0e-9 {
+                        continue;
+                    }
+                    let freq = lerp(self.true_freq[i], self.true_freq[j], frac) * r;
+                    let env_src = lerp(self.env[i], self.env[j], frac).max(1.0e-9);
+                    let corr = (self.env[k] / env_src).clamp(0.1, 10.0).powf(formant);
+                    let m = mag * corr * w;
+                    let phase = self.band_phase[k][b];
+                    self.out_spec[k] += Complex::from_polar(m, phase);
+                    self.out_mag[k] += m;
+                    self.out_freq[k] += freq * m;
+                }
+            } else {
+                // Compressed: every source bin lands in the output
+                // (interpolated), so no source bin is dropped.
+                for i in 0..=half {
+                    let w = self.band_gain[i][b];
+                    if w <= 1.0e-4 {
+                        continue;
+                    }
+                    let mag = self.mag[i];
+                    if mag <= 1.0e-9 {
+                        continue;
+                    }
+                    let k_f = i as f32 * r;
+                    let k0 = k_f as usize;
+                    let frac = k_f - k0 as f32;
+                    let freq = self.true_freq[i] * r;
+                    let env_src = self.env[i].max(1.0e-9);
+                    let corr = (self.env[k0] / env_src).clamp(0.1, 10.0).powf(formant);
+                    let m0 = mag * corr * w * (1.0 - frac);
+                    if m0 > 1.0e-12 {
+                        let phase = self.band_phase[k0][b];
+                        self.out_spec[k0] += Complex::from_polar(m0, phase);
+                        self.out_mag[k0] += m0;
+                        self.out_freq[k0] += freq * m0;
+                    }
+                    let k1 = k0 + 1;
+                    if frac > 0.0 && k1 <= half {
+                        let corr = (self.env[k1] / env_src).clamp(0.1, 10.0).powf(formant);
+                        let m1 = mag * corr * w * frac;
+                        if m1 > 1.0e-12 {
+                            let phase = self.band_phase[k1][b];
+                            self.out_spec[k1] += Complex::from_polar(m1, phase);
+                            self.out_mag[k1] += m1;
+                            self.out_freq[k1] += freq * m1;
+                        }
+                    }
                 }
             }
-            let Some((b, src, r)) = chosen else { continue };
-            let s = src / bin_hz;
-            if s >= half as f32 {
-                continue;
+        }
+        for k in 0..self.bins {
+            if self.out_mag[k] > 1.0e-12 {
+                self.out_freq[k] /= self.out_mag[k];
+            } else {
+                self.out_freq[k] = k as f32 * bin_hz;
             }
-            let i = s.floor() as usize;
-            let frac = s - i as f32;
-            let j = (i + 1).min(half);
-            let mag = lerp(self.mag[i], self.mag[j], frac);
-            let freq = lerp(self.true_freq[i], self.true_freq[j], frac);
-            let phase = wrap(self.band_phase[k][b] + TAU * freq * r * HOP as f32 / self.rate);
-            self.band_phase[k][b] = phase;
-            let env_src = lerp(self.env[i], self.env[j], frac).max(1.0e-9);
-            let corr = (self.env[k] / env_src).clamp(0.1, 10.0).powf(formant);
-            let m = mag * corr;
-            self.out_spec[k] = Complex::from_polar(m, phase);
-            self.out_mag[k] = m;
-            self.out_freq[k] = freq * r;
         }
         // Harmony: copies of the shifted spectrum, transposed by the chord's
         // intervals, while the latch holds a note.
@@ -344,12 +482,12 @@ impl Channel {
             let intervals = CHORDS.get(choice).copied().unwrap_or(&[]);
             for (vi, semis) in intervals.iter().enumerate().take(MAX_HARMONY) {
                 let h = ratio(*semis as f32);
-                for k in 0..BINS {
+                for k in 0..self.bins {
                     let s = k as f32 / h;
                     if s >= half as f32 {
                         continue;
                     }
-                    let i = s.floor() as usize;
+                    let i = s as usize;
                     let frac = s - i as f32;
                     let j = (i + 1).min(half);
                     let m = lerp(self.out_mag[i], self.out_mag[j], frac) * harmony;
@@ -357,22 +495,29 @@ impl Channel {
                         continue;
                     }
                     let freq = lerp(self.out_freq[i], self.out_freq[j], frac);
-                    let phase = wrap(self.harm_phase[k][vi] + TAU * freq * h * HOP as f32 / self.rate);
+                    let phase = wrap(self.harm_phase[k][vi] + TAU * freq * h * self.hop as f32 / self.rate);
                     self.harm_phase[k][vi] = phase;
                     self.out_spec[k] += Complex::from_polar(m, phase);
                 }
             }
         }
+        // The uniform 2/N reconstruction is for a bin and its mirror. DC and
+        // Nyquist are their own mirror, so they would come out doubled.
+        self.out_spec[0] = Complex::new(self.out_spec[0].re * 0.5, 0.0);
+        self.out_spec[half] = Complex::new(self.out_spec[half].re * 0.5, 0.0);
         fft.inverse(&mut self.out_spec);
         for (i, o) in self.out_spec.iter().enumerate() {
-            let idx = (self.ola_pos + i) % FFT_SIZE;
+            let idx = (self.ola_pos + i) % self.fft_size;
             self.ola[idx] = flush_denormal(self.ola[idx] + o.re * window[i] * ola_norm);
         }
-        for _ in 0..HOP {
+        for _ in 0..self.hop {
             let v = self.ola[self.ola_pos];
             self.ola[self.ola_pos] = 0.0;
+            // The overlap-add reconstructs half a hop earlier than a whole
+            // transform: pad the wet path so it is exactly `latency`.
+            let v = self.wet_pad.delay(v, self.hop / 2);
             self.output.push(v);
-            self.ola_pos = (self.ola_pos + 1) % FFT_SIZE;
+            self.ola_pos = (self.ola_pos + 1) % self.fft_size;
         }
     }
 
@@ -381,7 +526,7 @@ impl Channel {
     fn pitch_candidate(&self) -> Option<f32> {
         let rate = self.rate;
         let lo = ((rate / 1000.0) as usize).max(2);
-        let hi = ((rate / 60.0) as usize).min(FFT_SIZE / 2 - 1);
+        let hi = ((rate / 60.0) as usize).min(self.fft_size / 2 - 1);
         let mut best = 0usize;
         let mut best_v = 0.0f32;
         for (q, c) in self.cep.iter().enumerate().take(hi + 1).skip(lo) {
@@ -390,7 +535,7 @@ impl Channel {
                 best = q;
             }
         }
-        let energy: f32 = self.frame.iter().map(|x| x * x).sum::<f32>() / FFT_SIZE as f32;
+        let energy: f32 = self.frame.iter().map(|x| x * x).sum::<f32>() / self.fft_size as f32;
         if energy <= 1.0e-8 || best == 0 || best_v < 5.0e-3 {
             return None;
         }
@@ -496,6 +641,7 @@ mod tests {
 
     const RATE: f32 = 48_000.0;
     const BLOCK: usize = 256;
+    const SETTLE: usize = 8192;
 
     fn shifter(channels: usize) -> (PrismShifter, Arc<ParamValues>) {
         let values = Arc::new(ParamValues::new(PARAMS));
@@ -556,15 +702,72 @@ mod tests {
         best.0 as f32 * RATE / N as f32
     }
 
+    /// Average energy in `lo..hi` Hz of `x` (averaged 2048-point periodograms,
+    /// so a single bin's phase interference does not decide the test).
+    fn band_energy(x: &[f32], lo: f32, hi: f32) -> f32 {
+        const N: usize = 2048;
+        let mut fft = Fft::new(N);
+        let mut spec = vec![Complex::default(); N];
+        let mut buf = vec![0.0f32; N];
+        let bin = |hz: f32| (hz * N as f32 / RATE) as usize;
+        let mut total = 0.0;
+        let mut chunks = 0;
+        for chunk in x.chunks_exact(N) {
+            buf.copy_from_slice(chunk);
+            fft.forward_real(&buf, &mut spec);
+            total += (bin(lo)..bin(hi)).map(|k| spec[k].norm_sqr()).sum::<f32>();
+            chunks += 1;
+        }
+        total / chunks.max(1) as f32
+    }
+
+    fn noise(n: usize) -> Vec<f32> {
+        let mut state = 0x1234_5678u32;
+        (0..n)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                (state as f32 / u32::MAX as f32) * 2.0 - 1.0
+            })
+            .collect()
+    }
+
+    /// Broadband noise limited to 800..3500 Hz (the mid band's source).
+    fn mid_noise(n: usize) -> Vec<f32> {
+        let n_fft = n.next_power_of_two();
+        let mut fft = Fft::new(n_fft);
+        let mut spec = vec![Complex::default(); n_fft];
+        fft.forward_real(&noise(n_fft), &mut spec);
+        for (k, c) in spec.iter_mut().enumerate() {
+            let f = k.min(n_fft - k) as f32 * RATE / n_fft as f32;
+            if !(800.0..=3500.0).contains(&f) {
+                *c = Complex::default();
+            }
+        }
+        fft.inverse(&mut spec);
+        spec.iter().take(n).map(|c| c.re / n_fft as f32).collect()
+    }
+
+    /// Runs a config and returns the settled output's energy in `lo..hi`.
+    fn band_energy_with(input: &[f32], low: f64, mid: f64, lo: f32, hi: f32) -> f32 {
+        let (mut s, values) = shifter(1);
+        values.set(P_SHIFT_LOW, low).unwrap();
+        values.set(P_SHIFT_MID, mid).unwrap();
+        values.set(P_FORMANT, 0.0).unwrap();
+        let out = run(&mut s, input);
+        band_energy(&out[SETTLE..SETTLE + 4096], lo, hi)
+    }
+
     #[test]
     fn an_unshifted_sine_comes_back_at_its_frequency_and_level() {
         let (mut s, _v) = shifter(1);
         let input = sine(440.0, 24_000);
         let out = run(&mut s, &input);
         // Skip the transform latency and the phase-vocoder settling.
-        let settled = &out[8192..];
+        let settled = &out[SETTLE..];
         assert!((crossing_hz(settled) - 440.0).abs() < 8.0, "{}", crossing_hz(settled));
-        let ratio = rms(settled) / rms(&input[8192..]);
+        let ratio = rms(settled) / rms(&input[SETTLE..]);
         assert!((ratio - 1.0).abs() < 0.1, "level ratio {ratio}");
     }
 
@@ -574,16 +777,67 @@ mod tests {
         // 440 Hz is in the low band.
         values.set(P_SHIFT_LOW, 12.0).unwrap();
         let out = run(&mut s, &sine(440.0, 24_000));
-        let settled = &out[8192..];
+        let settled = &out[SETTLE..];
         assert!((crossing_hz(settled) - 880.0).abs() < 20.0, "{}", crossing_hz(settled));
 
         // And a mid-band tone through the mid band's shift.
         let (mut s, values) = shifter(1);
         values.set(P_SHIFT_MID, 7.0).unwrap();
         let out = run(&mut s, &sine(1000.0, 24_000));
-        let settled = &out[8192..];
+        let settled = &out[SETTLE..];
         let want = 1000.0 * ratio(7.0);
         assert!((crossing_hz(settled) - want).abs() < want * 0.03, "{} vs {want}", crossing_hz(settled));
+    }
+
+    /// Overlapping bands must both reach the output. The input is noise only
+    /// in the mid band: shifted down it lands in 400..700 Hz, where the low
+    /// band (shifted up) has nothing to read. Picking one band per output bin
+    /// lets the low band's empty claim win and drops the mid spectrum.
+    #[test]
+    fn overlapping_bands_sum_instead_of_one_being_dropped() {
+        let input = mid_noise(24_000);
+        let low_only = band_energy_with(&input, 12.0, 0.0, 400.0, 700.0);
+        let both = band_energy_with(&input, 12.0, -12.0, 400.0, 700.0);
+        assert!(both > 1.0, "the shifted mid band reaches the output: {both}");
+        assert!(both > low_only * 10.0 + 1.0, "the mid band survives: {both} vs low {low_only}");
+    }
+
+    #[test]
+    fn the_reported_latency_is_the_wet_and_dry_delay() {
+        let want = latency(RATE as f64) as usize;
+        for mix in [0.0, 50.0, 100.0] {
+            let (mut s, values) = shifter(1);
+            values.set(P_MIX, mix).unwrap();
+            let at = 5000;
+            let mut input = vec![0.0; 12_000];
+            input[at] = 1.0;
+            let out = run(&mut s, &input);
+            let (peak, v) = out
+                .iter()
+                .enumerate()
+                .skip(at)
+                .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+                .map(|(i, v)| (i, *v))
+                .unwrap();
+            assert_eq!(peak, at + want, "mix {mix}: peak at {peak}, latency {want}");
+            assert!(v.abs() > 0.9, "mix {mix}: both paths arrive together ({v})");
+        }
+    }
+
+    #[test]
+    fn dc_and_nyquist_are_not_doubled() {
+        let (mut s, values) = shifter(1);
+        values.set(P_MIX, 100.0).unwrap();
+        let out = run(&mut s, &vec![1.0; 24_000]);
+        let level = rms(&out[SETTLE..]);
+        assert!((level - 1.0).abs() < 0.05, "DC at {level}");
+
+        let (mut s, values) = shifter(1);
+        values.set(P_MIX, 100.0).unwrap();
+        let nyquist: Vec<f32> = (0..24_000).map(|i| if i % 2 == 0 { 1.0 } else { -1.0 }).collect();
+        let out = run(&mut s, &nyquist);
+        let level = rms(&out[SETTLE..]);
+        assert!((level - 1.0).abs() < 0.05, "Nyquist at {level}");
     }
 
     /// A 100 Hz pulse train through a formant around 400 Hz.
@@ -603,14 +857,14 @@ mod tests {
         let (mut kept, values) = shifter(1);
         values.set(P_SHIFT_LOW, 7.0).unwrap();
         let out = run(&mut kept, &input);
-        let peak = envelope_peak_hz(&out[8192..]);
+        let peak = envelope_peak_hz(&out[SETTLE..]);
         assert!((peak - 400.0).abs() < 120.0, "envelope kept at {peak} Hz");
 
         let (mut plain, values) = shifter(1);
         values.set(P_SHIFT_LOW, 7.0).unwrap();
         values.set(P_FORMANT, 0.0).unwrap();
         let out = run(&mut plain, &input);
-        let peak = envelope_peak_hz(&out[8192..]);
+        let peak = envelope_peak_hz(&out[SETTLE..]);
         assert!(peak > 550.0, "without preservation the envelope moves up: {peak} Hz");
     }
 
@@ -636,6 +890,70 @@ mod tests {
         values.set(P_HARMONY, 100.0).unwrap();
         values.set(P_CHORD, 2.0).unwrap();
         let out = run(&mut s, &sine(220.0, 24_000));
-        assert!(rms(&out[8192..]) > 0.3, "harmony sounds: {}", rms(&out[8192..]));
+        assert!(rms(&out[SETTLE..]) > 0.3, "harmony sounds: {}", rms(&out[SETTLE..]));
+    }
+
+    /// The harmony copies `out_mag`/`out_freq`: they must be cleared every
+    /// frame, or a bin no band reaches keeps the previous frame's spectrum.
+    #[test]
+    fn a_frame_no_band_reaches_clears_the_harmony_source_spectrum() {
+        let fft_size = fft_size(RATE);
+        let hop = fft_size / OVERLAP;
+        let mut ch = Channel::new(RATE, BLOCK, fft_size, hop);
+        let values = ParamValues::new(PARAMS);
+        let window: Vec<f32> = (0..fft_size).map(|n| 0.5 - 0.5 * (TAU * n as f32 / fft_size as f32).cos()).collect();
+        let mut fft = Fft::new(fft_size);
+        // A tone frame, so every bin holds something.
+        for (i, f) in ch.frame.iter_mut().enumerate() {
+            *f = (TAU * 440.0 * i as f32 / RATE).sin() * window[i];
+        }
+        ch.run_frame(&values, &mut fft, &window, 1.0);
+        assert!(ch.out_mag.iter().any(|m| *m > 0.0));
+        // Silence with a deep downshift: source bins above half/4 do not exist,
+        // so those output bins are reached by no band.
+        ch.smooth.shift[0].snap(-24.0);
+        ch.frame.fill(0.0);
+        ch.run_frame(&values, &mut fft, &window, 1.0);
+        assert!(ch.out_mag.iter().all(|m| *m == 0.0), "no stale magnitudes");
+        assert!(ch.out_freq.iter().all(|f| f.is_finite()));
+    }
+
+    /// At 96 kHz a 2048-point cepstrum cannot see below 94 Hz; the transform
+    /// scales with the rate so the same 60 Hz..1 kHz range is tracked.
+    #[test]
+    fn pitch_tracking_reaches_low_notes_at_high_rates() {
+        let rate = 96_000.0f32;
+        let values = Arc::new(ParamValues::new(PARAMS));
+        let mut s = PrismShifter::new(rate, BLOCK, 1, values);
+        // A harmonic tone: a pure sine's cepstrum is not peaked at its period.
+        let input: Vec<f32> = (0..48_000)
+            .map(|i| {
+                let t = i as f32 / rate;
+                (1..=20).map(|k| (TAU * k as f32 * 70.0 * t).sin()).sum::<f32>()
+            })
+            .collect();
+        for chunk in input.chunks(BLOCK) {
+            let n = chunk.len();
+            let mut sends = PlanarBuffer::new(1, n);
+            let mut rets = PlanarBuffer::new(1, n);
+            sends.set_frames(n);
+            rets.set_frames(n);
+            sends.channel_mut(0).copy_from_slice(chunk);
+            s.process(BusIo::new(&sends, 0, &mut rets, 0, 1)).unwrap();
+        }
+        let tracked = s.channels[0].latch.hz;
+        assert!((tracked - 70.0).abs() < 5.0, "tracked {tracked} Hz");
+    }
+
+    #[test]
+    fn a_non_finite_input_does_not_poison_the_channel() {
+        let (mut s, _values) = shifter(1);
+        let mut input = sine(440.0, 24_000);
+        input[1000] = f32::NAN;
+        input[2000] = f32::INFINITY;
+        input[3000] = f32::NEG_INFINITY;
+        let out = run(&mut s, &input);
+        assert!(out.iter().all(|x| x.is_finite()), "no NaN or infinity escapes");
+        assert!(rms(&out[SETTLE..]) > 0.1, "the channel recovers");
     }
 }
