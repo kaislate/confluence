@@ -31,7 +31,7 @@ fn library(files: &[&str]) -> (tempfile::TempDir, Scanner) {
         std::fs::copy(&plugin, dir.path().join("plugins").join(f)).unwrap();
     }
     let (s, _) = Scanner::open(engine, vec![dir.path().join("plugins")], Some(dir.path().to_path_buf()));
-    wait(&s, |l| l.len() == files.len() && l.iter().all(|p| p.scan == FileScan::Done(6)));
+    wait(&s, |l| l.len() == files.len() && l.iter().all(|p| p.scan == FileScan::Done(8)));
     (dir, s)
 }
 
@@ -91,7 +91,7 @@ fn each_plugin_is_photographed_out_of_sight_and_a_bad_one_only_misses_its_photo(
 
     s.take_photos(&[]).unwrap();
     let work = s.status().photographing.expect("progress is shown");
-    assert_eq!((work.done, work.total), (0, 6));
+    assert_eq!((work.done, work.total), (0, 8));
     let l = wait(&s, |_| s.status().photographing.is_none());
     stop.store(true, Ordering::SeqCst);
     watching.join().unwrap();
@@ -137,8 +137,8 @@ fn a_run_can_be_stopped_and_what_was_not_reached_stays_to_be_taken() {
     let l = wait(&s, |_| s.status().photographing.is_none());
     assert!(asked.elapsed() < Duration::from_secs(5), "it does not wait for the plugin");
     let left: Vec<&PluginPhoto> = l.iter().flat_map(|p| p.without_photo()).filter(|p| p.missed.is_none()).collect();
-    assert_eq!(left.len(), 2, "being stopped is no failure: {left:?}");
+    assert_eq!(left.len(), 4, "being stopped is no failure: {left:?}");
     s.take_photos(&[]).unwrap();
-    assert_eq!(s.status().photographing.unwrap().total, 2);
+    assert_eq!(s.status().photographing.unwrap().total, 4);
     s.stop_photos();
 }
