@@ -3186,7 +3186,7 @@ b", "", 0
     #[test]
     fn chain_replies_changes_and_the_capability_are_appended() {
         let settings = EngineSettings::default();
-        let last = postcard::to_allocvec(&Response::EngineSettings { saved: settings, running: settings }).unwrap()[0];
+        let last = postcard::to_allocvec(&Command::SetRecallSafe { safe: Default::default() }).unwrap()[0];
         let replies = [
             Response::EffectAdded { key: 3, version: 9 },
             Response::EffectPresets(vec![EffectPresetInfo {
@@ -3205,7 +3205,7 @@ b", "", 0
             assert_eq!(b[0], last + 1 + i as u8);
             assert_eq!(&postcard::from_bytes::<Response>(&b).unwrap(), r);
         }
-        let last = postcard::to_allocvec(&Change::DuckingChanged(DuckSettings::default())).unwrap()[0];
+        let last = postcard::to_allocvec(&Change::HistoryChanged(None, None)).unwrap()[0];
         let changes = [
             Change::BusChainSet(BusChain { bus: 1, latency: 0, effects: Vec::new() }),
             Change::BusChainRemoved { bus: 1 },
@@ -3213,11 +3213,11 @@ b", "", 0
         ];
         for (i, c) in changes.iter().enumerate() {
             assert_eq!(postcard::to_allocvec(c).unwrap()[0], last + 1 + i as u8);
-            assert_eq!(c.since(), 30);
+            assert_eq!(c.since(), 31);
         }
         let event = |changes| Response::Event(Event::Changed { version: 7, changes });
-        assert_eq!(shape(event(changes.to_vec()), 29), event(Vec::new()), "a v29 client cannot decode them");
-        assert_eq!(shape(event(changes.to_vec()), 30), event(changes.to_vec()));
-        assert_eq!(Capability::EffectChains.since(), 30);
+        assert_eq!(shape(event(changes.to_vec()), 30), event(Vec::new()), "a v30 client cannot decode them");
+        assert_eq!(shape(event(changes.to_vec()), 31), event(changes.to_vec()));
+        assert_eq!(Capability::EffectChains.since(), 31);
     }
 }
