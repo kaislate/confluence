@@ -1125,7 +1125,7 @@ fn lit_knob(p: &Painter, c: Pos2, cap_r: f32, k: &KnobLook, s: &GearSkin) {
         }
     }
     let way = (to - from).max(0.0);
-    lit::light(p.ctx(), arc_point(c, arc_r, k.at), 30.0, k.arc, 0.06 + 0.10 * way, cap_r * 4.0);
+    lit::light(p.ctx(), arc_point(c, arc_r, k.at), 30.0, k.arc, 0.04 + 0.05 * way, cap_r * 4.0);
 }
 
 const METER_GREEN: Color32 = Color32::from_rgb(0x4c, 0xd9, 0x64);

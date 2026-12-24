@@ -650,7 +650,9 @@ pub fn docked(ui: &mut Ui, r: Rect, room: &mut Room, g: &mut Gallery) -> Vec<Got
     let one = (view.width() * 0.52).clamp(84.0, 132.0);
     let columns = if view.width() < 190.0 || list.len() as f32 * (one + GAP) <= view.height() + GAP { 1 } else { 2 };
     let w = (view.width() - GAP * (columns - 1) as f32) / columns as f32;
-    let size = Vec2::new(w, if columns == 1 { one } else { w * 0.94 });
+    // A few cards stand as tall as their pictures want, with room to spare.
+    let tall = ((view.height() - 118.0) / list.len() as f32 - GAP).min(w / 1.6).max(one);
+    let size = Vec2::new(w, if columns == 1 { tall } else { w * 0.94 });
     let (cards, lines) = lay(room.all, &list, columns, size.y, false);
     // Room under the cards tells about the one last pointed at.
     let spare = view.height() - lines.total;

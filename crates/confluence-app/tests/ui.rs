@@ -2156,6 +2156,56 @@ fn a_chain_is_built_bypassed_given_a_preset_and_undone_from_the_rack() {
 }
 
 #[test]
+fn the_rack_is_worked_with_the_keyboard_and_remembers_what_was_used() {
+    use eframe::egui::{Event, Key, Modifiers};
+    let d = EngineDir::new("rack-keys");
+    let _engine = Engine::spawn(&d);
+    let mut c = client(&d);
+    let add = Command::AddBus { name: "FX".into(), channels: 2, first_input: None, first_output: None };
+    let Response::Added { ids, .. } = c.call(add).unwrap() else { panic!() };
+    let mut app = app_for(&d);
+    app.inspector_open = false;
+    let mut h = harness_fast(app);
+    pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+    h.get_by_label("Rack").click();
+    pump_until(&mut h, "the empty rack", LONG, |h| h.query_by_label("This rack is empty").is_some());
+    let chain = |h: &egui_kittest::Harness<'static, confluence_app::app::ConfluenceApp>| {
+        let chains = &h.state().state().unwrap().bus_chains;
+        let of = chains.iter().filter(|c| c.bus == ids[0]).flat_map(|c| &c.effects);
+        of.map(|e| e.plugin.info.name.clone()).collect::<Vec<_>>()
+    };
+    // The gallery's search, and Enter.
+    h.key_press(Key::Slash);
+    settle(&mut h);
+    h.event(Event::Text("limiter".into()));
+    settle(&mut h);
+    h.key_press(Key::Enter);
+    pump_until(&mut h, "the limiter", LONG, |h| chain(h) == ["Limiter"]);
+    settle(&mut h);
+    assert!(h.query_by_label("Close the gallery").is_none());
+    // Another in its place, then a second one of it, and one away.
+    h.key_press(Key::ArrowDown);
+    settle(&mut h);
+    h.key_press(Key::R);
+    settle(&mut h);
+    h.key_press(Key::Slash);
+    settle(&mut h);
+    h.event(Event::Text("chorus".into()));
+    settle(&mut h);
+    h.key_press(Key::Enter);
+    pump_until(&mut h, "the chorus instead", LONG, |h| chain(h) == ["Chorus"]);
+    settle(&mut h);
+    h.key_press(Key::ArrowDown);
+    settle(&mut h);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::D);
+    pump_until(&mut h, "its twin", LONG, |h| chain(h) == ["Chorus", "Chorus"]);
+    h.key_press(Key::Delete);
+    pump_until(&mut h, "one of them gone", LONG, |h| chain(h) == ["Chorus"]);
+    assert_eq!(h.state().prefs().rack.recents, ["chorus", "limiter"]);
+    c.call(Command::Shutdown).unwrap();
+}
+
+#[test]
 fn the_inspector_opens_a_bus_in_the_rack() {
     let d = EngineDir::new("rack-open");
     let _engine = Engine::spawn(&d);

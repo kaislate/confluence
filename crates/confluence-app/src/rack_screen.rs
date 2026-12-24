@@ -53,7 +53,7 @@ const MARGIN: f32 = 14.0;
 const CHAIN_H: f32 = 36.0;
 /// The least height of a rack that shows its macros without being asked, and
 /// what the plate leaves for the units before it scrolls along with them.
-const PLATE_FROM: f32 = 520.0;
+const PLATE_FROM: f32 = 500.0;
 const UNITS_MIN: f32 = 240.0;
 /// Between two units: as they stand, with the pointer there, and parted for
 /// something to be let go.
@@ -165,6 +165,8 @@ pub struct RackState {
     parted: Option<usize>,
     /// Something had the keyboard in the last frame.
     had_focus: bool,
+    /// The frame the screen was last drawn in.
+    frame: u64,
     /// The sheet of keys, open since.
     pub help: Option<f64>,
     /// Said over the rack for a moment.
@@ -328,6 +330,13 @@ pub fn show(
         c.edit(Edit::Fx(Command::ListEffectPresets { effect: None }));
         c.edit(Edit::Fx(Command::ListChainPresets));
     }
+    // Another screen was shown meanwhile: what was open over this one is not
+    // what one comes back for.
+    let frame = ui.ctx().cumulative_frame_nr();
+    if frame > st.frame + 1 {
+        (st.gallery.wall, st.help) = (None, None);
+    }
+    st.frame = frame;
     arrivals(st, &mut c, slot);
     work_keys(ui, st, &mut c, &buses, slot);
 

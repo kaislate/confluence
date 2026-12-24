@@ -35,7 +35,7 @@ Status: Milestone 0 in progress. Done so far:
 - the pills along the bottom are scenes: a click glides the whole mix there, making and removing routes as needed (a scene's menu can limit it to levels), and **Safe from scenes** in a channel's menu keeps that channel out of every recall;
 - with a cell selected: arrows move, `+`/`-` change gain by 1 dB (hold Alt for 0.1 dB), `M` mutes, `I` inverts, Delete removes.
 
-Click a slot's header to see its clock health. The **Rack** screen holds the effects of each insert bus: add a bus, drag an effect into it from the list on the left, and turn its knobs (hold Shift for fine steps, double-click for the default, click a value to type one). The **Devices** screen fills and switches devices, **Flow** draws the whole signal path as currents (a route is as wide as its gain and level, and light moves along it only while signal passes) and lists problems, and **Tools** opens the soundboard, actions and scripts. Ctrl and a number switch screens, in the order of their tabs, and F11 fills the screen. **Settings > Engine** sets the internal clock's sample rate and buffer; they apply when the engine restarts. If no engine is running, **Start engine** starts the one next to the window's executable. Closing the window never stops the audio.
+Click a slot's header to see its clock health. The **Rack** screen holds the effects of each insert bus: add a bus, drag an effect into it from the gallery on the left, and turn its knobs (hold Shift for fine steps, double-click for the default, click a value to type one). The **Devices** screen fills and switches devices, **Flow** draws the whole signal path as currents (a route is as wide as its gain and level, and light moves along it only while signal passes) and lists problems, and **Tools** opens the soundboard, actions and scripts. Ctrl and a number switch screens, in the order of their tabs, and F11 fills the screen. **Settings > Engine** sets the internal clock's sample rate and buffer; they apply when the engine restarts. If no engine is running, **Start engine** starts the one next to the window's executable. Closing the window never stops the audio.
 
 **Stage** plays a setlist (made in **Tools > Actions**), large enough to read from two metres away: the song and part, the time since the part began, the output levels and what comes next. Space, Right or Page Down goes to the next part, Left or Page Up goes back, 1 to 9 jump to a part of the song, and so does a click. In full screen (F11) nothing else is shown; Esc leaves it.
 
@@ -103,6 +103,14 @@ Presets are for one type of effect or for a whole chain. Some come with Confluen
     cargo run -p confluence-cli -- save-chain 4 "My chain"
 
 Bypassing, moving, adding and removing effects does not click, and a bypassed effect keeps its delay so the sound never shifts in time. An effect that crashes or cannot be loaded silences its bus until it is bypassed, removed or loaded again.
+
+### The rack's gallery and keys
+
+The shelf beside the rack shows one kind of effect at a time as cards with pictures; the signs down its side choose which: favourites, what you used last, seven kinds of built-in effects, and your plugins by maker. The wheel moves it a row at a time, a double-click adds an effect, and a drag puts it between two others. Click the star on a card to keep it among the favourites.
+
+**Tab** opens the whole gallery over the window, and **/** opens it with the cursor in the search, which finds names, makers, kinds and words such as "warm" or "wide". Arrows move, Enter adds, Shift+Enter adds and leaves it open, 1 to 9 add one of the first nine, F makes a favourite and Esc closes it. The light between two units opens it for that place, and **Replace** (on a unit's picture or in its menu) puts another effect in a unit's place.
+
+On the rack itself, Up and Down select a unit; then B or 0 bypasses it, Alt+Up and Alt+Down move it, Enter folds it to a strip, R replaces it, Delete removes it, Ctrl+D duplicates it, and Ctrl+C and Ctrl+V copy it, also to another bus. Ctrl+Left and Ctrl+Right change the bus, Shift+F folds the whole chain, and **?** lists the keys.
 
 ### Macros, modulators and MIDI
 
