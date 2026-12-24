@@ -1609,3 +1609,77 @@ fn presets_are_saved_loaded_and_deleted_over_the_pipe() {
     assert_eq!(outline(&bus_chain(&pipe)), before);
     shutdown(child, &mut c);
 }
+
+/// An effect in a route, a copy of its bus and the bus taken out again, with a
+/// plugin from a file: one undo step each, and kept by an engine that is killed.
+#[test]
+fn an_effect_goes_into_a_route_and_out_again_over_the_pipe() {
+    use confluence_api::{BusRef, EffectSource};
+    let dir = tempfile::tempdir().unwrap();
+    let journal = dir.path().join("journal.bin");
+    let clap_dir = dir.path().join("clap");
+    std::fs::create_dir(&clap_dir).unwrap();
+    let file = clap_dir.join("Test.clap");
+    std::fs::copy(test_plugin_dll(), &file).unwrap();
+    let pipe = format!("confluence-splice-{}", std::process::id());
+    let points = |c: &mut Client| match c.call(Command::ListPoints).unwrap() {
+        Response::Points(p) => p,
+        r => panic!("{r:?}"),
+    };
+    let point = |input, output, gain_db, mute, invert| PointState { input, output, gain_db, mute, invert };
+    let buses = |c: &mut Client| match c.call(Command::ListSlots).unwrap() {
+        Response::Slots(s) => s.into_iter().filter(|s| s.is_bus()).collect::<Vec<_>>(),
+        r => panic!("{r:?}"),
+    };
+
+    let mut child = spawn_with_plugins(&pipe, &journal, &clap_dir);
+    let mut c = Client::connect(&pipe, Duration::from_secs(10)).unwrap();
+    for p in [point(20, 30, -6.0, false, true), point(21, 31, -6.0, true, false)] {
+        let PointState { input, output, gain_db, mute, invert } = p;
+        must(&mut c, Command::SetPoint { input, output, gain_db, mute, invert });
+    }
+    let was = points(&mut c);
+    let plugin = |id: &str| EffectSource::Plugin { path: file.display().to_string(), plugin_id: id.into() };
+    let routes = vec![(20, 30), (21, 31)];
+    let bad = Command::SpliceEffect {
+        routes: routes.clone(),
+        from: vec![],
+        to: vec![],
+        source: plugin("not.there"),
+        name: "X".into(),
+    };
+    assert!(matches!(c.call(bad).unwrap(), Response::Error(_)));
+    assert_eq!((points(&mut c), buses(&mut c).len()), (was.clone(), 0), "nothing half done");
+
+    let source = plugin("dev.confluence.test.gain");
+    let r = must(&mut c, Command::SpliceEffect { routes, from: vec![], to: vec![], source, name: "Gain".into() });
+    let Response::Added { ids, .. } = r else { panic!("{r:?}") };
+    let bus = buses(&mut c).remove(0);
+    assert_eq!((bus.id, bus.inputs, bus.name.as_str()), (ids[0], 2, "Gain"));
+    let through = points(&mut c);
+    assert_eq!(through.len(), 4);
+    assert!(through.contains(&point(20, bus.first_output, -6.0, false, true)), "{through:?}");
+    assert!(through.contains(&point(bus.first_input + 1, 31, 0.0, false, false)), "{through:?}");
+    must(&mut c, Command::SetParam { bus: BusRef::Id(bus.id), param: 1, value: -12.0 });
+
+    let r = must(&mut c, Command::CloneBus { bus: BusRef::Id(bus.id), name: "Gain 2".into() });
+    let Response::Added { ids, .. } = r else { panic!("{r:?}") };
+    let (state, _) = confluence_client::Subscription::connect(&pipe, Duration::from_secs(10)).unwrap();
+    let copy = state.bus_chains.iter().find(|c| c.bus == ids[0]).unwrap();
+    assert_eq!(copy.effects[0].plugin.params[0].value, -12.0, "with its settings");
+    assert_eq!(points(&mut c).len(), 6, "fed like the first");
+    must(&mut c, Command::Undo);
+    assert_eq!((points(&mut c), buses(&mut c).len()), (through.clone(), 1));
+
+    must(&mut c, Command::HealBus { bus: BusRef::Id(bus.id) });
+    assert_eq!((points(&mut c), buses(&mut c).len()), (was.clone(), 0));
+    must(&mut c, Command::Undo);
+    assert_eq!(points(&mut c), through);
+    child.kill();
+
+    let child = spawn_with_plugins(&pipe, &journal, &clap_dir);
+    let mut c = Client::connect(&pipe, Duration::from_secs(10)).unwrap();
+    assert_eq!(points(&mut c), through, "kept");
+    assert_eq!(bus_chain(&pipe)[0].plugin.params[0].value, -12.0);
+    shutdown(child, &mut c);
+}

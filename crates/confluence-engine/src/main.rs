@@ -866,7 +866,7 @@ mod app {
                     };
                 }
                 _ => {
-                    if let Some(resp) = effects::command(state, cmd) {
+                    if let Some(resp) = effects::patch(state, cmd).or_else(|| effects::command(state, cmd)) {
                         return resp;
                     }
                 }
