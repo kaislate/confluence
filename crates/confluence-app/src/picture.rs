@@ -11,7 +11,7 @@ use crate::gear::lit::{self, Batch, Cable, Material};
 use crate::gear::paint;
 
 /// The rendered picture for `key`, sharp at `width` points, if there is one.
-fn picture(ctx: &egui::Context, key: &str, width: f32) -> Option<TextureHandle> {
+pub(crate) fn picture(ctx: &egui::Context, key: &str, width: f32) -> Option<TextureHandle> {
     if width * ctx.pixels_per_point() < 200.0 {
         art::thumbnail(ctx, key)
     } else {
@@ -96,7 +96,7 @@ pub fn window(p: &Painter, r: Rect, radius: f32, key: &str, colour: Color32, pow
 }
 
 /// `t` over `r`, cut to fill it.
-fn cover(p: &Painter, r: Rect, radius: f32, t: &TextureHandle, power: f32) {
+pub(crate) fn cover(p: &Painter, r: Rect, radius: f32, t: &TextureHandle, power: f32) {
     let size = t.size_vec2();
     let k = (r.width() / size.x).max(r.height() / size.y);
     let part = r.size() / (size * k);

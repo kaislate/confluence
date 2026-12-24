@@ -4,8 +4,8 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use confluence_api::{
-    BusChain, BusRef, Change, Command, DeviceKind, EffectSource, EngineStatus, Event, PosId, PositionStatus, Response,
-    TapCapacity, TapInfo, TapSource,
+    BusChain, BusRef, Change, Command, DeviceKind, EffectSource, EngineStatus, Event, Keep, PosId, PositionStatus,
+    Response, TapCapacity, TapInfo, TapSource,
 };
 
 #[derive(Parser)]
@@ -52,6 +52,25 @@ enum Cmd {
     AddBus { name: String, channels: u32 },
     /// List the CLAP and VST3 plugins found on this PC.
     Plugins,
+    /// List every plugin file with what you chose for it: kept, resting (never opened) or new.
+    Library,
+    /// Keep plugin files: they are scanned and offered. PATH as `library` lists it.
+    KeepPlugin {
+        #[arg(required = true)]
+        path: Vec<String>,
+    },
+    /// Rest plugin files: never opened, never offered. What the mix uses stays.
+    RestPlugin {
+        #[arg(required = true)]
+        path: Vec<String>,
+    },
+    /// Look for new plugin files, or scan the kept files PATH again.
+    RescanPlugins { path: Vec<String> },
+    /// Count which plugins the music projects in these folders use (the files are only read).
+    LearnProjects {
+        #[arg(required = true)]
+        folder: Vec<String>,
+    },
     /// Load plugin ID from the CLAP file or VST3 bundle PATH onto insert bus BUS (a slot id), in place of an effect that is there.
     LoadPlugin {
         bus: u32,
@@ -512,6 +531,11 @@ impl Cmd {
                 Command::AddBus { name: name.clone(), channels, first_input: None, first_output: None }
             }
             Cmd::Plugins => Command::ListPlugins,
+            Cmd::Library => Command::GetLibrary,
+            Cmd::KeepPlugin { ref path } => choose(path, Keep::Kept),
+            Cmd::RestPlugin { ref path } => choose(path, Keep::Resting),
+            Cmd::RescanPlugins { ref path } => Command::RescanPlugins { paths: path.clone() },
+            Cmd::LearnProjects { ref folder } => Command::LearnFromProjects { folders: folder.clone() },
             Cmd::LoadPlugin { bus, ref path, ref id, fx } => {
                 Command::LoadPlugin { bus: effect(bus, fx), path: path.clone(), plugin_id: id.clone() }
             }
@@ -866,6 +890,8 @@ fn render(resp: &Response) -> String {
             })
             .collect::<Vec<_>>()
             .join("\n"),
+        Response::Library(l) if l.plugins.is_empty() => "no CLAP or VST3 files in the plugin folders".into(),
+        Response::Library(l) => l.plugins.iter().map(library_line).collect::<Vec<_>>().join("\n"),
         Response::Plugins(p) if p.is_empty() => "no CLAP or VST3 plugins found".into(),
         Response::Plugins(p) => p
             .iter()
@@ -1194,6 +1220,11 @@ fn render_change(c: &Change) -> String {
         Change::PluginsChanged(found, bad) => {
             format!("{} plugins found, {} failed the load check", found.len(), bad.len())
         }
+        Change::LibraryChanged(l) => {
+            let work = l.scanning.as_ref().map(|w| format!(", scanning {} of {}: {}", w.done, w.total, w.name));
+            let work = work.unwrap_or_default();
+            format!("plugin library: {} kept, {} resting, {} new{work}", l.kept, l.resting, l.undecided)
+        }
         Change::BusPluginSet(p) => format!("bus #{}: {} {:?}", p.bus, p.info.name, p.status),
         Change::BusChainSet(c) => {
             let effects = c.effects.iter().map(|e| {
@@ -1328,6 +1359,30 @@ fn watch(pipe: &str) -> ExitCode {
 fn main() -> ExitCode {
     eprintln!("confluence-cli runs on Windows only");
     ExitCode::FAILURE
+}
+
+fn choose(paths: &[String], keep: Keep) -> Command {
+    Command::ChoosePlugins { choices: paths.iter().map(|p| (p.clone(), keep)).collect() }
+}
+
+fn library_line(p: &confluence_api::LibraryPlugin) -> String {
+    let keep = match p.keep {
+        Keep::Kept => "kept",
+        Keep::Resting => "resting",
+        Keep::Undecided => "new",
+    };
+    let maker = if p.maker.is_empty() { String::new() } else { format!(" ({})", p.maker) };
+    let mut more = String::new();
+    if p.projects > 0 {
+        more += &format!(", in {} projects", p.projects);
+    }
+    if !p.in_use.is_empty() {
+        more += &format!(", in use: {}", p.in_use.join(", "));
+    }
+    if let confluence_api::FileScan::Failed(why) = &p.scan {
+        more += &format!(", would not load: {why}");
+    }
+    format!("{keep:<8} {}{maker} {}{more}  {}", p.name, p.format.label(), p.path)
 }
 
 #[cfg(test)]
@@ -1602,6 +1657,7 @@ v7  slot #3 removed"
             bus_controls: Vec::new(),
             control_bindings: Vec::new(),
             control_learning: None,
+            library: Default::default(),
         };
         let text = render_midi(&st);
         assert!(text.contains("nanoKONTROL2"), "{text}");
@@ -1645,6 +1701,22 @@ v7  slot #3 removed"
     }
 
     #[test]
+    fn a_library_line_says_the_choice_and_what_is_wrong() {
+        let mut p = confluence_api::LibraryPlugin {
+            path: "C:\\x.vst3".into(),
+            name: "Verb".into(),
+            maker: "Birch".into(),
+            format: confluence_api::PluginFormat::Vst3,
+            projects: 3,
+            in_use: vec!["FX".into()],
+            ..Default::default()
+        };
+        assert_eq!(library_line(&p), "kept     Verb (Birch) VST3, in 3 projects, in use: FX  C:\\x.vst3");
+        p.scan = confluence_api::FileScan::Failed("it crashed".into());
+        assert!(library_line(&p).contains("would not load: it crashed"));
+    }
+
+    #[test]
     fn plugin_commands_parse() {
         let parse = |args: &[&str]| {
             let mut all = vec!["confluence-cli"];
@@ -1652,6 +1724,23 @@ v7  slot #3 removed"
             Cli::try_parse_from(all).unwrap().command.to_command()
         };
         assert_eq!(parse(&["plugins"]), Command::ListPlugins);
+        assert_eq!(parse(&["library"]), Command::GetLibrary);
+        assert_eq!(
+            parse(&["rest-plugin", "C:\\x.clap", "C:\\y.vst3"]),
+            Command::ChoosePlugins {
+                choices: vec![("C:\\x.clap".into(), Keep::Resting), ("C:\\y.vst3".into(), Keep::Resting)]
+            }
+        );
+        assert_eq!(
+            parse(&["keep-plugin", "C:\\x.clap"]),
+            Command::ChoosePlugins { choices: vec![("C:\\x.clap".into(), Keep::Kept)] }
+        );
+        assert_eq!(parse(&["rescan-plugins"]), Command::RescanPlugins { paths: Vec::new() });
+        assert_eq!(
+            parse(&["learn-projects", "D:\\Songs"]),
+            Command::LearnFromProjects { folders: vec!["D:\\Songs".into()] }
+        );
+        assert!(Cli::try_parse_from(["confluence-cli", "keep-plugin"]).is_err(), "keep what?");
         assert_eq!(
             parse(&["load-plugin", "4", "C:\\x.clap", "dev.x"]),
             Command::LoadPlugin { bus: BusRef::Id(4), path: "C:\\x.clap".into(), plugin_id: "dev.x".into() }

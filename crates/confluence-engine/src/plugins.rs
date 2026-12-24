@@ -2,21 +2,24 @@
 //! before the engine loads it: a plugin that crashes while loading takes down
 //! only that process.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 #[cfg(not(windows))]
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+#[cfg(not(windows))]
+use std::time::Instant;
 
 use confluence_api::PluginInfo;
+use serde::{Deserialize, Serialize};
+
+pub use crate::library::Scanner;
+use crate::library::{stamp, Stamp};
 
 /// How long a scan or load-check process may take.
 const SCAN_TIMEOUT: Duration = Duration::from_secs(10);
-/// How often the plugin folders are looked at again.
-const RESCAN: Duration = Duration::from_secs(30);
 /// Exit code of a scan process that failed cleanly (its reason is on stderr).
 pub const SCAN_FAILED: i32 = 2;
 /// What a load check prints when the plugin passed, followed by its id. A
@@ -25,6 +28,10 @@ pub const CHECK_PASSED: &str = "confluence-check-passed";
 /// How long to wait for a finished scan's output: a helper process the plugin
 /// started may keep the pipes open.
 const OUTPUT_GRACE: Duration = Duration::from_secs(2);
+/// In the reason when the scan process itself did not start: nothing is known
+/// about the plugin then.
+pub(crate) const NOT_STARTED: &str = "could not start the plugin check";
+pub(crate) const TOO_SLOW: &str = "did not finish loading in 10 s";
 
 /// The standard CLAP and VST3 folders on Windows, then each folder in
 /// `CLAP_PATH` and `VST3_PATH`.
@@ -47,44 +54,6 @@ pub fn default_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// A `.clap` file or a `.vst3` bundle (a directory) or module (a file).
-fn is_plugin(path: &Path) -> bool {
-    path.extension().is_some_and(|x| x.eq_ignore_ascii_case("clap") || x.eq_ignore_ascii_case("vst3"))
-}
-
-/// Every plugin file under `dirs`, recursively: `.clap` files, `.vst3`
-/// module files, and `.vst3` bundles (not descended into: their binary has
-/// the same extension).
-fn plugin_files(dirs: &[PathBuf]) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut stack: Vec<PathBuf> = dirs.to_vec();
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-        for e in entries.flatten() {
-            let path = e.path();
-            if path.is_dir() {
-                if path.extension().is_some_and(|x| x.eq_ignore_ascii_case("vst3")) {
-                    out.push(path);
-                } else {
-                    stack.push(path);
-                }
-            } else if is_plugin(&path) {
-                out.push(path);
-            }
-        }
-    }
-    out.sort();
-    out
-}
-
-/// A file's size and modified time: when either changes it is scanned again.
-type Stamp = (u64, Option<SystemTime>);
-
-fn stamp(path: &Path) -> Option<Stamp> {
-    let m = std::fs::metadata(path).ok()?;
-    Some((m.len(), m.modified().ok()))
-}
-
 /// Readers report through channels, so a pipe held open by a helper process
 /// the plugin started cannot keep us waiting.
 fn read_all(mut r: Box<dyn Read + Send>) -> std::sync::mpsc::Receiver<String> {
@@ -103,12 +72,13 @@ enum Ended {
     TimedOut,
 }
 
-/// Runs `exe` with `args` (a scan process) and returns its stdout, or why it failed.
-fn run_scan(exe: &Path, args: &[&std::ffi::OsStr], file: &Path) -> Result<String, String> {
-    let (ended, out, err) = spawn_scan(exe, args)?;
+/// Runs `exe` with `args` (a scan process) and returns its stdout, or why it
+/// failed. A `gentle` one gives way to everything else on this computer.
+fn run_scan(exe: &Path, args: &[&std::ffi::OsStr], file: &Path, gentle: bool) -> Result<String, String> {
+    let (ended, out, err) = spawn_scan(exe, args, gentle)?;
     let collect = |rx: std::sync::mpsc::Receiver<String>| rx.recv_timeout(OUTPUT_GRACE).unwrap_or_default();
     match ended {
-        Ended::TimedOut => Err(format!("{} did not finish loading in 10 s", file.display())),
+        Ended::TimedOut => Err(format!("{} {TOO_SLOW}", file.display())),
         Ended::Exited(0) => Ok(collect(out)),
         Ended::Exited(SCAN_FAILED) => Err(collect(err).trim().to_string()),
         Ended::Exited(_) => Err(format!("{} crashed while loading; it was not loaded", file.display())),
@@ -122,8 +92,9 @@ fn run_scan(exe: &Path, args: &[&std::ffi::OsStr], file: &Path) -> Result<String
 fn spawn_scan(
     exe: &Path,
     args: &[&std::ffi::OsStr],
+    gentle: bool,
 ) -> Result<(Ended, std::sync::mpsc::Receiver<String>, std::sync::mpsc::Receiver<String>), String> {
-    let child = win::spawn_in_job(exe, args).map_err(|e| format!("could not start the plugin check: {e}"))?;
+    let child = win::spawn_in_job(exe, args, gentle).map_err(|e| format!("{NOT_STARTED}: {e}"))?;
     let (out, err) = (read_all(Box::new(child.stdout)), read_all(Box::new(child.stderr)));
     let ended = match child.process.wait(SCAN_TIMEOUT) {
         Some(code) => Ended::Exited(code),
@@ -139,6 +110,7 @@ fn spawn_scan(
 fn spawn_scan(
     exe: &Path,
     args: &[&std::ffi::OsStr],
+    gentle: bool,
 ) -> Result<(Ended, std::sync::mpsc::Receiver<String>, std::sync::mpsc::Receiver<String>), String> {
     let mut child = Command::new(exe)
         .args(args)
@@ -146,7 +118,8 @@ fn spawn_scan(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("could not start the plugin check: {e}"))?;
+        .map_err(|e| format!("{NOT_STARTED}: {e}"))?;
+    let _ = gentle;
     let empty = || -> Box<dyn Read + Send> { Box::new(std::io::empty()) };
     let out = read_all(child.stdout.take().map(|o| Box::new(o) as Box<dyn Read + Send>).unwrap_or_else(empty));
     let err = read_all(child.stderr.take().map(|o| Box::new(o) as Box<dyn Read + Send>).unwrap_or_else(empty));
@@ -192,8 +165,8 @@ mod win {
     use windows::Win32::System::Pipes::CreatePipe;
     use windows::Win32::System::Threading::{
         CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess, InitializeProcThreadAttributeList,
-        TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject, CREATE_NO_WINDOW,
-        EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
+        TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject, BELOW_NORMAL_PRIORITY_CLASS,
+        CREATE_NO_WINDOW, EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
         PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST, STARTF_USESTDHANDLES, STARTUPINFOEXW,
     };
 
@@ -300,7 +273,7 @@ mod win {
     /// Starts `exe args` without a console, inside the scan job, with its
     /// stdout and stderr piped to us and stdin from NUL. Only those three
     /// handles are inherited.
-    pub fn spawn_in_job(exe: &Path, args: &[&OsStr]) -> Result<Child, String> {
+    pub fn spawn_in_job(exe: &Path, args: &[&OsStr], gentle: bool) -> Result<Child, String> {
         let job = job()?;
         let sa = SECURITY_ATTRIBUTES {
             nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -337,6 +310,7 @@ mod win {
         }
         cmdline.push(0);
 
+        let priority = if gentle { BELOW_NORMAL_PRIORITY_CLASS } else { Default::default() };
         let inherit = [nul, out_w, err_w];
         let jobs = [job];
         let mut size = 0usize;
@@ -384,7 +358,7 @@ mod win {
                         None,
                         None,
                         true,
-                        EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW,
+                        EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | priority,
                         None,
                         None,
                         &si.StartupInfo,
@@ -413,9 +387,23 @@ mod win {
     }
 }
 
+/// A plugin in a scanned file, and what it says it is.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Described {
+    #[serde(flatten)]
+    pub info: PluginInfo,
+    #[serde(default)]
+    pub kinds: Vec<String>,
+}
+
 /// Lists the plugins in `file`, in a separate process.
 pub fn describe(exe: &Path, file: &Path) -> Result<Vec<PluginInfo>, String> {
-    let out = run_scan(exe, &["--scan".as_ref(), file.as_os_str()], file)?;
+    Ok(describe_kinds(exe, file)?.into_iter().map(|d| d.info).collect())
+}
+
+/// As [`describe`], with the plugins' kinds, in a process of low priority.
+pub fn describe_kinds(exe: &Path, file: &Path) -> Result<Vec<Described>, String> {
+    let out = run_scan(exe, &["--scan".as_ref(), file.as_os_str()], file, true)?;
     serde_json::from_str(out.trim()).map_err(|e| format!("{}: unreadable scan result: {e}", file.display()))
 }
 
@@ -446,7 +434,7 @@ pub fn check(exe: &Path, file: &Path, id: &str, rate: f64, block: u32) -> Result
         block_s.as_ref(),
     ];
     let passed = format!("{CHECK_PASSED} {id}");
-    let r = run_scan(exe, &args, file).and_then(|out| {
+    let r = run_scan(exe, &args, file, false).and_then(|out| {
         if out.lines().any(|l| l.trim() == passed) {
             Ok(())
         } else {
@@ -457,109 +445,4 @@ pub fn check(exe: &Path, file: &Path, id: &str, rate: f64, block: u32) -> Result
         m.insert(key, r.clone());
     }
     r
-}
-
-#[derive(Default)]
-struct Found {
-    files: BTreeMap<PathBuf, (Stamp, Result<Vec<PluginInfo>, String>)>,
-}
-
-/// Scans the plugin folders in the background: at start, then every 30 s for
-/// files that are new or changed. Stops when dropped.
-pub struct Scanner {
-    found: Arc<Mutex<Found>>,
-    stop: Arc<AtomicBool>,
-}
-
-impl Scanner {
-    pub fn start(exe: PathBuf, dirs: Vec<PathBuf>) -> Scanner {
-        let found = Arc::new(Mutex::new(Found::default()));
-        let stop = Arc::new(AtomicBool::new(false));
-        let (f, s) = (found.clone(), stop.clone());
-        let spawned = std::thread::Builder::new().name("confluence-plugin-scan".into()).spawn(move || {
-            while !s.load(Ordering::SeqCst) {
-                scan_once(&exe, &dirs, &f, &s);
-                let next = Instant::now() + RESCAN;
-                while !s.load(Ordering::SeqCst) && Instant::now() < next {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-            }
-        });
-        if let Err(e) = spawned {
-            eprintln!("confluence-engine: warning: plugin scan not started: {e}");
-        }
-        Scanner { found, stop }
-    }
-
-    /// Plugins found (sorted by name), and files that failed: (path, why).
-    pub fn list(&self) -> (Vec<PluginInfo>, Vec<(String, String)>) {
-        let Ok(f) = self.found.lock() else { return (Vec::new(), Vec::new()) };
-        let mut plugins = Vec::new();
-        let mut bad = Vec::new();
-        for (path, (_, r)) in &f.files {
-            match r {
-                Ok(list) => plugins.extend(list.iter().cloned()),
-                Err(why) => bad.push((path.display().to_string(), why.clone())),
-            }
-        }
-        plugins.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.id.cmp(&b.id)));
-        (plugins, bad)
-    }
-}
-
-impl Drop for Scanner {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-    }
-}
-
-fn scan_once(exe: &Path, dirs: &[PathBuf], found: &Mutex<Found>, stop: &AtomicBool) {
-    let files = plugin_files(dirs);
-    if let Ok(mut f) = found.lock() {
-        f.files.retain(|p, _| files.contains(p));
-    }
-    for file in files {
-        if stop.load(Ordering::SeqCst) {
-            return;
-        }
-        let Some(st) = stamp(&file) else { continue };
-        let known = found.lock().ok().and_then(|f| f.files.get(&file).map(|(s, _)| *s));
-        if known == Some(st) {
-            continue;
-        }
-        let r = describe(exe, &file);
-        if let Ok(mut f) = found.lock() {
-            f.files.insert(file, (st, r));
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn finds_clap_files_and_vst3_bundles_without_descending_into_them() {
-        let root = std::env::temp_dir().join(format!("confluence-scan-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("Nested")).unwrap();
-        std::fs::write(root.join("direct.clap"), b"x").unwrap();
-        std::fs::write(root.join("Nested").join("inside.CLAP"), b"x").unwrap();
-        let bundle = root.join("Effect.vst3");
-        let binary = bundle.join("Contents").join("x86_64-win").join("Effect.vst3");
-        std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
-        std::fs::write(&binary, b"x").unwrap();
-        std::fs::write(root.join("Single.vst3"), b"x").unwrap();
-        std::fs::write(root.join("notes.txt"), b"x").unwrap();
-
-        let found = plugin_files(std::slice::from_ref(&root));
-        let names: Vec<String> = found.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
-        assert!(names.contains(&"direct.clap".to_string()), "{names:?}");
-        assert!(names.contains(&"inside.CLAP".to_string()), "{names:?}");
-        assert!(names.contains(&"Single.vst3".to_string()), "{names:?}");
-        assert_eq!(names.iter().filter(|n| *n == "Effect.vst3").count(), 1, "the bundle is one entry: {names:?}");
-        assert!(!found.contains(&binary), "the bundle's binary is not listed again");
-        assert!(!names.contains(&"notes.txt".to_string()), "{names:?}");
-        std::fs::remove_dir_all(root).unwrap();
-    }
 }

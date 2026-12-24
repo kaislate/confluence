@@ -529,6 +529,11 @@ fn browse(
             });
         });
     });
+    if st.shelf == Shelf::Plugins
+        && paint::pill_labeled(&mut ui, "Plugin library\u{2026}", "Plugin library", s).clicked()
+    {
+        crate::library::ask_open(ui.ctx());
+    }
     ui.add_space(2.0);
     let found = shelves(views.state, views.builtins, st.shelf, &st.filter);
     ScrollArea::vertical().id_salt("rack-browser-list").auto_shrink([false, false]).show(&mut ui, |ui| {
@@ -1113,6 +1118,7 @@ mod tests {
             bus_controls: Vec::new(),
             control_bindings: Vec::new(),
             control_learning: None,
+            library: Default::default(),
         }
     }
 
