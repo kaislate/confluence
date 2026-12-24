@@ -4,8 +4,8 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use confluence_api::{
-    BusChain, BusRef, Change, Command, DeviceKind, EffectSource, EngineStatus, Event, Keep, PosId, PositionStatus,
-    Response, TapCapacity, TapInfo, TapSource,
+    BusChain, BusRef, Change, Command, DeviceKind, EffectSource, EngineStatus, Event, Keep, NoteInput, Playing, PosId,
+    PositionStatus, Response, TapCapacity, TapInfo, TapSource,
 };
 
 #[derive(Parser)]
@@ -157,6 +157,56 @@ enum Cmd {
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
         at: Option<u32>,
     },
+    /// Move the effect with key KEY, running as it is, into the chain of bus TO.
+    MoveEffectTo {
+        bus: u32,
+        key: u32,
+        to: u32,
+        /// Its place in the chain, 1 being the first (default: last).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        at: Option<u32>,
+    },
+    /// Take the effect with key KEY out of its chain onto a new bus of its own
+    /// called NAME, running as it is. With --route it is put into that route.
+    ExtractEffect {
+        bus: u32,
+        key: u32,
+        name: String,
+        /// A route it is put into, as IN:OUT (more than once for more).
+        #[arg(long = "route", value_name = "IN:OUT", value_parser = parse_route)]
+        routes: Vec<(u32, u32)>,
+        /// Input channels that go into it.
+        #[arg(long, value_delimiter = ',')]
+        from: Vec<u32>,
+        /// Output channels it goes to.
+        #[arg(long, value_delimiter = ',')]
+        to: Vec<u32>,
+    },
+    /// Choose which notes play the effects of insert bus BUS; with no option:
+    /// every keyboard, all keys. `chain` shows it.
+    NoteInput {
+        bus: u32,
+        /// Only this MIDI input, by its name (see `midi`).
+        #[arg(long)]
+        device: Option<String>,
+        /// Only this MIDI channel.
+        #[arg(long, value_parser = clap::value_parser!(u8).range(1..=16))]
+        channel: Option<u8>,
+        /// The lowest key (0 to 127; 60 is middle C).
+        #[arg(long, value_parser = clap::value_parser!(u8).range(..=127))]
+        low: Option<u8>,
+        /// The highest key (0 to 127).
+        #[arg(long, value_parser = clap::value_parser!(u8).range(..=127))]
+        high: Option<u8>,
+        /// Semitones added to each key (-48 to 48).
+        #[arg(long, allow_negative_numbers = true, default_value_t = 0)]
+        transpose: i8,
+        /// No notes at all.
+        #[arg(long)]
+        off: bool,
+    },
+    /// Let go of every note and pedal on every bus and stop the soundboard.
+    Panic,
     /// Take every effect off insert bus BUS.
     ClearChain { bus: u32 },
     /// List effect presets, or only those for EFFECT (a built-in's name or a plugin's id).
@@ -225,6 +275,9 @@ enum Cmd {
     },
     /// The next CC that arrives binds to the gain of route IN → OUT.
     LearnMidi { input: u32, output: u32 },
+    /// The next key, controller or program change starts action list LIST
+    /// (none: stop waiting for one).
+    LearnTrigger { list: Option<String> },
     /// Handle a MIDI message as if DEVICE sent it (bytes in decimal or 0x hex).
     InjectMidi {
         device: String,
@@ -415,6 +468,13 @@ fn parse_tap_source(s: &str) -> Result<TapSource, String> {
     }
 }
 
+/// A route as `IN:OUT`, by the engine's channels.
+fn parse_route(s: &str) -> Result<(u32, u32), String> {
+    let (i, o) = s.split_once(':').ok_or_else(|| format!("{s}: expected IN:OUT, e.g. 0:8"))?;
+    let n = |t: &str| t.trim().parse::<u32>().map_err(|e| format!("{s}: {e}"));
+    Ok((n(i)?, n(o)?))
+}
+
 /// A channel number as typed (1-based), as an index.
 fn parse_channel(s: &str) -> Result<u32, String> {
     match s.trim().parse::<u32>() {
@@ -569,6 +629,29 @@ impl Cmd {
             Cmd::CopyEffect { bus, key, to, at } => {
                 Command::CopyEffect { from: BusRef::IdFx(bus, key), to: BusRef::Id(to), position: place(at) }
             }
+            Cmd::MoveEffectTo { bus, key, to, at } => {
+                Command::MoveEffectTo { effect: BusRef::IdFx(bus, key), to: BusRef::Id(to), position: place(at) }
+            }
+            Cmd::ExtractEffect { bus, key, ref name, ref routes, ref from, ref to } => Command::ExtractEffect {
+                effect: BusRef::IdFx(bus, key),
+                routes: routes.clone(),
+                from: from.clone(),
+                to: to.clone(),
+                name: name.clone(),
+            },
+            Cmd::NoteInput { bus, ref device, channel, low, high, transpose, off } => {
+                let input = NoteInput {
+                    device: device.clone(),
+                    channel,
+                    low: low.unwrap_or(0),
+                    high: high.unwrap_or(127),
+                    transpose,
+                    off,
+                };
+                let input = Some(input).filter(|i| *i != NoteInput::default());
+                Command::SetNoteInput { bus: BusRef::Id(bus), input }
+            }
+            Cmd::Panic => Command::Panic,
             Cmd::ClearChain { bus } => Command::ClearChain { bus: BusRef::Id(bus) },
             Cmd::Presets { ref effect } => Command::ListEffectPresets { effect: effect.clone() },
             Cmd::SavePreset { bus, ref name, fx } => {
@@ -599,6 +682,7 @@ impl Cmd {
             Cmd::DeleteScript { ref name } => Command::DeleteScript { name: name.clone() },
             Cmd::SetColor { slot, color } => Command::SetSlotColor { id: slot, color: color.0 },
             Cmd::LearnMidi { input, output } => Command::LearnMidi { input, output },
+            Cmd::LearnTrigger { ref list } => Command::LearnTrigger { list: list.clone() },
             Cmd::InjectMidi { ref device, ref bytes } => {
                 Command::InjectMidi { device: device.clone(), bytes: bytes.clone() }
             }
@@ -851,14 +935,32 @@ fn place(at: Option<u32>) -> u32 {
 }
 
 /// The effects of a bus in order, one per line.
-fn render_chain(chains: &[BusChain], bus: u32) -> String {
+fn render_chain(chains: &[BusChain], playing: &Playing, bus: u32) -> String {
     let Some(c) = chains.iter().find(|c| c.bus == bus) else { return format!("no effects on bus #{bus}") };
     let effects = c.effects.iter().enumerate().map(|(i, e)| {
         let bypassed = if e.bypassed { "  bypassed" } else { "" };
         let p = &e.plugin;
-        format!("{}. {}  key {}  {:?}  {} frames{bypassed}", i + 1, p.info.name, e.key, p.status, p.latency)
+        let instrument = if playing.is_instrument(bus, e.key) { "  instrument" } else { "" };
+        format!("{}. {}  key {}  {:?}  {} frames{instrument}{bypassed}", i + 1, p.info.name, e.key, p.status, p.latency)
     });
-    effects.chain([format!("latency {} frames", c.latency)]).collect::<Vec<_>>().join("\n")
+    let notes = playing.input(bus).map(|i| format!("played by {}", notes_line(i)));
+    effects.chain([format!("latency {} frames", c.latency)]).chain(notes).collect::<Vec<_>>().join("\n")
+}
+
+/// Which notes a bus takes, in a few words.
+fn notes_line(i: &NoteInput) -> String {
+    if i.off {
+        return "nothing".into();
+    }
+    let mut line = i.device.clone().unwrap_or_else(|| "every keyboard".into());
+    if let Some(c) = i.channel {
+        line.push_str(&format!(", channel {c}"));
+    }
+    line.push_str(&format!(", keys {} to {}", i.low, i.high));
+    if i.transpose != 0 {
+        line.push_str(&format!(", {:+} semitones", i.transpose));
+    }
+    line
 }
 
 fn origin(factory: bool) -> &'static str {
@@ -1110,7 +1212,7 @@ fn main() -> ExitCode {
         }
         Ok(Response::Snapshot(s)) if matches!(cli.command, Cmd::Chain { .. }) => {
             let Cmd::Chain { bus } = cli.command else { return ExitCode::FAILURE };
-            println!("{}", render_chain(&s.bus_chains, bus));
+            println!("{}", render_chain(&s.bus_chains, &s.playing, bus));
             ExitCode::SUCCESS
         }
         Ok(Response::Snapshot(s)) if matches!(cli.command, Cmd::Scripts) => {
@@ -1306,6 +1408,12 @@ fn render_change(c: &Change) -> String {
             format!("undo: {}; redo: {}", undo.as_deref().unwrap_or("nothing"), redo.as_deref().unwrap_or("nothing"))
         }
         Change::SoundPadsChanged(pads) => format!("soundboard: {} pads", pads.len()),
+        Change::PlayingChanged(p) => format!(
+            "{} instruments, {} buses with their own note input{}",
+            p.instruments.len(),
+            p.inputs.len(),
+            p.learning.as_ref().map(|l| format!(", learning a trigger for {l}")).unwrap_or_default()
+        ),
         Change::SoundPlayingChanged(playing) => format!("soundboard: {} playing", playing.len()),
         Change::DuckingChanged(d) => {
             format!("ducking: {}, {} dB on input {}", if d.enabled { "on" } else { "off" }, d.depth_db, d.first_input)
@@ -1316,7 +1424,7 @@ fn render_change(c: &Change) -> String {
 /// One line per change; telemetry is shown separately (once a second).
 fn render_event(e: &Event) -> Option<String> {
     match e {
-        Event::Meters(_) | Event::EffectMeters(_) | Event::Modulated(_) => None,
+        Event::Meters(_) | Event::EffectMeters(_) | Event::Modulated(_) | Event::Notes(_) => None,
         Event::Changed { version, changes } => {
             Some(changes.iter().map(|c| format!("v{version}  {}", render_change(c))).collect::<Vec<_>>().join("\n"))
         }
@@ -1665,6 +1773,7 @@ v7  slot #3 removed"
             control_bindings: Vec::new(),
             control_learning: None,
             library: Default::default(),
+            playing: Default::default(),
         };
         let text = render_midi(&st);
         assert!(text.contains("nanoKONTROL2"), "{text}");
@@ -1925,6 +2034,54 @@ v7  slot #3 removed"
     }
 
     #[test]
+    fn instrument_commands_parse() {
+        let effect = BusRef::IdFx(4, 2);
+        let split =
+            NoteInput { device: Some("Keys".into()), channel: Some(3), high: 59, transpose: -12, ..Default::default() };
+        let input = |input| Command::SetNoteInput { bus: BusRef::Id(4), input };
+        for (args, want) in [
+            (&["note-input", "4"][..], input(None)),
+            (
+                &["note-input", "4", "--device", "Keys", "--channel", "3", "--high", "59", "--transpose", "-12"],
+                input(Some(split)),
+            ),
+            (&["note-input", "4", "--off"], input(Some(NoteInput { off: true, ..Default::default() }))),
+            (
+                &["extract-effect", "4", "2", "Verb", "--route", "0:8", "--route", "1:9", "--to", "2,3"],
+                Command::ExtractEffect {
+                    effect,
+                    routes: vec![(0, 8), (1, 9)],
+                    from: Vec::new(),
+                    to: vec![2, 3],
+                    name: "Verb".into(),
+                },
+            ),
+            (
+                &["move-effect-to", "4", "2", "5", "--at", "1"],
+                Command::MoveEffectTo { effect, to: BusRef::Id(5), position: 0 },
+            ),
+            (&["learn-trigger", "Verse"], Command::LearnTrigger { list: Some("Verse".into()) }),
+            (&["learn-trigger"], Command::LearnTrigger { list: None }),
+            (&["panic"], Command::Panic),
+        ] {
+            assert_eq!(parse(args), want, "{args:?}");
+        }
+        for wrong in [&["--channel", "17"], &["--low", "128"]] {
+            let args = [&["confluence-cli", "note-input", "4"][..], wrong].concat();
+            assert!(Cli::try_parse_from(args).is_err(), "{wrong:?}");
+        }
+    }
+
+    #[test]
+    fn a_note_input_is_described_in_a_few_words() {
+        assert_eq!(notes_line(&NoteInput::default()), "every keyboard, keys 0 to 127");
+        let split =
+            NoteInput { device: Some("Keys".into()), channel: Some(3), high: 59, transpose: -12, ..Default::default() };
+        assert_eq!(notes_line(&split), "Keys, channel 3, keys 0 to 59, -12 semitones");
+        assert_eq!(notes_line(&NoteInput { off: true, ..split }), "nothing");
+    }
+
+    #[test]
     fn preset_commands_parse() {
         let (bus, name) = (BusRef::Id(4), "Warm".to_string());
         let fx = BusRef::IdFx(4, 2);
@@ -1970,10 +2127,10 @@ v7  slot #3 removed"
         };
         let c = BusChain { bus: 4, latency: 96, effects: vec![effect(1, "Drive", false), effect(0, "Amp", true)] };
         assert_eq!(
-            render_chain(std::slice::from_ref(&c), 4),
+            render_chain(std::slice::from_ref(&c), &Playing::default(), 4),
             "1. Drive  key 1  Running  48 frames\n2. Amp  key 0  Running  48 frames  bypassed\nlatency 96 frames"
         );
-        assert_eq!(render_chain(&[], 4), "no effects on bus #4");
+        assert_eq!(render_chain(&[], &Playing::default(), 4), "no effects on bus #4");
         assert_eq!(render_change(&Change::BusChainSet(c)), "bus #4: chain Drive > Amp (bypassed)");
         assert_eq!(render_change(&Change::BusChainRemoved { bus: 4 }), "bus #4: chain empty");
         let value = Change::EffectParamChanged { bus: 4, key: 1, id: 2, value: 0.0, text: "50 %".into() };
