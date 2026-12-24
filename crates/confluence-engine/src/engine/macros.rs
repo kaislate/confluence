@@ -344,9 +344,9 @@ impl Engine {
         }
         for (&(bus, key, param), by) in &by {
             let Some(q) = self.settable(bus, key, param) else { continue };
-            let value = q.fit(q.value + by * (q.max - q.min));
+            let value = q.at((f64::from(q.position(q.value)) + by) as f32);
             // Finer than anything can be heard or drawn.
-            let near = |at: &f64| (at - value).abs() <= 1e-5 * (q.max - q.min);
+            let near = |at: &f64| (q.position(*at) - q.position(value)).abs() <= 1e-5;
             if self.macros.moved.get(&(bus, key, param)).is_some_and(near) || !value.is_finite() {
                 continue;
             }
@@ -384,7 +384,7 @@ impl Engine {
                 let Some(v) = values.iter().find(same) else { continue };
                 let Some(q) = self.settable(bus, l.key, l.param) else { continue };
                 let there = q.at(l.position(now));
-                agrees &= (there - v.value).abs() <= 1e-4 * (q.max - q.min).abs();
+                agrees &= (q.position(there) - q.position(v.value)).abs() <= 1e-4;
                 shown = shown.or_else(|| l.value(q.position(v.value)));
             }
             if let (false, Some(value)) = (agrees, shown) {

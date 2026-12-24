@@ -6,11 +6,11 @@
 //! one unit each, and [`units`] is the only place that knows it.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use confluence_api::{
-    BusRef, ChainPresetInfo, Command, EffectLevel, EffectPresetInfo, EffectSource, LoadedPlugin, PluginInfo, SlotState,
-    State, MAX_CHAIN,
+    BusRef, ChainPresetInfo, Command, EffectLevel, EffectPresetInfo, EffectSource, LoadedPlugin, ModulatedParam,
+    PluginInfo, SlotState, State, MAX_CHAIN,
 };
 use confluence_builtin::EffectInfo;
 use eframe::egui::{
@@ -25,8 +25,10 @@ use crate::flow::peak_db;
 use crate::gear::motion::Motion;
 use crate::gear::skins::{self, GearSkin, GREEN, RED};
 use crate::gear::{desk, paint};
+use crate::macro_plate::{self, Part, PlateState};
 use crate::plugins::matches_filter;
 use crate::presets_menu::{self, PresetAct};
+use crate::wires::{self, WireKey, Wires};
 
 /// The strip of buses along the top.
 const BUSES_H: f32 = 58.0;
@@ -39,6 +41,10 @@ const UNIT_MAX: f32 = 1_060.0;
 const MARGIN: f32 = 14.0;
 /// The strip over a chain: how full it is, its presets.
 const CHAIN_H: f32 = 30.0;
+/// The least height of a rack that shows its macros without being asked, and
+/// what the plate leaves for the units before it scrolls along with them.
+const PLATE_FROM: f32 = 520.0;
+const UNITS_MIN: f32 = 240.0;
 /// A row in the browser.
 const ROW_H: f32 = 42.0;
 
@@ -118,6 +124,8 @@ pub struct RackState {
     naming: String,
     /// Put the cursor into the browser's search.
     seek: bool,
+    /// The bus's macros and modulators.
+    pub plate: PlateState,
 }
 
 /// What the screen draws from.
@@ -128,6 +136,12 @@ pub struct Views<'a> {
     pub pending: &'a HashMap<(u32, u32), f64>,
     /// The same for one effect of a chain: by bus, key and parameter.
     pub fx_pending: &'a HashMap<(u32, u32, u32), f64>,
+    /// The same for macros and modulators.
+    pub wires_pending: &'a BTreeMap<WireKey, Command>,
+    /// Whether this engine has macros and modulators.
+    pub macros: bool,
+    /// Where the modulators have the parameters now.
+    pub modulated: &'a [ModulatedParam],
     /// The levels between the effects of a chain.
     pub effect_levels: &'a [EffectLevel],
     /// Whether a bus of this engine holds a chain.
@@ -675,13 +689,14 @@ fn chain_strip(
     views: &Views,
     bus: u32,
     held: usize,
+    plate: bool,
     s: &GearSkin,
     st: &mut RackState,
     actions: &mut Vec<RackAction>,
 ) {
     let latency = views.state.bus_chains.iter().find(|c| c.bus == bus).map_or(0, |c| c.latency);
     let mut text = format!("{held} OF {MAX_CHAIN}");
-    if latency > 0 {
+    if latency > 0 && r.width() >= 480.0 {
         let ms = f64::from(latency) * 1_000.0 / views.state.status.sample_rate.max(1.0);
         text += &format!("  \u{b7}  {ms:.1} MS LATENCY");
     }
@@ -709,6 +724,9 @@ fn chain_strip(
                 PresetAct::Delete(name) => Command::DeleteChainPreset { name },
             }))
         }));
+        if views.macros && paint::pill_latched(ui, "Macros", "Macros and modulators", plate, s).clicked() {
+            st.plate.open = Some(!plate);
+        }
     });
 }
 
@@ -750,10 +768,29 @@ fn rack_column(
     let w = (bay.width() - 2.0 * 6.0).min(UNIT_MAX);
     let left = bay.center().x - w / 2.0;
     let mut cabinet = Rect::from_min_max(Pos2::new(left - 6.0, bay.top()), Pos2::new(left + w + 6.0, bay.bottom()));
+    let controls = views.macros.then(|| wires::shown(&views.state.bus_controls, slot.id, views.wires_pending));
+    let wires = controls.as_ref().map(|controls| Wires {
+        controls,
+        bindings: &views.state.control_bindings,
+        learning: views.state.control_learning.as_ref(),
+        modulated: views.modulated,
+        midi: !views.state.midi_inputs.is_empty(),
+    });
+    let plate = st.plate.open.unwrap_or(bay.height() >= PLATE_FROM);
     if views.chains {
         let strip = Rect::from_min_size(cabinet.min, Vec2::new(cabinet.width(), CHAIN_H - 4.0));
-        chain_strip(&mut ui, strip, views, slot.id, holds.len(), s, st, actions);
+        chain_strip(&mut ui, strip, views, slot.id, holds.len(), plate, s, st, actions);
         cabinet.min.y += CHAIN_H;
+    }
+    let mut plate = wires.filter(|_| plate);
+    if let Some(wires) = &plate {
+        let h = macro_plate::height(w, wires, &st.plate);
+        if cabinet.height() - h - 8.0 >= UNITS_MIN {
+            let r = Rect::from_min_size(Pos2::new(left, cabinet.top()), Vec2::new(w, h));
+            bus_plate(&mut ui, r, wires, &holds, st, s, motion, actions);
+            cabinet.min.y += h + 8.0;
+            plate = None;
+        }
     }
     paint::recess(ui.painter(), cabinet, s, 8);
     rails(ui.painter(), cabinet, s);
@@ -783,6 +820,11 @@ fn rack_column(
                     ui.ctx().request_repaint();
                 }
             }
+            if let Some(wires) = &plate {
+                let size = Vec2::new(w, macro_plate::height(w, wires, &st.plate));
+                let (r, _) = ui.allocate_exact_size(size, Sense::hover());
+                bus_plate(ui, r, wires, &holds, st, s, motion, actions);
+            }
             for (i, h) in holds.iter().enumerate() {
                 let u = h.plugin;
                 let effect = builtin_of(&u.info);
@@ -808,6 +850,7 @@ fn rack_column(
                     has_editor: u.has_editor,
                     editor_open: u.editor_open,
                     place,
+                    wires: wires.filter(|_| h.key.is_some()),
                 };
                 let mut bench = Bench { skin: s, motion, sample_rate: views.state.status.sample_rate as f32 };
                 let memory = st.memories.entry(unit.key).or_default();
@@ -875,6 +918,24 @@ fn rack_column(
     }
 }
 
+/// The macros and modulators of the bus.
+#[allow(clippy::too_many_arguments)]
+fn bus_plate<'a>(
+    ui: &mut Ui,
+    r: Rect,
+    wires: &Wires,
+    holds: &[Held<'a>],
+    st: &mut RackState,
+    s: &GearSkin,
+    motion: &mut Motion,
+    actions: &mut Vec<RackAction>,
+) {
+    let part = |h: Held<'a>| Some(Part { key: h.key?, name: &h.plugin.info.name, params: &h.plugin.params });
+    let parts: Vec<Part> = holds.iter().copied().filter_map(part).collect();
+    let done = macro_plate::show(ui, r, wires, &parts, &mut st.plate, s, motion);
+    actions.extend(done.into_iter().map(|c| RackAction::Edit(Edit::Fx(c))));
+}
+
 /// What a change on a unit's faceplate asks of the engine: on unit `u` with
 /// key `key`, the one at `at` in its chain.
 fn edit(u: &LoadedPlugin, key: Option<u32>, at: usize, change: Change) -> Option<Edit> {
@@ -888,6 +949,7 @@ fn edit(u: &LoadedPlugin, key: Option<u32>, at: usize, change: Change) -> Option
             Change::Unload => Command::UnloadPlugin { bus: fx },
             Change::Bypass(bypass) => Command::SetEffectBypass { bus: fx, bypass },
             Change::Move(to) => Command::MoveEffect { bus: fx, position: to as u32 },
+            Change::Wire(c) => c,
             Change::Duplicate => return Some(copy(Grip(bus, key), bus, at + 1)),
             Change::Preset(PresetAct::Load(name)) => Command::LoadEffectPreset { bus: fx, name },
             Change::Preset(PresetAct::Save(name)) => Command::SaveEffectPreset { bus: fx, name },
@@ -902,7 +964,7 @@ fn edit(u: &LoadedPlugin, key: Option<u32>, at: usize, change: Change) -> Option
         Change::HideEditor => Edit::HideEditor { bus },
         Change::Unload => Edit::UnloadPlugin { bus },
         // Only a unit in a chain is offered these.
-        Change::Bypass(_) | Change::Move(_) | Change::Duplicate | Change::Preset(_) => return None,
+        Change::Bypass(_) | Change::Move(_) | Change::Duplicate | Change::Preset(_) | Change::Wire(_) => return None,
     })
 }
 
@@ -1074,6 +1136,7 @@ mod tests {
         pending: HashMap<(u32, u32), f64>,
         fx_pending: HashMap<(u32, u32, u32), f64>,
         chains: bool,
+        macros: bool,
         done: Vec<RackAction>,
     }
 
@@ -1085,6 +1148,7 @@ mod tests {
             pending: HashMap::new(),
             fx_pending: HashMap::new(),
             chains: false,
+            macros: false,
             done: vec![],
         };
         let mut ready = false;
@@ -1101,6 +1165,9 @@ mod tests {
                     meters: None,
                     pending: &b.pending,
                     fx_pending: &b.fx_pending,
+                    wires_pending: &BTreeMap::new(),
+                    macros: b.macros,
+                    modulated: &[],
                     effect_levels: &[],
                     chains: b.chains,
                     loading: None,
@@ -1390,6 +1457,88 @@ mod tests {
     }
 
     #[test]
+    fn a_knob_is_tied_to_a_new_modulator_from_its_menu_and_a_macro_is_turned() {
+        let mut h = chain_harness(&["limiter"], Vec2::new(1_280.0, 1_000.0));
+        h.state_mut().macros = true;
+        h.run_steps(3);
+        h.get_by_label("Ceiling").click_secondary();
+        h.run_steps(4);
+        h.get_by_label_contains("Modulate").click();
+        h.run_steps(4);
+        h.get_by_label("New LFO").click();
+        h.run_steps(4);
+        let bus = BusRef::Id(1);
+        match h.state().done.as_slice() {
+            [RackAction::Edit(Edit::Fx(Command::PutModulator { bus: b, index: 0, to: Some(m) }))] => {
+                assert_eq!((*b, m.links[0].key, m.links[0].param), (bus, 0, 1));
+            }
+            other => panic!("{other:?}"),
+        }
+        h.state_mut().done.clear();
+        h.get_by_label("Macro 3").focus();
+        h.run_steps(2);
+        h.key_press(egui::Key::ArrowUp);
+        h.run_steps(2);
+        assert_eq!(h.state().done, [fx(Command::SetMacro { bus, index: 2, value: 0.02 })]);
+    }
+
+    #[test]
+    fn the_macros_stay_inside_the_window_and_out_of_the_way_of_a_small_one() {
+        for (w, tall) in [(480.0, 420.0), (720.0, 420.0), (900.0, 700.0), (1_280.0, 860.0), (2_000.0, 1_200.0)] {
+            let mut h = chain_harness(&["limiter"], Vec2::new(w, tall));
+            h.state_mut().macros = true;
+            h.run_steps(3);
+            let shown = h.query_by_label("Macro 1").is_some();
+            assert_eq!(shown, tall > 600.0, "{w} x {tall}");
+            if !shown {
+                h.get_by_label("Macros and modulators").click();
+                h.run_steps(4);
+            }
+            for i in 1..=8 {
+                let r = h.get_by_label(&format!("Macro {i}")).rect();
+                assert!(r.left() > 0.0 && r.right() < w, "{w}: macro {i} at {r:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_macro_is_named_and_its_links_are_edited_in_its_menu() {
+        let mut s = chained(&["limiter"]);
+        let mut c = confluence_api::BusControls::new(1);
+        let link = confluence_api::MacroLink { key: 0, param: 1, from: 0.0, to: 1.0 };
+        c.macros[0].links = vec![link];
+        s.bus_controls = vec![c];
+        let mut h = harness(s, Vec2::new(1_280.0, 900.0));
+        (h.state_mut().chains, h.state_mut().macros) = (true, true);
+        h.run_steps(3);
+        h.state_mut().done.clear();
+        h.get_by_label("Macro 1").click_secondary();
+        h.run_steps(4);
+        h.get_by(|n| n.placeholder() == Some("Macro 1")).focus();
+        h.run_steps(2);
+        h.get_by(|n| n.placeholder() == Some("Macro 1")).type_text("Air");
+        h.run_steps(2);
+        // A press beside the menu keeps the name.
+        let beside = h.get_by_label("Limiter faceplate").rect().center();
+        h.drag_at(beside);
+        h.run_steps(1);
+        h.drop_at(beside);
+        h.run_steps(4);
+        let edit = |name: Option<&str>, links| {
+            let name = name.map(str::to_string);
+            fx(Command::EditMacro { bus: BusRef::Id(1), index: 0, name, links })
+        };
+        assert_eq!(h.state().done.first(), Some(&edit(Some("Air"), vec![link])));
+        h.run_steps(40);
+        h.state_mut().done.clear();
+        h.get_by_label("Macro 1").click_secondary();
+        h.run_steps(4);
+        h.get_by_label("Unlink Limiter \u{b7} Ceiling").click();
+        h.run_steps(4);
+        assert_eq!(h.state().done, [edit(None, vec![])]);
+    }
+
+    #[test]
     fn each_unit_of_a_chain_shows_its_own_levels() {
         let s = chained(&["tuner", "limiter"]);
         let effect_levels = [(0, 128), (10, 64)].map(|(key, peak)| EffectLevel { bus: 1, key, peak });
@@ -1398,6 +1547,9 @@ mod tests {
             meters: None,
             pending: &HashMap::new(),
             fx_pending: &HashMap::new(),
+            wires_pending: &BTreeMap::new(),
+            macros: false,
+            modulated: &[],
             effect_levels: &effect_levels,
             chains: true,
             loading: None,

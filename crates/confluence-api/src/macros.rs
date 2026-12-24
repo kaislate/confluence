@@ -26,6 +26,7 @@ pub const MOD_SENSITIVITY_DB: (f32, f32) = (-24.0, 48.0);
 
 /// A parameter a macro moves. `from` and `to` are where it is with the macro
 /// at 0 and at 1, as fractions of the way from its lowest to its highest value
+/// as its knob turns (see [`crate::travel`])
 /// (`from` above `to`: it goes down as the macro goes up).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MacroLink {
@@ -108,7 +109,8 @@ pub enum ModSource {
 }
 
 /// A parameter a modulator moves around the user's value: by `depth` times
-/// what the source gives times the parameter's whole range.
+/// what the source gives, in parts of the way its knob turns (see
+/// [`crate::travel`]).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModLink {
     /// The effect, by its key in the bus's chain.

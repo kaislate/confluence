@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use confluence_api::travel::Travel;
 use confluence_api::{
     ClockRole, Command, DuckSettings, ParamState, PluginInfo, PointState, Response, SlotHealth, SlotState, SoundPad,
     SoundboardState, TapCapacity, TapInfo, TapSource, TapStat, BUS_DEVICE,
@@ -225,19 +226,18 @@ impl ParamRange {
         }
     }
 
-    /// The value `position` (0..=1) of the way from its lowest to its highest.
+    fn travel(&self) -> Travel {
+        Travel { min: self.min, max: self.max, stepped: self.stepped }
+    }
+
+    /// The value `position` (0..=1) of the way its knob turns.
     pub fn at(&self, position: f32) -> f64 {
-        self.fit(self.min + f64::from(position) * (self.max - self.min))
+        self.travel().value(position)
     }
 
     /// How far along the way `value` is, 0..=1.
     pub fn position(&self, value: f64) -> f32 {
-        let at = (value - self.min) / (self.max - self.min);
-        if at.is_finite() {
-            at.clamp(0.0, 1.0) as f32
-        } else {
-            0.0
-        }
+        self.travel().position(value)
     }
 }
 

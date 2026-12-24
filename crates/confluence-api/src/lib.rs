@@ -10,6 +10,7 @@ pub mod macros;
 pub mod positions;
 mod state;
 pub mod taper;
+pub mod travel;
 pub use chain::*;
 pub use macros::*;
 pub use positions::*;

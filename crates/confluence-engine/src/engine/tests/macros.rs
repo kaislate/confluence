@@ -255,7 +255,8 @@ fn a_modulator_moves_around_the_users_value_and_leaves_it_alone() {
     assert!(d.e.modulated_params().is_empty());
     d.ok(Command::PutModulator { bus: d.r(), index: 0, to: to_off(true, vec![to(0, DRIVE, -0.5)]) });
     d.later(10);
-    assert_eq!((d.value(0, DRIVE), d.moved(0, DRIVE)), (20.0, Some(8.0)));
+    assert_eq!(d.value(0, DRIVE), 20.0);
+    assert!((d.moved(0, DRIVE).unwrap() - 8.0).abs() < 1e-5);
     d.modulate(0, high(), &[]);
     d.later(10);
     assert_eq!((d.value(0, DRIVE), d.moved(0, DRIVE)), (20.0, None));

@@ -47,6 +47,7 @@ impl Bay {
                     has_editor: false,
                     editor_open: false,
                     place: None,
+                    wires: None,
                 };
                 let mut bench = Bench { skin: &skin, motion: &mut bay.motion, sample_rate: 48_000.0 };
                 let changes = show(ui, bay.width, &unit, bay.levels, &mut bay.memory, &mut bench);
