@@ -307,7 +307,8 @@ fn stream(mut file: File, id: u32, version: u16, handler: Handler, meters: bool)
     // The receiver ends when the publisher drops this subscriber (queue full)
     // or the engine shuts down; a write fails when the client has gone.
     while let Ok(event) = events.recv() {
-        // An event this client cannot decode would end its subscription.
+        // A kind of event this client has never heard of would end its
+        // subscription: leave it out.
         if event.since() > version {
             continue;
         }
@@ -491,6 +492,41 @@ mod tests {
             assert!(matches!(next(), Response::Event(Event::Meters(_))), "nothing in between");
         }
         server.stop();
+    }
+
+    #[test]
+    fn an_older_subscriber_never_gets_an_event_it_cannot_read() {
+        let levels = vec![confluence_api::EffectLevel { bus: 0, key: 1, peak: 9 }];
+        for (version, kinds) in [(31, 1), (confluence_api::API_VERSION, 2)] {
+            let name = unique_name(&format!("old{version}"));
+            let svc = Arc::new(Streaming { publisher: Mutex::new(crate::publish::Publisher::new(empty_state())) });
+            let server = PipeServer::start(&name, svc.clone()).unwrap();
+            let path = format!(r"\\.\pipe\{name}");
+            let mut pipe = std::fs::OpenOptions::new().read(true).write(true).open(path).unwrap();
+            write_frame(&mut pipe, &Envelope { version, id: 1, body: Command::SubscribeMeters }).unwrap();
+            let first: Envelope<Response> = confluence_api::read_frame(&mut pipe).unwrap().unwrap();
+            assert!(matches!(first.body, Response::Snapshot(_)), "{first:?}");
+
+            // The levels go out first, so they would arrive first.
+            svc.publisher.lock().unwrap().meters(Default::default(), levels.clone(), Vec::new());
+            let mut next = empty_state();
+            next.notices = vec!["hello".into()];
+            svc.publisher.lock().unwrap().publish(next);
+            let mut seen = 0;
+            loop {
+                let event: Envelope<Response> = confluence_api::read_frame(&mut pipe).unwrap().unwrap();
+                match event.body {
+                    Response::Event(Event::EffectMeters(l)) => {
+                        assert_eq!(l, levels);
+                        seen += 1;
+                    }
+                    Response::Event(Event::Changed { .. }) => break,
+                    _ => {}
+                }
+            }
+            assert_eq!(seen + 1, kinds, "version {version}");
+            server.stop();
+        }
     }
 
     #[test]

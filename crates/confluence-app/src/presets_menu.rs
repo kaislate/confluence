@@ -73,8 +73,9 @@ pub fn show(pill: &Response, items: &[Item], can_save: bool, naming: &mut String
 fn row(ui: &mut Ui, i: &Item, act: &mut Option<PresetAct>) {
     ui.horizontal(|ui| {
         let w = ui.available_width() - if i.factory { 0.0 } else { 30.0 };
-        let button = egui::Button::selectable(false, i.name).min_size(Vec2::new(w, 0.0)).truncate();
-        let mut r = ui.add_sized(Vec2::new(w, 22.0), button);
+        let left = Layout::top_down_justified(Align::Min);
+        let button = egui::Button::selectable(false, i.name).truncate();
+        let mut r = ui.allocate_ui_with_layout(Vec2::new(w, 22.0), left, |ui| ui.add(button)).inner;
         if !i.about.is_empty() {
             r = r.on_hover_text(&i.about);
         }

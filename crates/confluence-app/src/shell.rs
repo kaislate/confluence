@@ -231,38 +231,44 @@ pub fn may_drag_window(press: Pos2, blocked: &[Rect], at_edge: bool) -> bool {
 pub const RESIZE_BAND: f32 = 6.0;
 
 /// The screens' tabs, in order (Ctrl+1 opens the first).
-pub const TABS: [(Screen, &str); 6] = [
+pub const TABS: [(Screen, &str); 7] = [
     (Screen::Matrix, "Matrix"),
     (Screen::Rack, "Rack"),
     (Screen::Devices, "Devices"),
     (Screen::Flow, "Flow"),
+    (Screen::Stage, "Stage"),
     (Screen::Pairing, "Pairing"),
     (Screen::Settings, "Settings"),
 ];
 
-fn tab_widths(ui: &egui::Ui, s: &GearSkin) -> Vec<f32> {
-    let width = |l: &str| {
-        ui.painter().layout_no_wrap(l.to_string(), paint::font(ui.ctx(), "label-bold", 12.0), s.ink).size().x + 18.0
-    };
-    TABS.iter().map(|(_, l)| width(l)).collect()
+/// The gap between two tabs.
+fn tab_gap(compact: bool) -> f32 {
+    if compact {
+        3.0
+    } else {
+        6.0
+    }
 }
 
-/// The gap around each tab, and what is left of it in the smallest window.
-const TAB_GAP: f32 = 6.0;
-const TAB_GAP_TIGHT: f32 = 2.0;
-
-/// How wide [`segmented`] is with room to spare.
-pub fn tabs_width(ui: &egui::Ui, s: &GearSkin) -> f32 {
-    tabs_width_with(ui, s, TAB_GAP)
+/// How wide [`segmented`] is; `compact` tabs are for a rail with no room to spare.
+pub fn tabs_width(ui: &egui::Ui, s: &GearSkin, compact: bool) -> f32 {
+    // As `paint::pill` sizes them.
+    let (size, pad) = if compact { (11.0, 12.0) } else { (12.0, 18.0) };
+    let font = paint::font(ui.ctx(), "label-bold", size);
+    let width = |l: &str| ui.painter().layout_no_wrap(l.to_string(), font.clone(), s.ink).size().x + pad;
+    TABS.iter().map(|(_, l)| width(l)).sum::<f32>() + tab_gap(compact) * (TABS.len() as f32 - 1.0) + 12.0
 }
 
-fn tabs_width_with(ui: &egui::Ui, s: &GearSkin, gap: f32) -> f32 {
-    tab_widths(ui, s).iter().sum::<f32>() + gap * (TABS.len() as f32 + 1.0)
+/// Whether the tabs must be compact for them and the status LED to fit `room`.
+pub fn tabs_compact(room: f32, tabs: f32) -> bool {
+    tabs + LED > room
 }
 
 /// The engine readout's width, and with the rate and block alone.
 const READOUT_W: f32 = 236.0;
 const READOUT_SHORT_W: f32 = 104.0;
+/// The status LED with its spacing.
+const LED: f32 = 14.0 + 12.0 + 18.0;
 
 /// What of the rail's left end fits beside its right end.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -283,7 +289,6 @@ pub struct RailFit {
 pub fn rail_fit(room: f32, tabs: f32) -> RailFit {
     // Each part with its spacing, as `engine_cluster` lays it out.
     const WORDMARK: f32 = 124.0;
-    const LED: f32 = 14.0 + 12.0 + 18.0;
     const WORD: f32 = 96.0;
     const METERS: f32 = 8.0 + 72.0 + 8.0 + 56.0;
     let readout = |w: f32| if w > 0.0 { 12.0 + w } else { 0.0 };
@@ -322,22 +327,25 @@ pub fn tools_menu(ui: &mut egui::Ui, s: &GearSkin, tools: Vec<(&mut bool, &str)>
 }
 
 /// The screens' tabs: pills in one recessed housing.
-pub fn segmented(ui: &mut egui::Ui, s: &GearSkin, screen: &mut Screen, tight: bool) {
-    let gap = if tight { TAB_GAP_TIGHT } else { TAB_GAP };
+pub fn segmented(ui: &mut egui::Ui, s: &GearSkin, screen: &mut Screen, compact: bool) {
     let (housing, _) = ui.allocate_exact_size(Vec2::new(4.0, paint::PILL_H + 8.0), Sense::hover());
-    let total = tabs_width_with(ui, s, gap);
+    let total = tabs_width(ui, s, compact);
     let r = Rect::from_min_size(housing.min, Vec2::new(total, housing.height()));
     ui.allocate_rect(r, Sense::hover());
     paint::recess(ui.painter(), r, s, 16);
     let mut inner = ui.new_child(
         egui::UiBuilder::new()
-            .max_rect(r.shrink2(Vec2::new(gap, 4.0)))
+            .max_rect(r.shrink2(Vec2::new(6.0, 4.0)))
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
-    inner.spacing_mut().item_spacing.x = gap;
+    inner.spacing_mut().item_spacing.x = tab_gap(compact);
     for (which, label) in TABS {
         let lit = *screen == which;
-        let resp = paint::pill_lit(&mut inner, label, label, lit, s);
+        let resp = if compact {
+            paint::compact_pills(&mut inner, |ui| paint::pill_lit(ui, label, label, lit, s))
+        } else {
+            paint::pill_lit(&mut inner, label, label, lit, s)
+        };
         resp.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, lit, label));
         if resp.clicked() {
             *screen = which;
