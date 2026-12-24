@@ -248,7 +248,7 @@ changed or deleted without changing a saved setup.
 Every message is an `Envelope { version, id, body }` written as a little-endian
 `u32` length followed by postcard bytes (`confluence-api/src/lib.rs`,
 `write_frame`/`read_frame`). The frame limit is 4 MiB (journal
-records stay within 1 MiB). `API_VERSION` is 30 and
+records stay within 1 MiB). `API_VERSION` is 31 and
 `MIN_API_VERSION` is 13: the pipe serves any client in that window, replying at
 the client's own version, and `shape()` trims a reply to what that version can
 decode (capabilities in `Welcome`, `Change` variants in events, chains in the
@@ -272,6 +272,16 @@ enum that an old client decodes as a whole needs an entry in `shape()` - or
   publishes diffs, and every client, which applies them.
 - `Event` is `Changed { version, changes }`, `Telemetry { status, health }` or
   `Meters(MeterFrame)`.
+
+### Undo
+
+`undo.rs` in the engine takes the desk before and after a command as journal
+records, one per thing (a route, a parameter, a name, a bus with its plugin),
+and keeps the difference as one step; putting a step back runs those records.
+So a ganged fader, a scene recall or a `Command::Batch` is one step whatever it
+moved, and a run of moves of one control is one step too. Devices are left out,
+and changing them clears the history: older steps name channels that belong to
+something else now. The history lasts as long as the engine runs.
 
 ### Publishing
 

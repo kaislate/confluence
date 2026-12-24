@@ -219,6 +219,23 @@ enum Cmd {
     },
     /// Show the engine's master clock, rate, block, DSP load and xruns.
     Status,
+    /// Take back the last change to the desk.
+    Undo,
+    /// Make the change last taken back again.
+    Redo,
+    /// Choose whether recalling a scene makes and removes routes, or only sets the ones there are.
+    SceneRoutes {
+        name: String,
+        #[arg(value_enum)]
+        restore: OnOff,
+    },
+    /// Set the channels no scene recall touches (none: clears them).
+    RecallSafe {
+        #[arg(long, value_delimiter = ',')]
+        inputs: Vec<u32>,
+        #[arg(long, value_delimiter = ',')]
+        outputs: Vec<u32>,
+    },
     /// Show the settings the engine starts with, and those it runs with now.
     EngineSettings,
     /// Set the internal clock's rate and block for the next start; with --lan,
@@ -551,6 +568,14 @@ impl Cmd {
             Cmd::HideEditor { bus, fx } => Command::HideEditor { bus: effect(bus, fx) },
             Cmd::SetParam { bus, param, value, fx } => Command::SetParam { bus: effect(bus, fx), param, value },
             Cmd::Status => Command::Status,
+            Cmd::Undo => Command::Undo,
+            Cmd::Redo => Command::Redo,
+            Cmd::SceneRoutes { ref name, restore } => {
+                Command::SetSceneRoutes { name: name.clone(), restore: matches!(restore, OnOff::On) }
+            }
+            Cmd::RecallSafe { ref inputs, ref outputs } => Command::SetRecallSafe {
+                safe: confluence_api::RecallSafe { inputs: inputs.clone(), outputs: outputs.clone() },
+            },
             Cmd::EngineSettings => Command::GetEngineSettings,
             Cmd::SetEngineSettings { rate, block, lan } => {
                 Command::SetEngineSettings { settings: confluence_api::EngineSettings { rate, block, lan } }
@@ -1207,6 +1232,15 @@ fn render_change(c: &Change) -> String {
         Change::TailChanged(t) => {
             format!("tail: {}, timeout {:.1} s", if t.enabled { "on" } else { "off" }, t.timeout_ms as f32 / 1000.0)
         }
+        Change::SceneScopeChanged(routes, safe) => format!(
+            "scenes restoring routes: {}; safe from recall: {} inputs, {} outputs",
+            if routes.is_empty() { "none".into() } else { routes.join(", ") },
+            safe.inputs.len(),
+            safe.outputs.len()
+        ),
+        Change::HistoryChanged(undo, redo) => {
+            format!("undo: {}; redo: {}", undo.as_deref().unwrap_or("nothing"), redo.as_deref().unwrap_or("nothing"))
+        }
         Change::SoundPadsChanged(pads) => format!("soundboard: {} pads", pads.len()),
         Change::SoundPlayingChanged(playing) => format!("soundboard: {} playing", playing.len()),
         Change::DuckingChanged(d) => {
@@ -1423,6 +1457,14 @@ v7  slot #3 removed"
         assert!(matches!(cli.command, Cmd::Watch));
         let cli = Cli::try_parse_from(["confluence-cli", "status"]).unwrap();
         assert_eq!(cli.command.to_command(), Command::Status);
+        for (word, c) in [("undo", Command::Undo), ("redo", Command::Redo)] {
+            assert_eq!(Cli::try_parse_from(["confluence-cli", word]).unwrap().command.to_command(), c);
+        }
+        let cli = Cli::try_parse_from(["confluence-cli", "scene-routes", "Verse", "off"]).unwrap();
+        assert_eq!(cli.command.to_command(), Command::SetSceneRoutes { name: "Verse".into(), restore: false });
+        let cli = Cli::try_parse_from(["confluence-cli", "recall-safe", "--outputs", "4,5"]).unwrap();
+        let safe = confluence_api::RecallSafe { inputs: vec![], outputs: vec![4, 5] };
+        assert_eq!(cli.command.to_command(), Command::SetRecallSafe { safe });
         let cli = Cli::try_parse_from(["confluence-cli", "engine-settings"]).unwrap();
         assert_eq!(cli.command.to_command(), Command::GetEngineSettings);
         let cli = Cli::try_parse_from(["confluence-cli", "set-engine-settings", "96000", "128", "--lan"]).unwrap();
@@ -1521,6 +1563,10 @@ v7  slot #3 removed"
             scriptlet_chain: Vec::new(),
             tail: Default::default(),
             soundboard: Default::default(),
+            scene_routes: Default::default(),
+            recall_safe: Default::default(),
+            undo: Default::default(),
+            redo: Default::default(),
             bus_chains: Vec::new(),
         };
         let text = render_midi(&st);

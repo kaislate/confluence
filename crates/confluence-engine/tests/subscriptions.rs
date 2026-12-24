@@ -61,7 +61,13 @@ fn another_clients_command_reaches_the_subscriber_with_its_version() {
     assert_eq!(version, snap.version + 1);
     let (v, changes) = next_change(&mut sub);
     assert_eq!(v, version);
-    assert!(matches!(&changes[..], [Change::PointSet(p)] if (p.input, p.output) == (1, 2)), "{changes:?}");
+    assert!(
+        matches!(
+            &changes[..],
+            [Change::PointSet(p), Change::HistoryChanged(Some(_), None)] if (p.input, p.output) == (1, 2)
+        ),
+        "{changes:?}"
+    );
     // Setting it again to the same values changes nothing: same version, no event.
     let Response::Applied { version: again } = c.call(set(1, 2, -6.0)).unwrap() else { panic!() };
     assert_eq!(again, version);

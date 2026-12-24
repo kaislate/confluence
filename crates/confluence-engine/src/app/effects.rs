@@ -102,7 +102,8 @@ pub fn command(state: &Mutex<State>, cmd: &Command) -> Option<Response> {
         Err(e) => Response::Error(e),
     };
     Some(match cmd {
-        Command::InsertEffect { bus, position, source, key: _ } => answer(state, |state| {
+        // `key` is set when an undo puts an effect back.
+        Command::InsertEffect { bus, position, source, key } => answer(state, |state| {
             let loader = {
                 let s = lock(state);
                 let loader = Loader::new(&s, bus)?;
@@ -112,7 +113,7 @@ pub fn command(state: &Mutex<State>, cmd: &Command) -> Option<Response> {
             let parts = loader.open(source)?;
             let mut s = lock(state);
             let (bus, parts) = loader.keep(parts, loader.room(&s.engine))?;
-            let key = s.engine.insert_effect(&bus, *position, None, parts).map_err(|e| e.to_string())?;
+            let key = s.engine.insert_effect(&bus, *position, *key, parts).map_err(|e| e.to_string())?;
             let record = Command::InsertEffect { bus, position: *position, source: source.clone(), key: Some(key) };
             Ok(Done { state: s, records: vec![record], key: Some(key), failed: None })
         }),

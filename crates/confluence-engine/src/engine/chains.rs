@@ -594,8 +594,14 @@ impl Engine {
     /// plugin may not have taken in the latest values yet, and a plugin may
     /// have no state at all. A state too large to save raises a notice.
     pub fn plugin_commands(&mut self) -> Vec<Command> {
+        self.plugin_commands_of(None)
+    }
+
+    /// As [`Engine::plugin_commands`], for the bus at one send column only.
+    pub fn plugin_commands_of(&mut self, only: Option<u32>) -> Vec<Command> {
         let mut places: Vec<(u32, u32)> =
             self.chains.keys().filter_map(|bus| self.bus_place(*bus).map(|(at, _)| (at, *bus))).collect();
+        places.retain(|(at, _)| only.is_none_or(|o| o == *at));
         places.sort_unstable();
         let mut out = Vec::new();
         for (at, bus) in places {
@@ -636,6 +642,34 @@ impl Engine {
             }
         }
         out
+    }
+
+    /// Every settable parameter's value (where a morph is taking it), the order
+    /// of every chain and each effect's bypass, without asking plugins for
+    /// their state. An effect is always named by its key.
+    pub fn quick_effect_commands(&self) -> Vec<Command> {
+        let mut out = Vec::new();
+        for (bus, chain) in &self.chains {
+            let Some((at, _)) = self.bus_place(*bus) else { continue };
+            for (i, e) in chain.effects.iter().enumerate() {
+                let bus_ref = BusRef::AtFx(at, e.key);
+                out.push(Command::MoveEffect { bus: bus_ref, position: i as u32 });
+                out.push(Command::SetEffectBypass { bus: bus_ref, bypass: e.bypassed });
+                let EffectPlugin::Loaded(control) = &e.plugin else { continue };
+                out.extend(control.params().into_iter().filter(|q| !q.read_only).map(|q| Command::SetParam {
+                    bus: bus_ref,
+                    param: q.id,
+                    value: self.scenes.param_target(*bus, e.key, q.id).unwrap_or(q.value),
+                }));
+            }
+        }
+        out
+    }
+
+    /// The first send column of an insert bus: its name across restarts.
+    pub fn bus_column(&self, bus: &BusRef) -> Option<u32> {
+        let id = self.resolve_bus(bus).ok()?;
+        self.bus_place(id).map(|(at, _)| at)
     }
 
     /// Takes in values plugins changed themselves (in their editors): held

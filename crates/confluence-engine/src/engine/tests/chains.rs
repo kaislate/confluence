@@ -413,3 +413,26 @@ fn an_actions_parameter_follows_the_effect_it_was_made_for() {
     let saved = Command::SetParam { bus: BusRef::AtFx(8, 0), param: 0, value: 9.0 };
     assert_eq!(e.take_action_commands(), [saved]);
 }
+
+#[test]
+fn a_bus_safe_from_recall_keeps_every_effect_as_it_is() {
+    let (mut e, _a, bus) = chain_bus();
+    let at = e.bus_column(&BusRef::Id(bus)).unwrap();
+    builtin_effect(&mut e, bus, 0, "equalizer");
+    let second = builtin_effect(&mut e, bus, 1, "equalizer");
+    let fx = BusRef::IdFx(bus, second);
+    let value = |e: &mut Engine| e.effect_setup(&fx).unwrap().values[0];
+    let (param, saved) = value(&mut e);
+    let low = e.bus_chains()[0].effects[1].plugin.params.iter().find(|q| q.id == param).unwrap().min;
+    let other = if saved == low { saved + 1.0 } else { low };
+    e.save_scene("A", 0).unwrap();
+    e.handle(&Command::SetParam { bus: fx, param, value: other });
+    let changed = value(&mut e).1;
+    assert_ne!(changed, saved);
+    e.set_recall_safe(confluence_api::RecallSafe { inputs: vec![], outputs: vec![at] }).unwrap();
+    e.recall_scene_at("A", std::time::Instant::now(), true).unwrap();
+    assert_eq!(value(&mut e).1, changed, "safe");
+    e.set_recall_safe(Default::default()).unwrap();
+    e.recall_scene_at("A", std::time::Instant::now(), true).unwrap();
+    assert_eq!(value(&mut e).1, saved);
+}

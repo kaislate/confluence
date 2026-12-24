@@ -32,6 +32,12 @@ fn the_desk_in_pictures() {
         let _ = c.call(Command::SetPoint { input: i, output: o, gain_db: -6.0 * o as f32, mute: false, invert: false });
     }
 
+    for name in ["Verse", "Chorus"] {
+        let _ = c.call(Command::SaveScene { name: name.into(), morph_ms: 1500 });
+    }
+    let safe = confluence_api::RecallSafe { inputs: vec![1], outputs: vec![1] };
+    let _ = c.call(Command::SetRecallSafe { safe });
+
     for (finish, tag) in [(Finish::Graphite, "graphite"), (Finish::Silver, "silver"), (Finish::Broadcast, "broadcast")]
     {
         let mut app = app_for(&d);

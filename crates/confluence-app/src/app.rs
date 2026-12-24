@@ -665,6 +665,22 @@ impl ConfluenceApp {
                 self.screen = screen;
             }
         }
+        // Ctrl+Z, and Ctrl+Y or Ctrl+Shift+Z.
+        let (undo, redo) = ui.input(|i| {
+            let (c, shift, z) = (i.modifiers.command, i.modifiers.shift, i.key_pressed(Key::Z));
+            (c && !shift && z, c && (i.key_pressed(Key::Y) || (shift && z)))
+        });
+        if self.live() && self.view.capabilities.contains(&Capability::History) {
+            // A held key repeats: only as many steps as there are.
+            if let Some(state) = &self.view.state {
+                let (undo, redo) = (undo && state.undo.is_some(), redo && state.redo.is_some());
+                if undo {
+                    self.send(Edit::Undo);
+                } else if redo {
+                    self.send(Edit::Redo);
+                }
+            }
+        }
         if zero {
             if let Some(state) = &self.view.state {
                 let l = GridLayout::arranged(&state.slots, &state.positions, self.cell, &self.prefs.layout);
@@ -698,6 +714,8 @@ impl ConfluenceApp {
         let editable = self.live();
         let skin = self.skin();
         let (bar, motion) = (&mut self.scene_bar, &mut self.motion);
+        let (history, scoped) =
+            (view.capabilities.contains(&Capability::History), view.capabilities.contains(&Capability::SceneRoutes));
         let edits = egui::Panel::bottom("scene-bar")
             .frame(egui::Frame::NONE)
             .exact_size(shell::SCENE_RAIL_H)
@@ -707,9 +725,22 @@ impl ConfluenceApp {
                 shell::rail_face(ui.painter(), r, &skin);
                 paint::seam(ui.painter(), Pos2::new(r.left(), r.top()), Pos2::new(r.right(), r.top()), &skin);
                 let inner = Rect::from_min_max(r.min + Vec2::new(12.0, 8.0), r.max - Vec2::new(12.0, 8.0));
+                // Undo and Redo hold the right end; the scenes have the rest.
+                let mut end =
+                    ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::right_to_left(Align::Center)));
+                end.spacing_mut().item_spacing.x = 6.0;
+                let mut asked = None;
+                if history {
+                    let (undo, redo) = (state.undo.as_deref(), state.redo.as_deref());
+                    end.add_enabled_ui(editable, |ui| asked = shell::history(ui, &skin, undo, redo));
+                }
+                let room = Rect::from_min_max(inner.min, Pos2::new(end.min_rect().left() - 12.0, inner.bottom()));
                 let mut child =
-                    ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)));
-                crate::scenes::show(&mut child, state, bar, &skin, motion, editable)
+                    ui.new_child(egui::UiBuilder::new().max_rect(room).layout(Layout::left_to_right(Align::Center)));
+                child.set_clip_rect(room.expand2(Vec2::new(0.0, 8.0)).intersect(ui.clip_rect()));
+                let mut edits = crate::scenes::show(&mut child, state, bar, &skin, motion, editable, scoped);
+                edits.extend(asked.map(|undo| if undo { Edit::Undo } else { Edit::Redo }));
+                edits
             })
             .inner;
         for e in edits {
@@ -936,6 +967,11 @@ impl ConfluenceApp {
     /// Restores the preferences saved last time (see [`crate::prefs::PREFS_KEY`]).
     pub fn set_prefs(&mut self, prefs: crate::prefs::ViewPrefs) {
         self.prefs = prefs;
+    }
+
+    /// The engine's state as last heard (for tests).
+    pub fn state(&self) -> Option<&confluence_api::State> {
+        self.view.state.as_ref()
     }
 
     pub fn finish(&self) -> Finish {
@@ -1377,6 +1413,8 @@ impl ConfluenceApp {
             self.routes_seen = routed;
             let inner = ui.max_rect().shrink(8.0);
             self.matrix_area = inner.size() - Vec2::new(grid_view::HEADER_W, grid_view::HEADER_H);
+            let scoped = view.capabilities.contains(&Capability::SceneRoutes);
+            self.grid_state.recall_safe = scoped.then(|| state.recall_safe.clone());
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
             child.set_opacity(reveal);
             let actions = grid_view::show(

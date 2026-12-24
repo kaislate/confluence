@@ -1128,6 +1128,9 @@ impl Engine {
                 let _ = self.matrix.remove_point(input, output);
             }
         }
+        if drop_routes {
+            self.scenes.channels_gone(ins, outs);
+        }
         self.inputs.free(s.first_input, s.inputs);
         self.outputs.free(s.first_output, s.outputs);
         Ok(())
@@ -1639,6 +1642,9 @@ impl Engine {
             Command::GetEngineSettings | Command::SetEngineSettings { .. } => {
                 Response::Error("engine settings are kept by the engine process".into())
             }
+            Command::Undo | Command::Redo | Command::Batch { .. } => {
+                Response::Error("undo and batches are handled by the engine process".into())
+            }
             Command::Hello { min_version, max_version } => crate::handshake::welcome(min_version, max_version),
             Command::SetScript { .. } | Command::DeleteScript { .. } => self.script_command(cmd),
             Command::SetScriptletChain { .. } | Command::ReloadScriptlets => self.scriptlet_command(cmd),
@@ -1733,6 +1739,9 @@ impl Engine {
             | Command::DeleteScene { .. }
             | Command::SetSceneMorph { .. }
             | Command::RecallScene { .. }
+            | Command::SetSceneRoutes { .. }
+            | Command::PutFullScene { .. }
+            | Command::SetRecallSafe { .. }
             | Command::ListScenes => self.scene_command(cmd),
             Command::PutActionList { .. }
             | Command::DeleteActionList { .. }
@@ -2874,7 +2883,14 @@ mod tests {
         (a - b).abs() < 0.5
     }
 
+    /// Saves a scene that only sets routes that exist.
     fn save(e: &mut Engine, name: &str, morph_ms: u32) {
+        save_full(e, name, morph_ms);
+        e.set_scene_routes(name, false).unwrap();
+    }
+
+    /// Saves a scene as a person does: it restores its routes.
+    fn save_full(e: &mut Engine, name: &str, morph_ms: u32) {
         assert_eq!(e.handle(&Command::SaveScene { name: name.into(), morph_ms }), Response::Ok);
     }
 
@@ -2906,6 +2922,91 @@ mod tests {
         e.advance_morph(t0 + Duration::from_millis(1000));
         assert_eq!(level(&mut e, 0, 1), (-40.0, false));
         assert!(!e.morphing());
+    }
+
+    fn gains(e: &Engine) -> Vec<(u32, u32, f32)> {
+        e.settled_points().into_iter().map(|p| (p.input, p.output, p.gain_db)).collect()
+    }
+
+    #[test]
+    fn a_scene_brings_its_routes_back_and_takes_the_others_away() {
+        let (mut e, _a) = small();
+        // Something to route: a bus on rows and columns 0 and 1.
+        e.add_bus(&bus_at("FX", 2, 0)).unwrap();
+        e.add_bus(&bus_at("FY", 2, 4)).unwrap();
+        set(&mut e, 0, 4, -6.0, false);
+        save_full(&mut e, "Verse", 1000);
+        assert_eq!(e.scene_routes(), ["Verse"]);
+        assert_eq!(e.handle(&Command::RemovePoint { input: 0, output: 4 }), Response::Ok);
+        set(&mut e, 1, 5, 0.0, false);
+        let t0 = std::time::Instant::now();
+        e.recall_scene_at("Verse", t0, false).unwrap();
+        assert_eq!(gains(&e), [(0, 4, -6.0)], "saved as it will end");
+        e.advance_morph(t0 + Duration::from_millis(500));
+        assert!(level(&mut e, 0, 4).0 < -40.0, "coming in from silence");
+        assert!(near(level(&mut e, 1, 5).0, -50.0), "on its way out");
+        e.advance_morph(t0 + Duration::from_millis(1000));
+        let Response::Points(p) = e.handle(&Command::ListPoints) else { panic!() };
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert_eq!((p[0].input, p[0].output, p[0].gain_db), (0, 4, -6.0));
+        assert_eq!(e.current_scene(), Some("Verse"));
+        // Set back to how scenes were: only routes that exist change.
+        assert_eq!(e.handle(&Command::SetSceneRoutes { name: "Verse".into(), restore: false }), Response::Ok);
+        set(&mut e, 1, 5, 0.0, false);
+        e.recall_scene_at("Verse", t0, true).unwrap();
+        assert_eq!(gains(&e).len(), 2);
+    }
+
+    #[test]
+    fn safe_channels_keep_their_routes_whatever_is_recalled() {
+        let (mut e, _a) = small();
+        e.add_bus(&bus_at("FX", 2, 0)).unwrap();
+        let fy = e.add_bus(&bus_at("FY", 2, 4)).unwrap();
+        set(&mut e, 0, 4, -6.0, false);
+        set(&mut e, 0, 5, -6.0, false);
+        save_full(&mut e, "A", 0);
+        let safe = confluence_api::RecallSafe { inputs: vec![], outputs: vec![5, 5] };
+        assert_eq!(e.handle(&Command::SetRecallSafe { safe }), Response::Ok);
+        set(&mut e, 0, 4, -20.0, false);
+        set(&mut e, 0, 5, -20.0, false);
+        set(&mut e, 1, 5, -3.0, false);
+        e.recall_scene_at("A", std::time::Instant::now(), false).unwrap();
+        assert_eq!(gains(&e), [(0, 4, -6.0), (0, 5, -20.0), (1, 5, -3.0)]);
+        // The channel goes: whatever takes its place is an ordinary one.
+        e.remove_slot(fy).unwrap();
+        assert!(e.recall_safe().is_empty());
+        let far = confluence_api::RecallSafe { inputs: vec![1 << 20], outputs: vec![] };
+        assert!(matches!(e.handle(&Command::SetRecallSafe { safe: far }), Response::Error(_)));
+    }
+
+    #[test]
+    fn a_scene_turns_a_chain_of_buses_around() {
+        let (mut e, _a) = small();
+        e.add_bus(&bus_at("A", 1, 0)).unwrap();
+        e.add_bus(&bus_at("B", 1, 1)).unwrap();
+        set(&mut e, 0, 1, 0.0, false); // A into B
+        save_full(&mut e, "AB", 1000);
+        assert_eq!(e.handle(&Command::RemovePoint { input: 0, output: 1 }), Response::Ok);
+        set(&mut e, 1, 0, 0.0, false); // B into A: the other way would loop
+        e.recall_scene_at("AB", std::time::Instant::now(), false).unwrap();
+        assert_eq!(gains(&e), [(0, 1, 0.0)]);
+    }
+
+    #[test]
+    fn how_a_scene_recalls_survives_the_journal() {
+        let (mut e, _a) = small();
+        set(&mut e, 0, 1, -6.0, false);
+        save_full(&mut e, "New", 0);
+        save(&mut e, "Old", 0);
+        e.set_scene_routes("Old", false).unwrap();
+        e.set_recall_safe(confluence_api::RecallSafe { inputs: vec![3], outputs: vec![] }).unwrap();
+        let (mut back, _b) = small();
+        for c in e.scene_commands() {
+            assert_eq!(back.handle(&c), Response::Ok);
+        }
+        assert_eq!(back.scene_routes(), ["New"]);
+        assert_eq!(back.recall_safe().inputs, [3]);
+        assert_eq!(back.scene_commands(), e.scene_commands());
     }
 
     #[test]

@@ -34,8 +34,8 @@ mod app {
     use std::time::{Duration, Instant};
 
     use confluence_api::{
-        Command, DeviceInfo, EffectSource, EngineStatus, Event, PairedInfo, PairingInfo, PairingState, ParamState,
-        PluginInfo, Response, SlotHealth,
+        BusRef, Command, DeviceInfo, EffectSource, EngineStatus, Event, PairedInfo, PairingInfo, PairingState,
+        ParamState, PluginInfo, Response, SlotHealth,
     };
     use confluence_engine::clock::InternalClock;
     use confluence_engine::devices::{start_asio_master, DeviceManager, NetCtx};
@@ -46,6 +46,7 @@ mod app {
     use confluence_engine::presets::{self, Presets};
     use confluence_engine::publish::{published_state, Publisher};
     use confluence_engine::rt::disable_power_throttling;
+    use confluence_engine::undo::{self, History, Put};
     use confluence_engine::{Engine, EngineConfig, PluginControl, PluginParts};
     use confluence_net::discovery::{Discovery, DnsSd, FakeDiscovery};
     use confluence_net::host::NetHost;
@@ -199,6 +200,10 @@ mod app {
         journal: Journal,
         devices: DeviceManager,
         publisher: Publisher,
+        /// What can be undone and redone (this run only).
+        history: History,
+        /// The command being remembered, until its change is published.
+        remembering: Vec<Remembering>,
         /// Where the start-up settings are kept.
         settings_file: PathBuf,
         /// Effect and chain presets.
@@ -219,6 +224,24 @@ mod app {
         exe: PathBuf,
         /// MIDI inputs and feedback outputs (`None` with `--no-midi`).
         midi: Option<MidiHub>,
+    }
+
+    /// The desk before a command, kept by the thread that runs it: others may
+    /// publish meanwhile (a plugin loads without the lock).
+    struct Remembering {
+        thread: std::thread::ThreadId,
+        label: String,
+        reach: undo::Reach,
+        before: undo::Desk,
+    }
+
+    /// Adds this thread's command, if it runs one, to the history.
+    fn remember(s: &mut State) {
+        let me = std::thread::current().id();
+        let Some(i) = s.remembering.iter().position(|r| r.thread == me) else { return };
+        let r = s.remembering.swap_remove(i);
+        let after = undo::capture(&mut s.engine, r.reach);
+        s.history.record(r.label, r.before, after, r.reach, Instant::now());
     }
 
     /// A plugin as the engine controls it.
@@ -298,7 +321,7 @@ mod app {
             },
             // The journal keeps what was captured, not the request to capture.
             Command::SaveScene { name, morph_ms } => match engine.scene(name.trim()) {
-                Some(scene) => Command::PutScene { scene: scene.clone() },
+                Some(scene) => engine.scene_record(scene),
                 None => Command::SaveScene { name: name.clone(), morph_ms: *morph_ms },
             },
             Command::SaveRig { name } => match engine.rig(name.trim()) {
@@ -391,6 +414,8 @@ mod app {
         st.scenes = engine.scene_infos();
         st.current_scene = engine.current_scene().map(String::from);
         st.morphing = engine.morphing();
+        st.scene_routes = engine.scene_routes();
+        st.recall_safe = engine.recall_safe().clone();
         st.soundboard = engine.soundboard_state();
         st
     }
@@ -496,12 +521,15 @@ mod app {
 
     /// Diffs the current state against the last published one; returns the version.
     fn publish(s: &mut State) -> u64 {
+        // First, so the version a reply names already says what undo would do.
+        remember(s);
         let health = health(s);
         let status = status(s, &health);
         let mut list = s.device_list.lock().map(|l| l.clone()).unwrap_or_default();
         list.extend(s.devices.net_devices());
         let now = published_state(&mut s.engine, &s.devices, &list, status);
-        let now = with_plugins(now, &mut s.engine, &s.scanner);
+        let mut now = with_plugins(now, &mut s.engine, &s.scanner);
+        (now.undo, now.redo) = (s.history.undo_label(), s.history.redo_label());
         s.publisher.publish(now)
     }
 
@@ -516,8 +544,149 @@ mod app {
         restart: Arc<AtomicBool>,
     }
 
+    impl Control {
+        /// Takes the last step back (or makes it again), published as one change.
+        fn step(&self, undo: bool) -> Response {
+            let Some(state) = self.state.upgrade() else {
+                return Response::Error("the engine is shutting down".into());
+            };
+            let Some((label, puts)) = lock(&state).history.take(undo) else {
+                return Response::Error(format!("there is nothing to {}", if undo { "undo" } else { "redo" }));
+            };
+            let mut failed: Vec<String> = Vec::new();
+            let mut note = |r: Response| {
+                if let Response::Error(e) = r {
+                    failed.push(e);
+                }
+            };
+            let mut rewrite = false;
+            for put in &puts {
+                let cmd = match put {
+                    // Loading a plugin or a clip is slow: done without the lock.
+                    Put::Run(
+                        c @ (Command::LoadPlugin { .. }
+                        | Command::InsertEffect { source: EffectSource::Plugin { .. }, .. }
+                        | Command::PutSoundPad { .. }),
+                    ) => {
+                        note(self.apply(c));
+                        continue;
+                    }
+                    Put::Run(c) => c.clone(),
+                    Put::RemoveBus(at) => {
+                        let s = lock(&state);
+                        match s.engine.resolve_bus(&BusRef::At(*at)) {
+                            Ok(id) => Command::RemoveSlot { id },
+                            // Gone already: which is what was asked.
+                            Err(_) => continue,
+                        }
+                    }
+                };
+                let mut s = lock(&state);
+                let State { engine, journal, .. } = &mut *s;
+                let cmd = effects::by_key(engine, &cmd);
+                let r = engine.handle(&cmd);
+                if matches!(r, Response::Ok | Response::SlotsAdded(_) | Response::EffectAdded { .. }) {
+                    rewrite |= matches!(cmd, Command::AddBus { .. } | Command::RemoveSlot { .. });
+                    if let Err(e) = journal.append(&journal_form(engine, &cmd)) {
+                        note(Response::Error(format!("applied but not saved: {e}")));
+                    }
+                }
+                note(r);
+            }
+            let mut s = lock(&state);
+            let State { engine, journal, .. } = &mut *s;
+            // As when a slot is removed by hand: its routes must not come back.
+            if rewrite {
+                if let Err(e) = journal.compact(&state_commands(engine)) {
+                    note(Response::Error(format!("applied but not saved: {e}")));
+                }
+            }
+            let version = publish(&mut s);
+            match failed.first() {
+                None => Response::Applied { version },
+                Some(e) => Response::Error(format!("not all of the {label} could be put back: {e}")),
+            }
+        }
+
+        /// Runs a batch's edits together: one lock, one published change.
+        fn batch(&self, commands: &[Command]) -> Response {
+            if commands.len() > confluence_api::MAX_BATCH {
+                return Response::Error(format!("a batch holds at most {} edits", confluence_api::MAX_BATCH));
+            }
+            if !commands.iter().all(Command::fits_batch) {
+                return Response::Error("a batch holds only routes, parameters, colours and names".into());
+            }
+            let Some(state) = self.state.upgrade() else {
+                return Response::Error("the engine is shutting down".into());
+            };
+            let mut s = lock(&state);
+            let State { engine, journal, .. } = &mut *s;
+            let mut failed = None;
+            for cmd in commands {
+                let cmd = &effects::by_key(engine, cmd);
+                let problem = match engine.handle(cmd) {
+                    Response::Error(e) => Some(e),
+                    _ => match journal.append(&journal_form(engine, cmd)) {
+                        Err(e) => Some(format!("applied but not saved: {e}")),
+                        Ok(()) => None,
+                    },
+                };
+                failed = failed.or(problem);
+            }
+            let version = publish(&mut s);
+            failed.map_or(Response::Applied { version }, Response::Error)
+        }
+
+        /// Runs a command and remembers how to take it back.
+        fn remembered(&self, cmd: &Command) -> Response {
+            if let Some(state) = self.state.upgrade() {
+                let mut s = lock(&state);
+                let reach = undo::reach(&s.engine, cmd);
+                let before = undo::capture(&mut s.engine, reach);
+                let thread = std::thread::current().id();
+                s.remembering.push(Remembering { thread, label: undo::label(cmd), reach, before });
+            }
+            let resp = self.apply(cmd);
+            if let Some(state) = self.state.upgrade() {
+                // Not published (it failed): nothing to remember.
+                let me = std::thread::current().id();
+                lock(&state).remembering.retain(|r| r.thread != me);
+            }
+            resp
+        }
+    }
+
     impl Service for Control {
         fn handle(&self, cmd: &Command) -> Response {
+            match cmd {
+                Command::Undo => return self.step(true),
+                Command::Redo => return self.step(false),
+                _ => {}
+            }
+            let forgets = self.state.upgrade().is_some_and(|state| undo::forgets(&lock(&state).engine, cmd));
+            if !forgets {
+                return if undo::undoable(cmd) { self.remembered(cmd) } else { self.apply(cmd) };
+            }
+            let resp = self.apply(cmd);
+            if let (Response::Applied { .. } | Response::Added { .. }, Some(state)) = (&resp, self.state.upgrade()) {
+                let mut s = lock(&state);
+                s.history.clear();
+                publish(&mut s);
+            }
+            resp
+        }
+
+        fn subscribe(&self, meters: bool) -> Option<(confluence_api::State, Receiver<Event>)> {
+            self.state.upgrade().map(|state| lock(&state).publisher.subscribe(meters))
+        }
+    }
+
+    impl Control {
+        /// Carries out a command.
+        fn apply(&self, cmd: &Command) -> Response {
+            if let Command::Batch { commands, .. } = cmd {
+                return self.batch(commands);
+            }
             if *cmd == Command::Shutdown {
                 self.shutdown.store(true, Ordering::SeqCst);
                 return Response::Ok;
@@ -767,10 +936,6 @@ mod app {
             }
             resp
         }
-
-        fn subscribe(&self, meters: bool) -> Option<(confluence_api::State, Receiver<Event>)> {
-            self.state.upgrade().map(|state| lock(&state).publisher.subscribe(meters))
-        }
     }
 
     /// Whatever drives the engine; dropping it stops the audio.
@@ -999,6 +1164,8 @@ mod app {
             journal,
             devices,
             publisher,
+            history: History::default(),
+            remembering: Vec::new(),
             settings_file,
             presets,
             running: confluence_api::EngineSettings {

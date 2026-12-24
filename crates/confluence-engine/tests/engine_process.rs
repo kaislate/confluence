@@ -86,6 +86,50 @@ fn shutdown(mut engine: Engine, client: &mut Client) {
     assert!(status.success(), "{status:?}");
 }
 
+/// Undo and redo over the pipe: a batch is one step, both ends of it are
+/// saved, and a client sees what undo would do.
+#[test]
+fn a_batch_is_undone_as_one_step_and_the_undo_is_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = dir.path().join("journal.bin");
+    let pipe = format!("confluence-proc-undo-{}", std::process::id());
+    let point = |input: u32| Command::SetPoint { input, output: 9, gain_db: -3.0, mute: false, invert: false };
+    let count = |c: &mut Client| match c.call(Command::ListPoints).unwrap() {
+        Response::Points(p) => p.len(),
+        r => panic!("{r:?}"),
+    };
+
+    let child = spawn(&pipe, &journal);
+    let mut c = Client::connect(&pipe, Duration::from_secs(10)).unwrap();
+    assert!(matches!(c.call(Command::Undo).unwrap(), Response::Error(_)), "nothing to undo yet");
+    let batch = Command::Batch { label: "paste".into(), commands: (0..40).map(point).collect() };
+    assert!(matches!(c.call(batch).unwrap(), Response::Applied { .. }));
+    assert_eq!(count(&mut c), 40);
+    let sneaky = Command::Batch { label: "x".into(), commands: vec![point(50), Command::Shutdown] };
+    assert!(matches!(c.call(sneaky).unwrap(), Response::Error(_)));
+    assert_eq!(count(&mut c), 40, "refused whole");
+    let bus = Command::AddBus { name: "FX".into(), channels: 2, first_input: None, first_output: None };
+    let Response::Added { ids, .. } = c.call(bus).unwrap() else { panic!() };
+    let load = Command::LoadBuiltin { bus: confluence_api::BusRef::Id(ids[0]), name: "orbit-spatial".into() };
+    assert!(matches!(c.call(load).unwrap(), Response::Applied { .. }));
+    for _ in 0..2 {
+        assert!(matches!(c.call(Command::Undo).unwrap(), Response::Applied { .. }));
+    }
+    let Response::Slots(slots) = c.call(Command::ListSlots).unwrap() else { panic!() };
+    assert!(!slots.iter().any(|s| s.is_bus()), "{slots:?}");
+    assert!(matches!(c.call(Command::Undo).unwrap(), Response::Applied { .. }));
+    assert_eq!(count(&mut c), 0);
+    assert!(matches!(c.call(Command::Redo).unwrap(), Response::Applied { .. }));
+    assert_eq!(count(&mut c), 40);
+    assert!(matches!(c.call(Command::Undo).unwrap(), Response::Applied { .. }));
+    shutdown(child, &mut c);
+
+    let child = spawn(&pipe, &journal);
+    let mut c = Client::connect(&pipe, Duration::from_secs(10)).unwrap();
+    assert_eq!(count(&mut c), 0, "the undo was saved");
+    shutdown(child, &mut c);
+}
+
 #[test]
 fn control_journal_and_restart() {
     let dir = tempfile::tempdir().unwrap();

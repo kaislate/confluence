@@ -26,6 +26,7 @@ pub mod settings;
 pub mod sim;
 pub mod soundboard;
 mod tap;
+pub mod undo;
 
 #[cfg(windows)]
 pub use confluence_rt as rt;
