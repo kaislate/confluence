@@ -3,7 +3,8 @@
 //! a small studio, and by what glows nearby.
 //!
 //! [`crate::gear::paint`] draws with these when [`on`] says there is a GPU
-//! renderer, and with plain shapes when there is not (tests without one).
+//! renderer, and with plain shapes when there is not. A [`Batch`] painted
+//! without one falls back to plain shapes of its own.
 //!
 //! A [`Batch`] is one draw, however many shapes are in it: a screen with many
 //! pieces collects them in one. Text and thin lines stay egui's, over them.
@@ -252,6 +253,36 @@ impl Batch {
         self.push(r, [radius, 1.0, 8.0, 3.0], &m, Some((glow, k)), [angle, spun, 0.0, 0.0])
     }
 
+    /// A pane of glass over `r` tinted `tint`: `density` is how much of what
+    /// is below it hides, `edge` lights its rim at `k`, and `gleam` (0..1) is
+    /// how far a glint has crossed it. Its reflections slide with the pointer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pane(
+        &mut self,
+        r: Rect,
+        radius: f32,
+        tint: Color32,
+        density: f32,
+        edge: Color32,
+        k: f32,
+        gleam: f32,
+    ) -> &mut Self {
+        let was = self.opacity;
+        self.opacity = was * density;
+        let bevel = (r.size().min_elem() * 0.16).clamp(1.5, 5.0);
+        self.push(r, [radius, bevel, bevel, 8.0], &Material::matte(tint), Some((edge, k)), [1.0, gleam, 0.0, 0.0]);
+        self.opacity = was;
+        self
+    }
+
+    /// A raised board drilled with one countersunk hole per `pitch` points,
+    /// a pin standing in each. The holes start half a pitch in from `r`'s
+    /// corner less `margin`, the board's rim round them.
+    pub fn pinboard(&mut self, r: Rect, radius: f32, pitch: f32, margin: Vec2, m: Material, pin: Color32) -> &mut Self {
+        let hole = (pitch * 0.17).clamp(2.2, 6.0);
+        self.push(r, [radius, 3.0, 2.0, 7.0], &m, Some((pin, 1.0)), [pitch, hole, margin.x, margin.y])
+    }
+
     /// The shadow `r` casts, `offset` from it and soft over `blur`.
     pub fn shadow(&mut self, r: Rect, radius: f32, blur: f32, offset: Vec2, k: f32) -> &mut Self {
         let m = Material::matte(Color32::BLACK.gamma_multiply(1.0));
@@ -339,13 +370,13 @@ impl Batch {
         self.shapes.is_empty() && self.cables.is_empty()
     }
 
-    /// Draws it, clipped as `p` is. Nothing without a GPU renderer.
+    /// Draws it, clipped as `p` is.
     pub fn paint(self, p: &Painter) {
         let clip = p.clip_rect();
         if self.is_empty() || !clip.intersects(self.bounds) {
             return;
         }
-        let Some(frame) = frame(p.ctx()) else { return };
+        let Some(frame) = frame(p.ctx()) else { return self.flat(p) };
         let mut batch = self;
         let fade = p.opacity();
         if fade < 1.0 {
@@ -360,6 +391,92 @@ impl Batch {
         let draw =
             Draw { shapes: batch.shapes, cables: batch.cables, frame, first: [AtomicU32::new(0), AtomicU32::new(0)] };
         p.add(egui_wgpu::Callback::new_paint_callback(on_screen, draw));
+    }
+}
+
+impl Batch {
+    /// What it is without a GPU: the same shapes, flat.
+    fn flat(self, p: &Painter) {
+        use egui::{epaint, CornerRadius, Stroke, StrokeKind};
+        let ink = |c: [f32; 4], a: f32| {
+            let b = |v: f32| (v * 255.0).round() as u8;
+            Color32::from_rgba_unmultiplied(b(c[0]), b(c[1]), b(c[2]), b((c[3] * a).clamp(0.0, 1.0)))
+        };
+        let clip = p.clip_rect();
+        for s in &self.shapes {
+            let (c, half) = (Pos2::new(s.at[0], s.at[1]), Vec2::new(s.at[2], s.at[3]));
+            let r = Rect::from_center_size(c, half * 2.0);
+            let cr = CornerRadius::same(s.form[0].clamp(0.0, 255.0) as u8);
+            let fill = ink(s.color, 1.0);
+            let lit = ink([s.emit[0], s.emit[1], s.emit[2], s.color[3]], s.emit[3]);
+            match s.form[3] as u8 {
+                0 => {
+                    p.rect_filled(r, cr, fill);
+                    if s.emit[3] > 0.0 {
+                        let top = r.bottom() - r.height() * s.more[0].clamp(0.0, 1.0);
+                        let part = Rect::from_min_max(Pos2::new(r.left(), top), r.max).intersect(clip);
+                        p.with_clip_rect(part).rect_filled(r, cr, lit);
+                    }
+                    let edge = Stroke::new(1.0, Color32::from_white_alpha((30.0 * s.color[3]) as u8));
+                    p.rect_stroke(r, cr, edge, StrokeKind::Inside);
+                }
+                1 => {
+                    p.rect_filled(r, cr, fill);
+                    p.rect_filled(r, cr, lit);
+                    let edge = Stroke::new(1.0, Color32::from_black_alpha((110.0 * s.color[3]) as u8));
+                    p.rect_stroke(r, cr, edge, StrokeKind::Inside);
+                }
+                2 => {
+                    p.circle_filled(c, half.x, fill);
+                    p.circle_filled(c, half.x * 0.8, lit);
+                }
+                3 => {
+                    p.circle_filled(c, half.x, fill);
+                    let d = Vec2::angled(s.more[0]) * half.x;
+                    let line = Stroke::new((half.x * 0.12).max(1.5), ink(s.emit, 1.0 / s.emit[3].max(1e-3)));
+                    p.line_segment([c + d * 0.3, c + d * 0.7], line);
+                }
+                k @ (4 | 5) => {
+                    let color = if k == 4 { fill } else { lit.gamma_multiply(0.6) };
+                    let blur = s.form[1].clamp(0.0, 255.0) as u8;
+                    let cr =
+                        CornerRadius::same((s.form[0] - if k == 4 { s.form[1] * 0.5 } else { 0.0 }).max(0.0) as u8);
+                    p.add(epaint::Shadow { offset: [0, 0], blur, spread: 0, color }.as_shape(r, cr));
+                }
+                8 => {
+                    p.rect_filled(r, cr, fill);
+                    let k = s.emit[3].clamp(0.0, 1.0);
+                    let rim = Color32::from_white_alpha(46).blend(ink([s.emit[0], s.emit[1], s.emit[2], 1.0], k));
+                    p.rect_stroke(r, cr, Stroke::new(1.0, rim), StrokeKind::Inside);
+                }
+                7 => {
+                    p.rect_filled(r, cr, fill);
+                    let (pitch, seen) = (s.more[0].max(1.0), r.intersect(clip));
+                    let first = r.min + Vec2::new(s.more[2], s.more[3]);
+                    let count = |from: f32, to: f32| ((to - from) / pitch).round().max(0.0) as usize;
+                    let end = r.max - Vec2::new(s.more[2], s.more[3]);
+                    for y in 0..count(first.y, end.y) {
+                        for x in 0..count(first.x, end.x) {
+                            let at = first + Vec2::new(x as f32 + 0.5, y as f32 + 0.5) * pitch;
+                            if seen.contains(at) {
+                                p.circle_filled(at, (s.more[1] * 0.5).min(2.0), ink(s.emit, 0.55));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for q in self.cables.chunks_exact(6).filter(|q| q[0].run[3] < 0.5) {
+            let mid =
+                |a: &CableVertex, b: &CableVertex| Pos2::new((a.at[0] + b.at[0]) / 2.0, (a.at[1] + b.at[1]) / 2.0);
+            let ends = [mid(&q[0], &q[1]), mid(&q[2], &q[5])];
+            let wide = q[0].run[2] * 2.0;
+            if q[0].glow[3] > 0.0 {
+                p.line_segment(ends, Stroke::new(wide + 3.0, ink(q[0].glow, 0.25)));
+            }
+            p.line_segment(ends, Stroke::new(wide, ink(q[0].color, 1.0)));
+        }
     }
 }
 
@@ -378,6 +495,7 @@ struct Light {
 struct Frame {
     lights: Mutex<Vec<Light>>,
     time: f32,
+    pointer: Option<Pos2>,
     sheen: f32,
     format: wgpu::TextureFormat,
     samples: u32,
@@ -420,6 +538,7 @@ pub fn begin(ctx: &egui::Context, sheen: f32) {
     let f = Frame {
         lights: Mutex::new(Vec::new()),
         time: (time % 4096.0) as f32,
+        pointer,
         sheen,
         format: e.format,
         samples: e.samples,
@@ -479,6 +598,7 @@ struct Globals {
     ppp: f32,
     time: f32,
     n: [f32; 4],
+    pointer: [f32; 4],
     lights: [Light; MAX_LIGHTS],
 }
 
@@ -677,8 +797,11 @@ impl CallbackTrait for Draw {
             ppp,
             time: self.frame.time,
             n: [lights.len() as f32, f32::from(u8::from(self.frame.format.is_srgb())), self.frame.sheen, 0.0],
+            pointer: [0.0; 4],
             lights: [Light::zeroed(); MAX_LIGHTS],
         };
+        let at = self.frame.pointer.unwrap_or(Pos2::new(g.screen[0] / 2.0, g.screen[1] / 2.0));
+        g.pointer = [at.x, at.y, 0.0, 0.0];
         g.lights[..lights.len()].copy_from_slice(&lights);
         queue.write_buffer(&gpu.globals, 0, bytemuck::bytes_of(&g));
         Vec::new()
@@ -727,6 +850,23 @@ mod tests {
     }
 
     #[test]
+    fn a_batch_without_a_gpu_draws_flat() {
+        let ctx = egui::Context::default();
+        let all = Rect::from_min_size(Pos2::ZERO, Vec2::splat(100.0));
+        let input = egui::RawInput { screen_rect: Some(all), ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| {
+            let mut b = Batch::new();
+            let m = Material::matte(Color32::GRAY);
+            b.pinboard(all.shrink(10.0), 4.0, 20.0, Vec2::ZERO, m, Color32::GOLD);
+            b.lamp(all.shrink(30.0), 4.0, 2.0, 2.0, m, Color32::RED, 1.0, 0.5);
+            b.paint(ui.painter());
+        });
+        let circles = out.shapes.iter().filter(|s| matches!(s.shape, egui::Shape::Circle(_))).count();
+        assert_eq!(circles, 16, "a pin per hole");
+        out.textures_delta.clear(); // a frame's texture changes must be handled
+    }
+
+    #[test]
     fn a_cable_is_two_triangles_a_step_and_its_shadow() {
         let course: Vec<_> = (0..5).map(|i| (Pos2::new(i as f32 * 10.0, 0.0), Vec2::new(0.0, 1.0))).collect();
         let mut c = Cable {
@@ -761,6 +901,75 @@ mod tests {
         let _gpu = Gpu::new(&device, wgpu::TextureFormat::Rgba8Unorm, 1);
         let error = pollster(scope.pop());
         assert!(error.is_none(), "{error:?}");
+    }
+
+    /// What a full window costs the GPU: every pixel shaded five times over
+    /// (ground, bed, board, plate, glass) with no lights and with all of them.
+    #[test]
+    #[ignore = "a measurement; run on a workstation"]
+    fn the_cost_of_a_window() {
+        let instance = wgpu::Instance::default();
+        let adapter = pollster(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).unwrap();
+        let (device, queue) = pollster(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut gpu = Gpu::new(&device, format, 1);
+        let all = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0));
+        let mut b = Batch::new();
+        b.slab(all, 0.0, 0.01, 0.0, Material::brushed(Color32::DARK_GRAY));
+        b.recess(all, 10.0, 6.0, Material::matte(Color32::BLACK));
+        b.pinboard(all, 6.0, 30.0, Vec2::ZERO, Material::coat(Color32::DARK_GRAY), Color32::GOLD);
+        b.pane(all, 8.0, Color32::BLACK, 0.9, Color32::RED, 0.5, 0.5);
+        b.glass(all, 8.0, 1.0);
+        let count = b.shapes.len() as u32;
+        upload(&device, &queue, &mut gpu.shape_buffer, &mut b.shapes);
+        let size = wgpu::Extent3d { width: 1920, height: 1080, depth_or_array_layers: 1 };
+        let view = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        for lights in [0usize, 12, 48] {
+            let mut g = Globals::zeroed();
+            (g.screen, g.ppp, g.n) = ([1920.0, 1080.0], 1.0, [lights as f32, 0.0, 1.0, 0.0]);
+            for (i, l) in g.lights.iter_mut().enumerate() {
+                l.at = [(i % 8) as f32 * 240.0, (i / 8) as f32 * 180.0, 24.0, 160.0];
+                l.color = [1.0; 4];
+            }
+            queue.write_buffer(&gpu.globals, 0, bytemuck::bytes_of(&g));
+            let mut best = f64::MAX;
+            for _ in 0..12 {
+                let from = std::time::Instant::now();
+                for _ in 0..10 {
+                    let mut e = device.create_command_encoder(&Default::default());
+                    {
+                        let mut pass = e.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &view,
+                                resolve_target: None,
+                                depth_slice: None,
+                                ops: Default::default(),
+                            })],
+                            ..Default::default()
+                        });
+                        pass.set_bind_group(0, &gpu.bind, &[]);
+                        pass.set_pipeline(&gpu.shapes);
+                        pass.set_vertex_buffer(0, gpu.shape_buffer.slice(..));
+                        pass.draw(0..4, 0..count);
+                    }
+                    queue.submit([e.finish()]);
+                }
+                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+                best = best.min(from.elapsed().as_secs_f64() * 100.0);
+            }
+            eprintln!("{}: {lights} lights, {best:.2} ms a frame", adapter.get_info().name);
+        }
     }
 
     /// Runs a future that is ready soon.

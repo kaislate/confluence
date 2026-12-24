@@ -205,6 +205,13 @@ pub fn fit_cell(area: Vec2, (rows, row_bands): (usize, usize), (cols, col_bands)
     by_w.min(by_h).floor().clamp(crate::matrix::CELL_MIN, crate::matrix::CELL_MAX)
 }
 
+/// The cell size a matrix opens at: as large as shows it all, within what
+/// is comfortable to read and to hit. A large one scrolls.
+pub fn roomy_cell(area: Vec2, rows: (usize, usize), cols: (usize, usize)) -> f32 {
+    let least = if area.min_elem() < 360.0 { 24.0 } else { 30.0 };
+    fit_cell(area, rows, cols).clamp(least, 44.0)
+}
+
 /// The rack panel's starting width for a window `window_w` wide: 320 px on
 /// a desktop, narrower on a laptop so the screens keep their room.
 pub fn rack_panel_width(window_w: f32) -> f32 {
@@ -303,6 +310,8 @@ pub struct ConfluenceApp {
     grid_state: grid_view::GridState,
     /// The cell area's size last frame, for Ctrl+0.
     matrix_area: Vec2,
+    /// Cells take the room there is, until the user zooms.
+    cell_auto: bool,
     /// The routes last copied.
     clip: Option<crate::zone::Clip>,
     /// The command palette, while open.
@@ -447,6 +456,7 @@ impl ConfluenceApp {
             routes_seen: HashSet::new(),
             grid_state: grid_view::GridState::default(),
             matrix_area: Vec2::new(800.0, 600.0),
+            cell_auto: true,
             clip: None,
             palette: None,
             tray: None,
@@ -940,6 +950,7 @@ impl ConfluenceApp {
                 if let Some(dir) = self.skin_dir.clone() {
                     let (look, warnings) = Look::load(&ctx, &dir);
                     self.cell = look.skin.cell;
+                    self.cell_auto = false;
                     self.look = look;
                     for w in warnings {
                         self.notes.error(w, now);
@@ -1963,7 +1974,17 @@ impl ConfluenceApp {
                 );
                 return;
             }
+            let inner = ui.max_rect().shrink(8.0);
+            self.matrix_area = inner.size() - grid_view::Margin::of(inner.size()).size();
             let mut layout = GridLayout::arranged(&state.slots, &state.positions, self.cell, &self.prefs.layout);
+            if self.cell_auto {
+                let of = |a: &crate::matrix::Axis| (a.len, a.bands.len());
+                let fit = roomy_cell(self.matrix_area, of(&layout.rows), of(&layout.cols));
+                if fit != self.cell {
+                    self.cell = fit;
+                    layout = GridLayout::arranged(&state.slots, &state.positions, fit, &self.prefs.layout);
+                }
+            }
             // A selected route whose band was folded becomes the folded cell's
             // block, and a block whose bands were unfolded becomes what its line now holds.
             if let Some((r, c)) = selection_cell(&layout, &self.selection) {
@@ -1998,8 +2019,6 @@ impl ConfluenceApp {
                 self.grid_state.routes_version += 1;
             }
             self.routes_seen = routed;
-            let inner = ui.max_rect().shrink(8.0);
-            self.matrix_area = inner.size() - Vec2::new(grid_view::HEADER_W, grid_view::HEADER_H);
             let scoped = view.capabilities.contains(&Capability::SceneRoutes);
             self.grid_state.recall_safe = scoped.then(|| state.recall_safe.clone());
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
@@ -2020,6 +2039,7 @@ impl ConfluenceApp {
             );
             if let Some(z) = actions.zoom {
                 self.cell = z.clamp(crate::matrix::CELL_MIN, crate::matrix::CELL_MAX);
+                self.cell_auto = false;
             }
             if let Some(s) = actions.select {
                 self.selection = s;
@@ -2340,5 +2360,7 @@ mod tests {
         assert_eq!(fit_cell(Vec2::new(800.0, 200.0), (20, 0), (10, 0)), 12.0, "clamped at the minimum");
         assert_eq!(fit_cell(Vec2::new(8000.0, 6000.0), (2, 0), (2, 0)), crate::matrix::CELL_MAX);
         assert_eq!(fit_cell(Vec2::new(800.0, 600.0), (0, 0), (5, 0)), crate::matrix::CELL_DEFAULT);
+        assert_eq!(roomy_cell(Vec2::new(800.0, 600.0), (64, 2), (64, 2)), 30.0, "a large one scrolls");
+        assert_eq!(roomy_cell(Vec2::new(8000.0, 6000.0), (2, 1), (2, 1)), 44.0, "a small one does not sprawl");
     }
 }

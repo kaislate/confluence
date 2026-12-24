@@ -11,9 +11,9 @@ use confluence_api::{PointState, PositionState, SlotState};
 use crate::commands::Edit;
 use crate::theme::clamp_gain;
 
-pub const CELL_DEFAULT: f32 = 22.0;
+pub const CELL_DEFAULT: f32 = 28.0;
 pub const CELL_MIN: f32 = 12.0;
-pub const CELL_MAX: f32 = 40.0;
+pub const CELL_MAX: f32 = 56.0;
 /// Pixels of vertical drag per gain step.
 pub const DRAG_PX_PER_STEP: f32 = 4.0;
 /// The separator strip before each device's channels (its name sits in it).

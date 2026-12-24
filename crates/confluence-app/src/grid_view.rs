@@ -1,14 +1,16 @@
-//! Drawing the matrix in the gear language: a recessed bed of pins, routed
-//! crosspoints raised in their input band's colour with a gain badge, and
-//! the device bands as colour rails around the bed. Three states read
-//! apart: the hovered row and column carry a neutral crosshair, the
+//! Drawing the matrix as a patch bay: a drilled board for every pair of
+//! devices, a glass cap in its input's colour on each routed crosspoint, and
+//! fibres that carry the light of a signal from its input's port along the
+//! row to the cap, and down the column to the output's port. The devices are
+//! plates round the bed, a meter and a port for every channel. Three states
+//! read apart: the hovered row and column carry a neutral crosshair, the
 //! selection an accent sight line from its two names to its cell (and a
-//! ring), and the channels that carry a route are lettered stronger and
-//! pipped in their device's colour, so the live part of a large matrix
-//! shows before any cell is read. Only visible cells are drawn; each is an
-//! accessibility node labelled `‹slot› in n → ‹slot› out m`.
+//! ring), and the channels that carry a route are lettered stronger, their
+//! ports lit, so the live part of a large matrix shows before any cell is
+//! read. Only visible cells are drawn; each is an accessibility node labelled
+//! `‹slot› in n → ‹slot› out m`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use confluence_api::{byte_db, MeterFrame, PointState};
 use eframe::egui::{
@@ -18,6 +20,7 @@ use egui::epaint::TextShape;
 
 use crate::arrange::{coverage, Coverage};
 use crate::commands::Edit;
+use crate::gear::lit::{self, Batch, Cable, Material};
 use crate::gear::motion::{Curve, Motion, POP, SETTLE};
 use crate::gear::paint;
 use crate::gear::skins::{self, GearSkin};
@@ -26,14 +29,49 @@ use crate::skin::Look;
 use crate::theme;
 use crate::zone::Zone;
 
-/// Width of the row headers and height of the column headers: channel
-/// names read across on the left and upward along the top.
-pub const HEADER_W: f32 = 170.0;
-pub const HEADER_H: f32 = 128.0;
+/// The margins round the bed: channel names read across on the left and upward
+/// along the top, a meter beside each.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Margin {
+    /// Width of the row headers, height of the column headers.
+    pub w: f32,
+    pub h: f32,
+    /// How long a channel's meter is.
+    ladder: f32,
+}
+
+impl Margin {
+    /// The margins for a matrix with `area` to show in: a small one keeps its
+    /// room for cells.
+    pub fn of(area: Vec2) -> Margin {
+        if area.x < 560.0 || area.y < 380.0 {
+            Margin { w: 172.0, h: 126.0, ladder: 20.0 }
+        } else {
+            Margin { w: 214.0, h: 164.0, ladder: 40.0 }
+        }
+    }
+
+    pub fn size(&self) -> Vec2 {
+        Vec2::new(self.w, self.h)
+    }
+
+    /// From the bed's edge to where a channel's name begins.
+    fn name_from(&self) -> f32 {
+        FOOT + self.ladder + 7.0
+    }
+}
+
 /// Badges are drawn from this cell size up; below it gain shows as dot size.
 pub const BADGE_FROM: f32 = 20.0;
 /// Below this gain a route is a hollow ring rather than a darker square.
 pub const RING_BELOW_DB: f32 = -40.0;
+/// How many lamps a channel's meter has.
+const RUNGS: usize = 10;
+/// From the bed's edge to the middle of a port, and to the foot of a meter.
+const PORT: f32 = 12.0;
+const FOOT: f32 = 22.0;
+/// How long a new route's flash lasts.
+const BORN_SECS: f64 = 0.45;
 /// The size channel names are lettered at in the margins.
 pub const NAME_SIZE: f32 = 10.5;
 /// The hovered row and column's tint (the ground's ink at this strength).
@@ -66,6 +104,8 @@ pub struct GridState {
     pub hover: Option<(usize, usize)>,
     /// Cells whose lift or pop is still moving.
     pub moving: HashSet<(u32, u32)>,
+    /// Routes that just appeared, and when: each flashes once.
+    pub born: HashMap<(u32, u32), f64>,
     /// The grid's scroll offset last frame.
     pub offset: Vec2,
     /// Where the minimap asked the grid to scroll (applied next frame).
@@ -291,6 +331,7 @@ pub fn show(
             ui.input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
         }
     }
+    let margin = Margin::of(ui.available_size());
     let (gw, gh) = layout.size();
     let cell = layout.cell;
     let skinned = look.has_image("cell_routed") || look.has_image("cell_empty");
@@ -301,29 +342,26 @@ pub fn show(
         area = area.scroll_offset(o);
     }
     area.show_viewport(ui, |ui, viewport| {
-        let (outer, _) = ui.allocate_exact_size(Vec2::new(HEADER_W + gw, HEADER_H + gh), Sense::hover());
-        let origin = outer.min + Vec2::new(HEADER_W, HEADER_H);
+        let (outer, _) = ui.allocate_exact_size(Vec2::new(margin.w + gw, margin.h + gh), Sense::hover());
+        let origin = outer.min + margin.size();
         let (rows, cols) =
-            layout.visible(viewport.min.x, viewport.min.y, viewport.max.x - HEADER_W, viewport.max.y - HEADER_H);
+            layout.visible(viewport.min.x, viewport.min.y, viewport.max.x - margin.w, viewport.max.y - margin.h);
         // The part of the screen where cells show: below and right of the sticky headers.
-        let cell_area = Rect::from_min_max(
-            outer.min + viewport.min.to_vec2() + Vec2::new(HEADER_W, HEADER_H),
-            outer.min + viewport.max.to_vec2(),
-        );
+        let cell_area =
+            Rect::from_min_max(outer.min + viewport.min.to_vec2() + margin.size(), outer.min + viewport.max.to_vec2());
         let grid = Rect::from_min_size(origin, Vec2::new(gw, gh));
         let bed = ui.painter_at(cell_area);
-        paint::recess(&bed, grid, skin, 10);
-        // Each device's separator strip runs across the bed, faintly in its colour.
-        for (bi, b) in layout.rows.bands.iter().enumerate() {
-            let y = origin.y + layout.rows.strip_pos(bi);
-            let strip = Rect::from_min_size(Pos2::new(grid.left(), y), Vec2::new(gw, SEP));
-            bed.rect_filled(strip, 0.0, paint::alpha(band_colour(look, skin, b), 0.10));
-        }
-        for (bi, b) in layout.cols.bands.iter().enumerate() {
-            let x = origin.x + layout.cols.strip_pos(bi);
-            let strip = Rect::from_min_size(Pos2::new(x, grid.top()), Vec2::new(SEP, gh));
-            bed.rect_filled(strip, 0.0, paint::alpha(band_colour(look, skin, b), 0.10));
-        }
+        let level_of = |input: bool, ch: u32| -> f32 {
+            let of = |m: &MeterFrame| {
+                let (list, first) = if input { (&m.inputs, m.first_input) } else { (&m.outputs, m.first_output) };
+                list.get(ch.checked_sub(first)? as usize).map(|lv| level_fraction(lv[0]))
+            };
+            meters.and_then(of).unwrap_or(0.0)
+        };
+        let loudest = |b: &Band, input: bool| {
+            (b.first_channel..b.first_channel + b.channels).map(|c| level_of(input, c)).fold(0.0f32, f32::max)
+        };
+        boards(&bed, grid, cell_area, layout, look, skin, &loudest);
         // The selection's sight line: from its two names to its cell, in
         // the accent. It stays while the pointer is elsewhere.
         let chosen = crate::matrix::selection_cell(layout, selection);
@@ -346,8 +384,26 @@ pub fn show(
             bed.rect_filled(Rect::from_min_size(Pos2::new(grid.left(), origin.y + ty), Vec2::new(gw, cell)), 0.0, tint);
             bed.rect_filled(Rect::from_min_size(Pos2::new(origin.x + tx, grid.top()), Vec2::new(cell, gh)), 0.0, tint);
         }
+        // The route under the pointer shows its whole path, signal or not.
+        let traced = gs.hover.filter(|(r, c)| layout.point(*r, *c).is_some_and(|p| routes.contains(&p)));
+        if traced.is_some() && !motion.reduce {
+            motion.wake();
+        }
+        // Reduced motion: the light stands still in the fibres.
+        let flowing = if motion.reduce { 0.0 } else { motion.now() };
+        fibres(&bed, grid, cell_area, layout, look, skin, routes, &lookup, &level_of, traced, flowing);
+        let now = motion.now();
+        gs.born.extend(fresh.iter().map(|p| (*p, now)));
+        gs.born.retain(|_, at| now - *at < BORN_SECS);
+        if !gs.born.is_empty() {
+            motion.wake();
+        }
         let ink = skin.ground_ink;
-        let badge_font = paint::font(ui.ctx(), "label-bold", 9.5);
+        let badge_font = paint::font(ui.ctx(), "label-bold", badge_size(cell));
+        // The caps are one draw under their marks, however many there are.
+        let mut caps = Batch::new();
+        let mut marks: Vec<Cap> = Vec::new();
+        let mut rings: Vec<Rect> = Vec::new();
         for r in rows.clone() {
             let row_band = layout.rows.at(r).map(|(b, _)| b);
             let row_colour = row_band.map(|b| band_colour(look, skin, b)).unwrap_or(ink);
@@ -407,11 +463,20 @@ pub fn show(
                     look.paint_cell(ui.painter(), rect, cur.as_ref(), pending, selected == Some(p), dim);
                 } else {
                     let level = cur.as_ref().map_or(0.0, |pt| route_level(input_level(p.0), pt));
-                    let face = Face { colour: row_colour, bed: skin.bed, ink, dim, scale, blink, pending, level };
-
-                    cell_face(&bed, rect, cur.as_ref(), &face, &badge_font);
+                    let born = gs.born.get(&p).map_or(1.0, |at| ((now - at) / BORN_SECS) as f32);
+                    let face = Face { colour: row_colour, bed: skin.bed, ink, dim, scale, blink, pending, level, born };
+                    let hovered = resp.hovered() && editable;
                     if is_selected {
-                        paint::selection_ring(&bed, rect, skin, ink);
+                        let halo = rect.shrink(1.0);
+                        caps.glow(halo, 5.0, cell * 0.5, skin.accent, 0.35);
+                        lit::light(ui.ctx(), rect.center(), 40.0, skin.accent, 0.10, cell * 4.0);
+                    }
+                    cap(ui.ctx(), &mut caps, rect, cur.as_ref(), &face, hovered);
+                    if cur.is_some() || pending || hovered {
+                        marks.push(Cap { rect, route: cur.clone(), face });
+                    }
+                    if is_selected {
+                        rings.push(rect);
                     }
                 }
                 let resp = resp.on_hover_ui(|ui| {
@@ -531,6 +596,13 @@ pub fn show(
                 });
             }
         }
+        caps.paint(&bed);
+        for m in &marks {
+            cap_marks(&bed, m, &badge_font);
+        }
+        for r in rings {
+            paint::selection_ring(&bed, r, skin, ink);
+        }
         // The zone's outline, over its cells.
         if let Selection::Zone { from, to } = *selection {
             if let (Some((r0, c0)), Some((r1, c1))) = (layout.cell_of(from.0, from.1), layout.cell_of(to.0, to.1)) {
@@ -552,13 +624,26 @@ pub fn show(
         // Sticky headers, drawn over the cells at the viewport's edges.
         let vp = Rect::from_min_size(outer.min + viewport.min.to_vec2(), viewport.size());
         let top =
-            Rect::from_min_max(Pos2::new(vp.min.x + HEADER_W, vp.min.y), Pos2::new(vp.max.x, vp.min.y + HEADER_H));
+            Rect::from_min_max(Pos2::new(vp.min.x + margin.w, vp.min.y), Pos2::new(vp.max.x, vp.min.y + margin.h));
         let left =
-            Rect::from_min_max(Pos2::new(vp.min.x, vp.min.y + HEADER_H), Pos2::new(vp.min.x + HEADER_W, vp.max.y));
+            Rect::from_min_max(Pos2::new(vp.min.x, vp.min.y + margin.h), Pos2::new(vp.min.x + margin.w, vp.max.y));
         let tp = ui.painter_at(top);
         let lp = ui.painter_at(left);
-        tp.rect_filled(top, 0.0, skin.ground);
-        lp.rect_filled(left, 0.0, skin.ground);
+        plates(&tp, &lp, origin, (top, left), layout, look, skin, &loudest);
+        ladders(
+            &tp,
+            &lp,
+            origin,
+            (top, left),
+            layout,
+            (&rows, &cols),
+            look,
+            skin,
+            (&used_in, &used_out),
+            (chosen.map(|(r, _)| r), chosen.map(|(_, c)| c)),
+            &level_of,
+            margin,
+        );
         let number_font = paint::font(ui.ctx(), "label", NAME_SIZE);
         let name_font = paint::font(ui.ctx(), "label-bold", 13.0);
         let (hover_row, hover_col) = (gs.hover.map(|(r, _)| r), gs.hover.map(|(_, c)| c));
@@ -568,15 +653,13 @@ pub fn show(
         // its channels' numbers and names, also reading upward.
         for (bi, band) in layout.cols.bands.iter().enumerate() {
             let x0 = origin.x + layout.cols.strip_pos(bi);
-            let strip = Rect::from_min_size(Pos2::new(x0, top.min.y + 2.0), Vec2::new(SEP, HEADER_H - 6.0));
+            let strip = Rect::from_min_size(Pos2::new(x0, top.min.y + 2.0), Vec2::new(SEP, margin.h - 6.0));
             let colour = band_colour(look, skin, band);
             let name = band_name(band);
             if strip.intersects(top) {
                 let painter = ui.painter_at(top);
                 if look.has_image("band") {
                     look.paint_band(&painter, strip.shrink2(Vec2::new(1.0, 0.0)), colour);
-                } else {
-                    paint::raised(&painter, strip.shrink2(Vec2::new(1.0, 0.0)), colour, 4.0);
                 }
                 if selected_slot == Some(band.slot) {
                     selected_strip(&painter, strip.shrink2(Vec2::new(1.0, 0.0)), skin);
@@ -613,22 +696,10 @@ pub fn show(
                     } else {
                         used_out.contains(&(band.first_channel + k))
                     };
-                    // At the bed's edge: the selection's accent bar, else a
-                    // pip in the device's colour while the channel is routed.
-                    if is_chosen {
-                        let bar = Rect::from_min_max(
-                            Pos2::new(x - cell / 2.0 + 2.0, top.max.y - 5.5),
-                            Pos2::new(x + cell / 2.0 - 2.0, top.max.y - 3.0),
-                        );
-                        tp.rect_filled(bar, 1.0, skin.accent);
-                    } else if routed {
-                        let pip = Rect::from_center_size(Pos2::new(x, top.max.y - 4.25), Vec2::splat(2.5));
-                        tp.rect_filled(pip, 0.5, colour);
-                    }
                     let text = if band.folded {
                         folded_text(
                             ui,
-                            Rect::from_center_size(Pos2::new(x, top.center().y), Vec2::new(cell, HEADER_H - 8.0))
+                            Rect::from_center_size(Pos2::new(x, top.center().y), Vec2::new(cell, margin.h - 8.0))
                                 .intersect(top),
                             band,
                         )
@@ -649,18 +720,17 @@ pub fn show(
                             is_chosen,
                             gs,
                             skin,
-                            meters,
                             &mut actions,
                         );
                         channel_text(band, k, if band.bus { "send" } else { "out" })
                     };
                     rotated(
                         &tp,
-                        Pos2::new(x, top.max.y - 8.0),
+                        Pos2::new(x, top.max.y - margin.name_from()),
                         &text,
                         number_font.clone(),
-                        skin.text(ink, name_strength(lit, routed)),
-                        HEADER_H - 14.0,
+                        plate_ink(skin, colour, name_strength(lit, routed)),
+                        margin.h - margin.name_from() - 10.0,
                     );
                 }
             }
@@ -670,15 +740,13 @@ pub fn show(
         // channels' numbers and names.
         for (bi, band) in layout.rows.bands.iter().enumerate() {
             let y0 = origin.y + layout.rows.strip_pos(bi);
-            let strip = Rect::from_min_size(Pos2::new(left.min.x + 4.0, y0), Vec2::new(HEADER_W - 8.0, SEP));
+            let strip = Rect::from_min_size(Pos2::new(left.min.x + 4.0, y0), Vec2::new(margin.w - 8.0, SEP));
             let colour = band_colour(look, skin, band);
             let name = band_name(band);
             if strip.intersects(left) {
                 let painter = ui.painter_at(left);
                 if look.has_image("band") {
                     look.paint_band(&painter, strip.shrink2(Vec2::new(0.0, 1.0)), colour);
-                } else {
-                    paint::raised(&painter, strip.shrink2(Vec2::new(0.0, 1.0)), colour, 4.0);
                 }
                 if selected_slot == Some(band.slot) {
                     selected_strip(&painter, strip.shrink2(Vec2::new(0.0, 1.0)), skin);
@@ -712,18 +780,8 @@ pub fn show(
                     } else {
                         used_in.contains(&(band.first_channel + k))
                     };
-                    if is_chosen {
-                        let bar = Rect::from_min_max(
-                            Pos2::new(left.max.x - 5.5, y - cell / 2.0 + 2.0),
-                            Pos2::new(left.max.x - 3.0, y + cell / 2.0 - 2.0),
-                        );
-                        lp.rect_filled(bar, 1.0, skin.accent);
-                    } else if routed {
-                        let pip = Rect::from_center_size(Pos2::new(left.max.x - 4.25, y), Vec2::splat(2.5));
-                        lp.rect_filled(pip, 0.5, colour);
-                    }
                     let text = if band.folded {
-                        let r = Rect::from_center_size(Pos2::new(left.center().x, y), Vec2::new(HEADER_W - 16.0, cell));
+                        let r = Rect::from_center_size(Pos2::new(left.center().x, y), Vec2::new(margin.w - 16.0, cell));
                         folded_text(ui, r.intersect(left), band)
                     } else {
                         let hit = Rect::from_min_max(
@@ -732,7 +790,7 @@ pub fn show(
                         );
                         let at = Rect::from_min_size(
                             Pos2::new(left.min.x + 6.0, y - 11.0),
-                            Vec2::new(HEADER_W - 10.0, 22.0),
+                            Vec2::new(margin.w - 10.0, 22.0),
                         );
                         channel_label(
                             ui,
@@ -745,19 +803,18 @@ pub fn show(
                             is_chosen,
                             gs,
                             skin,
-                            meters,
                             &mut actions,
                         );
                         channel_text(band, k, if band.bus { "return" } else { "in" })
                     };
                     paint::truncated(
                         &lp,
-                        Pos2::new(left.max.x - 9.0, y),
+                        Pos2::new(left.max.x - margin.name_from(), y),
                         Align2::RIGHT_CENTER,
                         &text,
                         number_font.clone(),
-                        skin.text(ink, name_strength(lit, routed)),
-                        HEADER_W - 17.0,
+                        plate_ink(skin, colour, name_strength(lit, routed)),
+                        margin.w - margin.name_from() - 14.0,
                     );
                 }
             }
@@ -792,8 +849,8 @@ pub fn show(
             }
         }
         // The corner: a minimap of the whole matrix that moves the view.
-        let corner = Rect::from_min_size(vp.min, Vec2::new(HEADER_W, HEADER_H));
-        let view = (vp.size() - Vec2::new(HEADER_W, HEADER_H)).max(Vec2::ZERO);
+        let corner = Rect::from_min_size(vp.min, margin.size());
+        let view = (vp.size() - margin.size()).max(Vec2::ZERO);
         let scroll_to = minimap(
             ui,
             corner,
@@ -813,16 +870,14 @@ pub fn show(
         gs.offset = viewport.min.to_vec2();
         // Seams where the headers meet the bed.
         let hp = ui.painter_at(vp);
-        paint::seam(
-            &hp,
-            Pos2::new(vp.min.x, vp.min.y + HEADER_H - 2.0),
-            Pos2::new(vp.max.x, vp.min.y + HEADER_H - 2.0),
-            skin,
-        );
-        hp.line_segment(
-            [Pos2::new(vp.min.x + HEADER_W - 1.5, vp.min.y), Pos2::new(vp.min.x + HEADER_W - 1.5, vp.max.y)],
-            Stroke::new(1.0, Color32::from_black_alpha(if skin.light() { 70 } else { 160 })),
-        );
+        if !lit::on(ui.ctx()) {
+            paint::seam(
+                &hp,
+                Pos2::new(vp.min.x, vp.min.y + margin.h - 2.0),
+                Pos2::new(vp.max.x, vp.min.y + margin.h - 2.0),
+                skin,
+            );
+        }
     });
     gs.hover = hover_now;
     actions
@@ -845,7 +900,6 @@ fn minimap(
     view: Vec2,
 ) -> Option<Vec2> {
     let p = ui.painter_at(corner);
-    p.rect_filled(corner, 0.0, skin.ground);
     let (gw, gh) = layout.size();
     let content = Vec2::new(gw, gh);
     let mini = crate::minimap::mini_rect(corner, content);
@@ -1064,7 +1118,6 @@ fn channel_label(
     chosen: bool,
     gs: &mut GridState,
     skin: &GearSkin,
-    meters: Option<&MeterFrame>,
     actions: &mut GridActions,
 ) {
     if !hit.is_positive() {
@@ -1080,41 +1133,6 @@ fn channel_label(
     let resp = ui.interact(hit, Id::new(("channel-name", input, band.slot, k)), Sense::click());
     // Selected while the selection sits on this channel's line.
     resp.widget_info(|| WidgetInfo::selected(WidgetType::Button, editable, chosen, &what));
-    // Live signal presence: a level line along the header's inner edge, so the
-    // matrix comes alive where audio flows. It shows whatever the edit rights.
-    if let Some(m) = meters {
-        let (list, first) = if input { (&m.inputs, m.first_input) } else { (&m.outputs, m.first_output) };
-        if let Some(lv) = (band.first_channel + k).checked_sub(first).and_then(|i| list.get(i as usize)) {
-            let f = level_fraction(lv[0]);
-            // A ladder, not a bar: every rung has a seat, and a lit one is a
-            // step (never a fainter copy of the one below, which vanished on a
-            // light finish). Studio gear counts in lit steps.
-            const LADDER: usize = 6;
-            let span = if input { hit.width() } else { hit.height() } / LADDER as f32;
-            for i in 0..LADDER {
-                let seg = if input {
-                    Rect::from_min_max(
-                        Pos2::new(hit.left() + i as f32 * span + 0.5, hit.bottom() - 2.0),
-                        Pos2::new(hit.left() + (i + 1) as f32 * span - 0.5, hit.bottom()),
-                    )
-                } else {
-                    Rect::from_min_max(
-                        Pos2::new(hit.right() - 2.0, hit.bottom() - (i + 1) as f32 * span + 0.5),
-                        Pos2::new(hit.right(), hit.bottom() - i as f32 * span - 0.5),
-                    )
-                };
-                let colour = if (i + 1) as f32 / LADDER as f32 <= f {
-                    // The accent clears the mark floor on ground and bed.
-                    skin.accent
-                } else {
-                    // The seat: an unlit rung still reads, so silence and a
-                    // dead channel look different.
-                    paint::alpha(skin.ground_ink, 0.14)
-                };
-                ui.painter().rect_filled(seg, egui::CornerRadius::ZERO, colour);
-            }
-        }
-    }
     let safe = gs
         .recall_safe
         .as_ref()
@@ -1338,6 +1356,342 @@ fn selected_strip(p: &egui::Painter, r: Rect, skin: &GearSkin) {
     p.rect_stroke(r.expand(1.0), egui::CornerRadius::same(5), Stroke::new(2.0, skin.accent), StrokeKind::Outside);
 }
 
+/// Metal that has seen some light: the pins.
+const BRASS: Color32 = Color32::from_rgb(0xcc, 0xa0, 0x4c);
+/// The floor of a meter or a port, on every finish.
+const DARK: Color32 = Color32::from_rgb(0x0d, 0x0e, 0x12);
+
+/// The size of a gain badge in cells of `cell` points.
+fn badge_size(cell: f32) -> f32 {
+    (cell * 0.4).clamp(9.5, 15.0)
+}
+
+/// Where a band lies along its axis: from its strip to its last channel.
+fn band_span(axis: &crate::matrix::Axis, bi: usize) -> (f32, f32) {
+    let at = axis.strip_pos(bi);
+    (at, at + SEP + axis.bands[bi].lines() as f32 * axis.cell)
+}
+
+/// The bed: a well with a drilled board for every pair of devices, and in the
+/// gaps between them each device's light, as strong as its loudest channel.
+fn boards(
+    bed: &egui::Painter,
+    grid: Rect,
+    seen: Rect,
+    layout: &GridLayout,
+    look: &Look,
+    skin: &GearSkin,
+    loudest: &dyn Fn(&Band, bool) -> f32,
+) {
+    let mut b = Batch::new();
+    let floor = paint::mix(skin.bed, Color32::BLACK, if skin.light() { 0.16 } else { 0.30 });
+    b.recess(grid, 10.0, 6.0, Material::matte(floor));
+    let near = seen.expand(40.0);
+    let (light, cell) = (skin.light(), layout.cell);
+    let mut tube = |r: Rect, colour: Color32, level: f32| {
+        b.recess(r.expand(1.5), 3.5, 2.0, Material::matte(paint::mix(floor, Color32::BLACK, 0.4)));
+        let glass = paint::mix(colour, Color32::BLACK, 0.45);
+        b.lamp(r, 2.0, 1.5, 1.5, Material::plastic(glass), colour, 0.12 + 0.95 * level, 1.0);
+        b.glow(r, 2.0, 11.0, colour, 0.30 * level);
+    };
+    for (bi, band) in layout.rows.bands.iter().enumerate() {
+        let y = grid.top() + layout.rows.strip_pos(bi) + SEP / 2.0;
+        if y > near.top() && y < near.bottom() {
+            let r = Rect::from_center_size(Pos2::new(grid.center().x, y), Vec2::new(grid.width() - 20.0, 3.0));
+            tube(r, band_colour(look, skin, band), loudest(band, true));
+        }
+    }
+    for (bi, band) in layout.cols.bands.iter().enumerate() {
+        let x = grid.left() + layout.cols.strip_pos(bi) + SEP / 2.0;
+        if x > near.left() && x < near.right() {
+            let r = Rect::from_center_size(Pos2::new(x, grid.center().y), Vec2::new(3.0, grid.height() - 20.0));
+            tube(r, band_colour(look, skin, band), loudest(band, false));
+        }
+    }
+    let base =
+        paint::mix(skin.bed, if light { Color32::WHITE } else { skin.ground_ink }, if light { 0.25 } else { 0.07 });
+    for (ri, row) in layout.rows.bands.iter().enumerate() {
+        let (y0, y1) = band_span(&layout.rows, ri);
+        for (ci, col) in layout.cols.bands.iter().enumerate() {
+            let (x0, x1) = band_span(&layout.cols, ci);
+            let cells = Rect::from_min_max(grid.min + Vec2::new(x0 + SEP, y0 + SEP), grid.min + Vec2::new(x1, y1));
+            let r = cells.expand(3.0);
+            if !r.intersects(near) {
+                continue;
+            }
+            b.shadow(r, 6.0, 5.0, Vec2::new(2.0, 3.0), if light { 0.35 } else { 0.7 });
+            let tint = paint::mix(band_colour(look, skin, row), band_colour(look, skin, col), 0.35);
+            let away = !row.online || !col.online;
+            let face = paint::mix(base, tint, if away { 0.0 } else { 0.07 });
+            let m = Material { rough: 0.5, metal: 0.4, ..Material::coat(face) };
+            let pin = if away { Color32::from_gray(0x70) } else { BRASS };
+            b.pinboard(r, 6.0, cell, Vec2::splat(3.0), m, pin);
+        }
+    }
+    // A screw where the gaps cross.
+    for bi in 0..layout.rows.bands.len() {
+        for ci in 0..layout.cols.bands.len() {
+            let c = grid.min + Vec2::new(layout.cols.strip_pos(ci), layout.rows.strip_pos(bi)) + Vec2::splat(SEP / 2.0);
+            if near.contains(c) {
+                b.screw(c, 4.5, (bi * 7 + ci * 3) as f32 * 0.6);
+            }
+        }
+    }
+    b.paint(bed);
+}
+
+/// The fibres: along each routed row from its port to its last cap, and from
+/// a column's caps up to its port. They carry light where a signal passes:
+/// a row's own level, and what leaves the matrix on a column.
+#[allow(clippy::too_many_arguments)]
+fn fibres(
+    bed: &egui::Painter,
+    grid: Rect,
+    seen: Rect,
+    layout: &GridLayout,
+    look: &Look,
+    skin: &GearSkin,
+    routes: &HashSet<(u32, u32)>,
+    lookup: &dyn Fn((u32, u32)) -> (Option<PointState>, bool),
+    level_of: &dyn Fn(bool, u32) -> f32,
+    traced: Option<(usize, usize)>,
+    now: f64,
+) {
+    struct Run {
+        far: f32,
+        colour: Color32,
+        level: f32,
+        loudest: f32,
+    }
+    let mut rows: HashMap<usize, Run> = HashMap::new();
+    let mut cols: HashMap<usize, Run> = HashMap::new();
+    let half = layout.cell / 2.0;
+    let colours: Vec<Color32> = layout.rows.bands.iter().map(|b| band_colour(look, skin, b)).collect();
+    for &p in routes {
+        let Some((r, c)) = layout.cell_of(p.0, p.1) else { continue };
+        // A folded band's one line stands for all its channels: no fibre.
+        if layout.folded(r, c) {
+            continue;
+        }
+        let (x, y) = (grid.left() + layout.cols.pos(c) + half, grid.top() + layout.rows.pos(r) + half);
+        let across = y > seen.top() - half && y < seen.bottom() + half;
+        let down = x > seen.left() - half && x < seen.right() + half;
+        if !across && !down {
+            continue;
+        }
+        let colour = colours.get(layout.rows.band_of(r)).copied().unwrap_or(skin.ground_ink);
+        let passes = lookup(p).0.is_some_and(|pt| !pt.mute);
+        let heard = if passes { level_of(true, p.0) } else { 0.0 };
+        if across {
+            let run = rows.entry(r).or_insert(Run { far: x, colour, level: 0.0, loudest: 0.0 });
+            run.far = run.far.max(x);
+            run.level = run.level.max(heard);
+        }
+        if down {
+            let run = cols.entry(c).or_insert(Run { far: y, colour, level: 0.0, loudest: -1.0 });
+            run.far = run.far.max(y);
+            run.level = level_of(false, p.1);
+            // Its light is that of the loudest input on it.
+            if heard > run.loudest {
+                (run.loudest, run.colour) = (heard, colour);
+            }
+        }
+    }
+    if let Some((r, c)) = traced {
+        for run in rows.get_mut(&r).into_iter().chain(cols.get_mut(&c)) {
+            run.level = run.level.max(0.9);
+        }
+        let own = colours.get(layout.rows.band_of(r)).copied();
+        if let (Some(run), Some(own)) = (cols.get_mut(&c), own) {
+            run.colour = own;
+        }
+    }
+    let mut b = Batch::new();
+    let wide = (layout.cell * 0.11).clamp(2.0, 4.0);
+    // Light runs from the input's port to the output's.
+    let phase = (now * 160.0 % 1200.0) as f32;
+    let mut fibre = |from: Pos2, to: Pos2, side: Vec2, run: &Run| {
+        let jacket = paint::mix(run.colour, Color32::BLACK, 0.45);
+        let cable = Cable {
+            color: jacket,
+            width: wide,
+            glow: run.colour,
+            level: if run.level > 0.0 { 0.25 + 0.75 * run.level } else { 0.0 },
+            phase,
+            wave: 120.0,
+            selected: 0.0,
+            opacity: 1.0,
+            lift: 2.0,
+        };
+        b.cable(&[(from, side), (to, side)], &cable);
+    };
+    for (r, run) in &rows {
+        let y = grid.top() + layout.rows.pos(*r) + half;
+        fibre(Pos2::new(grid.left(), y), Pos2::new(run.far, y), Vec2::new(0.0, 1.0), run);
+    }
+    for (c, run) in &cols {
+        let x = grid.left() + layout.cols.pos(*c) + half;
+        fibre(Pos2::new(x, run.far), Pos2::new(x, grid.top()), Vec2::new(1.0, 0.0), run);
+    }
+    b.paint(bed);
+}
+
+/// Lettering at strength `k` on the plate of a device in `colour`.
+fn plate_ink(skin: &GearSkin, colour: Color32, k: f32) -> Color32 {
+    let own = skin.for_device(Some(colour));
+    own.text(own.ink, k)
+}
+
+/// The devices round the bed: a plate over each one's channels, and its name
+/// on a cap in its colour that brightens with its loudest channel.
+#[allow(clippy::too_many_arguments)]
+fn plates(
+    tp: &egui::Painter,
+    lp: &egui::Painter,
+    origin: Pos2,
+    (top, left): (Rect, Rect),
+    layout: &GridLayout,
+    look: &Look,
+    skin: &GearSkin,
+    loudest: &dyn Fn(&Band, bool) -> f32,
+) {
+    let one = |p: &egui::Painter, plate: Rect, cap: Rect, band: &Band, level: f32| {
+        let mut b = Batch::new();
+        let colour = band_colour(look, skin, band);
+        paint::lit_panel(&mut b, plate, &skin.for_device(Some(colour)), Some(colour), 0.0, 7.0);
+        if !look.has_image("band") {
+            b.lamp(cap, 5.0, 4.0, 4.0, Material::plastic(colour), colour, 0.10 + 0.35 * level, 1.0);
+        }
+        b.paint(p);
+    };
+    for (bi, band) in layout.cols.bands.iter().enumerate() {
+        let (x0, x1) = band_span(&layout.cols, bi);
+        let plate = Rect::from_min_max(
+            Pos2::new(origin.x + x0 + 1.0, top.min.y + 2.0),
+            Pos2::new(origin.x + x1 - 1.0, top.max.y - 4.0),
+        );
+        if plate.expand(20.0).intersects(top) {
+            let cap = Rect::from_min_size(plate.min, Vec2::new(SEP - 2.0, plate.height()));
+            one(tp, plate, cap, band, loudest(band, false));
+        }
+    }
+    for (bi, band) in layout.rows.bands.iter().enumerate() {
+        let (y0, y1) = band_span(&layout.rows, bi);
+        let plate = Rect::from_min_max(
+            Pos2::new(left.min.x + 4.0, origin.y + y0 + 1.0),
+            Pos2::new(left.max.x - 4.0, origin.y + y1 - 1.0),
+        );
+        if plate.expand(20.0).intersects(left) {
+            let cap = Rect::from_min_size(plate.min, Vec2::new(plate.width(), SEP - 2.0));
+            one(lp, plate, cap, band, loudest(band, true));
+        }
+    }
+}
+
+/// Every visible channel's meter and port. A port is lit while its channel is
+/// routed, and gold while the selection is on it.
+#[allow(clippy::too_many_arguments)]
+fn ladders(
+    tp: &egui::Painter,
+    lp: &egui::Painter,
+    origin: Pos2,
+    (top, left): (Rect, Rect),
+    layout: &GridLayout,
+    (rows, cols): (&std::ops::Range<usize>, &std::ops::Range<usize>),
+    look: &Look,
+    skin: &GearSkin,
+    (used_in, used_out): (&HashSet<u32>, &HashSet<u32>),
+    (chosen_row, chosen_col): (Option<usize>, Option<usize>),
+    level_of: &dyn Fn(bool, u32) -> f32,
+    margin: Margin,
+) {
+    let cell = layout.cell;
+    let thick = (cell * 0.30).clamp(4.0, 9.0);
+    for input in [true, false] {
+        let (axis, seen, used, chosen, p) = if input {
+            (&layout.rows, rows, used_in, chosen_row, lp)
+        } else {
+            (&layout.cols, cols, used_out, chosen_col, tp)
+        };
+        let mut b = Batch::new();
+        for idx in seen.clone() {
+            let Some((band, k)) = axis.at(idx) else { continue };
+            let colour = band_colour(look, skin, band);
+            let along = axis.pos(idx) + cell / 2.0;
+            // `d`: how far from the bed's edge.
+            let at = |d: f32| {
+                if input {
+                    Pos2::new(left.max.x - d, origin.y + along)
+                } else {
+                    Pos2::new(origin.x + along, top.max.y - d)
+                }
+            };
+            let bar = |from: f32, to: f32, w: f32| {
+                let (a, z) = (at(from), at(to));
+                Rect::from_two_pos(a, z).expand2(if input { Vec2::new(0.0, w / 2.0) } else { Vec2::new(w / 2.0, 0.0) })
+            };
+            let channels = if band.folded {
+                band.first_channel..band.first_channel + band.channels
+            } else {
+                band.first_channel + k..band.first_channel + k + 1
+            };
+            let routed = channels.clone().any(|c| used.contains(&c));
+            let level = channels.map(|c| level_of(input, c)).fold(0.0f32, f32::max);
+            if chosen == Some(idx) {
+                let lane = bar(6.0, (if input { margin.w } else { margin.h }) - 8.0, cell - 3.0);
+                b.lamp(
+                    lane,
+                    4.0,
+                    2.0,
+                    1.0,
+                    Material::plastic(paint::mix(skin.p2, skin.accent, 0.10)),
+                    skin.accent,
+                    0.10,
+                    1.0,
+                );
+            }
+            b.recess(bar(FOOT - 2.0, FOOT + margin.ladder + 2.0, thick + 3.0), 2.5, 2.0, Material::matte(DARK));
+            let step = margin.ladder / RUNGS as f32;
+            for i in 0..RUNGS {
+                let on = level * RUNGS as f32 > i as f32 + 0.25;
+                let hue = match i {
+                    9 => Color32::from_rgb(0xff, 0x4d, 0x3d),
+                    8 => Color32::from_rgb(0xff, 0xb3, 0x2e),
+                    _ => colour,
+                };
+                // The signal climbs toward the name.
+                let d = FOOT + i as f32 * step;
+                let r = bar(d + 0.6, d + step - 0.6, thick);
+                let seat = Material::plastic(paint::mix(hue, DARK, 0.80));
+                b.lamp(r, 1.0, 1.0, 0.8, seat, hue, if on { 1.0 } else { 0.0 }, 1.0);
+            }
+            if level > 0.0 {
+                let r = bar(FOOT, FOOT + margin.ladder * level, thick);
+                b.glow(r, 2.0, 7.0, colour, 0.22 * level);
+                lit::light(p.ctx(), r.center(), 14.0, colour, 0.35 * level, 70.0);
+            }
+            // The port: where the row's fibre starts, or the column's ends.
+            let radius = (cell * 0.17).clamp(2.5, 5.5);
+            let c = at(PORT);
+            let rim = Rect::from_center_size(c, Vec2::splat(radius * 2.0 + 4.0));
+            b.shadow(rim, radius, 2.0, Vec2::new(0.8, 1.2), 0.5);
+            b.dome(c, radius + 1.6, Material::chrome(Color32::from_gray(0x8c)), Color32::BLACK, 0.0);
+            let (jewel, k) = if chosen == Some(idx) {
+                (skin.accent, 0.9)
+            } else if routed {
+                (colour, 0.40 + 0.6 * level)
+            } else {
+                (Color32::from_gray(0x20), 0.0)
+            };
+            b.dome(c, radius, Material::plastic(paint::mix(jewel, Color32::BLACK, 0.4)), jewel, k);
+            if k > 0.5 {
+                b.glow(rim, radius, 8.0, jewel, 0.3 * k);
+            }
+        }
+        b.paint(p);
+    }
+}
+
 /// What a crosspoint is drawn with.
 struct Face {
     /// Its row band's colour.
@@ -1352,63 +1706,107 @@ struct Face {
     pending: bool,
     /// How loud its signal is, 0..1 (see `route_level`).
     level: f32,
+    /// How far a new route's flash has come (1: over).
+    born: f32,
 }
 
-/// One crosspoint's face: a pin, or a raised square with its marks.
-fn cell_face(p: &egui::Painter, rect: Rect, cur: Option<&PointState>, f: &Face, badge_font: &FontId) {
-    let c = rect.center();
-    let ink = f.ink;
+/// A crosspoint whose marks are still to be drawn over the caps.
+struct Cap {
+    rect: Rect,
+    route: Option<PointState>,
+    face: Face,
+}
+
+/// The light a route in `fill` gives while it is heard.
+fn heard_light(fill: Color32) -> Color32 {
+    paint::mix(fill, Color32::WHITE, 0.18)
+}
+
+/// One crosspoint's glass cap. Its signal fills it from the foot with light,
+/// and lights what is near. An empty one the pointer is on shows where a cap
+/// would go.
+fn cap(ctx: &egui::Context, b: &mut Batch, rect: Rect, cur: Option<&PointState>, f: &Face, hovered: bool) {
+    let (c, cell) = (rect.center(), rect.width());
+    let side = routed_side(cell, f.scale);
+    let r = Rect::from_center_size(c, Vec2::splat(side));
+    let radius = (side * 0.24).clamp(2.0, 7.0);
+    let bevel = (side * 0.2).clamp(2.0, 6.0);
     let Some(pt) = cur else {
-        paint::pin(p, c, ink, if f.dim { 0.08 } else { 0.16 });
-        if f.pending {
-            p.circle_stroke(c, 3.0, Stroke::new(1.0, paint::alpha(ink, if f.blink { 0.8 } else { 0.3 })));
+        if hovered {
+            b.fade(0.42);
+            b.lamp(r, radius, bevel, bevel, Material::plastic(f.colour), f.colour, 0.35, 1.0);
+            b.fade(1.0);
+            b.glow(r, radius, cell * 0.4, f.colour, 0.22);
         }
         return;
     };
-    let cell = rect.width();
-    let side = routed_side(cell, f.scale);
-    let r = Rect::from_center_size(c, Vec2::splat(side));
-    let radius = (side * 0.25).clamp(2.0, 4.0);
     let face = route_face(f.colour, f.bed, pt.gain_db, pt.mute, f.dim);
-    if face.hollow {
-        p.rect_stroke(r, egui::CornerRadius::same(radius as u8), Stroke::new(2.0, face.fill), StrokeKind::Inside);
-    } else if pt.mute {
-        // A muted route lies flat: no bevel, no reflection.
-        p.rect_filled(r, egui::CornerRadius::same(radius as u8), face.fill);
-    } else {
-        paint::raised(p, r, face.fill, radius);
+    let light = heard_light(face.fill);
+    let away = f.dim || pt.mute;
+    if f.born < 1.0 {
+        // A new route flashes once: light runs out from it.
+        let k = (1.0 - f.born).powi(2);
+        b.glow(r, radius, cell * (0.5 + 1.6 * f.born), f.colour, 0.9 * k);
+        lit::light(ctx, c, 26.0, f.colour, 1.6 * k, cell * 8.0);
     }
-    // The signal: the square fills from its foot with its own light, and
-    // glows once it is loud. Without signal nothing is drawn, so only what
-    // is heard ever moves.
-    let mut lit = None;
     if f.level > 0.0 && !f.dim {
-        let light = paint::mix(face.fill, Color32::WHITE, 0.5);
-        let inner = r.shrink(1.0);
-        let top = inner.bottom() - inner.height() * f.level;
-        let loud = ((f.level - 0.6) / 0.4).clamp(0.0, 1.0);
-        if loud > 0.0 {
-            let halo =
-                egui::epaint::Shadow { offset: [0, 0], blur: 8, spread: 1, color: paint::alpha(light, 0.55 * loud) };
-            p.add(halo.as_shape(r, egui::CornerRadius::same(radius as u8)));
-            if !face.hollow {
-                paint::raised(p, r, face.fill, radius);
-            }
-        }
-        let column = Rect::from_min_max(Pos2::new(inner.left(), top), inner.max);
-        p.with_clip_rect(column.intersect(p.clip_rect())).rect_filled(
-            inner,
-            egui::CornerRadius::same((radius - 1.0) as u8),
-            if face.hollow { paint::alpha(light, 0.45) } else { light },
-        );
-        // The badge sits in the middle: its ink is for what is behind it there.
-        lit = (f.level >= 0.5 && !face.hollow).then_some(light);
+        b.glow(r, radius, (cell * 0.75).min(26.0), f.colour, 0.30 * f.level);
+        lit::light(ctx, c, 24.0, f.colour, 1.1 * f.level, (cell * 4.5).max(90.0));
     }
+    if face.hollow {
+        // A ring: the bed shows through it.
+        b.shadow(r, radius, 3.0, Vec2::new(1.0, 1.5), 0.5);
+        b.lamp(r, radius, 2.0, 2.0, Material::plastic(face.fill), f.colour, 0.2 * f32::from(!away), 1.0);
+        b.recess(r.shrink(2.5), (radius - 2.0).max(1.0), 2.0, Material::matte(paint::mix(f.bed, Color32::BLACK, 0.2)));
+        if f.level > 0.0 && !f.dim {
+            b.fade(0.5);
+            b.lamp(r.shrink(3.0), (radius - 2.0).max(1.0), 1.0, 0.0, Material::matte(f.bed), light, 0.6, f.level);
+            b.fade(1.0);
+        }
+        return;
+    }
+    if pt.mute {
+        // A muted cap is pressed in: no shadow and no shine.
+        b.slab(r, radius, 1.5, 0.8, Material { rough: 0.8, ..Material::plastic(face.fill) });
+        return;
+    }
+    b.shadow(r, radius, cell * 0.22, Vec2::new(cell * 0.09, cell * 0.15), 0.8);
+    let k = if f.dim { 0.0 } else { 0.14 };
+    let glass = Material { rough: 0.18, ..Material::plastic(face.fill) };
+    b.lamp(r, radius, bevel, bevel, glass, f.colour, k, 1.0);
+    if f.level > 0.0 && !f.dim {
+        let core = r.shrink(bevel * 0.45);
+        b.fade(0.85);
+        b.lamp(core, (radius - bevel * 0.4).max(1.0), bevel * 0.6, bevel * 0.2, glass, light, 0.75, f.level);
+        b.fade(1.0);
+    }
+    b.glass(r, radius, 0.5);
+}
+
+/// The marks over a cap: its gain, a mute's slash, an inverted phase, or the
+/// dots of an edit the engine has not confirmed.
+fn cap_marks(p: &egui::Painter, m: &Cap, badge_font: &FontId) {
+    let (f, c, cell) = (&m.face, m.rect.center(), m.rect.width());
+    let r = Rect::from_center_size(c, Vec2::splat(routed_side(cell, f.scale)));
+    let Some(pt) = &m.route else {
+        if f.pending {
+            p.circle_stroke(c, 3.0, Stroke::new(1.0, paint::alpha(f.ink, if f.blink { 0.8 } else { 0.3 })));
+        } else {
+            let s = (cell * 0.12).max(2.0);
+            let plus = Stroke::new(1.5, skins::ink_on(f.colour));
+            p.line_segment([c - Vec2::new(s, 0.0), c + Vec2::new(s, 0.0)], plus);
+            p.line_segment([c - Vec2::new(0.0, s), c + Vec2::new(0.0, s)], plus);
+        }
+        return;
+    };
+    let face = route_face(f.colour, f.bed, pt.gain_db, pt.mute, f.dim);
+    // The badge sits in the middle: its ink is for what is behind it there.
+    let behind = (f.level >= 0.5 && !f.dim).then(|| heard_light(face.fill));
     // A ring shows the bed through it: its marks take the bed's ink.
     let (mark, outline) = if face.hollow {
         let on_dark = skins::luminance(f.bed) < 0.3;
-        (ink, if on_dark { Color32::from_black_alpha(160) } else { Color32::from_white_alpha(160) })
-    } else if let Some(light) = lit {
+        (f.ink, if on_dark { Color32::from_black_alpha(160) } else { Color32::from_white_alpha(160) })
+    } else if let Some(light) = behind {
         if skins::contrast(Color32::BLACK, light) >= skins::contrast(Color32::WHITE, light) {
             (Color32::BLACK, Color32::from_white_alpha(160))
         } else {
@@ -1418,7 +1816,7 @@ fn cell_face(p: &egui::Painter, rect: Rect, cur: Option<&PointState>, f: &Face, 
         (face.mark, face.outline)
     };
     if pt.mute {
-        let slash = [r.left_bottom() + Vec2::new(2.0, -2.0), r.right_top() + Vec2::new(-2.0, 2.0)];
+        let slash = [r.left_bottom() + Vec2::new(3.0, -3.0), r.right_top() + Vec2::new(-3.0, 3.0)];
         p.line_segment(slash, Stroke::new(3.0, outline));
         p.line_segment(slash, Stroke::new(1.5, mark));
     }
@@ -1428,15 +1826,37 @@ fn cell_face(p: &egui::Painter, rect: Rect, cur: Option<&PointState>, f: &Face, 
         }
         return;
     }
+    let bar = cell >= BAR_FROM && !pt.mute;
     if cell >= BADGE_FROM && !pt.mute {
-        let text = badge_text(pt.gain_db);
-        p.text(c + Vec2::new(0.0, 0.5), Align2::CENTER_CENTER, text, badge_font.clone(), mark);
+        let up = if bar { -cell * 0.05 } else { 0.5 };
+        let at = c + Vec2::new(0.0, up);
+        p.text(at, Align2::CENTER_CENTER, badge_text(pt.gain_db), badge_font.clone(), mark);
+    }
+    if bar {
+        // Where its gain stands between silence and full.
+        let track = Rect::from_min_max(
+            Pos2::new(r.left() + 6.0, r.bottom() - 7.0),
+            Pos2::new(r.right() - 6.0, r.bottom() - 5.0),
+        );
+        p.rect_filled(track, 1.0, paint::alpha(mark, 0.28));
+        let to = track.left() + track.width() * gain_way(pt.gain_db);
+        p.rect_filled(Rect::from_min_max(track.min, Pos2::new(to, track.max.y)), 1.0, paint::alpha(mark, 0.9));
     }
     if pt.invert {
-        let corner = r.right_top() + Vec2::new(-4.0, 4.0);
-        p.circle_filled(corner, 3.5, outline);
-        p.text(corner, Align2::CENTER_CENTER, "\u{f8}", FontId::proportional(6.5), mark);
+        let corner = r.right_top() + Vec2::new(-1.5, 1.5);
+        p.circle_filled(corner, 5.0, outline);
+        p.circle_filled(corner, 4.2, face.fill);
+        p.text(corner, Align2::CENTER_CENTER, "\u{f8}", FontId::proportional(8.0), face.mark);
     }
+}
+
+/// Caps carry a gain bar from this cell size up.
+const BAR_FROM: f32 = 32.0;
+
+/// How far along its bar a gain stands: −60 dB and below at the start, +12 dB
+/// at the end.
+fn gain_way(db: f32) -> f32 {
+    ((db + 60.0) / 72.0).clamp(0.0, 1.0)
 }
 
 /// Text rotated a quarter turn counter-clockwise, reading upward, ending at
@@ -1470,6 +1890,13 @@ mod tests {
         assert_eq!(level(0.0, 12.0, false), 1.0);
         assert_eq!(level(0.0, 0.0, true), 0.0, "a muted route passes nothing");
         assert_eq!(super::route_level(0, &p(12.0, false)), 0.0, "silence stays silent");
+    }
+
+    #[test]
+    fn a_small_matrix_keeps_room_for_its_cells() {
+        let small = Margin::of(Vec2::new(500.0, 200.0));
+        assert!(small.w < Margin::of(Vec2::new(900.0, 600.0)).w);
+        assert!(200.0 - small.h > SEP + 24.0, "a device's strip and a cell");
     }
 
     #[test]
