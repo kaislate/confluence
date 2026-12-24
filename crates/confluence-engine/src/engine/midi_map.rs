@@ -1,12 +1,14 @@
-//! MIDI Learn and the bindings of hardware controls to route gains, with
-//! feedback so motorized faders and LED rings follow the gain.
+//! MIDI Learn and the bindings of hardware controls to route gains, effect
+//! parameters, macros and bypass, with feedback so motorized faders and LED
+//! rings follow what they are bound to.
 
 use std::collections::HashMap;
 
 use confluence_api::taper::{db_to_cc, fader_db, fader_pos, SILENT_DB};
-use confluence_api::{Command, MidiBinding, MidiControl, Response};
+use confluence_api::{BusRef, Command, ControlBinding, ControlTarget, MidiBinding, MidiControl, Response};
 use confluence_core::gain::PointParams;
 
+use super::macros::check_index;
 use super::{Engine, EngineError};
 use crate::midi::MidiEvent;
 
@@ -17,6 +19,11 @@ type Control = (String, u8, u8);
 pub(super) struct Midi {
     bindings: Vec<MidiBinding>,
     learning: Option<(u32, u32)>,
+    /// Controls bound to something other than a route. Targets name their bus
+    /// by id and their effect by key, always.
+    controls: Vec<ControlBinding>,
+    /// What else waits for a control (never while a route or a pad does).
+    learning_control: Option<ControlTarget>,
     /// The value each control last had, sent or received: feedback only
     /// sends what differs, and never echoes a control's own move.
     last: HashMap<Control, u8>,
@@ -41,9 +48,29 @@ impl Midi {
     /// Replaces every binding (a rig recall): what the controls last showed is
     /// forgotten, so feedback brings them in line, and a pending learn stops.
     pub(super) fn replace_bindings(&mut self, bindings: Vec<MidiBinding>) {
+        // A control moves one thing: what the rig binds is the rig's.
+        self.controls.retain(|c| !bindings.iter().any(|b| b.control() == c.control));
         self.bindings = bindings;
         self.last.clear();
-        self.learning = None;
+        self.stop_learning();
+    }
+
+    pub(super) fn stop_learning(&mut self) {
+        (self.learning, self.learning_control) = (None, None);
+    }
+
+    /// The effect left (another may have its key now): so do its bindings.
+    pub(super) fn effect_gone(&mut self, bus: u32, key: u32) {
+        self.places_gone(|t| t.place() == BusRef::IdFx(bus, key));
+    }
+
+    pub(super) fn forget_bus(&mut self, bus: u32) {
+        self.places_gone(|t| t.place().bus() == BusRef::Id(bus));
+    }
+
+    fn places_gone(&mut self, gone: impl Fn(&ControlTarget) -> bool) {
+        self.controls.retain(|b| !gone(&b.target));
+        self.learning_control = self.learning_control.filter(|t| !gone(t));
     }
 }
 
@@ -53,6 +80,8 @@ impl Engine {
         if self.matrix.point(input, output).is_none() {
             return Err(EngineError::NoRoute(input, output));
         }
+        self.midi.stop_learning();
+        self.soundboard.cancel_learn();
         self.midi.learning = Some((input, output));
         Ok(())
     }
@@ -69,6 +98,7 @@ impl Engine {
     pub fn set_midi_binding(&mut self, b: MidiBinding) {
         let k = key(&b);
         self.midi.bindings.retain(|x| key(x) != k);
+        self.midi.controls.retain(|x| x.control != b.control());
         self.midi.last.remove(&k); // its route's value is sent on the next feedback
         self.midi.bindings.push(b);
         self.rigs.changed();
@@ -86,6 +116,157 @@ impl Engine {
 
     pub fn midi_bindings(&self) -> &[MidiBinding] {
         &self.midi.bindings
+    }
+
+    /// `target` with its bus by id and its effect by key; an error if it is
+    /// not there.
+    fn find_target(&mut self, target: &ControlTarget) -> Result<ControlTarget, String> {
+        Ok(match *target {
+            ControlTarget::Param { ref effect, param } => {
+                let (bus, key) = self.effect_ref(effect)?;
+                if !self.has_param(bus, key, param) {
+                    return Err(format!("effect {key} on insert bus {bus} has no parameter {param} to set"));
+                }
+                ControlTarget::Param { effect: BusRef::IdFx(bus, key), param }
+            }
+            ControlTarget::Macro { ref bus, index } => {
+                let bus = self.resolve_bus(bus).map_err(|e| e.to_string())?;
+                check_index(index)?;
+                ControlTarget::Macro { bus: BusRef::Id(bus), index }
+            }
+            ControlTarget::Bypass { ref effect } => {
+                let (bus, key) = self.effect_ref(effect)?;
+                ControlTarget::Bypass { effect: BusRef::IdFx(bus, key) }
+            }
+        })
+    }
+
+    /// `target` as the journal names it: its bus by send column.
+    pub fn saved_target(&self, target: &ControlTarget) -> Option<ControlTarget> {
+        let at = BusRef::At(self.bus_column(&target.place())?);
+        let fx = |r: &BusRef| Some(at.effect(r.key().or_else(|| self.saved_ref(r)?.key()).unwrap_or(0)));
+        Some(match target {
+            ControlTarget::Param { effect, param } => ControlTarget::Param { effect: fx(effect)?, param: *param },
+            ControlTarget::Macro { index, .. } => ControlTarget::Macro { bus: at, index: *index },
+            ControlTarget::Bypass { effect } => ControlTarget::Bypass { effect: fx(effect)? },
+        })
+    }
+
+    /// Waits for a control to bind to `target` (`None`: no longer).
+    pub fn learn_control(&mut self, target: Option<&ControlTarget>) -> Result<(), String> {
+        let target = target.map(|t| self.find_target(t)).transpose()?;
+        if target.is_some() {
+            self.midi.stop_learning();
+            self.soundboard.cancel_learn();
+        }
+        self.midi.learning_control = target;
+        Ok(())
+    }
+
+    pub fn control_learning(&self) -> Option<ControlTarget> {
+        self.midi.learning_control
+    }
+
+    /// Binds a control to `binding`'s target, and to nothing else.
+    pub fn set_control_binding(&mut self, binding: &ControlBinding) -> Result<(), String> {
+        let c = &binding.control;
+        if c.device.trim().is_empty() || !(1..=16).contains(&c.channel) || c.cc > 127 {
+            return Err("a control is a CC (0 to 127) on a channel (1 to 16) of a named MIDI input".into());
+        }
+        let target = self.find_target(&binding.target)?;
+        let routes = self.midi.bindings.len();
+        self.midi.bindings.retain(|b| b.control() != *c);
+        if self.midi.bindings.len() != routes {
+            self.rigs.changed();
+        }
+        self.midi.controls.retain(|b| b.control != *c);
+        // Its target's value is sent on the next feedback.
+        self.midi.last.remove(&(c.device.clone(), c.channel, c.cc));
+        self.midi.controls.push(ControlBinding { control: c.clone(), target });
+        Ok(())
+    }
+
+    pub fn remove_control_binding(&mut self, control: &MidiControl) -> Result<(), String> {
+        let before = self.midi.controls.len();
+        self.midi.controls.retain(|b| b.control != *control);
+        if self.midi.controls.len() == before {
+            return Err(format!(
+                "CC {} on channel {} of {} is not bound to an effect or a macro",
+                control.cc, control.channel, control.device
+            ));
+        }
+        Ok(())
+    }
+
+    /// The controls bound to something other than a route.
+    pub fn control_bindings(&self) -> &[ControlBinding] {
+        &self.midi.controls
+    }
+
+    /// Those bindings as journal records. They come after the effects.
+    pub fn control_commands(&self) -> Vec<Command> {
+        let saved = |b: &ControlBinding| {
+            let binding = ControlBinding { control: b.control.clone(), target: self.saved_target(&b.target)? };
+            Some(Command::SetControlBinding { binding })
+        };
+        self.midi.controls.iter().filter_map(saved).collect()
+    }
+
+    fn control_target(&self, control: &MidiControl) -> Option<ControlTarget> {
+        self.midi.controls.iter().find(|b| b.control == *control).map(|b| b.target)
+    }
+
+    /// Where a target is, as a position 0..=1.
+    fn target_position(&mut self, target: &ControlTarget) -> Option<f32> {
+        match *target {
+            ControlTarget::Param { effect: BusRef::IdFx(bus, key), param } => {
+                self.settable(bus, key, param).map(|q| q.position(q.value))
+            }
+            // One never touched is at 0.
+            ControlTarget::Macro { bus: BusRef::Id(bus), index } => {
+                Some(self.macros.get(bus, index).map_or(0.0, |m| m.value))
+            }
+            ControlTarget::Bypass { effect: BusRef::IdFx(bus, key) } => {
+                self.is_bypassed(bus, key).map(|on| if on { 1.0 } else { 0.0 })
+            }
+            _ => None, // kept by id and key
+        }
+    }
+
+    /// Moves what `control` is bound to, if not a route, to position `at`.
+    fn move_target(&mut self, control: &MidiControl, at: f32, out: &mut Vec<Command>) {
+        let Some(target) = self.control_target(control) else { return };
+        match target {
+            ControlTarget::Param { effect, param } => {
+                let BusRef::IdFx(bus, key) = effect else { return };
+                let Some(value) = self.turn(bus, key, param, at) else { return };
+                if let Some(bus) = self.saved_ref(&effect) {
+                    out.push(Command::SetParam { bus, param, value });
+                }
+            }
+            ControlTarget::Macro { bus, index } => {
+                if let (Ok(()), Some(at_column)) = (self.set_macro(&bus, index, at), self.bus_column(&bus)) {
+                    out.push(Command::SetMacro { bus: BusRef::At(at_column), index, value: at });
+                }
+            }
+            ControlTarget::Bypass { effect } => {
+                let BusRef::IdFx(bus, key) = effect else { return };
+                // A switch goes by the control's own travel, whatever its curve.
+                let bypass = self.raw_travel(control, at) >= 64;
+                if self.is_bypassed(bus, key) == Some(bypass) || self.set_effect_bypass(&effect, bypass).is_err() {
+                    return;
+                }
+                if let Some(bus) = self.saved_ref(&effect) {
+                    out.push(Command::SetEffectBypass { bus, bypass });
+                }
+            }
+        }
+    }
+
+    /// The CC a control has at position `at` of what it moves: through the
+    /// inverse of its curve.
+    fn raw_travel(&self, control: &MidiControl, at: f32) -> u8 {
+        (self.widgets.curve(control).invert(at) * 127.0).round().clamp(0.0, 127.0) as u8
     }
 
     /// The MIDI inputs open now (set by whoever owns the devices). A device
@@ -162,6 +343,12 @@ impl Engine {
 
     /// While learning: binds `control` and returns the binding to journal.
     fn midi_learned(&mut self, control: &Control) -> Option<Command> {
+        if let Some(target) = self.midi.learning_control.take() {
+            let control = MidiControl { device: control.0.clone(), channel: control.1, cc: control.2 };
+            self.set_control_binding(&ControlBinding { control: control.clone(), target }).ok()?;
+            let binding = ControlBinding { control, target: self.saved_target(&target)? };
+            return Some(Command::SetControlBinding { binding });
+        }
         let (input, output) = self.midi.learning.take()?;
         let (device, channel, cc) = control.clone();
         let binding = MidiBinding { device, channel, cc, input, output };
@@ -180,8 +367,10 @@ impl Engine {
     }
 
     /// Sets every route bound to `target` to position `at` (0..=1) through the
-    /// fader taper, keeping mute and phase; returns the journal records.
+    /// fader taper, keeping mute and phase, or whatever else it is bound to;
+    /// returns the journal records.
     pub(super) fn set_control(&mut self, target: &MidiControl, at: f32, out: &mut Vec<Command>) {
+        self.move_target(target, at, out);
         let mut changed = false;
         for (input, output) in self.control_routes(target) {
             let Some(cur) = self.matrix.point(input, output) else { continue };
@@ -203,13 +392,16 @@ impl Engine {
     /// The raw travel a control shows for a route value: the fader's CC
     /// through the inverse of the control's curve.
     fn control_cc(&self, control: &MidiControl, gain_db: f32, mute: bool) -> u8 {
-        let shown = f32::from(db_to_cc(gain_db, mute)) / 127.0;
-        (self.widgets.curve(control).invert(shown) * 127.0).round().clamp(0.0, 127.0) as u8
+        self.raw_travel(control, f32::from(db_to_cc(gain_db, mute)) / 127.0)
     }
 
     /// The value a control shows now, 0..=1: its route's fader position (0
-    /// when it is unbound, gone, muted or silent).
-    pub(super) fn control_value(&self, control: &MidiControl) -> f32 {
+    /// when it is unbound, gone, muted or silent), or where its parameter,
+    /// macro or bypass is.
+    pub(super) fn control_value(&mut self, control: &MidiControl) -> f32 {
+        if let Some(target) = self.control_target(control) {
+            return self.target_position(&target).unwrap_or(0.0);
+        }
         let Some(b) = self
             .midi
             .bindings
@@ -242,25 +434,41 @@ impl Engine {
                 self.midi.last.insert((moved.device.clone(), moved.channel, moved.cc), shown);
             }
         }
+        let at = self.control_target(&moved).and_then(|t| self.target_position(&t));
+        if let Some(at) = at {
+            let shown = self.raw_travel(&moved, at);
+            self.midi.last.insert((moved.device, moved.channel, moved.cc), shown);
+        }
         out
     }
 
-    /// The control changes to send so each bound control shows its route's
-    /// gain: only values that differ from what the control last had, through
+    /// The control changes to send so each bound control shows where its route's
+    /// gain, parameter, macro or bypass is: only values that differ from what the control last had, through
     /// the inverse of the control's curve (feedback is in raw travel).
     pub fn midi_feedback(&mut self) -> Vec<(String, [u8; 3])> {
-        let mut out = Vec::new();
+        let mut show = Vec::with_capacity(self.midi.bindings.len() + self.midi.controls.len());
         for b in &self.midi.bindings {
-            if self.midi.inputs_known && !self.midi.inputs.contains(&b.device) {
+            let Some(cur) = self.matrix.point(b.input, b.output) else { continue };
+            let control = b.control();
+            let v = self.control_cc(&control, cur.gain_db, cur.mute);
+            show.push((control, v));
+        }
+        for i in 0..self.midi.controls.len() {
+            let target = self.midi.controls[i].target;
+            let Some(at) = self.target_position(&target) else { continue };
+            let control = self.midi.controls[i].control.clone();
+            let v = self.raw_travel(&control, at);
+            show.push((control, v));
+        }
+        let mut out = Vec::new();
+        for (c, v) in show {
+            if self.midi.inputs_known && !self.midi.inputs.contains(&c.device) {
                 continue; // unplugged: brought in line when it returns
             }
-            let Some(cur) = self.matrix.point(b.input, b.output) else { continue };
-            let shown = f32::from(db_to_cc(cur.gain_db, cur.mute)) / 127.0;
-            let v = (self.widgets.curve(&b.control()).invert(shown) * 127.0).round().clamp(0.0, 127.0) as u8;
-            let k = key(b);
+            let k = (c.device.clone(), c.channel, c.cc);
             if self.midi.last.get(&k) != Some(&v) {
                 self.midi.last.insert(k, v);
-                out.push((b.device.clone(), [0xB0 | (b.channel.clamp(1, 16) - 1), b.cc & 0x7F, v]));
+                out.push((c.device, [0xB0 | (c.channel.clamp(1, 16) - 1), c.cc & 0x7F, v]));
             }
         }
         out
@@ -272,6 +480,15 @@ impl Engine {
     }
 
     pub(super) fn midi_command(&mut self, cmd: &Command) -> Response {
+        let bound = match cmd {
+            Command::LearnControl { target } => Some(self.learn_control(target.as_ref())),
+            Command::SetControlBinding { binding } => Some(self.set_control_binding(binding)),
+            Command::RemoveControlBinding { control } => Some(self.remove_control_binding(control)),
+            _ => None,
+        };
+        if let Some(r) = bound {
+            return r.map_or_else(Response::Error, |()| Response::Ok);
+        }
         let r = match cmd {
             Command::LearnMidi { input, output } => self.learn_midi(*input, *output),
             Command::CancelMidiLearn => {

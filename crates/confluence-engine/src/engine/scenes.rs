@@ -455,6 +455,7 @@ impl Engine {
         let duration = if instant { Duration::ZERO } else { Duration::from_millis(u64::from(scene.morph_ms)) };
         self.scenes.morph = Some(Morph { started: now, duration, routes, params });
         self.scenes.current = Some(scene.name);
+        self.macros_follow(&values);
         self.advance_morph(now);
         Ok(())
     }

@@ -32,11 +32,18 @@ fn record(id: u32, cmd: &Command) -> Envelope<Command> {
 pub fn collapse_params(cmds: Vec<Command>) -> Vec<Command> {
     use std::collections::HashSet;
     let mut seen: HashSet<(confluence_api::BusRef, u32)> = HashSet::new();
+    // A later move of the same macro sets the same parameters again, unless
+    // what it is linked to changed in between.
+    let mut macros: HashSet<(confluence_api::BusRef, u8)> = HashSet::new();
     let mut keep = vec![true; cmds.len()];
     for (i, c) in cmds.iter().enumerate().rev() {
         match c {
             // A later edit of the same parameter was already seen: this one is overridden.
             Command::SetParam { bus, param, .. } if !seen.insert((*bus, *param)) => keep[i] = false,
+            Command::SetMacro { bus, index, .. } if !macros.insert((*bus, *index)) => keep[i] = false,
+            Command::EditMacro { bus, .. } | Command::PutMacro { bus, .. } => {
+                macros.retain(|(b, _)| b.bus() != bus.bus());
+            }
             Command::LoadPlugin { bus, .. }
             | Command::LoadBuiltin { bus, .. }
             | Command::UnloadPlugin { bus }
@@ -45,8 +52,12 @@ pub fn collapse_params(cmds: Vec<Command>) -> Vec<Command> {
             | Command::MoveEffect { bus, .. }
             | Command::ClearChain { bus } => {
                 seen.retain(|(b, _)| b.bus() != bus.bus());
+                macros.retain(|(b, _)| b.bus() != bus.bus());
             }
-            Command::AddBus { .. } | Command::RemoveSlot { .. } => seen.clear(),
+            Command::AddBus { .. } | Command::RemoveSlot { .. } => {
+                seen.clear();
+                macros.clear();
+            }
             _ => {}
         }
     }
@@ -238,6 +249,18 @@ mod tests {
             set(BusRef::At(10), 5.0),
         ];
         assert_eq!(collapse_params(cmds.clone()), cmds[1..], "only an edit nothing happened after goes");
+    }
+
+    #[test]
+    fn runs_of_macro_moves_collapse_unless_their_links_changed() {
+        let bus = confluence_api::BusRef::At(8);
+        let turn = |index, value| Command::SetMacro { bus, index, value };
+        let set = Command::SetParam { bus, param: 1, value: 3.0 };
+        let edit = Command::EditMacro { bus, index: 0, name: None, links: Vec::new() };
+        let cmds =
+            vec![turn(0, 0.1), turn(1, 0.1), turn(0, 0.2), set.clone(), edit.clone(), turn(0, 0.3), turn(0, 0.4)];
+        // An edit can take a link from any macro of the bus.
+        assert_eq!(collapse_params(cmds), [turn(1, 0.1), turn(0, 0.2), set, edit, turn(0, 0.4)]);
     }
 
     #[test]

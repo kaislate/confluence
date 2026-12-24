@@ -1048,6 +1048,9 @@ mod tests {
             recall_safe: Default::default(),
             scene_routes: Default::default(),
             bus_chains: Vec::new(),
+            bus_controls: Vec::new(),
+            control_bindings: Vec::new(),
+            control_learning: None,
         }
     }
 

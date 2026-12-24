@@ -34,6 +34,7 @@ mod builtin;
 mod chains;
 mod colours;
 mod labels;
+pub(crate) mod macros;
 mod midi_map;
 mod monitor;
 mod racks;
@@ -197,6 +198,49 @@ pub enum EngineError {
     SoundDucking,
 }
 
+/// A parameter's value and where it can go.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ParamRange {
+    pub value: f64,
+    pub min: f64,
+    pub max: f64,
+    /// Whole numbers only.
+    pub stepped: bool,
+    pub read_only: bool,
+}
+
+impl ParamRange {
+    fn of(q: &ParamState) -> ParamRange {
+        ParamRange { value: q.value, min: q.min, max: q.max, stepped: q.stepped, read_only: q.read_only }
+    }
+
+    /// `value` as the parameter can take it.
+    pub fn fit(&self, value: f64) -> f64 {
+        // Not `clamp`, which panics on a range a plugin got wrong.
+        let v = value.max(self.min).min(self.max);
+        if self.stepped {
+            v.round()
+        } else {
+            v
+        }
+    }
+
+    /// The value `position` (0..=1) of the way from its lowest to its highest.
+    pub fn at(&self, position: f32) -> f64 {
+        self.fit(self.min + f64::from(position) * (self.max - self.min))
+    }
+
+    /// How far along the way `value` is, 0..=1.
+    pub fn position(&self, value: f64) -> f32 {
+        let at = (value - self.min) / (self.max - self.min);
+        if at.is_finite() {
+            at.clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        }
+    }
+}
+
 /// The engine's handle on the plugin of an insert bus (its audio side runs as
 /// the bus's [`Processor`]). Implemented by the engine process over the plugin
 /// host; tests use fakes.
@@ -207,6 +251,16 @@ pub trait PluginControl: Send {
     /// Parameters with their latest values and texts.
     fn params(&self) -> Vec<ParamState>;
     fn set_param(&mut self, id: u32, value: f64) -> Result<(), String>;
+    /// One parameter's value and range.
+    fn param(&self, id: u32) -> Option<ParamRange> {
+        self.params().iter().find(|q| q.id == id).map(ParamRange::of)
+    }
+    /// Moves a parameter to `value` for now. What the other methods say and
+    /// save of it stays the value it was set to, also when it is set
+    /// meanwhile; `None` puts that back.
+    fn modulate(&mut self, _id: u32, _value: Option<f64>) -> Result<(), String> {
+        Err(format!("{}'s parameters cannot be modulated", self.info().name))
+    }
     /// Takes in values the plugin reported itself; true if any changed.
     fn poll(&mut self) -> bool;
     fn save_state(&mut self) -> Result<Vec<u8>, String>;
@@ -448,6 +502,8 @@ pub struct Engine {
     scenes: scenes::Scenes,
     /// MIDI bindings and learn.
     midi: midi_map::Midi,
+    /// Macros and modulators on insert buses.
+    macros: macros::Macros,
     /// Saved MIDI rigs and the one in force.
     rigs: rigs::Rigs,
     /// Scaling curves and widget groups.
@@ -589,6 +645,7 @@ impl Engine {
             plugin_notices: std::collections::BTreeMap::new(),
             edits_held: std::collections::BTreeMap::new(),
             scenes: scenes::Scenes::default(),
+            macros: macros::Macros::default(),
             midi: midi_map::Midi::default(),
             rigs: rigs::Rigs::default(),
             widgets: widgets::Widgets::default(),
@@ -808,6 +865,7 @@ impl Engine {
         };
         let faults = Arc::new(AtomicU64::new(0));
         let id = self.next_id;
+        let level = self.macros.add_bus(id);
         let has_processor = processor.is_some();
         let first = processor.map(|p| Box::new(Effect::new(0, Some(p), Default::default(), 0, ch as usize)));
         let entry = Box::new(BusEntry {
@@ -817,6 +875,7 @@ impl Engine {
             channels: ch as usize,
             chain: Chain::new(first, ch as usize, self.cfg.block, self.cfg.sample_rate),
             faults: faults.clone(),
+            level,
             draining: false,
             suspended: false,
             drain_frames: 0,
@@ -824,6 +883,7 @@ impl Engine {
             drain_generation: 0,
         });
         if self.to_audio.try_send(AudioMsg::AddBus(entry)).is_err() {
+            self.macros.forget_bus(id);
             self.inputs.free(first_input, ch);
             self.outputs.free(first_output, ch);
             return Err(EngineError::Busy);
@@ -1151,6 +1211,7 @@ impl Engine {
         let now = std::time::Instant::now();
         self.advance_morph(now);
         self.advance_actions(now);
+        self.advance_modulators(now);
         self.matrix.tick();
         // Routes moved (a morph, a script): racks follow without a recall.
         self.reconcile_racks();
@@ -1705,9 +1766,14 @@ impl Engine {
                 .soundboard
                 .set_ducking(ducking, &mut self.to_audio, self.cfg.max_inputs)
                 .map_or_else(|e| Response::Error(e.to_string()), |()| Response::Ok),
-            Command::LearnSoundMidi { id } => {
-                self.soundboard.learn(id).map_or_else(|e| Response::Error(e.to_string()), |()| Response::Ok)
-            }
+            Command::LearnSoundMidi { id } => match self.soundboard.learn(id) {
+                Ok(()) => {
+                    // One thing learns at a time.
+                    self.midi.stop_learning();
+                    Response::Ok
+                }
+                Err(e) => Response::Error(e.to_string()),
+            },
             Command::CancelSoundMidiLearn => {
                 self.soundboard.cancel_learn();
                 Response::Ok
@@ -1719,7 +1785,14 @@ impl Engine {
             Command::SetColor { ref key, color } => {
                 self.colours.set(key, color).map_or_else(Response::Error, |()| Response::Ok)
             }
-            Command::LearnMidi { .. }
+            Command::SetMacro { .. }
+            | Command::EditMacro { .. }
+            | Command::PutMacro { .. }
+            | Command::PutModulator { .. } => self.macro_command(cmd),
+            Command::LearnControl { .. }
+            | Command::SetControlBinding { .. }
+            | Command::RemoveControlBinding { .. }
+            | Command::LearnMidi { .. }
             | Command::CancelMidiLearn
             | Command::SetMidiBinding { .. }
             | Command::RemoveMidiBinding { .. }
@@ -1952,6 +2025,7 @@ mod tests {
     use std::time::Instant;
 
     mod chains;
+    mod macros;
 
     fn small() -> (Engine, AudioEngine) {
         let mut cfg = EngineConfig::new(48_000.0, 64);
