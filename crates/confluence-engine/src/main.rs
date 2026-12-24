@@ -47,7 +47,7 @@ mod app {
     use confluence_engine::publish::{published_state, Publisher};
     use confluence_engine::rt::disable_power_throttling;
     use confluence_engine::undo::{self, History, Put};
-    use confluence_engine::{Engine, EngineConfig, PluginControl, PluginParts};
+    use confluence_engine::{Engine, EngineConfig, ParamRange, PluginControl, PluginParts};
     use confluence_net::discovery::{self, Announcement, Discovery, FakeDiscovery, LanDiscovery};
     use confluence_net::host::NetHost;
     use confluence_net::identity::{fingerprint_bytes, Identity};
@@ -282,6 +282,13 @@ mod app {
         fn set_param(&mut self, id: u32, value: f64) -> Result<(), String> {
             self.0.set_param(id, value)
         }
+        fn param(&self, id: u32) -> Option<ParamRange> {
+            let q = self.0.params().iter().find(|q| q.id == id)?;
+            Some(ParamRange { value: q.value, min: q.min, max: q.max, stepped: q.stepped, read_only: q.read_only })
+        }
+        fn modulate(&mut self, id: u32, value: Option<f64>) -> Result<(), String> {
+            self.0.modulate(id, value)
+        }
         fn poll(&mut self) -> bool {
             self.0.poll()
         }
@@ -421,6 +428,9 @@ mod app {
         st.midi_inputs = engine.midi_inputs().to_vec();
         st.midi_bindings = engine.midi_bindings().to_vec();
         st.midi_learning = engine.midi_learning();
+        st.bus_controls = engine.bus_controls();
+        st.control_bindings = engine.control_bindings().to_vec();
+        st.control_learning = engine.control_learning();
         st.midi_curves = engine.midi_curves();
         st.widget_groups = engine.widget_groups().to_vec();
         st.rigs = engine.rig_infos();
@@ -942,6 +952,7 @@ mod app {
                 if matches!(
                     cmd,
                     Command::LearnMidi { .. }
+                        | Command::LearnControl { .. }
                         | Command::CancelMidiLearn
                         | Command::ShowEditor { .. }
                         | Command::HideEditor { .. }
@@ -992,8 +1003,11 @@ mod app {
             .collect();
         out.extend(engine.plugin_commands());
         out.extend(engine.scene_commands());
+        // After the scenes: recalling the current one turns macros too.
+        out.extend(engine.macro_commands());
         out.extend(engine.rig_commands());
         out.extend(engine.midi_commands());
+        out.extend(engine.control_commands());
         out.extend(engine.widget_commands());
         out.extend(engine.action_commands());
         out.extend(engine.script_commands());
@@ -1264,7 +1278,8 @@ mod app {
                 if s.publisher.has_meter_subscribers() {
                     let frame = s.engine.meter_frame();
                     let effects = s.engine.effect_levels();
-                    s.publisher.meters(frame, effects);
+                    let modulated = s.engine.modulated_params();
+                    s.publisher.meters(frame, effects, modulated);
                 }
             }
             if now < next_tick {

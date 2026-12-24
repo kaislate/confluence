@@ -6,10 +6,11 @@
 //! change, so putting a thing back is running its record. Devices are not part
 //! of it: opening and closing drivers is not something to do on Ctrl+Z.
 
+use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use confluence_api::{BusRef, Command, EffectSource};
+use confluence_api::{BusRef, Command, EffectSource, MidiControl};
 
 use crate::engine::Engine;
 
@@ -33,12 +34,19 @@ pub enum Item {
     Bypass(u32, u32),
     /// A parameter, by bus, effect key and id.
     Param(u32, u32, u32),
+    /// A macro, by its bus and index. After the parameters: it is put back
+    /// without moving them.
+    Macro(u32, u8),
+    /// A modulator, by its bus and index.
+    Modulator(u32, u8),
     Color(String),
     Label(String),
     Point(u32, u32),
     Scene(String),
     RecallSafe,
     Binding(String, u8, u8),
+    /// A control bound to something on a bus: the bus, then the control.
+    Control(u32, MidiControl),
     Curve(String, u8, u8),
     Group(String),
     Rig(String),
@@ -148,8 +156,10 @@ pub fn capture(engine: &mut Engine, reach: Reach) -> Desk {
         }
     }
     let rest = [
+        engine.macro_commands(),
         engine.scene_commands(),
         engine.midi_commands(),
+        engine.control_commands(),
         engine.widget_commands(),
         engine.rig_commands(),
         engine.action_commands(),
@@ -175,6 +185,12 @@ fn item_of(c: &Command) -> Option<Item> {
         Command::PutSceneEffects { name, .. } => Item::Scene(name.clone()),
         Command::SetRecallSafe { .. } => Item::RecallSafe,
         Command::SetMidiBinding { binding: b } => Item::Binding(b.device.clone(), b.channel, b.cc),
+        Command::PutMacro { bus: BusRef::At(at), index, .. } => Item::Macro(*at, *index),
+        Command::PutModulator { bus: BusRef::At(at), index, .. } => Item::Modulator(*at, *index),
+        Command::SetControlBinding { binding: b } => match b.target.place().bus() {
+            BusRef::At(at) => Item::Control(at, b.control.clone()),
+            _ => return None,
+        },
         Command::SetMidiCurve { device, channel, cc, .. } => Item::Curve(device.clone(), *channel, *cc),
         Command::SetWidgetGroup { group } => Item::Group(group.name.clone()),
         Command::PutRig { rig } => Item::Rig(rig.name.clone()),
@@ -199,6 +215,9 @@ fn removal(item: &Item) -> Option<Command> {
         Item::Chain(at) => Command::ClearChain { bus: BusRef::At(at) },
         // They went with their effect.
         Item::Order(_) | Item::Bypass(..) | Item::Param(..) => return None,
+        Item::Macro(at, index) => Command::PutMacro { bus: BusRef::At(at), index, to: Default::default() },
+        Item::Modulator(at, index) => Command::PutModulator { bus: BusRef::At(at), index, to: None },
+        Item::Control(_, control) => Command::RemoveControlBinding { control },
         Item::Color(key) => Command::SetColor { key, color: None },
         Item::Label(key) => Command::SetLabel { key, name: None },
         Item::Point(input, output) => Command::RemovePoint { input, output },
@@ -331,6 +350,7 @@ impl Step {
             let bus_gone = before.contains_key(&Item::Bus(at)) != after.contains_key(&Item::Bus(at));
             let own = |i: &Item| match i {
                 Item::Bus(b) | Item::Chain(b) => *b == at,
+                Item::Macro(b, _) | Item::Modulator(b, _) | Item::Control(b, _) => *b == at,
                 Item::Point(..) | Item::Pad(_) => bus_gone,
                 _ => false,
             };
@@ -371,13 +391,22 @@ impl Step {
     /// was switched. Such steps in quick succession are one drag.
     fn is_travel(&self) -> bool {
         self.moves.iter().all(|(item, m)| {
-            let (Some(b), Some(a)) = (&m.before, &m.after) else { return matches!(item, Item::Color(_)) };
+            // One put back at 0 without a name or links leaves no record.
+            let (Some(b), Some(a)) = (&m.before, &m.after) else {
+                return matches!(item, Item::Color(_) | Item::Macro(..));
+            };
             match (&b[..], &a[..]) {
                 (
                     [Command::SetPoint { mute, invert, .. }],
                     [Command::SetPoint { mute: mute2, invert: invert2, .. }],
                 ) => (mute, invert) == (mute2, invert2),
-                _ => matches!(item, Item::Param(..) | Item::Color(_) | Item::Pad(_) | Item::Ducking | Item::Tail),
+                ([Command::PutModulator { to: Some(b), .. }], [Command::PutModulator { to: Some(a), .. }]) => {
+                    b.on == a.on && b.links.len() == a.links.len()
+                }
+                _ => matches!(
+                    item,
+                    Item::Param(..) | Item::Macro(..) | Item::Color(_) | Item::Pad(_) | Item::Ducking | Item::Tail
+                ),
             }
         })
     }
@@ -397,12 +426,19 @@ impl History {
         let redone = !self.undone.is_empty();
         self.undone.clear();
         if let Some(last) = self.done.last_mut().filter(|_| !redone) {
-            let same = last.label == step.label && last.moves.keys().eq(step.moves.keys());
+            // A macro reaches the end of one parameter's travel before another's.
+            let one_macro = |s: &Step| s.moves.keys().find(|i| matches!(i, Item::Macro(..))).cloned();
+            let same = last.label == step.label
+                && (last.moves.keys().eq(step.moves.keys())
+                    || one_macro(last).is_some_and(|m| one_macro(&step) == Some(m)));
             if same && now.saturating_duration_since(last.at) < RUN && last.is_travel() && step.is_travel() {
                 last.at = now;
                 for (item, m) in step.moves {
-                    if let Some(l) = last.moves.get_mut(&item) {
-                        l.after = m.after;
+                    match last.moves.entry(item) {
+                        Entry::Occupied(mut l) => l.get_mut().after = m.after,
+                        Entry::Vacant(l) => {
+                            l.insert(m);
+                        }
                     }
                 }
                 return;
@@ -468,6 +504,10 @@ pub fn label(cmd: &Command) -> String {
         Command::SetSlotColor { .. } | Command::SetColor { .. } => "colour".into(),
         Command::SetSlotLabel { .. } | Command::SetLabel { .. } => "rename".into(),
         Command::SetMidiBinding { .. } | Command::RemoveMidiBinding { .. } => "MIDI binding".into(),
+        Command::SetControlBinding { .. } | Command::RemoveControlBinding { .. } => "MIDI binding".into(),
+        Command::SetMacro { .. } => "macro".into(),
+        Command::EditMacro { .. } | Command::PutMacro { .. } => "macro setup".into(),
+        Command::PutModulator { .. } => "modulator".into(),
         Command::SetMidiCurve { .. } | Command::RemoveMidiCurve { .. } => "MIDI curve".into(),
         Command::SetWidgetGroup { .. } | Command::RemoveWidgetGroup { .. } => "fader group".into(),
         Command::RecallRig { name } => named("recall of rig", name),
@@ -639,6 +679,98 @@ mod tests {
                 assert_eq!(&b.desk(), want);
             }
         }
+    }
+
+    #[test]
+    fn macros_modulators_and_their_controls_go_back_and_forth_exactly() {
+        use confluence_api::{
+            ControlBinding, ControlTarget, LfoShape, MacroLink, MidiBinding, ModLink, ModSource, Modulator,
+        };
+        let mut b = Bench::new();
+        let (bus, fx) = (BusRef::At(0), |key| BusRef::AtFx(0, key));
+        let insert = |name: &str| {
+            let source = EffectSource::Builtin { name: name.into() };
+            Command::InsertEffect { bus, position: 9, source, key: None }
+        };
+        let link = |key, param, to| MacroLink { key, param, from: 0.0, to };
+        let edit = |index, links| Command::EditMacro { bus, index, name: Some(format!("M{index}")), links };
+        let turn = |index, value| Command::SetMacro { bus, index, value };
+        let modulator = |rate_hz| {
+            let source = ModSource::Lfo { shape: LfoShape::Sine, rate_hz, phase: 0.0 };
+            let links = vec![ModLink { key: 1, param: 0, depth: 0.5 }];
+            Command::PutModulator { bus, index: 1, to: Some(Modulator { on: true, source, links }) }
+        };
+        let control = |cc| MidiControl { device: "Pad".into(), channel: 1, cc };
+        let bind = |cc, target| Command::SetControlBinding { binding: ControlBinding { control: control(cc), target } };
+        let route = MidiBinding { device: "Pad".into(), channel: 1, cc: 1, input: 0, output: 1 };
+        let steps = [
+            Command::AddBus { name: "FX".into(), channels: 2, first_input: Some(0), first_output: Some(0) },
+            insert("limiter"),
+            insert("tremolo"),
+            edit(0, vec![link(0, 0, 1.0), link(1, 1, 0.5)]),
+            turn(0, 0.5),
+            // Takes a link from the other macro.
+            edit(1, vec![link(1, 1, 1.0)]),
+            turn(1, 1.0),
+            turn(0, 0.0),
+            modulator(1.0),
+            modulator(2.0),
+            Command::SetMidiBinding { binding: route },
+            // The control leaves its route for the macro.
+            bind(1, ControlTarget::Macro { bus, index: 0 }),
+            bind(2, ControlTarget::Param { effect: fx(1), param: 0 }),
+            bind(2, ControlTarget::Bypass { effect: fx(0) }),
+            Command::SaveScene { name: "Verse".into(), morph_ms: 0 },
+            turn(0, 0.75),
+            Command::RecallScene { name: "Verse".into() },
+            // Its links and bindings go with an effect, and come back with it.
+            Command::UnloadPlugin { bus: fx(0) },
+            Command::LoadBuiltin { bus: fx(1), name: "equalizer".into() },
+            Command::RemoveControlBinding { control: control(1) },
+            Command::PutModulator { bus, index: 1, to: None },
+            Command::ClearChain { bus },
+        ];
+        let mut desks = vec![b.desk()];
+        for c in steps {
+            b.run(c.clone());
+            desks.push(b.desk());
+            assert_ne!(desks[desks.len() - 1], desks[desks.len() - 2], "{c:?} did something");
+        }
+        let id = b.engine.resolve_bus(&bus).unwrap();
+        b.run(Command::RemoveSlot { id });
+        desks.push(b.desk());
+        for _ in 0..2 {
+            for (i, want) in desks.iter().enumerate().rev().skip(1) {
+                assert!(b.step(true));
+                assert_eq!(&b.desk(), want, "back to {i}");
+            }
+            for (i, want) in desks.iter().enumerate().skip(1) {
+                assert!(b.step(false));
+                assert_eq!(&b.desk(), want, "forth to {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_drag_of_a_macro_is_one_step_whatever_it_reaches() {
+        use confluence_api::MacroLink;
+        let mut b = Bench::new();
+        let bus = BusRef::At(0);
+        b.run(Command::AddBus { name: "FX".into(), channels: 2, first_input: Some(0), first_output: Some(0) });
+        b.run(Command::LoadBuiltin { bus, name: "tremolo".into() });
+        // The depth, and a choice that moves only now and then.
+        let links = [1, 2].map(|param| MacroLink { key: 0, param, from: 0.0, to: 1.0 }).to_vec();
+        b.run(Command::EditMacro { bus, index: 0, name: None, links });
+        let before = b.desk();
+        for i in 1..=20 {
+            b.run_after(Command::SetMacro { bus, index: 0, value: i as f32 / 20.0 }, 30);
+        }
+        let after = b.desk();
+        assert_eq!(b.history.undo_label().as_deref(), Some("macro"));
+        b.step(true);
+        assert_eq!(b.desk(), before);
+        b.step(false);
+        assert_eq!(b.desk(), after);
     }
 
     #[test]

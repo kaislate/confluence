@@ -846,12 +846,13 @@ fn knob_textures(ctx: &egui::Context, px: usize, panel: Color32, s: &GearSkin) -
 }
 
 /// A point on the value arc: 0 at 135° (bottom-left), 1 at 405° (bottom-right).
-fn arc_point(c: Pos2, r: f32, v: f32) -> Pos2 {
+pub fn arc_point(c: Pos2, r: f32, v: f32) -> Pos2 {
     let a = (135.0 + 270.0 * v).to_radians();
     c + Vec2::new(a.cos(), a.sin()) * r
 }
 
-fn arc(p: &Painter, c: Pos2, r: f32, from: f32, to: f32, stroke: Stroke) {
+/// The part of the value arc between two positions.
+pub fn arc(p: &Painter, c: Pos2, r: f32, from: f32, to: f32, stroke: Stroke) {
     if to <= from {
         return;
     }

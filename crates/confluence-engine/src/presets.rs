@@ -9,7 +9,9 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use confluence_api::{ChainPresetInfo, EffectPresetInfo, PluginInfo, MAX_CHAIN, MAX_PRESET_NAME};
+use confluence_api::{
+    BusControls, ChainPresetInfo, EffectPresetInfo, Macro, Modulator, PluginInfo, MAX_CHAIN, MAX_PRESET_NAME,
+};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -57,6 +59,40 @@ struct ChainFile {
     format: u32,
     name: String,
     effects: Vec<SavedEffect>,
+    /// The bus's macros and modulators. A file from before they existed has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    controls: Option<SavedControls>,
+}
+
+/// The macros and modulators that are set, by index. The key in a link is the
+/// place of its effect in the file, counted from 0.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct SavedControls {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    macros: BTreeMap<usize, Macro>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    modulators: BTreeMap<usize, Modulator>,
+}
+
+impl SavedControls {
+    fn new(c: &BusControls) -> SavedControls {
+        let macros = c.macros.iter().cloned().enumerate().filter(|(_, m)| *m != Macro::default());
+        let modulators = c.modulators.iter().cloned().enumerate().filter_map(|(i, m)| Some((i, m?)));
+        SavedControls { macros: macros.collect(), modulators: modulators.collect() }
+    }
+
+    fn controls(self) -> Result<BusControls, String> {
+        let mut c = BusControls::new(0);
+        for (i, m) in self.macros {
+            m.check()?;
+            *c.macros.get_mut(i).ok_or_else(|| format!("there is no macro {i}"))? = m;
+        }
+        for (i, m) in self.modulators {
+            m.check()?;
+            *c.modulators.get_mut(i).ok_or_else(|| format!("there is no modulator {i}"))? = Some(m);
+        }
+        Ok(c)
+    }
 }
 
 impl SavedEffect {
@@ -192,21 +228,25 @@ impl Presets {
         out
     }
 
-    pub fn chain(&self, name: &str) -> Result<Vec<EffectSetup>, String> {
-        let effects = match factory::CHAINS.iter().find(|c| same(c.name, name)) {
-            Some(c) => c.saved(),
+    /// A chain's effects, in order, and the macros and modulators that go with
+    /// them (`None`: it says nothing about those), linked to effects by their
+    /// places in the chain.
+    pub fn chain(&self, name: &str) -> Result<(Vec<EffectSetup>, Option<BusControls>), String> {
+        let (effects, controls) = match factory::CHAINS.iter().find(|c| same(c.name, name)) {
+            Some(c) => (c.saved(), None),
             None => {
                 let file = self.chain_files().into_iter().find(|(_, f)| same(&f.name, name));
-                file.ok_or_else(|| no_preset(name))?.1.effects
+                let file = file.ok_or_else(|| no_preset(name))?.1;
+                (file.effects, file.controls.map(SavedControls::controls).transpose()?)
             }
         };
         if effects.len() > MAX_CHAIN {
             return Err(format!("{name} has more than {MAX_CHAIN} effects"));
         }
-        effects.iter().map(SavedEffect::setup).collect()
+        Ok((effects.iter().map(SavedEffect::setup).collect::<Result<_, _>>()?, controls))
     }
 
-    pub fn save_chain(&self, name: &str, setups: &[EffectSetup]) -> Result<(), String> {
+    pub fn save_chain(&self, name: &str, setups: &[EffectSetup], controls: &BusControls) -> Result<(), String> {
         let name = check_name(name)?;
         if setups.is_empty() {
             return Err("this bus has no effects to save".into());
@@ -216,7 +256,8 @@ impl Presets {
         }
         let old = self.chain_files().into_iter().find(|(_, f)| same(&f.name, &name));
         let path = old.map_or_else(|| self.dir.join("chains").join(file_name(&name, "")), |(p, _)| p);
-        write(&path, &ChainFile { format: FORMAT, name, effects: setups.iter().map(SavedEffect::new).collect() })
+        let effects = setups.iter().map(SavedEffect::new).collect();
+        write(&path, &ChainFile { format: FORMAT, name, effects, controls: Some(SavedControls::new(controls)) })
     }
 
     pub fn delete_chain(&self, name: &str) -> Result<(), String> {
@@ -393,8 +434,8 @@ mod tests {
     fn a_chain_preset_keeps_order_settings_and_bypass() {
         let (_dir, p) = presets();
         let chain = [builtin("limiter", &[(0, 3.0)]), plugin()];
-        p.save_chain("Both", &chain).unwrap();
-        let got = p.chain("both").unwrap();
+        p.save_chain("Both", &chain, &BusControls::new(0)).unwrap();
+        let (got, _) = p.chain("both").unwrap();
         assert_eq!(got.len(), 2);
         assert_eq!(got[0].values[0], (0, 3.0));
         assert_eq!(got[1], plugin());
@@ -402,7 +443,37 @@ mod tests {
         assert_eq!(listed.effects, ["Limiter", "Verb"]);
         p.delete_chain("Both").unwrap();
         assert!(p.chain("Both").is_err());
-        assert!(p.save_chain("Nothing", &[]).is_err());
+        assert!(p.save_chain("Nothing", &[], &BusControls::new(0)).is_err());
+    }
+
+    #[test]
+    fn a_chain_preset_carries_macros_and_modulators_and_an_older_one_loads_without() {
+        use confluence_api::{LfoShape, MacroLink, ModLink, ModSource};
+        let (dir, p) = presets();
+        let mut c = BusControls::new(0);
+        let link = MacroLink { key: 0, param: 0, from: 0.2, to: 0.7 };
+        c.macros[3] = Macro { name: Some("Push".into()), value: 0.5, links: vec![link] };
+        let source = ModSource::Lfo { shape: LfoShape::Saw, rate_hz: 1.5, phase: 0.25 };
+        c.modulators[1] = Some(Modulator { on: true, source, links: vec![ModLink { key: 0, param: 0, depth: -0.1 }] });
+        let chain = [builtin("limiter", &[(0, 3.0)])];
+        p.save_chain("Mine", &chain, &c).unwrap();
+        assert_eq!(p.chain("Mine").unwrap().1, Some(c));
+
+        let folder = dir.path().join(DIR).join("chains");
+        let path = std::fs::read_dir(&folder).unwrap().next().unwrap().unwrap().path();
+        let mut file: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let mut write = |change: &dyn Fn(&mut serde_json::Value)| {
+            change(&mut file);
+            std::fs::write(&path, serde_json::to_vec(&file).unwrap()).unwrap();
+        };
+        write(&|f| f["controls"]["macros"]["3"]["value"] = 9.0.into());
+        assert!(p.chain("Mine").is_err(), "a value out of range");
+        write(&|f| {
+            f.as_object_mut().unwrap().remove("controls");
+        });
+        let (effects, controls) = p.chain("Mine").unwrap();
+        assert_eq!((effects.len(), controls), (1, None), "a file from before macros");
+        assert_eq!(p.chain(factory::CHAINS[0].name).unwrap().1, None);
     }
 
     #[test]
@@ -415,18 +486,18 @@ mod tests {
         }
         assert_ne!(file_name("a b", ""), file_name("a-b", ""), "names that read alike still get their own files");
         let (dir, p) = presets();
-        p.save_chain("../../evil", &[plugin()]).unwrap();
+        p.save_chain("../../evil", &[plugin()], &BusControls::new(0)).unwrap();
         assert!(p.chain("../../evil").is_ok());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "nothing outside the folder");
-        assert!(p.save_chain(" ", &[plugin()]).is_err());
-        assert!(p.save_chain(&"w".repeat(65), &[plugin()]).is_err());
-        assert!(p.save_chain("a\nb", &[plugin()]).is_err());
+        assert!(p.save_chain(" ", &[plugin()], &BusControls::new(0)).is_err());
+        assert!(p.save_chain(&"w".repeat(65), &[plugin()], &BusControls::new(0)).is_err());
+        assert!(p.save_chain("a\nb", &[plugin()], &BusControls::new(0)).is_err());
     }
 
     #[test]
     fn a_damaged_file_is_left_out_and_left_alone() {
         let (dir, p) = presets();
-        p.save_chain("Good", &[plugin()]).unwrap();
+        p.save_chain("Good", &[plugin()], &BusControls::new(0)).unwrap();
         let bad = dir.path().join(DIR).join("chains").join("bad.json");
         std::fs::write(&bad, "{ nonsense").unwrap();
         assert_eq!(p.chains().iter().filter(|c| !c.factory).count(), 1);
@@ -455,8 +526,8 @@ mod tests {
         for c in factory::CHAINS {
             assert!((1..=MAX_CHAIN).contains(&c.effects.len()));
             c.effects.iter().for_each(|(effect, values)| check(effect, values));
-            assert_eq!(p.chain(c.name).unwrap().len(), c.effects.len());
-            assert!(p.save_chain(c.name, &[plugin()]).unwrap_err().contains("factory"));
+            assert_eq!(p.chain(c.name).unwrap().0.len(), c.effects.len());
+            assert!(p.save_chain(c.name, &[plugin()], &BusControls::new(0)).unwrap_err().contains("factory"));
             assert!(p.delete_chain(c.name).unwrap_err().contains("factory"));
         }
         let mut names: Vec<_> = p.effects(None).into_iter().map(|i| (i.effect, i.name)).collect();

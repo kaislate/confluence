@@ -26,6 +26,7 @@ use crate::notify::Notes;
 use crate::pending::Pending;
 use crate::shell;
 use crate::skin::Look;
+use crate::wires::WireKey;
 use crate::zone::Zone;
 
 /// eframe storage key for the inspector's open state.
@@ -271,6 +272,8 @@ pub struct ConfluenceApp {
     param_pending: HashMap<(u32, u32), f64>,
     /// The same for the effects of a chain: by bus, key and parameter.
     fx_pending: HashMap<(u32, u32, u32), f64>,
+    /// Edits of macros and modulators the engine has not answered yet.
+    wires_pending: std::collections::BTreeMap<WireKey, Command>,
     /// A bus whose plugin is being loaded.
     plugin_loading: Option<u32>,
     scene_bar: crate::scenes::SceneBar,
@@ -420,6 +423,7 @@ impl ConfluenceApp {
             picker: None,
             param_pending: HashMap::new(),
             fx_pending: HashMap::new(),
+            wires_pending: Default::default(),
             plugin_loading: None,
             scene_bar: crate::scenes::SceneBar::default(),
             actions_open: false,
@@ -479,6 +483,11 @@ impl ConfluenceApp {
                 self.fx_pending.insert((bus, key, param), value);
             }
             Edit::ShowEditor { .. } | Edit::Fx(Command::ShowEditor { .. }) => allow_engine_to_the_front(),
+            Edit::Fx(ref c) => {
+                if let Some(k) = WireKey::of(c) {
+                    self.wires_pending.insert(k, c.clone());
+                }
+            }
             _ => {}
         }
         if let Some(bus) = loads_into(&edit) {
@@ -643,6 +652,11 @@ impl ConfluenceApp {
         if let Edit::SetFxParam { bus, key, param, value } = edit {
             if self.fx_pending.get(&(*bus, *key, *param)) == Some(value) {
                 self.fx_pending.remove(&(*bus, *key, *param));
+            }
+        }
+        if let Edit::Fx(c) = edit {
+            if let Some(k) = WireKey::of(c).filter(|k| self.wires_pending.get(k) == Some(c)) {
+                self.wires_pending.remove(&k);
             }
         }
         if loads_into(edit).is_some_and(|bus| self.plugin_loading == Some(bus)) {
@@ -1502,6 +1516,9 @@ impl ConfluenceApp {
                     meters: view.meters.as_ref(),
                     pending: &self.param_pending,
                     fx_pending: &self.fx_pending,
+                    wires_pending: &self.wires_pending,
+                    macros: view.capabilities.contains(&Capability::Macros),
+                    modulated: &view.modulated,
                     effect_levels: &view.effect_levels,
                     chains: view.capabilities.contains(&Capability::EffectChains),
                     loading: self.plugin_loading,

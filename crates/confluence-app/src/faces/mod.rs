@@ -21,7 +21,7 @@ pub mod travel;
 
 use std::borrow::Cow;
 
-use confluence_api::{EffectPresetInfo, ParamState, PluginStatus};
+use confluence_api::{Command, ControlTarget, EffectPresetInfo, ParamState, PluginStatus};
 use confluence_builtin::EffectInfo;
 use eframe::egui::{
     self, Align2, Color32, ColorImage, CornerRadius, Id, Mesh, Painter, Pos2, Rect, Sense, Shape, Stroke,
@@ -35,6 +35,7 @@ use crate::gear::motion::Motion;
 use crate::gear::paint;
 use crate::gear::skins::{self, GearSkin, RED};
 use crate::presets_menu::{self, PresetAct};
+use crate::wires::{self, On, Wires};
 
 /// The rack ears either side of a plate, its header, and the margin round
 /// its body.
@@ -62,6 +63,8 @@ pub struct Unit<'a> {
     pub editor_open: bool,
     /// Its place in a chain (`None`: an engine whose buses hold one effect).
     pub place: Option<Place<'a>>,
+    /// What else can move its parameters (`None`: this engine has none of it).
+    pub wires: Option<Wires<'a>>,
 }
 
 /// A unit's place in its bus's chain, and what can be done with it there.
@@ -107,6 +110,8 @@ pub enum Change {
     Move(usize),
     Duplicate,
     Preset(PresetAct),
+    /// Ties a control to a macro, a modulator or a MIDI control, or unties it.
+    Wire(Command),
 }
 
 /// What a faceplate keeps from frame to frame.
@@ -197,7 +202,8 @@ pub fn show(
         Rect::from_min_size(r.min + Vec2::new(EAR + PAD, HEAD), Vec2::new(body_width(width), r.height() - HEAD - PAD));
     memory.hands.touched = None;
     let Memory { pulse, curves, hands, page, search, naming } = memory;
-    let mut desk = Desk { skin: &skin, accent, motion: bench.motion, hands, out: &mut out, id };
+    let wires = unit.wires.map(|w| (w, On::Effect(unit.key.1)));
+    let mut desk = Desk { skin: &skin, accent, motion: bench.motion, hands, out: &mut out, id, wires };
     match unit.plan() {
         Some(plan) if !unit.params.is_empty() => {
             let a = unit.arranged(plan, body.width());
@@ -336,7 +342,9 @@ fn header(
     if room > 260.0 {
         let w = (room * 0.30).clamp(110.0, 176.0);
         let display = Rect::from_min_max(Pos2::new(x - w, y - 11.0), Pos2::new(x, y + 11.0));
+        let learning = unit.wires.is_some_and(|w| w.learns_on(unit.key.1));
         let (text, ink) = match (touched.and_then(|id| unit.params.iter().find(|p| p.id == id)), unit.status) {
+            _ if learning => ("Move a MIDI control".into(), unit.accent()),
             (Some(p), _) => (format!("{} {}", p.name, p.text), unit.accent()),
             (None, _) if unit.bypassed() => ("Bypassed".into(), paint::alpha(unit.accent(), 0.6)),
             (None, PluginStatus::Running) if unit.latency == 0 => {
@@ -401,13 +409,22 @@ fn place(ui: &mut Ui, unit: &Unit, p: &Place, roomy: bool, naming: &mut String, 
         .collect();
     let can_save = *unit.status == PluginStatus::Running;
     out.extend(presets_menu::show(&presets, &items, can_save, naming).map(Change::Preset));
-    if paint::pill_latched(ui, "On", &format!("{} on", unit.name), !p.bypassed, s).clicked() {
+    let on = paint::pill_latched(ui, "On", &format!("{} on", unit.name), !p.bypassed, s);
+    if on.clicked() {
         out.push(Change::Bypass(!p.bypassed));
+    }
+    if let Some(w) = &unit.wires {
+        let mut done = Vec::new();
+        on.context_menu(|ui| {
+            ui.label(egui::RichText::new("Bypass").small().weak());
+            wires::midi_menu(ui, w, ControlTarget::Bypass { effect: w.effect(unit.key.1) }, &mut done);
+        });
+        out.extend(done.into_iter().map(Change::Wire));
     }
 }
 
 /// A group's engraved title between two rules.
-fn title(p: &Painter, r: Rect, text: &str, s: &GearSkin) {
+pub fn title(p: &Painter, r: Rect, text: &str, s: &GearSkin) {
     if text.is_empty() {
         return;
     }
@@ -432,7 +449,7 @@ fn title(p: &Painter, r: Rect, text: &str, s: &GearSkin) {
 }
 
 /// A line cut into the plate.
-fn engraved(p: &Painter, a: Pos2, b: Pos2, s: &GearSkin) {
+pub fn engraved(p: &Painter, a: Pos2, b: Pos2, s: &GearSkin) {
     let across = if a.y == b.y { Vec2::new(0.0, 1.0) } else { Vec2::new(1.0, 0.0) };
     p.line_segment([a, b], Stroke::new(1.0, Color32::from_black_alpha(if s.light() { 60 } else { 110 })));
     p.line_segment([a + across, b + across], Stroke::new(1.0, Color32::from_white_alpha((10.0 + 90.0 * s.hl) as u8)));

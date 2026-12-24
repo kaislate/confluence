@@ -1200,6 +1200,19 @@ fn render_change(c: &Change) -> String {
         Change::EffectParamChanged { bus, key, id, text, .. } => {
             format!("bus #{bus} effect {key}: parameter {id} = {text}")
         }
+        Change::BusControlsSet(c) => format!(
+            "bus #{}: {} macros linked, {} modulators",
+            c.bus,
+            c.macros.iter().filter(|m| !m.links.is_empty()).count(),
+            c.modulators.iter().flatten().count()
+        ),
+        Change::BusControlsRemoved { bus } => format!("bus #{bus}: no macros or modulators"),
+        Change::MacroMoved { bus, index, value } => format!("bus #{bus}: macro {} at {value:.2}", index + 1),
+        Change::ControlBindingsChanged(bindings, learning) => format!(
+            "MIDI: {} controls on effects and macros{}",
+            bindings.len(),
+            if learning.is_some() { ", learning" } else { "" }
+        ),
         Change::BusPluginRemoved { bus } => format!("bus #{bus}: plugin removed"),
         Change::MidiChanged(inputs, bindings, learning) => format!(
             "MIDI: {} inputs, {} bindings{}",
@@ -1259,7 +1272,7 @@ fn render_change(c: &Change) -> String {
 /// One line per change; telemetry is shown separately (once a second).
 fn render_event(e: &Event) -> Option<String> {
     match e {
-        Event::Meters(_) | Event::EffectMeters(_) => None,
+        Event::Meters(_) | Event::EffectMeters(_) | Event::Modulated(_) => None,
         Event::Changed { version, changes } => {
             Some(changes.iter().map(|c| format!("v{version}  {}", render_change(c))).collect::<Vec<_>>().join("\n"))
         }
@@ -1580,6 +1593,9 @@ v7  slot #3 removed"
             undo: Default::default(),
             redo: Default::default(),
             bus_chains: Vec::new(),
+            bus_controls: Vec::new(),
+            control_bindings: Vec::new(),
+            control_learning: None,
         };
         let text = render_midi(&st);
         assert!(text.contains("nanoKONTROL2"), "{text}");
