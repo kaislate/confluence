@@ -955,6 +955,7 @@ impl ConfluenceApp {
             crate::gear::apply_visuals(&ctx, &self.skin());
             self.styled_for = Some(self.finish);
         }
+        crate::gear::lit::begin(&ctx, if self.skin().light() { 0.55 } else { 1.0 });
         self.motion.begin_frame(&ctx);
         self.housekeeping(&ctx, now);
         let view = self.view.clone();

@@ -203,6 +203,10 @@ pub fn harness(app: ConfluenceApp) -> Harness<'static, ConfluenceApp> {
 /// One frame as eframe runs it: `logic`, then `ui`.
 fn frame(ui: &mut eframe::egui::Ui, app: &mut ConfluenceApp) {
     let ctx = ui.ctx().clone();
+    // Pictures are lit, as the window is.
+    if std::env::var_os("UPDATE_SNAPSHOTS").is_some() {
+        confluence_app::gear::lit::enable(&ctx, eframe::egui_wgpu::wgpu::TextureFormat::Rgba8Unorm, 1);
+    }
     app.tick(&ctx);
     app.draw(ui);
 }

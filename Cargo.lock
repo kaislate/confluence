@@ -1142,6 +1142,7 @@ dependencies = [
 name = "confluence-app"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
  "confluence-api",
  "confluence-builtin",
  "confluence-client",

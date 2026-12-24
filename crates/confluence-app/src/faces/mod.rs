@@ -32,8 +32,8 @@ use self::controls::{Desk, Hands};
 use self::glass::{Curves, Glass, Pulse};
 use self::plan::Plan;
 use crate::gear::motion::Motion;
-use crate::gear::paint;
 use crate::gear::skins::{self, GearSkin, RED};
+use crate::gear::{lit, paint};
 use crate::presets_menu::{self, PresetAct};
 use crate::wires::{self, On, Wires};
 
@@ -458,6 +458,27 @@ pub fn engraved(p: &Painter, a: Pos2, b: Pos2, s: &GearSkin) {
 /// The metal of a rack unit: its face, brushed along its height, the bevel
 /// round it and an ear with two screws at each end.
 pub fn plate(p: &Painter, r: Rect, s: &GearSkin) {
+    if lit::on(p.ctx()) {
+        let mut b = lit::Batch::new();
+        b.shadow(r, 5.0, 14.0, Vec2::new(4.0, 9.0), 0.8);
+        let m = lit::Material { metal: 0.72, rough: 0.40, ..lit::Material::brushed(s.p2) };
+        b.slab(r, 5.0, 4.0, 3.4, m);
+        for (x, dir) in [(r.left() + EAR, 1.0), (r.right() - EAR, -1.0)] {
+            let slot = Rect::from_min_max(Pos2::new(x - 0.9, r.top() + 5.0), Pos2::new(x + 0.9, r.bottom() - 5.0));
+            b.recess(slot, 0.9, 2.0, lit::Material::matte(skins::shift(s.p3, -0.5)));
+            for (i, y) in [r.top() + 17.0, r.bottom() - 17.0].into_iter().enumerate() {
+                let c = Pos2::new(x - dir * EAR / 2.0, y);
+                b.recess(
+                    Rect::from_center_size(c, Vec2::splat(15.0)),
+                    7.5,
+                    2.5,
+                    lit::Material::matte(skins::shift(s.p3, -0.3)),
+                );
+                b.screw(c, 5.2, 0.5 + x * 0.013 + i as f32 * 1.1);
+            }
+        }
+        return b.paint(p);
+    }
     let round = CornerRadius::same(5);
     let shadow =
         egui::Shadow { offset: [0, 3], blur: 9, spread: 0, color: Color32::from_black_alpha((s.sh * 200.0) as u8) };
