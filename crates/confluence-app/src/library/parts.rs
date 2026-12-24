@@ -71,7 +71,7 @@ pub fn pane(b: &mut Batch, r: Rect, radius: f32, color: Color32, st: &Stand, s: 
     if st.on > 0.0 {
         b.glow(r, radius, 7.0 + 12.0 * lift, color, (0.12 + 0.25 * lift + 0.4 * st.wave) * seen);
         // Light on its neighbours.
-        b.glow(r, radius, 48.0, color, 0.20 * st.hover);
+        b.glow(r, radius, 48.0, color, 0.12 * st.hover);
     }
     // Colour deepens toward black, never toward white.
     let body = mix(color, Color32::BLACK, (0.62 - 0.14 * st.hover + 0.22 * st.dim - 0.3 * st.wave.min(1.0)).max(0.0));
@@ -119,7 +119,11 @@ pub fn sign(p: &Painter, r: Rect, kind: Kind, stroke: Stroke) {
         Kind::Filter => curve(&|x| 0.35 - 0.22 * bump(x, 0.58, 0.09) + 0.6 / (1.0 + (-(x - 0.75) * 24.0).exp())),
         Kind::Reverb => {
             for (i, k) in [0.16, 0.32, 0.48].into_iter().enumerate() {
-                p.circle_stroke(r.center(), r.height() * k, Stroke::new(stroke.width, alpha(stroke.color, 1.0 - 0.28 * i as f32)));
+                p.circle_stroke(
+                    r.center(),
+                    r.height() * k,
+                    Stroke::new(stroke.width, alpha(stroke.color, 1.0 - 0.28 * i as f32)),
+                );
             }
         }
         Kind::Delay => {
@@ -128,7 +132,9 @@ pub fn sign(p: &Painter, r: Rect, kind: Kind, stroke: Stroke) {
                 line(&[(x, 0.5 - h), (x, 0.5 + h)]);
             }
         }
-        Kind::Distortion => line(&[(0.0, 0.5), (0.14, 0.12), (0.34, 0.12), (0.5, 0.5), (0.66, 0.88), (0.86, 0.88), (1.0, 0.5)]),
+        Kind::Distortion => {
+            line(&[(0.0, 0.5), (0.14, 0.12), (0.34, 0.12), (0.5, 0.5), (0.66, 0.88), (0.86, 0.88), (1.0, 0.5)])
+        }
         Kind::Modulation => {
             curve(&|x| 0.5 - 0.34 * (x * tau).sin());
             curve(&|x| 0.5 - 0.34 * (x * tau + 1.2).sin());
@@ -193,7 +199,7 @@ pub fn badge(b: &mut Batch, r: Rect, name: &str, color: Color32, k: f32) -> impl
     b.pane(r, radius, mix(color, Color32::BLACK, 0.45 - 0.2 * k), 1.0, color, 0.6 + 0.4 * k, 0.0);
     let text = monogram(name);
     let size = r.height() * if text.chars().count() > 1 { 0.46 } else { 0.58 };
-    let ink = mix(color, Color32::WHITE, 0.55 + 0.35 * k);
+    let ink = crate::gear::skins::ink_on(mix(color, Color32::BLACK, 0.45 - 0.2 * k));
     move |p| {
         p.text(r.center(), Align2::CENTER_CENTER, text, paint::font(p.ctx(), "label-bold", size), ink);
     }
@@ -235,7 +241,12 @@ pub fn turned(p: &Painter, r: Rect, radius: f32, angle: f32, color: Color32, k: 
     for (x, w, a) in [(0.30, 0.16, 0.13), (0.52, 0.05, 0.08)] {
         let x = r.left() + r.width() * x;
         let w = r.width() * w;
-        let band = [Pos2::new(x + slant, r.top()), Pos2::new(x + slant + w, r.top()), Pos2::new(x + w, r.bottom()), Pos2::new(x, r.bottom())];
+        let band = [
+            Pos2::new(x + slant, r.top()),
+            Pos2::new(x + slant + w, r.top()),
+            Pos2::new(x + w, r.bottom()),
+            Pos2::new(x, r.bottom()),
+        ];
         p.add(Shape::convex_polygon(band.map(turn).to_vec(), alpha(Color32::WHITE, a * k), Stroke::NONE));
     }
     let edge: Vec<Pos2> = edge.into_iter().map(turn).collect();

@@ -3,7 +3,10 @@
 use std::collections::HashSet;
 
 use confluence_api::{Keep, Library, LibraryPlugin};
-use eframe::egui::{self, epaint::TextShape, Align2, Color32, Id, Key, Painter, Pos2, Rect, Sense, Stroke, Ui, Vec2, WidgetInfo, WidgetType};
+use eframe::egui::{
+    self, epaint::TextShape, Align2, Color32, Id, Key, Painter, Pos2, Rect, Sense, Stroke, Ui, Vec2, WidgetInfo,
+    WidgetType,
+};
 
 use super::model::{ago, kind_of, size_text, MakerColors};
 use super::parts::{self, ink, Stand};
@@ -77,7 +80,17 @@ impl Deck {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn show(&mut self, ui: &mut Ui, r: Rect, lib: &Library, colors: &MakerColors, now_secs: u64, keys: bool, s: &GearSkin, motion: &mut Motion) -> Option<Move> {
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        r: Rect,
+        lib: &Library,
+        colors: &MakerColors,
+        now_secs: u64,
+        keys: bool,
+        s: &GearSkin,
+        motion: &mut Motion,
+    ) -> Option<Move> {
         let ctx = ui.ctx().clone();
         let p = ui.painter().with_clip_rect(r);
         let queue = self.queue(lib);
@@ -96,16 +109,24 @@ impl Deck {
             let text = "What you install from now on is dealt here.";
             p.text(c + Vec2::new(0.0, 14.0), Align2::CENTER_CENTER, text, paint::font(&ctx, "label", 14.0), ink(0.7));
             let at = Rect::from_center_size(c + Vec2::new(0.0, 54.0), Vec2::new(150.0, 30.0));
-            let back = ui.scope_builder(egui::UiBuilder::new().max_rect(at), |ui| paint::pill_lit(ui, "Back to the wall", "All decided: back to the wall", true, s));
+            let back = ui.scope_builder(egui::UiBuilder::new().max_rect(at), |ui| {
+                paint::pill_lit(ui, "Back to the wall", "All decided: back to the wall", true, s)
+            });
             let leave = back.inner.clicked() || (keys && ui.input(|i| i.key_pressed(Key::Escape)));
             return leave.then_some(Move::Leave);
         };
         let one = &lib.plugins[top];
-        let same: Vec<usize> = queue.iter().copied().filter(|i| !one.maker.is_empty() && lib.plugins[*i].maker == one.maker).collect();
+        let same: Vec<usize> =
+            queue.iter().copied().filter(|i| !one.maker.is_empty() && lib.plugins[*i].maker == one.maker).collect();
         self.maker &= same.len() > 1;
 
         // The cards under it.
-        let size = Vec2::new((r.width() * 0.62).clamp(280.0, 470.0), (table.height() - if small { 30.0 } else { 76.0 }).clamp(170.0, 330.0));
+        let size = Vec2::new(
+            (r.width() * 0.62).clamp(280.0, 470.0),
+            (table.height() - if small { 30.0 } else { 76.0 }).clamp(170.0, 330.0),
+        );
+        // A large window has a larger card.
+        let size = size * (table.height() / 700.0).min(r.width() / 1250.0).clamp(1.0, 1.7);
         let home = Rect::from_center_size(table.center() + Vec2::new(0.0, if small { 4.0 } else { 10.0 }), size);
         for (k, i) in queue.iter().enumerate().skip(1).take(3).collect::<Vec<_>>().into_iter().rev() {
             let k = motion.spring(Id::new(("deck-under", i)), k as f32, SETTLE);
@@ -131,8 +152,11 @@ impl Deck {
         let press = motion.spring(id.with("press"), f32::from(u8::from(hold.is_pointer_button_down_on())), SETTLE);
         let deal = motion.spring_from(id.with(self.dealt), if self.dealt == 0 { 1.0 } else { 0.0 }, 1.0, POP);
         let lean = (self.drag / FAR).clamp(-1.3, 1.3);
-        let q = home.translate(Vec2::new(self.drag, lean.abs() * 10.0 - (1.0 - deal) * size.y * 0.06)).scale_from_center(0.945 + 0.055 * deal);
-        let st = Stand { on: 1.0, hover: warm, press: press * 0.4, rise: lean.abs().min(1.0) * 0.5, ..Stand::default() };
+        let q = home
+            .translate(Vec2::new(self.drag, lean.abs() * 10.0 - (1.0 - deal) * size.y * 0.06))
+            .scale_from_center(0.945 + 0.055 * deal);
+        let st =
+            Stand { on: 1.0, hover: warm, press: press * 0.4, rise: lean.abs().min(1.0) * 0.5, ..Stand::default() };
         let q = st.rect(q);
         if let Some(way) = (lean.abs() > 0.05).then_some(if lean > 0.0 { KEEP } else { REST }) {
             lit::light(&ctx, q.center_bottom() + Vec2::new(0.0, 44.0), 60.0, way, 1.1 * lean.abs().min(1.0), 420.0);
@@ -161,9 +185,18 @@ impl Deck {
                 }
             }
         }
-        let row = Rect::from_center_size(Pos2::new(r.center().x, r.bottom() - foot / 2.0), Vec2::new((r.width() - 16.0).min(620.0), 36.0));
-        let many = if self.maker { format!("Only {}", one.name) } else { format!("All {} of {}", same.len(), one.maker) };
-        let buttons = [("Rest", "\u{2190} R", "rest", Some(REST)), (many.as_str(), "\u{2193} M", "maker", None), ("Skip", "\u{2191}", "skip", None), ("Keep", "\u{2192} K", "keep", Some(KEEP))];
+        let row = Rect::from_center_size(
+            Pos2::new(r.center().x, r.bottom() - foot / 2.0),
+            Vec2::new((r.width() - 16.0).min(620.0), 36.0),
+        );
+        let many =
+            if self.maker { format!("Only {}", one.name) } else { format!("All {} of {}", same.len(), one.maker) };
+        let buttons = [
+            ("Rest", "\u{2190} R", "rest", Some(REST)),
+            (many.as_str(), "\u{2193} M", "maker", None),
+            ("Skip", "\u{2191}", "skip", None),
+            ("Keep", "\u{2192} K", "keep", Some(KEEP)),
+        ];
         let shares = [0.2, 0.42, 0.18, 0.2];
         let mut x = row.left();
         for ((name, key, what, color), share) in buttons.into_iter().zip(shares) {
@@ -229,16 +262,18 @@ impl Deck {
         let ctx = p.ctx();
         let bright = mix(color, Color32::WHITE, 0.30);
         let tight = q.height() < 230.0;
-        let pad = if tight { 18.0 } else { 26.0 };
+        let u = (q.height() / 330.0).max(1.0);
+        let pad = if tight { 18.0 } else { 26.0 * u };
         let kind = kind_of(one);
         let side = q.height() * if tight { 0.40 } else { 0.42 };
-        let art = Rect::from_min_size(Pos2::new(q.right() - pad - side * 1.15, q.top() + pad), Vec2::new(side * 1.15, side));
+        let art =
+            Rect::from_min_size(Pos2::new(q.right() - pad - side * 1.15, q.top() + pad), Vec2::new(side * 1.15, side));
         match parts::picture(ctx, one) {
             Some(t) => {
                 p.image(t, art, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
             }
             None => {
-                for (w, a) in [(9.0, 0.10), (5.0, 0.20), (2.2, 0.95)] {
+                for (w, a) in [(9.0 * u, 0.10), (5.0 * u, 0.20), (2.2 * u, 0.95)] {
                     parts::sign(p, art.shrink(6.0), kind, Stroke::new(w, alpha(bright, a)));
                 }
             }
@@ -252,8 +287,8 @@ impl Deck {
             paint::truncated(p, Pos2::new(x, y), Align2::LEFT_TOP, text, f, c, room);
         };
         let what = if self.maker { format!("All {} that wait", same.len()) } else { one.name.clone() };
-        head(top, maker, if tight { 12.0 } else { 14.0 }, true, bright);
-        head(top + if tight { 16.0 } else { 20.0 }, &what, if tight { 21.0 } else { 28.0 }, true, ink(1.0));
+        head(top, maker, if tight { 12.0 } else { 14.0 * u }, true, bright);
+        head(top + if tight { 16.0 } else { 20.0 * u }, &what, if tight { 21.0 } else { 28.0 * u }, true, ink(1.0));
         let state = match (one.keep, one.added) {
             (Keep::Undecided, 1..) => format!("New, {}", ago(one.added, now)),
             (Keep::Undecided, 0) => "Not decided".into(),
@@ -265,7 +300,7 @@ impl Deck {
         } else {
             state
         };
-        head(top + if tight { 43.0 } else { 56.0 }, &state, if tight { 11.5 } else { 13.0 }, false, ink(0.75));
+        head(top + if tight { 43.0 } else { 56.0 * u }, &state, if tight { 11.5 } else { 13.0 * u }, false, ink(0.75));
         // The facts, in two rows.
         let learnt = lib.learned.at > 0;
         let used = match one.projects {
@@ -282,18 +317,22 @@ impl Deck {
             ("Size", size_text(one.bytes)),
             ("In the mix", if one.in_use.is_empty() { "No".into() } else { one.in_use.join(", ") }),
         ];
-        let from = q.bottom() - pad - if tight { 62.0 } else { 88.0 };
-        let (cw, rh) = ((q.width() - 2.0 * pad) / 3.0, if tight { 34.0 } else { 46.0 });
+        let from = q.bottom() - pad - if tight { 62.0 } else { 88.0 * u };
+        let (cw, rh) = ((q.width() - 2.0 * pad) / 3.0, if tight { 34.0 } else { 46.0 * u });
         for (n, (k, v)) in facts.iter().enumerate() {
             let at = Pos2::new(x + cw * (n % 3) as f32, from + rh * (n / 3) as f32);
-            p.text(at, Align2::LEFT_TOP, *k, paint::font(ctx, "label", 11.0), alpha(bright, 0.9));
-            let f = paint::font(ctx, "label-bold", if tight { 12.5 } else { 14.5 });
-            paint::truncated(p, at + Vec2::new(0.0, 13.0), Align2::LEFT_TOP, v, f, ink(0.96), cw - 8.0);
+            p.text(at, Align2::LEFT_TOP, *k, paint::font(ctx, "label", 11.0 * u), alpha(bright, 0.9));
+            let f = paint::font(ctx, "label-bold", if tight { 12.5 } else { 14.5 * u });
+            paint::truncated(p, at + Vec2::new(0.0, 13.0 * u), Align2::LEFT_TOP, v, f, ink(0.96), cw - 8.0);
         }
         // Where it is being pushed to.
         if lean.abs() > 0.08 {
             let (text, c) = if lean > 0.0 { ("KEEP", KEEP) } else { ("REST", REST) };
-            let at = if lean > 0.0 { q.left_center() + Vec2::new(70.0, 0.0) } else { q.right_center() - Vec2::new(70.0, 0.0) };
+            let at = if lean > 0.0 {
+                q.left_center() + Vec2::new(70.0, 0.0)
+            } else {
+                q.right_center() - Vec2::new(70.0, 0.0)
+            };
             let k = (lean.abs() * 1.2).min(1.0);
             let stamp = Rect::from_center_size(at, Vec2::new(104.0, 40.0));
             p.rect_filled(stamp, 8.0, alpha(Color32::BLACK, 0.55 * k));
@@ -313,11 +352,19 @@ impl Deck {
             let k = 1.0 - (t - 0.55).max(0.0) / 0.45;
             let angle = way * go * 0.75;
             parts::turned(p, r, 18.0, angle, f.color, k);
-            let g = p.layout_no_wrap(f.name.clone(), paint::font(p.ctx(), "label-bold", 24.0 * (1.0 - 0.4 * go)), ink(k));
+            let g =
+                p.layout_no_wrap(f.name.clone(), paint::font(p.ctx(), "label-bold", 24.0 * (1.0 - 0.4 * go)), ink(k));
             let rot = egui::emath::Rot2::from_angle(angle);
             let at = c + rot * (-g.size() / 2.0);
             p.add(TextShape::new(at, g, ink(k)).with_angle(angle));
-            lit::light(p.ctx(), Pos2::new(c.x, r.bottom() + 20.0), 40.0, if way > 0.0 { KEEP } else { REST }, 0.9 * k, 300.0);
+            lit::light(
+                p.ctx(),
+                Pos2::new(c.x, r.bottom() + 20.0),
+                40.0,
+                if way > 0.0 { KEEP } else { REST },
+                0.9 * k,
+                300.0,
+            );
         }
     }
 
@@ -325,7 +372,10 @@ impl Deck {
         if r.width() < 640.0 {
             return;
         }
-        for (n, text, c, x) in [(self.rested, "Resting", REST, r.left() + r.width() * 0.09), (self.kept, "Kept", KEEP, r.right() - r.width() * 0.09)] {
+        for (n, text, c, x) in [
+            (self.rested, "Resting", REST, r.left() + r.width() * 0.09),
+            (self.kept, "Kept", KEEP, r.right() - r.width() * 0.09),
+        ] {
             let size = Vec2::new(86.0, 62.0) * if small { 0.8 } else { 1.0 };
             let at = Pos2::new(x, r.center().y + 10.0);
             for k in 0..n.min(5) {
@@ -337,16 +387,43 @@ impl Deck {
                 b.paint(p);
             }
             if n == 0 {
-                p.rect_stroke(Rect::from_center_size(at, size), 9.0, Stroke::new(1.5, alpha(c, 0.35)), egui::StrokeKind::Inside);
+                p.rect_stroke(
+                    Rect::from_center_size(at, size),
+                    9.0,
+                    Stroke::new(1.5, alpha(c, 0.35)),
+                    egui::StrokeKind::Inside,
+                );
             }
             let up = 5.0 * n.min(5).saturating_sub(1) as f32;
-            p.text(at - Vec2::new(0.0, up), Align2::CENTER_CENTER, n.to_string(), paint::font(ctx, "label-bold", 24.0), ink(if n > 0 { 1.0 } else { 0.4 }));
-            p.text(at + Vec2::new(0.0, size.y / 2.0 + 14.0), Align2::CENTER_CENTER, text, paint::font(ctx, "label-bold", 13.0), alpha(mix(c, Color32::WHITE, 0.3), 0.95));
+            p.text(
+                at - Vec2::new(0.0, up),
+                Align2::CENTER_CENTER,
+                n.to_string(),
+                paint::font(ctx, "label-bold", 24.0),
+                ink(if n > 0 { 1.0 } else { 0.4 }),
+            );
+            p.text(
+                at + Vec2::new(0.0, size.y / 2.0 + 14.0),
+                Align2::CENTER_CENTER,
+                text,
+                paint::font(ctx, "label-bold", 13.0),
+                alpha(mix(c, Color32::WHITE, 0.3), 0.95),
+            );
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn button(&self, ui: &mut Ui, r: Rect, name: &str, key: &str, color: Option<Color32>, can: bool, s: &GearSkin, motion: &mut Motion) -> bool {
+    fn button(
+        &self,
+        ui: &mut Ui,
+        r: Rect,
+        name: &str,
+        key: &str,
+        color: Option<Color32>,
+        can: bool,
+        s: &GearSkin,
+        motion: &mut Motion,
+    ) -> bool {
         let id = Id::new(("deck-button", key));
         let resp = ui.interact(r, id, if can { Sense::click() } else { Sense::hover() });
         resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, can, name));
@@ -361,9 +438,23 @@ impl Deck {
         parts::pane(&mut b, q, 10.0, tint, &st, s);
         b.paint(p);
         let k = if can { 1.0 } else { 0.45 };
-        let keyed = p.text(Pos2::new(q.right() - 10.0, q.center().y), Align2::RIGHT_CENTER, key, paint::font(ui.ctx(), "label", 11.0), ink(0.75 * k));
+        let keyed = p.text(
+            Pos2::new(q.right() - 10.0, q.center().y),
+            Align2::RIGHT_CENTER,
+            key,
+            paint::font(ui.ctx(), "label", 11.0),
+            ink(0.75 * k),
+        );
         let room = keyed.left() - q.left() - 16.0;
-        paint::truncated(p, Pos2::new(q.left() + 11.0, q.center().y), Align2::LEFT_CENTER, name, paint::font(ui.ctx(), "label-bold", 13.5), ink(k), room);
+        paint::truncated(
+            p,
+            Pos2::new(q.left() + 11.0, q.center().y),
+            Align2::LEFT_CENTER,
+            name,
+            paint::font(ui.ctx(), "label-bold", 13.5),
+            ink(k),
+            room,
+        );
         can && resp.clicked()
     }
 }

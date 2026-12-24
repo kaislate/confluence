@@ -8,7 +8,9 @@ mod support;
 
 use std::time::Duration;
 
-use confluence_api::{Command, FileScan, Keep, Library, LibraryPlugin, LibraryShelf, LibraryStatus, LibraryWork, PluginFormat, Response};
+use confluence_api::{
+    Command, FileScan, Keep, Library, LibraryPlugin, LibraryShelf, LibraryStatus, LibraryWork, PluginFormat, Response,
+};
 use confluence_app::commands::Edit;
 use confluence_app::gear::lit;
 use confluence_app::gear::motion::Motion;
@@ -22,20 +24,52 @@ use support::*;
 const LONG: Duration = Duration::from_secs(20);
 
 const MAKERS: [(&str, usize); 26] = [
-    ("Northlight Audio", 42), ("Kestrel & Finch", 31), ("Obsidian Sound", 27), ("Tin Roof DSP", 24), ("Paper Moon", 21),
-    ("Violet Hour", 18), ("Ostrava Labs", 16), ("Harbour Tone", 14), ("Mirrorball", 13), ("Red Lantern", 12),
-    ("Cloud Cabinet", 11), ("Iron Orchid", 10), ("Quiet Machines", 9), ("Bluebottle", 8), ("Saltwater", 7),
-    ("Gable End", 6), ("Fathom", 6), ("Third Rail", 5), ("Lowercase", 5), ("Pocket Choir", 4), ("Umbra", 3),
-    ("Vantablue", 3), ("Zinnia", 2), ("Hexagon Hill", 1), ("One Knob Shop", 1), ("", 4),
+    ("Northlight Audio", 42),
+    ("Kestrel & Finch", 31),
+    ("Obsidian Sound", 27),
+    ("Tin Roof DSP", 24),
+    ("Paper Moon", 21),
+    ("Violet Hour", 18),
+    ("Ostrava Labs", 16),
+    ("Harbour Tone", 14),
+    ("Mirrorball", 13),
+    ("Red Lantern", 12),
+    ("Cloud Cabinet", 11),
+    ("Iron Orchid", 10),
+    ("Quiet Machines", 9),
+    ("Bluebottle", 8),
+    ("Saltwater", 7),
+    ("Gable End", 6),
+    ("Fathom", 6),
+    ("Third Rail", 5),
+    ("Lowercase", 5),
+    ("Pocket Choir", 4),
+    ("Umbra", 3),
+    ("Vantablue", 3),
+    ("Zinnia", 2),
+    ("Hexagon Hill", 1),
+    ("One Knob Shop", 1),
+    ("", 4),
 ];
 const KINDS: [(&str, &[&str]); 14] = [
-    ("Compressor", &["Fx", "Dynamics"]), ("Reverb", &["Fx", "Reverb"]), ("EQ", &["Fx", "EQ"]), ("Delay", &["Fx", "Delay"]),
-    ("Synth", &["Instrument", "Synth"]), ("Drive", &["Fx", "Distortion"]), ("Chorus", &["Fx", "Modulation"]),
-    ("Filter", &["Fx", "Filter"]), ("Tuner", &["Fx", "Pitch Shift"]), ("Width", &["Fx", "Spatial"]),
-    ("Strip", &["Fx", "Channel Strip"]), ("Meter", &["Fx", "Analyzer"]), ("De-Noise", &["Fx", "Restoration"]), ("Tool", &["Fx", "Tools"]),
+    ("Compressor", &["Fx", "Dynamics"]),
+    ("Reverb", &["Fx", "Reverb"]),
+    ("EQ", &["Fx", "EQ"]),
+    ("Delay", &["Fx", "Delay"]),
+    ("Synth", &["Instrument", "Synth"]),
+    ("Drive", &["Fx", "Distortion"]),
+    ("Chorus", &["Fx", "Modulation"]),
+    ("Filter", &["Fx", "Filter"]),
+    ("Tuner", &["Fx", "Pitch Shift"]),
+    ("Width", &["Fx", "Spatial"]),
+    ("Strip", &["Fx", "Channel Strip"]),
+    ("Meter", &["Fx", "Analyzer"]),
+    ("De-Noise", &["Fx", "Restoration"]),
+    ("Tool", &["Fx", "Tools"]),
 ];
 const WORDS: [&str; 17] = [
-    "Aurora", "Basalt", "Comet", "Drift", "Ember", "Flint", "Glass", "Halo", "Iris", "Juno", "Krait", "Lumen", "Mono", "Nimbus", "Onyx", "Pulse", "Quill",
+    "Aurora", "Basalt", "Comet", "Drift", "Ember", "Flint", "Glass", "Halo", "Iris", "Juno", "Krait", "Lumen", "Mono",
+    "Nimbus", "Onyx", "Pulse", "Quill",
 ];
 
 /// A few hundred plugins as someone has them after some years.
@@ -49,19 +83,23 @@ fn collection(times: usize) -> Library {
                 n += 1;
                 let dice = n.wrapping_mul(2_654_435_761) >> 7;
                 let (what, kinds) = KINDS[dice % KINDS.len()];
-                let name = format!("{} {what}{}", WORDS[(dice / 14) % WORDS.len()], if round + i % 9 == 8 { " II" } else { "" });
+                let name = format!(
+                    "{} {what}{}",
+                    WORDS[(dice / 14) % WORDS.len()],
+                    if round + i % 9 == 8 { " II" } else { "" }
+                );
                 let keep = match dice / 238 % 10 {
                     0..=4 => Keep::Kept,
                     5..=8 => Keep::Resting,
                     _ => Keep::Undecided,
                 };
-                let used = keep == Keep::Kept && dice % 3 == 0;
+                let used = keep == Keep::Kept && dice.is_multiple_of(3);
                 lib.plugins.push(LibraryPlugin {
                     path: format!("C:/Made up/{maker}/{n} {name}.vst3"),
                     name,
                     maker: maker.into(),
                     version: format!("{}.{}.{}", 1 + dice % 4, dice % 9, dice % 5),
-                    format: if dice % 11 == 0 { PluginFormat::Clap } else { PluginFormat::Vst3 },
+                    format: if dice.is_multiple_of(11) { PluginFormat::Clap } else { PluginFormat::Vst3 },
                     folder: maker.into(),
                     bytes: 900_000 + (dice % 90) as u64 * 1_100_000,
                     modified: now - (dice % 900) as u64 * 86_400,
@@ -69,29 +107,38 @@ fn collection(times: usize) -> Library {
                     instrument: kinds[0] == "Instrument",
                     keep,
                     decided: keep != Keep::Undecided,
-                    star: used && dice % 4 == 0,
+                    star: used && dice.is_multiple_of(4),
                     added: if keep == Keep::Undecided { now - 86_400 * 2 } else { 0 },
                     scan: match keep {
-                        Keep::Kept if dice % 41 == 0 => FileScan::Failed("it closed while it was being read".into()),
+                        Keep::Kept if dice.is_multiple_of(41) => {
+                            FileScan::Failed("it closed while it was being read".into())
+                        }
                         Keep::Kept => FileScan::Done(1),
                         _ => FileScan::No,
                     },
                     projects: if used { 1 + (dice % 13 * (dice % 5)) as u32 } else { 0 },
                     last_used: if used { now - (dice % 300) as u64 * 86_400 } else { 0 },
-                    in_use: if used && dice % 7 == 0 { vec!["Vocals".into()] } else { Vec::new() },
+                    in_use: if used && dice.is_multiple_of(7) { vec!["Vocals".into()] } else { Vec::new() },
                 });
             }
         }
     }
     lib.plugins.sort_by(|a, b| (&a.name, &a.path).cmp(&(&b.name, &b.path)));
-    lib.learned = confluence_api::ProjectsLearned { folders: vec!["D:/Made up/Songs".into()], at: now - 3_600, files: 214, unreadable: 2 };
+    lib.learned = confluence_api::ProjectsLearned {
+        folders: vec!["D:/Made up/Songs".into()],
+        at: now - 3_600,
+        files: 214,
+        unreadable: 2,
+    };
     (lib.unchanged, lib.saved_ms) = (141, 96_000);
     lib.shelves = ["Stream", "Vocals"]
         .iter()
         .enumerate()
         .map(|(k, name)| LibraryShelf {
             name: name.to_string(),
-            plugins: (0..lib.plugins.len() as u32).filter(|i| lib.plugins[*i as usize].projects > 0 && *i as usize % (k + 2) == 0).collect(),
+            plugins: (0..lib.plugins.len() as u32)
+                .filter(|i| lib.plugins[*i as usize].projects > 0 && (*i as usize).is_multiple_of(k + 2))
+                .collect(),
         })
         .collect();
     lib
@@ -100,7 +147,14 @@ fn collection(times: usize) -> Library {
 fn status(lib: &Library) -> LibraryStatus {
     let of = |k: Keep| lib.plugins.iter().filter(|p| p.keep == k).count() as u32;
     let failed = lib.plugins.iter().filter(|p| matches!(p.scan, FileScan::Failed(_))).count() as u32;
-    LibraryStatus { revision: lib.revision, kept: of(Keep::Kept), resting: of(Keep::Resting), undecided: of(Keep::Undecided), failed, ..Default::default() }
+    LibraryStatus {
+        revision: lib.revision,
+        kept: of(Keep::Kept),
+        resting: of(Keep::Resting),
+        undecided: of(Keep::Undecided),
+        failed,
+        ..Default::default()
+    }
 }
 
 /// The screen on its own, and what it sent.
@@ -184,8 +238,12 @@ fn stroke(b: &mut Bench, from: Pos2, to: Pos2, with: PointerButton) {
 fn few() -> Library {
     let mut lib = Library { revision: 1, chosen: true, ..Library::default() };
     for (name, maker, kind) in [
-        ("Aria", "Birch", "Reverb"), ("Bolt", "Birch", "EQ"), ("Cove", "Birch", "Delay"),
-        ("Dune", "Cedar", "Reverb"), ("Echo Mono", "Cedar", "Reverb"), ("Fjord", "Cedar", "EQ"),
+        ("Aria", "Birch", "Reverb"),
+        ("Bolt", "Birch", "EQ"),
+        ("Cove", "Birch", "Delay"),
+        ("Dune", "Cedar", "Reverb"),
+        ("Echo Mono", "Cedar", "Reverb"),
+        ("Fjord", "Cedar", "EQ"),
     ] {
         lib.plugins.push(LibraryPlugin {
             path: name.into(),
@@ -232,7 +290,16 @@ fn a_search_then_enter_keeps_what_it_finds_and_shift_enter_rests_it() {
     b.run_steps(3);
     b.key_press(Key::Enter);
     b.run_steps(3);
-    let kept: Vec<&str> = b.state().ui.library().unwrap().plugins.iter().filter(|p| p.keep == Keep::Kept).map(|p| p.name.as_str()).collect();
+    let kept: Vec<&str> = b
+        .state()
+        .ui
+        .library()
+        .unwrap()
+        .plugins
+        .iter()
+        .filter(|p| p.keep == Keep::Kept)
+        .map(|p| p.name.as_str())
+        .collect();
     assert_eq!(kept, ["Aria", "Dune"]);
     b.key_press_modifiers(Modifiers::SHIFT, Key::Enter);
     b.run_steps(3);
@@ -292,6 +359,19 @@ fn the_deck_is_dealt_by_keys() {
     assert_eq!(count(&b, Keep::Undecided), 0);
     b.run_steps(60);
     assert!(b.query_by_label("All decided: back to the wall").is_some());
+}
+
+#[test]
+fn with_reduced_motion_a_choice_shows_at_once() {
+    let mut b = bench(few(), Finish::Graphite, 1000.0, 700.0);
+    b.state_mut().motion.reduce = true;
+    b.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    b.run_steps(2);
+    assert!(keeps(&b).iter().all(|k| *k == Keep::Kept));
+    assert!(!b.state().ui.moving(&b.state().motion), "it still moves");
+    b.key_press(Key::Num2);
+    b.run_steps(2);
+    assert!(!b.state().ui.moving(&b.state().motion), "regrouping flies");
 }
 
 #[test]
@@ -379,7 +459,12 @@ fn the_library_in_pictures() {
         b.event(Event::PointerMoved(at));
         b.run_steps(25);
     };
-    for (finish, tag) in [(Finish::Graphite, "graphite"), (Finish::Silver, "silver"), (Finish::Candy, "candy"), (Finish::Broadcast, "broadcast")] {
+    for (finish, tag) in [
+        (Finish::Graphite, "graphite"),
+        (Finish::Silver, "silver"),
+        (Finish::Candy, "candy"),
+        (Finish::Broadcast, "broadcast"),
+    ] {
         let mut b = bench(collection(1), finish, 1200.0, 800.0);
         hover(&mut b, Pos2::new(420.0, 380.0));
         shoot(&mut b, tag);
@@ -402,7 +487,12 @@ fn the_library_in_pictures() {
     let mid = Pos2::new(430.0, 400.0);
     b.event(Event::PointerMoved(mid));
     b.step();
-    b.event(Event::MouseWheel { unit: eframe::egui::MouseWheelUnit::Line, delta: Vec2::new(0.0, 6.0), phase: eframe::egui::TouchPhase::Move, modifiers: Modifiers::COMMAND });
+    b.event(Event::MouseWheel {
+        unit: eframe::egui::MouseWheelUnit::Line,
+        delta: Vec2::new(0.0, 6.0),
+        phase: eframe::egui::TouchPhase::Move,
+        modifiers: Modifiers::COMMAND,
+    });
     b.run_steps(60);
     stroke(&mut b, mid, mid + Vec2::new(260.0, 40.0), PointerButton::Primary);
     b.run_steps(6);

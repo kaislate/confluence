@@ -1377,13 +1377,19 @@ impl ConfluenceApp {
                         BannerAction::Restart => "Restart engine",
                         BannerAction::Decide => "Decide now",
                     };
-                    let pressed =
-                        row.add_enabled_ui(ready || action == BannerAction::Decide, |ui| paint::pill_labeled(ui, label, label, &skin)).inner.clicked()
-                            && (ready || action == BannerAction::Decide);
+                    let pressed = row
+                        .add_enabled_ui(ready || action == BannerAction::Decide, |ui| {
+                            paint::pill_labeled(ui, label, label, &skin)
+                        })
+                        .inner
+                        .clicked()
+                        && (ready || action == BannerAction::Decide);
                     if pressed {
                         clicked = Some(action);
                     }
-                    if action == BannerAction::Decide && paint::pill_labeled(&mut row, "Later", "Decide later", &skin).clicked() {
+                    if action == BannerAction::Decide
+                        && paint::pill_labeled(&mut row, "Later", "Decide later", &skin).clicked()
+                    {
                         later = true;
                     }
                 }

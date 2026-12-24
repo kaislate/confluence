@@ -166,7 +166,8 @@ impl Plot {
             }
             placed.push((i, at, row, w, h));
         }
-        let cell = |x: f32, y: usize, w: f32, h: usize| Rect::from_min_size(Pos2::new(x, y as f32), Vec2::new(w, h as f32));
+        let cell =
+            |x: f32, y: usize, w: f32, h: usize| Rect::from_min_size(Pos2::new(x, y as f32), Vec2::new(w, h as f32));
         let mut tiles: Vec<(usize, Rect)> =
             placed.iter().map(|(i, x, y, w, h)| (*i, cell(*x as f32, *y, *w as f32, *h))).collect();
         // What is left at the end of a row is shared by the tiles before it.

@@ -529,7 +529,9 @@ fn browse(
             });
         });
     });
-    if st.shelf == Shelf::Plugins && paint::pill_labeled(&mut ui, "Plugin library\u{2026}", "Plugin library", s).clicked() {
+    if st.shelf == Shelf::Plugins
+        && paint::pill_labeled(&mut ui, "Plugin library\u{2026}", "Plugin library", s).clicked()
+    {
         crate::library::ask_open(ui.ctx());
     }
     ui.add_space(2.0);

@@ -10,7 +10,9 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use confluence_api::{Command, FileScan, Keep, Library, LibraryPlugin, LibraryStatus, NewPlugins, Response};
-use eframe::egui::{self, Align, Align2, Color32, Id, Key, Layout, Modifiers, Pos2, Rect, Sense, Ui, Vec2, WidgetInfo, WidgetType};
+use eframe::egui::{
+    self, Align, Align2, Color32, Id, Key, Layout, Modifiers, Pos2, Rect, Sense, Ui, Vec2, WidgetInfo, WidgetType,
+};
 
 use crate::commands::Edit;
 use crate::gear::lit;
@@ -25,7 +27,10 @@ mod parts;
 mod sheets;
 mod wall;
 
-pub use model::{ago, groups, kept, kind_of, monogram, shelves, size_text, Chip, Group, Grouping, Kind, MakerColors, Query, Shelf, ShelfKind};
+pub use model::{
+    ago, groups, kept, kind_of, monogram, shelves, size_text, Chip, Group, Grouping, Kind, MakerColors, Query, Shelf,
+    ShelfKind,
+};
 pub use parts::{picture, sign};
 use wall::{Event, WallView};
 
@@ -269,7 +274,8 @@ impl LibraryUi {
 
     fn step_back(&mut self, back: bool, motion: &Motion, out: &mut Vec<Action>) {
         let Some(step) = (if back { &mut self.undo } else { &mut self.redo }).pop() else { return };
-        let turned: Step = step.iter().map(|(p, a, b)| if back { (p.clone(), *b, *a) } else { (p.clone(), *a, *b) }).collect();
+        let turned: Step =
+            step.iter().map(|(p, a, b)| if back { (p.clone(), *b, *a) } else { (p.clone(), *a, *b) }).collect();
         self.apply(&turned, None, motion, out);
         if back { &mut self.redo } else { &mut self.undo }.push(step);
     }
@@ -339,7 +345,12 @@ impl LibraryUi {
         } else if hit(Modifiers::COMMAND, Key::A) {
             self.choose(&self.matches(), Keep::Kept, self.wall.cursor, motion, out);
         }
-        for (key, dir) in [(Key::ArrowLeft, -Vec2::X), (Key::ArrowRight, Vec2::X), (Key::ArrowUp, -Vec2::Y), (Key::ArrowDown, Vec2::Y)] {
+        for (key, dir) in [
+            (Key::ArrowLeft, -Vec2::X),
+            (Key::ArrowRight, Vec2::X),
+            (Key::ArrowUp, -Vec2::Y),
+            (Key::ArrowDown, Vec2::Y),
+        ] {
             if hit(Modifiers::NONE, key) {
                 self.wall.step(dir, motion);
             }
@@ -391,7 +402,15 @@ impl LibraryUi {
 
     /// Draws the whole screen. `status` is the engine's, `editable`: it
     /// answers; `keys`: nothing over the screen has the keyboard.
-    pub fn show(&mut self, ui: &mut Ui, status: &LibraryStatus, editable: bool, keys: bool, s: &GearSkin, motion: &mut Motion) -> Vec<Action> {
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        status: &LibraryStatus,
+        editable: bool,
+        keys: bool,
+        s: &GearSkin,
+        motion: &mut Motion,
+    ) -> Vec<Action> {
         let mut out = Vec::new();
         let full = ui.max_rect();
         paint::ground(ui.painter(), full, s);
@@ -404,7 +423,8 @@ impl LibraryUi {
         let head = cut(full.top(), full.top() + head);
         let chips = cut(head.bottom(), head.bottom() + chips);
         let foot = cut(full.bottom() - foot, full.bottom());
-        let stage = Rect::from_min_max(Pos2::new(full.left() + 8.0, chips.bottom()), Pos2::new(full.right() - 8.0, foot.top()));
+        let stage =
+            Rect::from_min_max(Pos2::new(full.left() + 8.0, chips.bottom()), Pos2::new(full.right() - 8.0, foot.top()));
         if keys && editable {
             self.keys(ui, motion, &mut out);
         }
@@ -475,7 +495,15 @@ impl LibraryUi {
         }
     }
 
-    fn show_deck(&mut self, ui: &mut Ui, r: Rect, keys: bool, s: &GearSkin, motion: &mut Motion, out: &mut Vec<Action>) {
+    fn show_deck(
+        &mut self,
+        ui: &mut Ui,
+        r: Rect,
+        keys: bool,
+        s: &GearSkin,
+        motion: &mut Motion,
+        out: &mut Vec<Action>,
+    ) {
         let (Some(deck), Some(lib)) = (&mut self.deck, &self.lib) else { return };
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
         match deck.show(&mut child, r.shrink(3.0), lib, &self.wall.colors, now_secs(), keys, s, motion) {
@@ -485,7 +513,15 @@ impl LibraryUi {
         }
     }
 
-    fn header(&mut self, ui: &mut Ui, r: Rect, status: &LibraryStatus, s: &GearSkin, motion: &mut Motion, out: &mut Vec<Action>) {
+    fn header(
+        &mut self,
+        ui: &mut Ui,
+        r: Rect,
+        status: &LibraryStatus,
+        s: &GearSkin,
+        motion: &mut Motion,
+        out: &mut Vec<Action>,
+    ) {
         let narrow = r.width() < 960.0;
         let inner = r.shrink2(Vec2::new(12.0, 0.0));
         let mut end = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::right_to_left(Align::Center)));
@@ -499,14 +535,26 @@ impl LibraryUi {
         }
         let waits = self.lib.as_ref().map_or(0, |l| deck::waiting(l).len());
         let deal = if self.deck.is_some() { "The wall".to_string() } else { format!("Deck {waits}") };
-        let says = if self.deck.is_some() { "Back to the wall".to_string() } else { format!("Decide one by one: {waits} to go") };
+        let says = if self.deck.is_some() {
+            "Back to the wall".to_string()
+        } else {
+            format!("Decide one by one: {waits} to go")
+        };
         if paint::pill_lit(&mut end, &deal, &says, self.deck.is_none() && status.undecided > 0, s).clicked() {
             self.deal(self.deck.is_none());
         }
         end.add_space(4.0);
         if self.deck.is_none() {
             for by in Grouping::ALL.into_iter().rev() {
-                if paint::pill_lit(&mut end, by.label(), &format!("Group by {}", by.label().to_lowercase()), self.by == by, s).clicked() {
+                if paint::pill_lit(
+                    &mut end,
+                    by.label(),
+                    &format!("Group by {}", by.label().to_lowercase()),
+                    self.by == by,
+                    s,
+                )
+                .clicked()
+                {
                     self.group_by(by, motion);
                 }
             }
@@ -515,23 +563,43 @@ impl LibraryUi {
         // The count, or the work under way.
         let title_w = if narrow { 0.0 } else { 146.0 };
         if !narrow {
-            paint::etched_text(ui.painter(), left.left_center(), Align2::LEFT_CENTER, "PLUGIN LIBRARY", s, s.ground_ink, 13.0, true, 0.10, 0.95);
+            paint::etched_text(
+                ui.painter(),
+                left.left_center(),
+                Align2::LEFT_CENTER,
+                "PLUGIN LIBRARY",
+                s,
+                s.ground_ink,
+                13.0,
+                true,
+                0.10,
+                0.95,
+            );
         }
         let oled_w = if narrow { (left.width() * 0.42).min(190.0) } else { (left.width() * 0.40).clamp(180.0, 330.0) };
         let h = if r.height() < 50.0 { 30.0 } else { 36.0 };
         let oled = Rect::from_min_size(Pos2::new(left.left() + title_w, r.center().y - h / 2.0), Vec2::new(oled_w, h));
         self.readout(ui, oled, status, s);
-        let well = Rect::from_min_max(Pos2::new(oled.right() + 12.0, oled.top()), Pos2::new(left.right(), oled.bottom()));
+        let well =
+            Rect::from_min_max(Pos2::new(oled.right() + 12.0, oled.top()), Pos2::new(left.right(), oled.bottom()));
         if well.width() > 60.0 {
             self.search(ui, well, s, motion, out);
         }
     }
 
     fn readout(&self, ui: &mut Ui, r: Rect, status: &LibraryStatus, s: &GearSkin) {
-        let work = status.scanning.as_ref().map(|w| ("Scanning", w)).or(status.learning.as_ref().map(|w| ("Reading", w)));
-        let kept = self.lib.as_ref().map_or(status.kept as usize, |l| l.plugins.iter().filter(|p| p.keep == Keep::Kept).count());
-        let all = self.lib.as_ref().map_or((status.kept + status.resting + status.undecided) as usize, |l| l.plugins.len());
+        let work =
+            status.scanning.as_ref().map(|w| ("Scanning", w)).or(status.learning.as_ref().map(|w| ("Reading", w)));
+        let kept = self
+            .lib
+            .as_ref()
+            .map_or(status.kept as usize, |l| l.plugins.iter().filter(|p| p.keep == Keep::Kept).count());
+        let all =
+            self.lib.as_ref().map_or((status.kept + status.resting + status.undecided) as usize, |l| l.plugins.len());
         let text = match work {
+            Some((what, w)) if r.width() < 150.0 => {
+                format!("{what} {}/{}", (w.done + 1).min(w.total.max(1)), w.total)
+            }
             Some((_, w)) if r.width() < 200.0 => format!("{}/{} {}", (w.done + 1).min(w.total.max(1)), w.total, w.name),
             Some((what, w)) => format!("{what} {} of {} \u{b7} {}", (w.done + 1).min(w.total.max(1)), w.total, w.name),
             None => format!("{kept} of {all} kept"),
@@ -543,16 +611,26 @@ impl LibraryUi {
             Some((_, w)) => w.done as f32 / w.total.max(1) as f32,
             None => kept as f32 / all.max(1) as f32,
         };
-        let bar = Rect::from_min_max(Pos2::new(r.left() + 7.0, r.bottom() - 5.0), Pos2::new(r.right() - 7.0, r.bottom() - 3.0));
+        let bar = Rect::from_min_max(
+            Pos2::new(r.left() + 7.0, r.bottom() - 5.0),
+            Pos2::new(r.right() - 7.0, r.bottom() - 3.0),
+        );
         let c = if work.is_some() { crate::gear::skins::AMBER } else { s.oled };
         ui.painter().rect_filled(bar, 1.0, alpha(c, 0.18));
-        ui.painter().rect_filled(Rect::from_min_size(bar.min, Vec2::new(bar.width() * share, bar.height())), 1.0, alpha(c, 0.9));
+        ui.painter().rect_filled(
+            Rect::from_min_size(bar.min, Vec2::new(bar.width() * share, bar.height())),
+            1.0,
+            alpha(c, 0.9),
+        );
         if let (None, Some(l)) = (work, &self.lib) {
             if l.unchanged > 0 {
                 let many = |n: u32| if n == 1 { "1 file".to_string() } else { format!("{n} files") };
                 let time = Duration::from_millis(l.saved_ms).as_secs();
                 let time = if time >= 90 { format!("{} minutes", time / 60) } else { format!("{time} seconds") };
-                resp.on_hover_text(format!("{} had not changed and were not scanned again: about {time} saved.", many(l.unchanged)));
+                resp.on_hover_text(format!(
+                    "{} had not changed and were not scanned again: about {time} saved.",
+                    many(l.unchanged)
+                ));
             }
         }
     }
@@ -605,7 +683,15 @@ impl LibraryUi {
         }
     }
 
-    fn chips(&mut self, ui: &mut Ui, r: Rect, status: &LibraryStatus, s: &GearSkin, motion: &Motion, out: &mut Vec<Action>) {
+    fn chips(
+        &mut self,
+        ui: &mut Ui,
+        r: Rect,
+        status: &LibraryStatus,
+        s: &GearSkin,
+        motion: &Motion,
+        out: &mut Vec<Action>,
+    ) {
         let Some(lib) = &self.lib else { return };
         let count = |c: &Chip| (0..lib.plugins.len()).filter(|i| c.holds(lib, *i)).count();
         let mut all: Vec<(Chip, usize)> = vec![(Chip::All, lib.plugins.len())];
@@ -615,36 +701,79 @@ impl LibraryUi {
                 all.push((c, n));
             }
         }
-        let own: Vec<(Chip, usize)> = lib.shelves.iter().map(|s| (Chip::Shelf(s.name.clone()), s.plugins.len())).collect();
+        let own: Vec<(Chip, usize)> =
+            lib.shelves.iter().map(|s| (Chip::Shelf(s.name.clone()), s.plugins.len())).collect();
         let inner = r.shrink2(Vec2::new(12.0, 0.0));
         let mut chosen = None;
         let mut row = ui.new_child(egui::UiBuilder::new().max_rect(inner));
-        egui::ScrollArea::horizontal().id_salt("library-chips").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(&mut row, |ui| {
-            ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), r.height()), Layout::left_to_right(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                for (c, n) in all {
-                    if paint::pill_lit(ui, &format!("{}  {n}", c.label()), &format!("Show {}: {n}", c.label().to_lowercase()), self.chip == c, s).clicked() {
-                        chosen = Some(c);
-                    }
-                }
-                ui.add_space(10.0);
-                paint::etched_text(ui.painter(), ui.cursor().left_center(), Align2::LEFT_CENTER, "SHELVES", s, s.ground_ink, 10.0, true, 0.14, 0.7);
-                ui.add_space(56.0);
-                for (c, n) in own {
-                    if paint::pill_lit(ui, &format!("{}  {n}", c.label()), &format!("Shelf {}: {n}", c.label()), self.chip == c, s).clicked() {
-                        chosen = Some(c);
-                    }
-                }
-                self.shelf_tools(ui, s, out);
-                if status.failed > 0 {
-                    ui.add_space(10.0);
-                    let red = Color32::from_rgb(0xff, 0x3b, 0x3b);
-                    if paint::pill_tinted(ui, &format!("{} would not load\u{2026}", status.failed), "Show plugins that would not load", red, s).clicked() {
-                        self.sheet = Some(Sheet::Failed);
-                    }
-                }
+        egui::ScrollArea::horizontal()
+            .id_salt("library-chips")
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .show(&mut row, |ui| {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(ui.available_width(), r.height()),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        for (c, n) in all {
+                            if paint::pill_lit(
+                                ui,
+                                &format!("{}  {n}", c.label()),
+                                &format!("Show {}: {n}", c.label().to_lowercase()),
+                                self.chip == c,
+                                s,
+                            )
+                            .clicked()
+                            {
+                                chosen = Some(c);
+                            }
+                        }
+                        ui.add_space(10.0);
+                        paint::etched_text(
+                            ui.painter(),
+                            ui.cursor().left_center(),
+                            Align2::LEFT_CENTER,
+                            "SHELVES",
+                            s,
+                            s.ground_ink,
+                            10.0,
+                            true,
+                            0.14,
+                            0.7,
+                        );
+                        ui.add_space(56.0);
+                        for (c, n) in own {
+                            if paint::pill_lit(
+                                ui,
+                                &format!("{}  {n}", c.label()),
+                                &format!("Shelf {}: {n}", c.label()),
+                                self.chip == c,
+                                s,
+                            )
+                            .clicked()
+                            {
+                                chosen = Some(c);
+                            }
+                        }
+                        self.shelf_tools(ui, s, out);
+                        if status.failed > 0 {
+                            ui.add_space(10.0);
+                            let red = Color32::from_rgb(0xff, 0x3b, 0x3b);
+                            if paint::pill_tinted(
+                                ui,
+                                &format!("{} would not load\u{2026}", status.failed),
+                                "Show plugins that would not load",
+                                red,
+                                s,
+                            )
+                            .clicked()
+                            {
+                                self.sheet = Some(Sheet::Failed);
+                            }
+                        }
+                    },
+                );
             });
-        });
         if let Some(c) = chosen {
             self.chip = if self.chip == c { Chip::All } else { c };
             self.find(motion);
@@ -662,7 +791,12 @@ impl LibraryUi {
         };
         match &mut self.naming {
             Some(name) => {
-                let edit = ui.add(egui::TextEdit::singleline(name).hint_text("Shelf name").desired_width(120.0).char_limit(confluence_api::MAX_SHELF_NAME));
+                let edit = ui.add(
+                    egui::TextEdit::singleline(name)
+                        .hint_text("Shelf name")
+                        .desired_width(120.0)
+                        .char_limit(confluence_api::MAX_SHELF_NAME),
+                );
                 edit.widget_info(|| WidgetInfo::labeled(WidgetType::TextEdit, true, "Name of the new shelf"));
                 if self.focus == Some(Id::new("shelf-name")) {
                     self.focus = None;
@@ -746,10 +880,24 @@ impl LibraryUi {
                 let letters = parts::badge(&mut b, face, &one.maker, c, 1.0);
                 b.paint(p);
                 letters(p);
-                let name = paint::truncated(p, Pos2::new(face.right() + 9.0, r.center().y), Align2::LEFT_CENTER, &one.name, bold, ink(1.0), room * 0.4);
-                let mut facts = vec![one.maker.clone(), kind_of(one).label().into(), format!("{} {}", one.format.label(), one.version).trim().into()];
+                let name = paint::truncated(
+                    p,
+                    Pos2::new(face.right() + 9.0, r.center().y),
+                    Align2::LEFT_CENTER,
+                    &one.name,
+                    bold,
+                    ink(1.0),
+                    room * 0.4,
+                );
+                let mut facts = vec![
+                    one.maker.clone(),
+                    kind_of(one).label().into(),
+                    format!("{} {}", one.format.label(), one.version).trim().into(),
+                ];
                 match &one.scan {
-                    FileScan::Failed(why) if one.keep == Keep::Kept => facts.insert(0, format!("Would not load: {why}")),
+                    FileScan::Failed(why) if one.keep == Keep::Kept => {
+                        facts.insert(0, format!("Would not load: {why}"))
+                    }
                     FileScan::Done(n) if *n > 1 => facts.push(format!("{n} plugins")),
                     _ => {}
                 }
@@ -757,12 +905,24 @@ impl LibraryUi {
                     facts.insert(0, format!("In use: {}", one.in_use.join(", ")));
                 }
                 if one.projects > 0 {
-                    facts.push(format!("in {} of your projects, last {}", one.projects, ago(one.last_used, now_secs())));
+                    facts.push(format!(
+                        "in {} of your projects, last {}",
+                        one.projects,
+                        ago(one.last_used, now_secs())
+                    ));
                 }
                 facts.push(size_text(one.bytes));
                 facts.retain(|f| !f.is_empty());
                 let from = name.right() + 12.0;
-                paint::truncated(p, Pos2::new(from, r.center().y), Align2::LEFT_CENTER, &facts.join("  \u{b7}  "), plain, ink(0.78), inner.left() + room - from);
+                paint::truncated(
+                    p,
+                    Pos2::new(from, r.center().y),
+                    Align2::LEFT_CENTER,
+                    &facts.join("  \u{b7}  "),
+                    plain,
+                    ink(0.78),
+                    inner.left() + room - from,
+                );
             }
             None => {
                 let text = if self.deck.is_some() {
@@ -770,7 +930,15 @@ impl LibraryUi {
                 } else {
                     "Drag to light, right-drag to put out. Wheel moves, Ctrl+wheel zooms, F shows all, / searches, D deals."
                 };
-                paint::truncated(p, Pos2::new(inner.left(), r.center().y), Align2::LEFT_CENTER, text, plain, ink(0.7), room);
+                paint::truncated(
+                    p,
+                    Pos2::new(inner.left(), r.center().y),
+                    Align2::LEFT_CENTER,
+                    text,
+                    plain,
+                    ink(0.7),
+                    room,
+                );
             }
         }
         if let Some(keep) = found {
@@ -785,7 +953,7 @@ impl LibraryUi {
     }
 
     /// Everything waits for a decision again.
-    fn from_scratch(&mut self, motion: &Motion, out: &mut Vec<Action>) {
+    fn start_over(&mut self, motion: &Motion, out: &mut Vec<Action>) {
         let all: Vec<usize> = (0..self.lib.as_ref().map_or(0, |l| l.plugins.len())).collect();
         self.choose(&all, Keep::Undecided, None, motion, out);
     }

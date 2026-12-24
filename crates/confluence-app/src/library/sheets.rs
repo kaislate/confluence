@@ -26,13 +26,25 @@ fn send(c: Command) -> Action {
 
 impl LibraryUi {
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn show_sheet(&mut self, ui: &mut Ui, stage: Rect, sheet: Sheet, status: &LibraryStatus, s: &GearSkin, motion: &mut Motion, out: &mut Vec<Action>) {
+    pub(super) fn show_sheet(
+        &mut self,
+        ui: &mut Ui,
+        stage: Rect,
+        sheet: Sheet,
+        status: &LibraryStatus,
+        s: &GearSkin,
+        motion: &mut Motion,
+        out: &mut Vec<Action>,
+    ) {
         // A press beside it closes it.
         let away = ui.interact(stage, Id::new("library-sheet-away"), Sense::click());
         ui.painter().rect_filled(stage, 14.0, egui::Color32::from_black_alpha(110));
         let w = (stage.width() - 16.0).min(440.0);
         let slide = motion.tween_from(Id::new(("library-sheet", sheet as u8)), 0.0, 1.0, Curve::Enter, ENTER);
-        let r = Rect::from_min_max(Pos2::new(stage.right() - 8.0 - w, stage.top() + 8.0), Pos2::new(stage.right() - 8.0, stage.bottom() - 8.0));
+        let r = Rect::from_min_max(
+            Pos2::new(stage.right() - 8.0 - w, stage.top() + 8.0),
+            Pos2::new(stage.right() - 8.0, stage.bottom() - 8.0),
+        );
         let r = r.translate(Vec2::new((1.0 - slide) * 60.0, 0.0));
         ui.interact(r, Id::new("library-sheet"), Sense::click());
         paint::floating(ui.painter(), r, s, 14);
@@ -42,10 +54,27 @@ impl LibraryUi {
             Sheet::Failed => ("Would not load", "Kept plugins that failed their scan."),
         };
         let p = ui.painter();
-        p.text(r.min + Vec2::new(18.0, 24.0), Align2::LEFT_CENTER, title, paint::font(ui.ctx(), "label-bold", 17.0), s.text(s.ink, 1.0));
-        p.text(r.min + Vec2::new(18.0, 44.0), Align2::LEFT_CENTER, sub, paint::font(ui.ctx(), "label", 12.5), s.text(s.ink, 0.72));
+        p.text(
+            r.min + Vec2::new(18.0, 24.0),
+            Align2::LEFT_CENTER,
+            title,
+            paint::font(ui.ctx(), "label-bold", 17.0),
+            s.text(s.ink, 1.0),
+        );
+        p.text(
+            r.min + Vec2::new(18.0, 44.0),
+            Align2::LEFT_CENTER,
+            sub,
+            paint::font(ui.ctx(), "label", 12.5),
+            s.text(s.ink, 0.72),
+        );
         let close = Rect::from_min_size(Pos2::new(r.right() - 74.0, r.top() + 14.0), Vec2::new(60.0, 26.0));
-        let done = ui.scope_builder(egui::UiBuilder::new().max_rect(close), |ui| paint::pill_labeled(ui, "Done", "Close this sheet", s)).inner.clicked();
+        let done = ui
+            .scope_builder(egui::UiBuilder::new().max_rect(close), |ui| {
+                paint::pill_labeled(ui, "Done", "Close this sheet", s)
+            })
+            .inner
+            .clicked();
         let body = Rect::from_min_max(Pos2::new(r.left() + 18.0, r.top() + 62.0), r.max - Vec2::new(14.0, 12.0));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body));
         child.set_clip_rect(body.expand2(Vec2::new(6.0, 0.0)).intersect(ui.clip_rect()));
@@ -73,22 +102,36 @@ impl LibraryUi {
             ui.label(RichText::new(text).font(paint::font(ui.ctx(), "label", 12.5)).color(s.text(s.ink, 0.75)));
         };
         let Some(lib) = &self.lib else { return };
-        let (policy, instruments) = (lib.new_plugins, (0..lib.plugins.len()).filter(|i| lib.plugins[*i].instrument).collect::<Vec<_>>());
+        let (policy, instruments) =
+            (lib.new_plugins, (0..lib.plugins.len()).filter(|i| lib.plugins[*i].instrument).collect::<Vec<_>>());
         let playing = instruments.iter().filter(|i| lib.plugins[**i].keep == Keep::Kept).count();
         head(ui, "When I install a plugin");
         ui.horizontal_wrapped(|ui| {
-            let all = [(NewPlugins::Ask, "Ask me"), (NewPlugins::KeepKnownMakers, "Keep if I keep its maker"), (NewPlugins::KeepAll, "Keep it")];
+            let all = [
+                (NewPlugins::Ask, "Ask me"),
+                (NewPlugins::KeepKnownMakers, "Keep if I keep its maker"),
+                (NewPlugins::KeepAll, "Keep it"),
+            ];
             for (to, name) in all {
-                if paint::pill_lit(ui, name, &format!("New plugins: {}", name.to_lowercase()), policy == to, s).clicked() {
+                if paint::pill_lit(ui, name, &format!("New plugins: {}", name.to_lowercase()), policy == to, s)
+                    .clicked()
+                {
                     self.set_policy(to, out);
                 }
             }
         });
         note(ui, "Asked ones wait in the deck, unscanned.".into());
         head(ui, "Instruments");
-        note(ui, format!("{} plugins say they are instruments: they take no sound in, so they do nothing on an effect bus.", instruments.len()));
+        note(
+            ui,
+            format!(
+                "{} plugins say they are instruments: they take no sound in, so they do nothing on an effect bus.",
+                instruments.len()
+            ),
+        );
         ui.add_enabled_ui(playing > 0, |ui| {
-            if paint::pill_labeled(ui, &format!("Rest all {playing} instruments"), "Rest all instruments", s).clicked() {
+            if paint::pill_labeled(ui, &format!("Rest all {playing} instruments"), "Rest all instruments", s).clicked()
+            {
                 self.choose(&instruments, Keep::Resting, None, motion, out);
                 self.sheet = None;
             }
@@ -99,10 +142,13 @@ impl LibraryUi {
             self.sheet = Some(Sheet::Learn);
         }
         head(ui, "Start over");
-        note(ui, "Nothing is kept until you say so. Ctrl+Z takes it back. Plugins in your mix stay where they are.".into());
+        note(
+            ui,
+            "Nothing is kept until you say so. Ctrl+Z takes it back. Plugins in your mix stay where they are.".into(),
+        );
         ui.horizontal_wrapped(|ui| {
             if paint::pill_labeled(ui, "Decide from scratch", "Decide from scratch", s).clicked() {
-                self.from_scratch(motion, out);
+                self.start_over(motion, out);
                 self.deal(true);
             }
             if paint::pill_labeled(ui, "Look for new plugins", "Look for new plugins", s).clicked() {
@@ -111,7 +157,14 @@ impl LibraryUi {
         });
     }
 
-    fn learn_sheet(&mut self, ui: &mut Ui, status: &LibraryStatus, s: &GearSkin, motion: &mut Motion, out: &mut Vec<Action>) {
+    fn learn_sheet(
+        &mut self,
+        ui: &mut Ui,
+        status: &LibraryStatus,
+        s: &GearSkin,
+        motion: &mut Motion,
+        out: &mut Vec<Action>,
+    ) {
         let Some(lib) = &self.lib else { return };
         if !self.learn.filled {
             self.learn.filled = true;
@@ -137,7 +190,11 @@ impl LibraryUi {
             self.learn.folders.remove(i);
         }
         ui.horizontal(|ui| {
-            let edit = ui.add(egui::TextEdit::singleline(&mut self.learn.typed).hint_text("A folder of projects").desired_width(ui.available_width() - 150.0));
+            let edit = ui.add(
+                egui::TextEdit::singleline(&mut self.learn.typed)
+                    .hint_text("A folder of projects")
+                    .desired_width(ui.available_width() - 150.0),
+            );
             edit.widget_info(|| WidgetInfo::labeled(WidgetType::TextEdit, true, "A folder of projects"));
             let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if paint::pill_labeled(ui, "Add", "Add the folder", s).clicked() || enter {
@@ -153,10 +210,15 @@ impl LibraryUi {
         });
         if let Some(w) = &status.learning {
             let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::hover());
-            resp.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, format!("Reading {} of {}", w.done, w.total)));
+            resp.widget_info(|| {
+                WidgetInfo::labeled(WidgetType::Label, true, format!("Reading {} of {}", w.done, w.total))
+            });
             let text = format!("{} OF {}  {}", w.done, w.total, w.name.to_uppercase());
             paint::oled_line(ui.painter(), r, s, &text, 16.0, AMBER);
-            let bar = Rect::from_min_size(Pos2::new(r.left() + 6.0, r.bottom() - 5.0), Vec2::new((r.width() - 12.0) * w.done as f32 / w.total.max(1) as f32, 2.0));
+            let bar = Rect::from_min_size(
+                Pos2::new(r.left() + 6.0, r.bottom() - 5.0),
+                Vec2::new((r.width() - 12.0) * w.done as f32 / w.total.max(1) as f32, 2.0),
+            );
             ui.painter().rect_filled(bar, 1.0, alpha(AMBER, 0.9));
             if paint::pill_labeled(ui, "Stop", "Stop reading", s).clicked() {
                 out.push(send(Command::StopLearning));
@@ -174,7 +236,12 @@ impl LibraryUi {
         }
         ui.add_space(6.0);
         let used = lib.plugins.iter().filter(|p| p.projects > 0).count();
-        let read = format!("{} projects read {}. They use {used} of your {} plugins.", l.files, ago(l.at, now_secs()), lib.plugins.len());
+        let read = format!(
+            "{} projects read {}. They use {used} of your {} plugins.",
+            l.files,
+            ago(l.at, now_secs()),
+            lib.plugins.len()
+        );
         ui.label(RichText::new(read).font(paint::font(ui.ctx(), "label-bold", 14.0)));
         if l.unreadable > 0 {
             ui.label(small(&format!("{} could not be read: damaged, too large, or only in the cloud.", l.unreadable)));

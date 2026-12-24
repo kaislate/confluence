@@ -189,7 +189,8 @@ pub fn screen(
         let r = pane(ui, width, 104.0, "PLUGINS", "Choose which plugins are scanned and offered.", skin);
         section(ui, 5, r);
         let at = Rect::from_min_size(r.min + Vec2::new(PANE_PAD, 58.0), Vec2::new(200.0, 30.0));
-        let open = |ui: &mut egui::Ui| paint::pill_labeled(ui, "Plugin library\u{2026}", "Open the plugin library", skin);
+        let open =
+            |ui: &mut egui::Ui| paint::pill_labeled(ui, "Plugin library\u{2026}", "Open the plugin library", skin);
         if ui.scope_builder(egui::UiBuilder::new().max_rect(at), open).inner.clicked() {
             crate::library::ask_open(ui.ctx());
         }

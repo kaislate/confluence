@@ -103,9 +103,23 @@ const SAYS: [(Kind, &[&str]); 14] = [
     (Kind::Eq, &["eq", "equalizer", "equaliser", "pro-q", "pultec"]),
     (
         Kind::Dynamics,
-        &["dynamics", "compressor", "comp", "limiter", "gate", "expander", "transient", "de-esser", "deesser", "maximizer"],
+        &[
+            "dynamics",
+            "compressor",
+            "comp",
+            "limiter",
+            "gate",
+            "expander",
+            "transient",
+            "de-esser",
+            "deesser",
+            "maximizer",
+        ],
     ),
-    (Kind::Distortion, &["distortion", "saturation", "saturator", "drive", "tape", "amp", "fuzz", "clipper", "crusher"]),
+    (
+        Kind::Distortion,
+        &["distortion", "saturation", "saturator", "drive", "tape", "amp", "fuzz", "clipper", "crusher"],
+    ),
     (Kind::Modulation, &["modulation", "chorus", "flanger", "phaser", "tremolo", "vibrato", "rotary"]),
     (Kind::Pitch, &["pitch shift", "pitch", "pitch-shifter", "pitch-correction", "tune", "harmony", "vocoder"]),
     (Kind::Filter, &["filter"]),
@@ -127,7 +141,8 @@ pub fn kind_of(p: &LibraryPlugin) -> Kind {
         return *kind;
     }
     let name = format!(" {} ", p.name.to_lowercase().replace(['-', '_'], " "));
-    let guess = SAYS.iter().find(|(_, words)| words.iter().any(|w| name.contains(&format!(" {} ", w.replace('-', " ")))));
+    let guess =
+        SAYS.iter().find(|(_, words)| words.iter().any(|w| name.contains(&format!(" {} ", w.replace('-', " ")))));
     let guess = guess.or_else(|| {
         // Run together, as names are: `ValhallaRoom`, `TAL-Reverb4`.
         let long = |w: &&&str| w.len() >= 5;
@@ -291,7 +306,8 @@ impl Query {
             return true;
         }
         let kinds = p.kinds.join("\n");
-        let all = [&p.name, &p.maker, kind_of(p).label(), &kinds, p.format.label(), &p.folder].join("\n").to_lowercase();
+        let all =
+            [&p.name, &p.maker, kind_of(p).label(), &kinds, p.format.label(), &p.folder].join("\n").to_lowercase();
         self.with.iter().all(|w| all.contains(w)) && !self.without.iter().any(|w| all.contains(w))
     }
 }
@@ -429,7 +445,9 @@ pub fn shelves(lib: &Library) -> Vec<Shelf<'_>> {
     };
     add("Starred".into(), ShelfKind::Starred, None, all.iter().copied().filter(|p| p.star).collect());
     for s in &lib.shelves {
-        let on = |p: &&LibraryPlugin| s.plugins.iter().any(|i| lib.plugins.get(*i as usize).is_some_and(|q| q.path == p.path));
+        let on = |p: &&LibraryPlugin| {
+            s.plugins.iter().any(|i| lib.plugins.get(*i as usize).is_some_and(|q| q.path == p.path))
+        };
         add(s.name.clone(), ShelfKind::Own, None, all.iter().copied().filter(on).collect());
     }
     for k in Kind::ALL {
@@ -505,13 +523,21 @@ mod tests {
     fn a_search_takes_makers_names_kinds_and_minus_words() {
         let finds = |q: &str, p: &LibraryPlugin| Query::new(q).finds(p);
         let r = plugin("Pro-R 2", "FabFilter", &["Fx", "Reverb"]);
-        assert!(finds("", &r) && finds("reverb fab", &r) && finds("PRO clap", &r) && !finds("PRO vst3", &r) && finds("-", &r));
+        assert!(
+            finds("", &r)
+                && finds("reverb fab", &r)
+                && finds("PRO clap", &r)
+                && !finds("PRO vst3", &r)
+                && finds("-", &r)
+        );
         assert!(finds("fab -mono", &r) && !finds("fab -reverb", &r) && !finds("reverb valhalla", &r));
     }
 
     #[test]
     fn monograms_and_colours_are_steady() {
-        for (name, m) in [("FabFilter", "FF"), ("Plugin Alliance", "PA"), ("Waves", "W"), ("u-he", "UH"), ("", "?"), ("IK", "I")] {
+        for (name, m) in
+            [("FabFilter", "FF"), ("Plugin Alliance", "PA"), ("Waves", "W"), ("u-he", "UH"), ("", "?"), ("IK", "I")]
+        {
             assert_eq!(monogram(name), m, "{name}");
         }
         let mut lib = Library::default();

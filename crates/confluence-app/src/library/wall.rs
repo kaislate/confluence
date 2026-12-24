@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use confluence_api::{FileScan, Keep, Library};
 use eframe::egui::{
-    self, accesskit, epaint::TextShape, Color32, Galley, Id, Painter, PointerButton, Pos2, Rect, Sense, Stroke,
-    Ui, Vec2, WidgetInfo, WidgetType,
+    self, accesskit, epaint::TextShape, Color32, Galley, Id, Painter, PointerButton, Pos2, Rect, Sense, Stroke, Ui,
+    Vec2, WidgetInfo, WidgetType,
 };
 
 use super::layout::{self, Tile, Wall};
@@ -229,11 +229,8 @@ impl WallView {
         // A wall as wide as the window reads downwards; a very large one
         // takes the window's shape instead, or it would be a ribbon.
         let page = (view.x - 24.0).max(200.0) / READING;
-        let width = if self.sizes.len() > 700 {
-            layout::width_for(&self.groups, &self.sizes, view).max(page)
-        } else {
-            page
-        };
+        let width =
+            if self.sizes.len() > 700 { layout::width_for(&self.groups, &self.sizes, view).max(page) } else { page };
         layout::pack(&self.groups, &self.sizes, width)
     }
 
@@ -400,7 +397,11 @@ impl WallView {
     fn hit(&self, q: Pos2) -> Option<usize> {
         let q = self.to_wall(q);
         let plot = self.wall.plots.iter().position(|r| r.contains(q))?;
-        self.wall.tiles.iter().find(|t| t.plot == plot && t.rect.expand(layout::GAP / 2.0).contains(q)).map(|t| t.plugin)
+        self.wall
+            .tiles
+            .iter()
+            .find(|t| t.plot == plot && t.rect.expand(layout::GAP / 2.0).contains(q))
+            .map(|t| t.plugin)
     }
 
     fn plate(&self, plot: Rect) -> Rect {
@@ -522,7 +523,15 @@ impl WallView {
     }
 
     /// Draws the wall in `r` and takes what the pointer does on it.
-    pub fn show(&mut self, ui: &mut Ui, r: Rect, lib: &mut Library, by: Grouping, s: &GearSkin, motion: &mut Motion) -> Vec<Event> {
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        r: Rect,
+        lib: &mut Library,
+        by: Grouping,
+        s: &GearSkin,
+        motion: &mut Motion,
+    ) -> Vec<Event> {
         let resized = (r.size() - self.view.size()).abs().max_elem() > 0.5 || !self.placed;
         self.view = r;
         if resized {
@@ -712,6 +721,7 @@ impl WallView {
     }
 
     /// What is written on a tile, as much as its size on the screen allows.
+    #[allow(clippy::too_many_arguments)]
     fn face(&mut self, p: &Painter, i: usize, q: Rect, lib: &Library, by: Grouping, st: &Stand, now: f64) {
         let one = &lib.plugins[i];
         let h = layout::TILE.y * self.camera.zoom;
@@ -724,7 +734,10 @@ impl WallView {
             return self.marks(p, q, one, st, pad);
         }
         let size = (h * 0.255).clamp(7.0, 17.0) * if tall { 1.22 } else { 1.0 };
-        let sign = Rect::from_min_size(Pos2::new(q.right() - pad - h * 0.36, q.bottom() - pad - h * 0.30), Vec2::new(h * 0.36, h * 0.30));
+        let sign = Rect::from_min_size(
+            Pos2::new(q.right() - pad - h * 0.36, q.bottom() - pad - h * 0.30),
+            Vec2::new(h * 0.36, h * 0.30),
+        );
         let shade = mix(color, Color32::WHITE, 0.45);
         if tall {
             // Room for the kind's sign as a picture.
@@ -751,8 +764,10 @@ impl WallView {
             let y = q.top() + h * 0.13;
             let under = y + name.size().y;
             p.galley(Pos2::new(q.left() + pad, y), name, text);
-            let sub = if by == Grouping::Maker || one.maker.is_empty() { kind_of(one).label() } else { one.maker.as_str() };
-            let sub = self.galley(p, (i, 1), sub, size * 0.84, false, (width - if tall { 0.0 } else { h * 0.4 }).max(12.0));
+            let sub =
+                if by == Grouping::Maker || one.maker.is_empty() { kind_of(one).label() } else { one.maker.as_str() };
+            let sub =
+                self.galley(p, (i, 1), sub, size * 0.84, false, (width - if tall { 0.0 } else { h * 0.4 }).max(12.0));
             p.galley(Pos2::new(q.left() + pad, under + h * 0.02), sub, ink(k * 0.78));
         }
         if tall && one.projects > 0 {
@@ -760,7 +775,9 @@ impl WallView {
             let g = self.galley(p, (i, 2), &used, size * 0.84, true, q.width() * 0.6);
             p.galley(Pos2::new(q.left() + pad, q.bottom() - pad - g.size().y), g, alpha(shade, k));
         }
-        self.marks(p, q, one, st, pad);
+        if self.landed(i, now) > 0.5 {
+            self.marks(p, q, one, st, pad);
+        }
     }
 
     /// The star, and lamps for what needs a look.
@@ -798,22 +815,36 @@ impl WallView {
         let h = layout::PLATE * z;
         let mut b = Batch::new();
         let mut words = Vec::new();
-        let fade = if now < self.flying { 1.0 - ((self.flying - now) as f32 / (REGROUP + 0.35)).clamp(0.0, 1.0) } else { 1.0 };
+        let fade =
+            if now < self.flying { 1.0 - ((self.flying - now) as f32 / (REGROUP + 0.35)).clamp(0.0, 1.0) } else { 1.0 };
         for (g, q) in plots {
             let group = &self.groups[*g];
             let warm = self.plates.get(g).copied().unwrap_or(0.0);
-            let r = Rect::from_min_size(q.min + Vec2::new(layout::PAD, 6.0) * z, Vec2::new(q.width() - 2.0 * layout::PAD * z, h - 2.0 * z));
+            let r = Rect::from_min_size(
+                q.min + Vec2::new(layout::PAD, 6.0) * z,
+                Vec2::new(q.width() - 2.0 * layout::PAD * z, h - 2.0 * z),
+            );
             let share = kept[*g] as f32 / group.plugins.len().max(1) as f32;
             let r = r.translate(Vec2::new(0.0, -1.5 * warm));
             if h > 7.0 {
                 let badge = Rect::from_min_size(r.min, Vec2::splat(r.height()));
-                let face = mix(mix(parts::dark(s), Color32::from_rgb(0x30, 0x34, 0x40), 0.75), group.color, 0.12 + 0.25 * warm);
+                let face = mix(
+                    mix(parts::dark(s), Color32::from_rgb(0x30, 0x34, 0x40), 0.75),
+                    group.color,
+                    0.12 + 0.25 * warm,
+                );
                 b.fade(fade);
                 b.glow(r, 5.0 * z, 26.0, group.color, 0.45 * warm);
                 b.shadow(r, 5.0 * z, 5.0 + 5.0 * warm, Vec2::new(1.5, 3.0), 0.7);
                 b.pane(r, 5.0 * z, face, 0.96, group.color, 0.25 + 0.75 * warm, warm);
                 b.fade(1.0);
-                words.push((*g, r, badge, parts::badge(&mut b, badge.shrink(2.0 * z), &group.title, group.color, share), warm));
+                words.push((
+                    *g,
+                    r,
+                    badge,
+                    parts::badge(&mut b, badge.shrink(2.0 * z), &group.title, group.color, share),
+                    warm,
+                ));
             }
             let title = format!("{}: {} of {} kept", group.title, kept[*g], group.plugins.len());
             let seen = r.intersect(self.view);
@@ -825,7 +856,8 @@ impl WallView {
             }
         }
         b.paint(p);
-        let titles: Vec<(String, usize)> = words.iter().map(|w| (self.groups[w.0].title.clone(), self.groups[w.0].plugins.len())).collect();
+        let titles: Vec<(String, usize)> =
+            words.iter().map(|w| (self.groups[w.0].title.clone(), self.groups[w.0].plugins.len())).collect();
         for ((g, r, badge, letters, warm), (title, all)) in words.into_iter().zip(titles) {
             if r.height() < 11.0 {
                 continue;
@@ -833,7 +865,11 @@ impl WallView {
             letters(p);
             let size = (r.height() * 0.54).clamp(8.0, 16.0);
             let count = if warm > 0.5 {
-                if kept[g] == all { "Rest all".to_string() } else { "Keep all".to_string() }
+                if kept[g] == all {
+                    "Rest all".to_string()
+                } else {
+                    "Keep all".to_string()
+                }
             } else {
                 format!("{}/{all}", kept[g])
             };
@@ -842,9 +878,17 @@ impl WallView {
             let room = right - count.size().x - 8.0 * z - badge.right() - 6.0 * z;
             let key = (usize::MAX - g, 0);
             let name = self.galley(p, key, &title, size, true, room.max(8.0));
-            p.galley(Pos2::new(badge.right() + 6.0 * z, r.center().y - name.size().y / 2.0), name, ink((0.86 + 0.14 * warm) * fade));
+            p.galley(
+                Pos2::new(badge.right() + 6.0 * z, r.center().y - name.size().y / 2.0),
+                name,
+                ink((0.86 + 0.14 * warm) * fade),
+            );
             let c = mix(Color32::WHITE, self.groups[g].color, 0.35);
-            p.add(TextShape::new(Pos2::new(right - count.size().x, r.center().y - count.size().y / 2.0), count, alpha(c, 0.85 * fade)));
+            p.add(TextShape::new(
+                Pos2::new(right - count.size().x, r.center().y - count.size().y / 2.0),
+                count,
+                alpha(c, 0.85 * fade),
+            ));
         }
     }
 
@@ -870,5 +914,4 @@ impl WallView {
     pub fn rect_of(&self, i: usize) -> Option<Rect> {
         Some(self.to_screen(self.tile(i)?.rect))
     }
-
 }
