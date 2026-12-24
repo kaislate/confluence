@@ -95,7 +95,7 @@ the engine (`crates/confluence-engine/src/audio.rs`).
   device's timestamps to a `RateEstimator` and passes the measured drift
   (`master_ppm`) to every resampler.
 - **Soft devices** (WASAPI endpoints, app capture, ASIO non-master, a network
-  receive, ...) run on their own clocks. Each is connected to the engine by a
+  or VBAN receive, ...) run on their own clocks. Each is connected to the engine by a
   **bridge** (`crates/confluence-core/src/bridge.rs`) that resamples with an
   `Asrc` and trims the ratio from a PI loop on ring fill.
 - **Strict devices** (VASIO, VAIO, network send) run on the engine's clock - no
@@ -358,9 +358,15 @@ error or version gap.
 
 - **Packets** are an RTP header plus a `0xC0F1` extension naming the stream,
   layout and channel range, with interleaved big-endian samples (24-bit or f32).
-- **Discovery** is DNS-SD, service `_confluence._udp.local`, through Windows' own
-  `DnsService*` API behind a `Discovery` trait (a fake for tests and
-  `--no-net-discovery`). Peers expire after 120 s.
+- **Discovery** (`discovery.rs`) runs only while the engine may reach the network
+  (*Reach other computers*), behind a `Discovery` trait (a fake on loopback, for
+  tests and for `--no-net-discovery`). Each engine multicasts a small packet to
+  `239.255.67.70:6991`, TTL 1, every 5 s on every IPv4 interface: its name (the
+  computer's), its port and its key's fingerprint. It never replies to anything.
+  Interfaces are scanned every 3 s, and all sockets are opened again after a sleep.
+  Peers expire after 20 s. Packets are untrusted: only on-link senders, bounded
+  sizes, rates and table, names cleaned. A name or fingerprint heard this way
+  proves nothing; pairing does.
 - **The host** owns one UDP socket and one thread per engine; it lists streams
   nobody added, routes received packets to each stream's `Receiver`, and
   packetizes send slots.
@@ -372,6 +378,24 @@ error or version gap.
 - The default port is 6990. Listening is bound to `127.0.0.1` by default; the
   engine warns that traffic is unauthenticated and unencrypted when it is opened
   to the network (`main.rs`, `start_net`).
+
+### VBAN streams
+
+`vban.rs` (the packet format) and `vban_host.rs` (sockets and one thread) carry
+PCM to and from other programs that speak VBAN, as `vban-in` / `vban-out` devices
+in 8 + 8 positions of their own. **VBAN is neither encrypted nor authenticated**:
+the app says so wherever such a stream is added or shown.
+
+- **Received** streams name the sender's IPv4 address, the port listened on (6980
+  unless given) and the stream. A port is open only while a stream uses it.
+  Packets from any other address are dropped before they are parsed. The packet
+  counter is turned into a timeline for the same `Receiver` as above, and the
+  slot's bridge converts the rate. A sender that changes its rate is followed: the
+  device is closed and opened again at the new one.
+- **Sent** streams are strict slots at the engine's rate, and soft outputs (a
+  bridge, paced by the network thread) at any other.
+- While the engine may not reach the network, sockets are bound to loopback and
+  streams to other computers stay offline, with a notice.
 
 ### Taps
 
@@ -414,7 +438,7 @@ engine without taking on its licence (`README.md`).
 | `confluence-shm` | The shared-memory stream protocol (header, two rings, wake event, generation directory) and its Windows mapping. Client-facing. | the engine, VASIO provider, VASIO driver |
 | `confluence-client` | Client side of the Control API: `Client`, `Subscription`, `StateStore`. Client-facing. | the engine (pipe integration), the app, the CLI |
 | `confluence-engine` | The engine: audio thread, control half, device manager, journal, publisher, pipe server, MIDI hub, plugin scanning, soundboard, simulation. Ships `confluence-engine.exe`. | the top of the engine side |
-| `confluence-net` | RTP/UDP network audio, DNS-SD discovery, identity, Noise handshake, sealed packets. | the engine (network devices, pairing) |
+| `confluence-net` | RTP/UDP network audio, VBAN streams, LAN discovery, identity, Noise handshake, sealed packets. | the engine (network devices, pairing) |
 | `confluence-plugin-host` | Hosts CLAP and VST3 plugins: one plugin thread, a `Processor` per bus, a `PluginControl` link, load checks in a throwaway process. | the engine |
 | `confluence-builtin` | First-party effects: registry, shared parameter model, DSP as `Processor`s. | the engine, the app (effect list) |
 | `confluence-script` | Sandboxed Luau scripts and scriptlets: memory and time budgets, MIDI callbacks, route control. | the engine |

@@ -122,7 +122,14 @@ The client connects to the `name` in the reply, sets the stream's `client_active
 
 ### Network audio
 
-Engines on this machine can stream to each other out of the box (`net-out` / `net-in` devices, and `peers` lists what is found). Listening is bound to `127.0.0.1` by default. To reach another computer, turn on **Settings > Engine > Reach other computers** and restart the engine (or start it with `--net-bind 0.0.0.0`), on both. Then pair the two on the **Pairing** screen: audio between paired engines is encrypted. A stream added by address to an engine that is not paired is neither encrypted nor authenticated, so use those only on a network you trust.
+Engines on this machine can stream to each other out of the box (`net-out` / `net-in` devices, and `peers` lists what is found). Listening is bound to `127.0.0.1` by default. To reach another computer, turn on **Settings > Engine > Reach other computers** and restart the engine (or start it with `--net-bind 0.0.0.0`), on both. While that is on, engines on the same LAN find each other: each announces its computer's name, its port and its key fingerprint. Then pair the two on the **Pairing** screen: audio between paired engines is encrypted. A stream added by address to an engine that is not paired is neither encrypted nor authenticated, so use those only on a network you trust.
+
+Up to 8 VBAN streams can be received and 8 sent, to work with other programs and devices that speak VBAN: 1 to 8 channels, 16/24/32-bit or float, 44.1 to 192 kHz. Add one in the Network section of the Devices screen, or from the command line:
+
+    cargo run -p confluence-cli -- add-device vban-in 192.168.1.20/Stream1:2            # from this address, port 6980
+    cargo run -p confluence-cli -- add-device vban-out 192.168.1.20:6980/Mix:2:s24:48000
+
+**VBAN is not encrypted and not authenticated.** Packets are taken only from the address you give, but anyone on the network can listen in or pretend to be that address.
 
 ## VASIO (virtual ASIO for DAWs)
 
