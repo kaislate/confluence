@@ -40,13 +40,17 @@ Invoke-VaioVm {
 }
 $before = Invoke-VaioVm $check
 if (-not $before.Verified -or $before.Device -ne 'OK') { throw 'the VM does not answer, or the driver does not run under Driver Verifier' }
+$failed = @()
 foreach ($name in $exes | Split-Path -Leaf) {
+    $last = ''
     Invoke-VaioVm -ArgumentList $name, $Filter -ScriptBlock {
         param($name, $filter)
         $env:CONFLUENCE_VM_VAIO = '1'
         & "C:\vaio\$name" --ignored --test-threads=1 --nocapture $filter 2>&1 | ForEach-Object { "$_" }
         "exit $LASTEXITCODE"
-    }
+    } | ForEach-Object { $last = $_; $_ }
+    # A failed test, a crashed program, or a VM that went away in the middle.
+    if ($last -ne 'exit 0') { $failed += "$name ($last)" }
 }
 # Driver Verifier looks for leaked memory when the driver is unloaded: remove
 # the device, see that the driver is gone, and put it back.
@@ -65,3 +69,4 @@ $after = Invoke-VaioVm $check
 if (-not $after.Verified -or $after.Device -ne 'OK') { throw 'the driver was not there, or not verified, after the tests' }
 if ($after.Boot -ne $before.Boot -or $after.Dumps -ne $before.Dumps) { throw 'the VM crashed during the tests' }
 if ($unload -ne 'unloaded cleanly') { throw 'the driver was not unloaded, so it was not checked for leaks' }
+if ($failed) { throw "tests failed: $($failed -join ', ')" }

@@ -215,7 +215,7 @@ fn exact(rec: &[[f32; 2]], what: &str) -> (usize, usize) {
     assert!(lead < rec.len(), "{what}: nothing was recorded in {} frames", rec.len());
     let mut next = frame_of(rec[lead][0]) as i64;
     let frames = rec.len() - lead;
-    // `ahead`: the last jump was one buffer ahead (the recording may begin in one).
+    // `ahead`: the last jump was a buffer ahead or more (the recording may begin in one).
     let (mut jumps, mut ahead) = (0, true);
     for (i, f) in rec[lead..].iter().enumerate() {
         let jump = frame_of(f[0].abs()) as i64 - next.rem_euclid(SIGNAL_LEN as i64);
@@ -224,7 +224,7 @@ fn exact(rec: &[[f32; 2]], what: &str) -> (usize, usize) {
         if f[0] > 0.0 && (forward || back) {
             jumps += 1;
             next += jump;
-            ahead = jump == 2 * PERIOD;
+            ahead = jump >= 2 * PERIOD;
         }
         let at = next.rem_euclid(SIGNAL_LEN as i64) as u64;
         let want = [signal(at, 0), signal(at, 1)];

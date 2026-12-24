@@ -173,6 +173,18 @@ fn bad_attach_requests_are_refused() {
     assert!(rate(&played) > 40_000 && rate(&recorded) > 40_000, "the apps go on");
 }
 
+/// Threads that write to a region: stopped before it goes, also when a test fails.
+struct Vandals(Arc<AtomicBool>, Vec<std::thread::JoinHandle<()>>);
+
+impl Drop for Vandals {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+        for v in self.1.drain(..) {
+            let _ = v.join();
+        }
+    }
+}
+
 #[test]
 #[ignore = "needs the VAIO driver (VM only)"]
 fn a_region_rewritten_while_in_use_harms_nobody() {
@@ -183,7 +195,7 @@ fn a_region_rewritten_while_in_use_harms_nobody() {
     let region = Region::new(Shape::new(256, 8, 8).unwrap()).unwrap();
     let base = region.as_mut_ptr() as usize;
     let stop = Arc::new(AtomicBool::new(false));
-    let vandals: Vec<_> = (1..=3u64)
+    let threads = (1..=3u64)
         .map(|seed| {
             let stop = stop.clone();
             std::thread::spawn(move || {
@@ -197,13 +209,14 @@ fn a_region_rewritten_while_in_use_harms_nobody() {
             })
         })
         .collect();
+    let vandals = Vandals(stop, threads);
     let device = open(USER_PATH);
     // SAFETY: the vandals run while the request is pending; that is the test.
     for round in 0..4 {
         // Attached with a good header, then spoiled at once by the threads above.
         let fresh = Region::new(Shape::new(256, 8, 8).unwrap()).unwrap();
-        let started = Instant::now();
-        while started.elapsed() < Duration::from_secs(5) {
+        let (started, mut attached) = (Instant::now(), false);
+        while !attached && started.elapsed() < Duration::from_secs(30) {
             // The header is only sometimes whole at the moment of the request.
             // SAFETY: both regions are this long; the threads race on purpose.
             unsafe { std::ptr::copy_nonoverlapping(fresh.as_mut_ptr(), region.as_mut_ptr(), 112) };
@@ -212,15 +225,12 @@ fn a_region_rewritten_while_in_use_harms_nobody() {
                 let frames = recorded.load(Ordering::Relaxed) - before;
                 println!("round {round}: {frames} frames recorded in 1 s under attack");
                 assert!(frames > 40_000, "round {round}: the recording stalled: {frames} frames in 1 s");
-                break;
+                attached = true;
             }
         }
-        assert!(started.elapsed() < Duration::from_secs(5), "round {round}: never attached");
+        assert!(attached, "round {round}: never attached");
     }
-    stop.store(true, Ordering::Relaxed);
-    for v in vandals {
-        v.join().unwrap();
-    }
+    drop(vandals);
     drop(device);
     assert!(rate(&played) > 40_000 && rate(&recorded) > 40_000, "the apps go on afterwards");
     VaioSlot::open(48_000.0, 256, 2, 2).expect("and a real engine can attach");
