@@ -32,7 +32,7 @@ const TICK: Duration = Duration::from_millis(1);
 /// tens of milliseconds even on wide streams.
 const SOCKET_BUFFER: i32 = 1 << 20;
 /// Frames a send slot may queue before the network thread takes them.
-const SEND_RING_FRAMES: usize = 16_384;
+pub(crate) const SEND_RING_FRAMES: usize = 16_384;
 /// Most pairing sessions at once: an unsolicited handshake cannot grow it further.
 const MAX_PAIRINGS: usize = 16;
 /// A pairing that makes no progress for this long is dropped (a person may be slow).
@@ -454,19 +454,25 @@ fn socket_option(socket: &UdpSocket, option: i32, value: Option<i32>) -> i32 {
     }
 }
 
+/// Makes a stream socket non-blocking and gives it room for a stall.
+pub(crate) fn prepare_socket(socket: &UdpSocket) -> std::io::Result<()> {
+    // Waited on with a poll: a receive timeout (SO_RCVTIMEO) leaves a
+    // Windows socket in an undefined state.
+    socket.set_nonblocking(true)?;
+    #[cfg(windows)]
+    {
+        use windows::Win32::Networking::WinSock::{SO_RCVBUF, SO_SNDBUF};
+        socket_option(socket, SO_RCVBUF, Some(SOCKET_BUFFER));
+        socket_option(socket, SO_SNDBUF, Some(SOCKET_BUFFER));
+    }
+    Ok(())
+}
+
 impl NetHost {
     /// Binds `bind` (port 0: any free port) and starts the network thread.
     pub fn start(bind: SocketAddr, engine_id: u64) -> std::io::Result<NetHost> {
         let socket = UdpSocket::bind(bind)?;
-        // Non-blocking, waited on with a poll: a receive timeout
-        // (SO_RCVTIMEO) leaves a Windows socket in an undefined state.
-        socket.set_nonblocking(true)?;
-        #[cfg(windows)]
-        {
-            use windows::Win32::Networking::WinSock::{SO_RCVBUF, SO_SNDBUF};
-            socket_option(&socket, SO_RCVBUF, Some(SOCKET_BUFFER));
-            socket_option(&socket, SO_SNDBUF, Some(SOCKET_BUFFER));
-        }
+        prepare_socket(&socket)?;
         let query = socket.try_clone()?;
         let port = socket.local_addr()?.port();
         let inner = Arc::new(Mutex::new(Inner { local_port: port, ..Inner::default() }));
@@ -491,6 +497,11 @@ impl NetHost {
 
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    /// The address listened on.
+    pub fn bind_ip(&self) -> IpAddr {
+        self.socket.local_addr().map_or(std::net::Ipv4Addr::LOCALHOST.into(), |a| a.ip())
     }
 
     /// Plays stream `stream` from `from` into `sink` (`channels` wide). The
@@ -526,7 +537,6 @@ impl NetHost {
     pub fn add_sender(&self, spec: SendSpec) -> (SendSide, SendHandle) {
         let channels = spec.channels.max(1);
         let (audio_in, audio) = RingBuffer::new(SEND_RING_FRAMES * channels);
-        let dropped = Arc::new(AtomicU64::new(0));
         let blocked = Arc::new(AtomicU64::new(0));
         let packets = Arc::new(AtomicU64::new(0));
         let mut g = lock(&self.inner);
@@ -551,8 +561,8 @@ impl NetHost {
             blocked: blocked.clone(),
             sealed: Vec::with_capacity(packet::MAX_DATAGRAM + crate::secure::SEAL_OVERHEAD),
         });
-        let side =
-            SendSide { audio: audio_in, channels, scratch: vec![0.0; 8192 * channels], dropped: dropped.clone() };
+        let side = SendSide::new(audio_in, channels);
+        let dropped = side.dropped_counter();
         (side, SendHandle { id, inner: self.inner.clone(), packets, dropped, blocked })
     }
 
@@ -761,6 +771,15 @@ pub struct SendSide {
 }
 
 impl SendSide {
+    pub(crate) fn new(audio: Producer<f32>, channels: usize) -> SendSide {
+        SendSide { audio, channels, scratch: vec![0.0; 8192 * channels], dropped: Arc::default() }
+    }
+
+    /// Counts the blocks the network thread could not keep up with.
+    pub(crate) fn dropped_counter(&self) -> Arc<AtomicU64> {
+        self.dropped.clone()
+    }
+
     /// Queues `block`'s channels `first..first + channels` (no allocation).
     pub fn write(&mut self, block: &PlanarBuffer, first: usize) {
         let c = self.channels;
@@ -810,10 +829,10 @@ impl Drop for SendHandle {
 /// Asks Windows for 1 ms timer resolution while it lives: on the default
 /// 15.6 ms timer the thread would send and read packets in clumps (receivers
 /// cope, at the cost of latency).
-struct FineTimer;
+pub(crate) struct FineTimer;
 
 impl FineTimer {
-    fn start() -> FineTimer {
+    pub(crate) fn start() -> FineTimer {
         #[cfg(windows)]
         // SAFETY: plain call; undone in Drop.
         unsafe {
@@ -833,19 +852,24 @@ impl Drop for FineTimer {
     }
 }
 
-/// Waits until the socket is readable or `TICK` has passed.
+/// Waits until one of the sockets is readable or `TICK` has passed.
 #[cfg(windows)]
-fn wait_readable(socket: &UdpSocket) {
+pub(crate) fn wait_readable(sockets: &[&UdpSocket]) {
     use std::os::windows::io::AsRawSocket;
     use windows::Win32::Networking::WinSock::{WSAPoll, POLLRDNORM, SOCKET, WSAPOLLFD};
-    let mut fd =
-        [WSAPOLLFD { fd: SOCKET(socket.as_raw_socket() as usize), events: POLLRDNORM, revents: Default::default() }];
-    // SAFETY: one valid descriptor for a socket we own.
-    unsafe { WSAPoll(fd.as_mut_ptr(), 1, TICK.as_millis() as i32) };
+    if sockets.is_empty() {
+        return std::thread::sleep(TICK);
+    }
+    let mut fds: Vec<WSAPOLLFD> = sockets
+        .iter()
+        .map(|s| WSAPOLLFD { fd: SOCKET(s.as_raw_socket() as usize), events: POLLRDNORM, revents: Default::default() })
+        .collect();
+    // SAFETY: valid descriptors for sockets borrowed for the call.
+    unsafe { WSAPoll(fds.as_mut_ptr(), fds.len() as u32, TICK.as_millis() as i32) };
 }
 
 #[cfg(not(windows))]
-fn wait_readable(_socket: &UdpSocket) {
+pub(crate) fn wait_readable(_sockets: &[&UdpSocket]) {
     std::thread::sleep(TICK);
 }
 
@@ -857,7 +881,7 @@ fn run(socket: UdpSocket, inner: Arc<Mutex<Inner>>, stop: Arc<AtomicBool>) {
     let mut samples = vec![0.0f32; 64 * 2048];
     let mut opened = Vec::new();
     while !stop.load(Ordering::Relaxed) {
-        wait_readable(&socket);
+        wait_readable(&[&socket]);
         let mut g = lock(&inner);
         // Everything waiting, then the periodic work.
         loop {

@@ -107,16 +107,22 @@ impl Identity {
     }
 }
 
-/// Eight groups of four hex digits from the first 128 bits of SHA-256 of the
-/// public key: short enough to read, long enough that a different key cannot
-/// collide by accident.
+/// The first 128 bits of SHA-256 of the public key.
+pub fn fingerprint_bytes(peer: &PublicKey) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&Sha256::digest(peer.as_bytes())[..16]);
+    out
+}
+
+/// A key's fingerprint as eight groups of four hex digits: short enough to
+/// read, long enough that a different key cannot collide by accident.
 pub fn fingerprint(peer: &PublicKey) -> String {
-    let digest = Sha256::digest(peer.as_bytes());
-    digest[..16]
-        .chunks(2)
-        .map(|c| c.iter().map(|b| format!("{b:02x}")).collect::<String>())
-        .collect::<Vec<_>>()
-        .join(" ")
+    fingerprint_text(&fingerprint_bytes(peer))
+}
+
+/// How a fingerprint is written on screens.
+pub fn fingerprint_text(bytes: &[u8; 16]) -> String {
+    bytes.chunks(2).map(to_hex).collect::<Vec<_>>().join(" ")
 }
 
 /// Bytes as lowercase hex (keys, tags, fingerprints).
