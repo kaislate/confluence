@@ -230,6 +230,12 @@ pub fn edge_on_path(state: &State, selection: &Selection, input: u32, output: u3
         Selection::Block { inputs, outputs } => {
             inputs.0 <= input && input < inputs.1 && outputs.0 <= output && output < outputs.1
         }
+        Selection::Zone { from, to } => {
+            // Channels near each other on the grid may not be in number: close
+            // enough for a highlight.
+            (from.0.min(to.0)..=from.0.max(to.0)).contains(&input)
+                && (from.1.min(to.1)..=from.1.max(to.1)).contains(&output)
+        }
     }
 }
 
@@ -239,7 +245,7 @@ pub fn node_on_path(state: &State, selection: &Selection, slot: u32) -> bool {
     match *selection {
         Selection::None => false,
         Selection::Slot(id) => id == slot,
-        Selection::Cell { .. } | Selection::Block { .. } => state.points.iter().any(|p| {
+        Selection::Cell { .. } | Selection::Block { .. } | Selection::Zone { .. } => state.points.iter().any(|p| {
             edge_on_path(state, selection, p.input, p.output)
                 && (channel_slot(state, true, p.input).is_some_and(|s| s.id == slot)
                     || channel_slot(state, false, p.output).is_some_and(|s| s.id == slot))
@@ -1331,7 +1337,7 @@ fn ranked_panel(ui: &mut egui::Ui, v: &Views, skin: &GearSkin, actions: &mut Vec
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use confluence_api::{BusRef, DeviceInfo, EngineStatus, PointState, SceneInfo};
 
@@ -1376,7 +1382,7 @@ mod tests {
         PointState { input, output, gain_db: 0.0, mute: false, invert: false }
     }
 
-    fn state(slots: Vec<SlotState>, points: Vec<PointState>, positions: Vec<PositionState>) -> State {
+    pub(crate) fn state(slots: Vec<SlotState>, points: Vec<PointState>, positions: Vec<PositionState>) -> State {
         State {
             version: 1,
             status: EngineStatus {

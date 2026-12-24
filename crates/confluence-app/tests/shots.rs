@@ -81,5 +81,37 @@ fn the_desk_in_pictures() {
     settle(&mut h);
     h.snapshot("soundboard");
     let _errors = h.take_snapshot_results().into_inner();
+    // A clip playing: the cells it passes fill with its level.
+    let mut h = harness_sized(app_for(&d), 1100.0, 700.0);
+    pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+    let state = h.state().state().unwrap().clone();
+    let left = state.slots.iter().find(|x| x.name == "Soundboard").unwrap().first_input;
+    for (i, o, gain_db) in [(left, 0, 0.0), (left + 1, 1, -12.0), (left, 1, -30.0)] {
+        let _ = c.call(Command::SetPoint { input: i, output: o, gain_db, mute: false, invert: false });
+    }
+    let _ = c.call(Command::PlaySoundClip { id: state.soundboard.pads[0].id });
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    settle(&mut h);
+    h.snapshot("matrix-live");
+    let _errors = h.take_snapshot_results().into_inner();
+    // The palette over the matrix, and a zone selected.
+    let mut h = harness_sized(app_for(&d), 1100.0, 700.0);
+    pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+    settle(&mut h);
+    let at = "VASIO A in 1 \u{2192} VASIO A out 1";
+    h.get_by_label(at).click();
+    settle(&mut h);
+    for key in [eframe::egui::Key::ArrowRight, eframe::egui::Key::ArrowDown] {
+        h.key_press_modifiers(eframe::egui::Modifiers::SHIFT, key);
+        settle(&mut h);
+    }
+    h.snapshot("matrix-zone");
+    h.key_press_modifiers(eframe::egui::Modifiers::COMMAND, eframe::egui::Key::K);
+    settle(&mut h);
+    h.get_by_label("Find or route").type_text("vasio 1 to vas -6");
+    settle(&mut h);
+    settle(&mut h);
+    h.snapshot("palette");
+    let _errors = h.take_snapshot_results().into_inner();
     let _ = c.call(Command::Shutdown);
 }
