@@ -1992,3 +1992,77 @@ fn a_route_is_undone_and_redone_and_a_safe_channel_survives_a_scene() {
     c.call(Command::RecallScene { name: "Bare".into() }).unwrap();
     pump_until(&mut h, "the route gone", LONG, |_| !routed(&mut c));
 }
+
+#[test]
+fn a_zone_is_patched_copied_and_pasted_as_single_undo_steps() {
+    use eframe::egui::{Event, Key, Modifiers};
+    let d = EngineDir::new("zone");
+    let _engine = Engine::spawn(&d);
+    let mut c = client(&d);
+    let (i, o) = add_vasio(&mut c, 1);
+    let (i2, o2) = add_vasio(&mut c, 2);
+    let mut h = harness_fast(app_for(&d));
+    let first = "VASIO A in 1 → VASIO A out 1";
+    pump_until(&mut h, "the grid", LONG, |h| h.query_by_role_and_label(Role::Button, first).is_some());
+    h.get_by_role_and_label(Role::Button, first).click();
+    settle(&mut h);
+    // Shift and the arrows stretch the selection to 2 by 2; Space patches it.
+    for key in [Key::ArrowRight, Key::ArrowDown] {
+        h.key_press_modifiers(Modifiers::SHIFT, key);
+        settle(&mut h);
+    }
+    let zone = confluence_app::matrix::Selection::Zone { from: (i, o), to: (i + 1, o + 1) };
+    assert_eq!(h.state().selection(), zone);
+    h.key_press(Key::Space);
+    let sorted = |c: &mut confluence_client::Client| {
+        let mut p = engine_points(c);
+        p.sort_unstable();
+        p
+    };
+    let patched = vec![(i, o), (i + 1, o + 1)];
+    pump_until(&mut h, "the diagonal", LONG, |_| sorted(&mut c) == patched);
+    // Copied onto the other device.
+    h.event(Event::Copy);
+    settle(&mut h);
+    h.get_by_role_and_label(Role::Button, "VASIO B in 1 → VASIO B out 1").click();
+    settle(&mut h);
+    h.event(Event::Paste("anything".into()));
+    let both = vec![(i, o), (i + 1, o + 1), (i2, o2), (i2 + 1, o2 + 1)];
+    pump_until(&mut h, "the copy", LONG, |_| sorted(&mut c) == both);
+    let undo = |h: &egui_kittest::Harness<'static, confluence_app::app::ConfluenceApp>| h.state().state()?.undo.clone();
+    pump_until(&mut h, "the step", LONG, |h| undo(h).as_deref() == Some("Paste 2 routes"));
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    pump_until(&mut h, "the paste undone at once", LONG, |_| sorted(&mut c) == patched);
+}
+
+#[test]
+fn the_palette_makes_a_route_from_its_two_names() {
+    use eframe::egui::{Key, Modifiers};
+    let d = EngineDir::new("palette");
+    let _engine = Engine::spawn(&d);
+    let mut c = client(&d);
+    let (i, o) = add_vasio(&mut c, 1);
+    let slot = slots(&mut c)[0].id;
+    let channel = Some(confluence_api::ChannelRef { input: true, index: 0 });
+    c.call(Command::SetSlotLabel { id: slot, channel, name: Some("Mic".into()) }).unwrap();
+    let mut h = harness_fast(app_for(&d));
+    pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+    h.key_press_modifiers(Modifiers::COMMAND, Key::K);
+    settle(&mut h);
+    h.get_by_label("Find or route").type_text("mic to vas 2 -6");
+    pump_until(&mut h, "the suggestion", LONG, |h| h.query_by_label("Route VASIO A Mic to VASIO A DAW in 2").is_some());
+    h.key_press(Key::Enter);
+    pump_until(&mut h, "the route", LONG, |h| h.state().point(i, o + 1).is_some_and(|p| p.gain_db == -6.0));
+    assert!(h.query_by_label("Find or route").is_none(), "closed");
+    // Screens too, and Escape leaves it.
+    h.key_press_modifiers(Modifiers::COMMAND, Key::K);
+    settle(&mut h);
+    h.get_by_label("Find or route").type_text("devi");
+    settle(&mut h);
+    h.key_press(Key::Enter);
+    pump_until(&mut h, "the Devices screen", LONG, |h| h.query_by_label("Find or route").is_none());
+    h.key_press_modifiers(Modifiers::COMMAND, Key::K);
+    settle(&mut h);
+    h.key_press(Key::Escape);
+    pump_until(&mut h, "it to close", LONG, |h| h.query_by_label("Find or route").is_none());
+}

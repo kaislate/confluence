@@ -75,7 +75,13 @@ pub fn routes_of(state: &State, slot: &SlotState) -> usize {
 pub fn header(state: &State, selection: &Selection, point: Option<&PointState>) -> (String, String) {
     match *selection {
         Selection::None => (
-            format!("{} DEVICES \u{b7} {} ROUTES", state.slots.len(), state.points.len()),
+            format!(
+                "{} DEVICE{} \u{b7} {} ROUTE{}",
+                state.slots.len(),
+                if state.slots.len() == 1 { "" } else { "S" },
+                state.points.len(),
+                if state.points.len() == 1 { "" } else { "S" }
+            ),
             "SELECT A CARD OR A CROSSPOINT".into(),
         ),
         Selection::Cell { input, output } => {
@@ -91,6 +97,8 @@ pub fn header(state: &State, selection: &Selection, point: Option<&PointState>) 
             };
             (label, state_line)
         }
+        // The app says it (see `zone::header`): it knows how the lines are ordered.
+        Selection::Zone { .. } => ("ZONE".into(), String::new()),
         Selection::Block { inputs, outputs } => {
             let label =
                 format!("{} > {}", range_label(&state.slots, true, inputs), range_label(&state.slots, false, outputs));
@@ -147,6 +155,7 @@ pub fn show(
         Selection::Cell { input, output } => point_panel(ui, state, input, output, point, &mut actions),
         Selection::Slot(id) => slot_panel(ui, look, view, history, state, id, plugin_ui, &mut actions),
         Selection::Block { inputs, outputs } => block_panel(ui, state, inputs, outputs, &mut actions),
+        Selection::Zone { .. } => {}
     });
     for e in crate::midi_monitor::show(ui, state, monitor, editable) {
         actions.push(Action::Edit(e));
