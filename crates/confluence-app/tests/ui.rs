@@ -2066,8 +2066,8 @@ fn an_effect_is_added_with_the_keyboard_and_typing_does_nothing_to_the_bench() {
 }
 
 /// The names of the effects on a bus, first to last.
-fn chain_of(c: &mut confluence_client::Client, bus: u32) -> Vec<String> {
-    let Response::Snapshot(s) = c.call(Command::GetState).unwrap() else { panic!() };
+fn chain_of(d: &EngineDir, bus: u32) -> Vec<String> {
+    let Response::Snapshot(s) = client(d).call(Command::Subscribe).unwrap() else { panic!() };
     let chain = s.bus_chains.iter().find(|x| x.bus == bus);
     chain.map(|x| x.effects.iter().map(|e| e.plugin.info.name.clone()).collect()).unwrap_or_default()
 }
@@ -2101,7 +2101,7 @@ fn what_is_dragged_out_of_the_list_lands_where_it_is_let_go() {
     find(&mut h, "limiter");
     let (from, to) = (flow_at(&h, "Add Limiter"), flow_at(&h, "Add an effect to Compressor"));
     drag(&mut h, from, to);
-    pump_until(&mut h, "in the chain", LONG, |_| chain_of(&mut c, bus) == ["Compressor", "Limiter"]);
+    pump_until(&mut h, "in the chain", LONG, |_| chain_of(&d, bus) == ["Compressor", "Limiter"]);
     // What is no effect can be dragged as well.
     flow_rest(&mut h);
     h.key_press(Key::A);
@@ -2180,7 +2180,7 @@ fn the_list_stays_open_beside_the_bench_and_an_effect_is_replaced() {
     flow_rest(&mut h);
     h.get_by_label("Flow effect Compressor on Compressor").click_secondary();
     settle(&mut h);
-    h.get_by_label_contains("Replace").click();
+    h.get_by_label("Replace\u{2026}").click();
     settle(&mut h);
     let label = |h: &Desk| h.query_all_by_label("Search to add").count();
     pump_until(&mut h, "the picker", LONG, |h| label(h) == 2);
@@ -2188,7 +2188,7 @@ fn the_list_stays_open_beside_the_bench_and_an_effect_is_replaced() {
     h.event(eframe::egui::Event::Text("limiter".into()));
     settle(&mut h);
     h.key_press(eframe::egui::Key::Enter);
-    pump_until(&mut h, "replaced", LONG, |_| chain_of(&mut c, bus.id) == ["Limiter"]);
+    pump_until(&mut h, "replaced", LONG, |_| chain_of(&d, bus.id) == ["Limiter"]);
     c.call(Command::Shutdown).unwrap();
 }
 
