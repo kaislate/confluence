@@ -779,15 +779,6 @@ pub enum Command {
     },
     /// Stops reading project files; what was known before stays.
     StopLearning,
-    /// Opens kept plugins one after another, each in a process of its own and
-    /// out of sight, and takes a photo of their editors: those in the files
-    /// `paths`, or with none named every one that has no photo and was not
-    /// tried before. Adds to the photos being taken already.
-    TakePhotos {
-        paths: Vec<String>,
-    },
-    /// Takes no more photos; those taken stay.
-    StopPhotos,
     /// Puts an effect in between: makes an insert bus called `name` with the
     /// effect in it and moves `routes` (input, output) through it. What is
     /// heard keeps its gain, mute and polarity. The inputs `from` feed it too
@@ -814,6 +805,15 @@ pub enum Command {
         bus: BusRef,
         name: String,
     },
+    /// Opens kept plugins one after another, each in a process of its own and
+    /// out of sight, and takes a photo of their editors: those in the files
+    /// `paths`, or with none named every one that has no photo and was not
+    /// tried before. Adds to the photos being taken already.
+    TakePhotos {
+        paths: Vec<String>,
+    },
+    /// Takes no more photos; those taken stay.
+    StopPhotos,
 }
 
 /// Channels a scene recall leaves alone: their routes keep their values, and
@@ -3610,6 +3610,8 @@ b", "", 0
             },
             Command::HealBus { bus },
             Command::CloneBus { bus, name: "EQ 2".into() },
+            Command::TakePhotos { paths: vec!["C:/Plugins/Verb.clap".into()] },
+            Command::StopPhotos,
         ];
         for (i, c) in added.into_iter().enumerate() {
             let b = postcard::to_allocvec(&c).unwrap();
@@ -3700,8 +3702,6 @@ b", "", 0
             Command::RescanPlugins { paths: Vec::new() },
             Command::LearnFromProjects { folders: vec!["C:/Music".into()] },
             Command::StopLearning,
-            Command::TakePhotos { paths: vec![path()] },
-            Command::StopPhotos,
         ];
         for (i, c) in all.iter().enumerate() {
             let b = postcard::to_allocvec(c).unwrap();

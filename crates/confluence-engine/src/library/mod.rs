@@ -499,6 +499,9 @@ impl Scanner {
                     *w = LibraryWork { done, total, name: census::clip(name, 80) };
                 }
             });
+            // Held from before anyone sees the result until it is saved, so that
+            // a shutdown in between waits for it.
+            let writing = lock(&shared.writing);
             {
                 let mut s = lock(&shared.inner);
                 s.learning = None;
@@ -507,7 +510,7 @@ impl Scanner {
                 s.choices.uses = keys.into_iter().zip(l.uses).filter(|(_, u)| u.0 > 0).collect();
                 s.revision += 1;
             }
-            if let Err(e) = shared.save_choices() {
+            if let Err(e) = shared.write_choices(&writing) {
                 eprintln!("confluence-engine: warning: what projects use was not saved: {e}");
             }
         };
@@ -528,6 +531,7 @@ impl Drop for Scanner {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
         self.shared.wake.notify_all();
+        drop(lock(&self.shared.writing));
     }
 }
 
@@ -650,8 +654,12 @@ impl Shared {
     }
 
     fn save_choices(&self) -> Result<(), String> {
+        self.write_choices(&lock(&self.writing))
+    }
+
+    /// As [`save_choices`](Self::save_choices), for who holds `writing`.
+    fn write_choices(&self, _writing: &MutexGuard<'_, ()>) -> Result<(), String> {
         let Some(dir) = &self.store else { return Ok(()) };
-        let _writing = lock(&self.writing);
         let mut c = lock(&self.inner).choices.clone();
         c.format = FORMAT;
         write(&dir.join(FILE), &c)

@@ -879,9 +879,7 @@ impl Stage<'_> {
                 Rect::from_min_size(well.min + Vec2::new(18.0, 38.0) * z, Vec2::new(well.width() - 36.0 * z, 22.0 * z));
             let fx = if h.key.is_some() { BusRef::IdFx(bus, key) } else { BusRef::Id(bus) };
             let label = format!("Open editor of {}", h.plugin.info.name);
-            if parts::key(ui, pen, r, Id::new(("flow-editor", bus, key)), "Open window", &label, false, accent)
-                .clicked()
-            {
+            if parts::key(ui, pen, r, Id::new(("flow-editor", bus, key)), "Open", &label, false, accent).clicked() {
                 self.out.push(Touch::Edit(Edit::Fx(Command::ShowEditor { bus: fx })));
             }
         } else {
