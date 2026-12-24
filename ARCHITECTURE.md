@@ -208,7 +208,7 @@ MIDI. `assert_no_alloc` is a dev-dependency of the engine so tests can prove it.
 
 Every message is an `Envelope { version, id, body }` written as a little-endian
 `u32` length followed by postcard bytes (`confluence-api/src/lib.rs`,
-`write_frame`/`read_frame`). The frame limit is 1 MiB. `API_VERSION` is 28 and
+`write_frame`/`read_frame`). The frame limit is 1 MiB. `API_VERSION` is 29 and
 `MIN_API_VERSION` is 13: the pipe serves any client in that window, replying at
 the client's own version, and `shape()` trims a reply to what that version can
 decode (capabilities in `Welcome`, `Change` variants in events).

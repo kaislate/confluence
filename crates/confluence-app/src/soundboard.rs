@@ -13,6 +13,7 @@ use eframe::egui::{
 };
 
 use crate::commands::Edit;
+use crate::file_dialog::{Ask, FileDialog};
 use crate::gear::skins::{palette_color, GearSkin, DEVICE_PALETTE};
 
 /// The longest name an editor accepts, in characters.
@@ -27,8 +28,8 @@ pub struct SoundboardUi {
     pub category: Option<String>,
     /// Free-text filter over names and categories.
     pub filter: String,
-    /// A clip path typed or picked for loading.
-    pub path: String,
+    /// The system file dialog, while one is open.
+    dialog: FileDialog,
     /// The pad being edited, as the user has changed it (sent as one edit).
     draft: Option<SoundPad>,
     /// The engine state the draft was last brought in line with: a field the
@@ -163,6 +164,8 @@ fn resync(draft: &mut SoundPad, base: &mut SoundPad, now: &SoundPad) {
 }
 
 /// Draws the soundboard window's contents; returns what the user asked for.
+/// Wide, the pads stand left of the editor; narrow, above it. Each side
+/// scrolls by itself, so nothing falls off the window's end.
 pub fn show(ui: &mut egui::Ui, state: &State, sb: &mut SoundboardUi, skin: &GearSkin, editable: bool) -> Vec<Edit> {
     let mut edits = Vec::new();
     let board = &state.soundboard;
@@ -190,44 +193,118 @@ pub fn show(ui: &mut egui::Ui, state: &State, sb: &mut SoundboardUi, skin: &Gear
     if editable {
         let dropped: Vec<std::path::PathBuf> =
             ui.ctx().input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
-        for path in dropped {
-            let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Clip").to_string();
-            edits.push(Edit::LoadSoundClip { pad: Box::new(SoundPad::new(name, path.to_string_lossy())) });
-        }
+        edits.extend(dropped.iter().map(|p| load_edit(p)));
     }
-
-    ui.horizontal_wrapped(|ui| {
-        ui.add(TextEdit::singleline(&mut sb.filter).hint_text("Filter").desired_width(120.0));
-        let cats = categories(&board.pads);
-        if ui.selectable_label(sb.category.is_none(), "All").clicked() {
-            sb.category = None;
-        }
-        for c in cats {
-            let on = sb.category.as_deref() == Some(c.as_str());
-            if ui.selectable_label(on, &c).clicked() {
-                sb.category = if on { None } else { Some(c) };
+    // Files chosen in the system's own dialog.
+    match sb.dialog.take_files() {
+        Some((Ask::Clips, files)) => edits.extend(files.iter().map(|p| load_edit(p))),
+        Some((Ask::Image, files)) => {
+            if let (Some(d), Some(f)) = (sb.draft.as_mut(), files.first()) {
+                d.image = Some(f.to_string_lossy().into_owned());
+                edits.push(Edit::EditSoundPad { pad: Box::new(d.clone()) });
+                sb.base = Some(d.clone());
             }
         }
-        if !board.pads.is_empty() {
-            let playing = board.playing.len();
-            ui.label(
-                RichText::new(if playing == 1 { "1 playing".into() } else { format!("{playing} playing") }).weak(),
-            );
+        None => {}
+    }
+
+    let (w, h) = (ui.available_width(), ui.available_height().max(220.0));
+    let editing = sb.draft.is_some();
+    if editing && w >= 660.0 {
+        let editor_w = 380.0;
+        let column = egui::Layout::top_down(egui::Align::Min);
+        let spacing = ui.spacing().item_spacing;
+        ui.horizontal_top(|ui| {
+            // The two columns and the gap are exactly as wide as the window:
+            // a point more and it would grow every frame.
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.allocate_ui_with_layout(Vec2::new(w - editor_w - 16.0, h), column, |ui| {
+                ui.spacing_mut().item_spacing = spacing;
+                ui.set_max_width(w - editor_w - 16.0);
+                pads(ui, state, sb, skin, editable, h, &mut edits);
+            });
+            ui.add_space(16.0);
+            ui.allocate_ui_with_layout(Vec2::new(editor_w, h), column, |ui| {
+                ui.spacing_mut().item_spacing = spacing;
+                scroll(ui, "sound-editor", h, |ui| editor(ui, state, sb, skin, editable, &mut edits));
+            });
+        });
+    } else {
+        pads(ui, state, sb, skin, editable, if editing { 190.0 } else { h }, &mut edits);
+        if editing {
+            ui.separator();
+            let left = ui.available_height().max(140.0);
+            scroll(ui, "sound-editor", left, |ui| editor(ui, state, sb, skin, editable, &mut edits));
+        }
+    }
+    edits
+}
+
+fn scroll(ui: &mut egui::Ui, id: &str, height: f32, add: impl FnOnce(&mut egui::Ui)) {
+    egui::ScrollArea::vertical().id_salt(id).max_height(height).auto_shrink([false, true]).show(ui, |ui| {
+        // Clear of the scroll bar.
+        ui.set_max_width(ui.available_width() - 12.0);
+        add(ui);
+    });
+}
+
+/// The edit that loads the clip at `path` as a pad named after the file.
+fn load_edit(path: &std::path::Path) -> Edit {
+    let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Clip").to_string();
+    Edit::LoadSoundClip { pad: Box::new(SoundPad::new(name, path.to_string_lossy())) }
+}
+
+/// The filters, the pads, and the way to add one, in `height`.
+fn pads(
+    ui: &mut egui::Ui,
+    state: &State,
+    sb: &mut SoundboardUi,
+    skin: &GearSkin,
+    editable: bool,
+    height: f32,
+    edits: &mut Vec<Edit>,
+) {
+    let board = &state.soundboard;
+    let top = ui.cursor().top();
+    ui.horizontal_wrapped(|ui| {
+        let add = ui.add_enabled_ui(editable && !sb.dialog.is_open(), |ui| {
+            crate::gear::paint::pill_labeled(ui, "Add sounds", "Add sounds", skin)
+        });
+        if add.inner.clicked() {
+            sb.dialog.open(Ask::Clips, ui.ctx());
+        }
+        ui.add(TextEdit::singleline(&mut sb.filter).hint_text("Filter").desired_width(110.0));
+        let cats = categories(&board.pads);
+        if !cats.is_empty() {
+            if ui.selectable_label(sb.category.is_none(), "All").clicked() {
+                sb.category = None;
+            }
+            for c in cats {
+                let on = sb.category.as_deref() == Some(c.as_str());
+                if ui.selectable_label(on, &c).clicked() {
+                    sb.category = if on { None } else { Some(c) };
+                }
+            }
+        }
+        if !board.playing.is_empty() {
+            ui.label(RichText::new(format!("{} playing", board.playing.len())).weak());
             if editable && ui.button("Stop all").clicked() {
                 edits.push(Edit::StopAllClips);
             }
         }
     });
-
-    ui.add_space(4.0);
-    // The pad grid.
-    egui::ScrollArea::vertical().id_salt("sound-pads").max_height(260.0).auto_shrink([false, false]).show(ui, |ui| {
-        let pads = shown(&board.pads, sb.category.as_deref(), &sb.filter);
-        if pads.is_empty() {
-            ui.label(RichText::new("No sounds yet. Drop a clip here, or type its path below.").weak());
+    ui.add_space(6.0);
+    let left = (height - (ui.cursor().top() - top) - 22.0).max(80.0);
+    egui::ScrollArea::vertical().id_salt("sound-pads").max_height(left).auto_shrink([false, false]).show(ui, |ui| {
+        let list = shown(&board.pads, sb.category.as_deref(), &sb.filter);
+        if board.pads.is_empty() {
+            ui.label("No sounds yet.");
+            ui.label(RichText::new("Add sounds, or drop audio files on this window.").weak());
+        } else if list.is_empty() {
+            ui.label(RichText::new("No sound matches the filter.").weak());
         }
         ui.horizontal_wrapped(|ui| {
-            for pad in pads {
+            for pad in list {
                 let playing = board.playing.contains(&pad.id);
                 let mut text = String::new();
                 if playing {
@@ -265,38 +342,34 @@ pub fn show(ui: &mut egui::Ui, state: &State, sb: &mut SoundboardUi, skin: &Gear
             }
         });
     });
+    if !board.pads.is_empty() {
+        ui.label(RichText::new("Double-click plays. Click edits.").weak().small());
+    }
+}
 
-    ui.add_space(6.0);
-    ui.horizontal(|ui| {
-        ui.add(
-            TextEdit::singleline(&mut sb.path)
-                .hint_text("Clip path (or drop a file)")
-                .desired_width(ui.available_width().min(360.0)),
-        );
-        let load = ui.add_enabled(editable && !sb.path.trim().is_empty(), egui::Button::new("Load clip"));
-        load.widget_info(|| WidgetInfo::labeled(WidgetType::Button, editable, "Load clip"));
-        if load.clicked() {
-            let path = std::path::PathBuf::from(sb.path.trim());
-            let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Clip").to_string();
-            edits.push(Edit::LoadSoundClip { pad: Box::new(SoundPad::new(name, sb.path.trim())) });
-            sb.path.clear();
-        }
-    });
-
+/// The selected pad's editor: what it sounds like first, then the rest.
+fn editor(
+    ui: &mut egui::Ui,
+    state: &State,
+    sb: &mut SoundboardUi,
+    skin: &GearSkin,
+    editable: bool,
+    edits: &mut Vec<Edit>,
+) {
+    let board = &state.soundboard;
     let preview: Option<TextureHandle> =
         sb.draft.as_ref().and_then(|d| d.image.clone()).and_then(|p| texture(ui.ctx(), &mut sb.textures, &p));
-    let Some(draft) = sb.draft.as_mut() else {
-        return edits;
-    };
-    ui.separator();
+    let Some(draft) = sb.draft.as_mut() else { return };
+    let dialog = &mut sb.dialog;
     let mut changed = false;
+    let rate = state.status.sample_rate;
     let first_input = state.slots.iter().find(|s| s.device == "soundboard").map(|s| s.first_input);
     let buses: Vec<(u32, String)> =
         state.slots.iter().filter(|s| s.is_bus()).map(|s| (s.first_output, s.name.clone())).collect();
 
     let mut removed = false;
     ui.horizontal(|ui| {
-        ui.heading("Pad");
+        ui.heading(draft.name.as_str());
         let play = ui
             .add_enabled(editable, egui::Button::new(if board.playing.contains(&draft.id) { "Stop" } else { "Play" }));
         play.widget_info(|| WidgetInfo::labeled(WidgetType::Button, editable, "Play pad"));
@@ -315,21 +388,32 @@ pub fn show(ui: &mut egui::Ui, state: &State, sb: &mut SoundboardUi, skin: &Gear
         }
     });
     ui.add_enabled_ui(editable, |ui| {
+        if let Some((start, end)) = waveform(ui, draft, rate, skin) {
+            if start != draft.start_frame || end != draft.end_frame {
+                draft.start_frame = start;
+                draft.end_frame = end;
+                changed = true;
+            }
+        }
+        ui.horizontal_wrapped(|ui| {
+            let end = draft.end_frame.map_or(draft.frames, |e| e.min(draft.frames));
+            ui.label(
+                RichText::new(format!(
+                    "Plays {} to {} of {}",
+                    seconds(draft.start_frame, rate),
+                    seconds(end, rate),
+                    seconds(draft.frames, rate)
+                ))
+                .weak(),
+            );
+            let trimmed = draft.start_frame > 0 || draft.end_frame.is_some();
+            if trimmed && ui.button("Reset").on_hover_text("Play the whole clip").clicked() {
+                draft.start_frame = 0;
+                draft.end_frame = None;
+                changed = true;
+            }
+        });
         egui::Grid::new("pad-fields").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
-            ui.label("Name");
-            changed |= ui.add(TextEdit::singleline(&mut draft.name).char_limit(NAME_LIMIT)).changed();
-            ui.end_row();
-            ui.label("Category");
-            changed |= ui.add(TextEdit::singleline(&mut draft.category).char_limit(MAX_SOUND_CATEGORY)).changed();
-            ui.end_row();
-            ui.label("Emoji");
-            changed |= ui.add(TextEdit::singleline(&mut draft.emoji).desired_width(48.0)).changed();
-            ui.end_row();
-            ui.label("Image");
-            changed |= ui
-                .add(TextEdit::singleline(draft.image.get_or_insert_with(String::new)).hint_text("png path"))
-                .changed();
-            ui.end_row();
             ui.label("Gain");
             changed |= ui.add(DragValue::new(&mut draft.gain_db).range(-60.0..=24.0).suffix(" dB")).changed();
             ui.end_row();
@@ -370,7 +454,7 @@ pub fn show(ui: &mut egui::Ui, state: &State, sb: &mut SoundboardUi, skin: &Gear
                         .iter()
                         .find(|(b, _)| *b == at)
                         .map(|(_, n)| n.clone())
-                        .unwrap_or_else(|| format!("bus at {at}")),
+                        .unwrap_or_else(|| "a bus that is gone".into()),
                     None => "None".into(),
                 })
                 .show_ui(ui, |ui| {
@@ -407,57 +491,32 @@ pub fn show(ui: &mut egui::Ui, state: &State, sb: &mut SoundboardUi, skin: &Gear
                 }
             });
             ui.end_row();
-            ui.label("Duck");
-            changed |= ui.checkbox(&mut draft.duck, "while it plays").changed();
+            ui.label("Name");
+            changed |= ui.add(TextEdit::singleline(&mut draft.name).char_limit(NAME_LIMIT)).changed();
+            ui.end_row();
+            ui.label("Category");
+            changed |= ui.add(TextEdit::singleline(&mut draft.category).char_limit(MAX_SOUND_CATEGORY)).changed();
+            ui.end_row();
+            ui.label("Emoji");
+            changed |= ui.add(TextEdit::singleline(&mut draft.emoji).desired_width(48.0)).changed();
+            ui.end_row();
+            ui.label("Image");
+            ui.horizontal(|ui| {
+                if ui.add_enabled(!dialog.is_open(), egui::Button::new("Choose image")).clicked() {
+                    dialog.open(Ask::Image, ui.ctx());
+                }
+                if draft.image.as_deref().is_some_and(|p| !p.is_empty()) && ui.button("Clear image").clicked() {
+                    draft.image = None;
+                    changed = true;
+                }
+            });
             ui.end_row();
         });
-
-        ui.label(RichText::new("Waveform (drag the ends to trim)").weak());
-        if let Some((start, end)) = waveform(ui, draft, skin) {
-            if start != draft.start_frame || end != draft.end_frame {
-                draft.start_frame = start;
-                draft.end_frame = end;
-                changed = true;
-            }
+        // An image, if it loads, beside the emoji it replaces.
+        if let Some(tex) = preview {
+            ui.add(egui::Image::new(&tex).max_size(Vec2::new(160.0, 120.0)));
         }
-        ui.horizontal(|ui| {
-            ui.label(format!(
-                "{} - {} of {} frames",
-                draft.start_frame,
-                draft.end_frame.map_or(draft.frames, |e| e.min(draft.frames)),
-                draft.frames
-            ));
-        });
-
-        ui.separator();
-        ui.label(RichText::new("Ducking").strong());
-        let mut duck = board.ducking;
-        let before = duck;
-        egui::Grid::new("duck-fields").num_columns(2).show(ui, |ui| {
-            ui.label("Duck other audio");
-            ui.checkbox(&mut duck.enabled, "");
-            ui.end_row();
-            ui.label("Target input");
-            ui.add(DragValue::new(&mut duck.first_input).range(0..=u32::MAX));
-            ui.end_row();
-            ui.label("Channels");
-            ui.add(DragValue::new(&mut duck.channels).range(1..=64));
-            ui.end_row();
-            ui.label("Depth");
-            ui.add(DragValue::new(&mut duck.depth_db).range(-60.0..=0.0).suffix(" dB"));
-            ui.end_row();
-            ui.label("Attack");
-            ui.add(DragValue::new(&mut duck.attack_ms).range(0..=5_000).suffix(" ms"));
-            ui.end_row();
-            ui.label("Release");
-            ui.add(DragValue::new(&mut duck.release_ms).range(0..=5_000).suffix(" ms"));
-            ui.end_row();
-        });
-        if duck != before {
-            edits.push(Edit::SetDucking { ducking: duck });
-        }
-        // Colour swatches.
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Colour");
             for c in DEVICE_PALETTE.iter() {
                 let on = draft.color == Some(rgb(*c));
@@ -471,11 +530,16 @@ pub fn show(ui: &mut egui::Ui, state: &State, sb: &mut SoundboardUi, skin: &Gear
                 changed = true;
             }
         });
+
+        ui.separator();
+        changed |=
+            ui.checkbox(&mut draft.duck, "Duck").on_hover_text("Turn other audio down while this plays").changed();
+        let mut duck = board.ducking;
+        ducking(ui, state, &mut duck);
+        if duck != board.ducking {
+            edits.push(Edit::SetDucking { ducking: duck });
+        }
     });
-    // An image, if it loads, beside the emoji it replaces.
-    if let Some(tex) = preview {
-        ui.add(egui::Image::new(&tex).max_size(Vec2::new(160.0, 120.0)));
-    }
     if changed {
         edits.push(Edit::EditSoundPad { pad: Box::new(draft.clone()) });
         // What was sent is the new baseline: later engine changes to these
@@ -489,16 +553,71 @@ pub fn show(ui: &mut egui::Ui, state: &State, sb: &mut SoundboardUi, skin: &Gear
         sb.draft = None;
         sb.base = None;
     }
-    edits
+}
+
+/// What ducking pads turn down, and by how much (one setting for every pad).
+fn ducking(ui: &mut egui::Ui, state: &State, duck: &mut confluence_api::DuckSettings) {
+    ui.checkbox(&mut duck.enabled, "Ducking on").on_hover_text("For every pad that ducks");
+    egui::Grid::new("duck-fields").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+        ui.label("Turns down");
+        let targets: Vec<(&str, u32, u32)> = state
+            .slots
+            .iter()
+            .filter(|s| s.inputs > 0 && s.device != "soundboard")
+            .map(|s| (s.name.as_str(), s.first_input, s.inputs))
+            .collect();
+        let now = targets.iter().find(|(_, first, n)| (*first, *n) == (duck.first_input, duck.channels));
+        let text = match now {
+            Some((name, ..)) => name.to_string(),
+            None => format!("Inputs {} to {}", duck.first_input + 1, duck.first_input + duck.channels),
+        };
+        ComboBox::from_id_salt("duck-target").width(180.0).truncate().selected_text(text).show_ui(ui, |ui| {
+            for (name, first, n) in targets {
+                if ui.selectable_label((first, n) == (duck.first_input, duck.channels), name).clicked() {
+                    (duck.first_input, duck.channels) = (first, n);
+                }
+            }
+        });
+        ui.end_row();
+        ui.label("Depth");
+        ui.add(DragValue::new(&mut duck.depth_db).range(-60.0..=0.0).suffix(" dB"));
+        ui.end_row();
+        ui.label("Attack");
+        ui.add(DragValue::new(&mut duck.attack_ms).range(0..=5_000).suffix(" ms"));
+        ui.end_row();
+        ui.label("Release");
+        ui.add(DragValue::new(&mut duck.release_ms).range(0..=5_000).suffix(" ms"));
+        ui.end_row();
+    });
+}
+
+/// `frames` at `rate`, as a person reads it: `1.25 s`.
+pub fn seconds(frames: u64, rate: f64) -> String {
+    format!("{:.2} s", frames as f64 / rate.max(1.0))
+}
+
+/// Where a clip's fades end and begin on a waveform `width` wide: (the fade
+/// in's end, the fade out's start), inside the trimmed part. Fades that meet
+/// share the part between them.
+pub fn fade_marks(pad: &SoundPad, rate: f64, width: f32) -> (f32, f32) {
+    let frames = pad.frames.max(1);
+    let start = pad.start_frame.min(frames);
+    let end = pad.end_frame.unwrap_or(frames).clamp(start, frames);
+    let length = |ms: u32| (ms as f64 * rate.max(1.0) / 1000.0 * pad.speed.max(0.01) as f64) as u64;
+    let (fade_in, fade_out) = (length(pad.fade_in_ms), length(pad.fade_out_ms));
+    let a = x_of_frame((start + fade_in).min(end), width, frames);
+    let b = x_of_frame(end.saturating_sub(fade_out).max(start), width, frames);
+    (a, b)
 }
 
 /// The pad's waveform with its trim and fades; returns new (start, end) when a
 /// handle is dragged.
-fn waveform(ui: &mut egui::Ui, pad: &SoundPad, skin: &GearSkin) -> Option<(u64, Option<u64>)> {
-    let width = ui.available_width().clamp(120.0, 520.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 56.0), Sense::click_and_drag());
+fn waveform(ui: &mut egui::Ui, pad: &SoundPad, rate: f64, skin: &GearSkin) -> Option<(u64, Option<u64>)> {
+    let width = ui.available_width().clamp(120.0, 720.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 76.0), Sense::click_and_drag());
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Slider, true, "Clip waveform"));
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 2.0, skin.bed);
+    painter.rect_filled(rect, 4.0, skin.bed);
     let w = rect.width();
     let mid = rect.center().y;
     if pad.peaks.is_empty() {
@@ -511,41 +630,63 @@ fn waveform(ui: &mut egui::Ui, pad: &SoundPad, skin: &GearSkin) -> Option<(u64, 
         );
         return None;
     }
-    for (k, p) in pad.peaks.iter().enumerate() {
-        let x = rect.left() + (k as f32 + 0.5) / pad.peaks.len() as f32 * w;
-        let h = (*p as f32 / 255.0) * (rect.height() / 2.0 - 2.0);
-        painter.line_segment([egui::pos2(x, mid - h), egui::pos2(x, mid + h)], Stroke::new(1.0, skin.accent));
-    }
     let frames = pad.frames.max(1);
-    let start_x = rect.left() + x_of_frame(pad.start_frame, w, frames);
-    let end_x = rect.left() + x_of_frame(pad.end_frame.unwrap_or(frames), w, frames);
-    let shade = Color32::from_black_alpha(150);
-    painter.rect_filled(egui::Rect::from_min_max(rect.min, egui::pos2(start_x, rect.max.y)), 0.0, shade);
-    painter.rect_filled(egui::Rect::from_min_max(egui::pos2(end_x, rect.min.y), rect.max), 0.0, shade);
-    for x in [start_x, end_x] {
-        painter.line_segment([egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())], Stroke::new(2.0, skin.accent));
+    let start_x = x_of_frame(pad.start_frame, w, frames);
+    let end_x = x_of_frame(pad.end_frame.unwrap_or(frames), w, frames);
+    let (in_x, out_x) = fade_marks(pad, rate, w);
+    for (k, p) in pad.peaks.iter().enumerate() {
+        let x = (k as f32 + 0.5) / pad.peaks.len() as f32 * w;
+        // Drawn as it will sound: shaped by the fades, dim where it is cut.
+        let kept = x >= start_x && x <= end_x;
+        let up = if in_x > start_x { ((x - start_x) / (in_x - start_x)).clamp(0.0, 1.0) } else { 1.0 };
+        let down = if end_x > out_x { ((end_x - x) / (end_x - out_x)).clamp(0.0, 1.0) } else { 1.0 };
+        let full = (*p as f32 / 255.0) * (rect.height() / 2.0 - 4.0);
+        let bar = |h: f32, c: Color32| {
+            let x = rect.left() + x;
+            painter.line_segment([egui::pos2(x, mid - h), egui::pos2(x, mid + h)], Stroke::new(1.0, c));
+        };
+        bar(full, skin.accent.gamma_multiply(0.28));
+        if kept {
+            bar(full * up.min(down), skin.accent);
+        }
     }
-    // Fades: a line from silence at the edge to full level after the fade.
-    let fade_in_x = rect.left() + (pad.fade_in_ms as f64 * 48.0 / frames as f64).min(w as f64) as f32;
-    let fade_out_x = rect.right() - (pad.fade_out_ms as f64 * 48.0 / frames as f64).min(w as f64) as f32;
-    painter.line_segment(
-        [egui::pos2(start_x, rect.bottom()), egui::pos2(start_x + fade_in_x, rect.top())],
-        Stroke::new(1.0, Color32::from_white_alpha(90)),
-    );
-    painter.line_segment(
-        [egui::pos2(fade_out_x.max(start_x), rect.top()), egui::pos2(end_x, rect.bottom())],
-        Stroke::new(1.0, Color32::from_white_alpha(90)),
-    );
+    let at = |x: f32, y: f32| egui::pos2(rect.left() + x, y);
+    let line = Stroke::new(1.5, skin.text(skin.ground_ink, 0.7));
+    if in_x > start_x {
+        painter.line_segment([at(start_x, rect.bottom()), at(in_x, rect.top())], line);
+    }
+    if end_x > out_x {
+        painter.line_segment([at(out_x, rect.top()), at(end_x, rect.bottom())], line);
+    }
+    // The trim handles: a line with a grip.
+    for x in [start_x.max(1.0), end_x.min(w - 1.0)] {
+        painter.line_segment([at(x, rect.top()), at(x, rect.bottom())], Stroke::new(2.0, skin.accent));
+        painter.rect_filled(egui::Rect::from_center_size(at(x, mid), Vec2::new(6.0, 18.0)), 3.0, skin.accent);
+    }
+    let resp = resp.on_hover_text("Drag the ends to trim");
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
     if !resp.dragged() {
         return None;
     }
-    let x = resp.interact_pointer_pos()?.x;
-    let frame = frame_at(x - rect.left(), w, frames);
-    let near_start = (x - start_x).abs() <= (x - end_x).abs();
-    if near_start {
+    let x = resp.interact_pointer_pos()?.x - rect.left();
+    let frame = frame_at(x, w, frames);
+    // The handle taken at the press keeps following, even past the other one.
+    let id = resp.id.with("handle");
+    let start_handle = if resp.drag_started() {
+        let near_start = (x - start_x).abs() <= (x - end_x).abs();
+        ui.data_mut(|d| d.insert_temp(id, near_start));
+        near_start
+    } else {
+        ui.data(|d| d.get_temp(id)).unwrap_or(true)
+    };
+    if start_handle {
         Some((frame.min(pad.end_frame.unwrap_or(frames).saturating_sub(1)), pad.end_frame))
     } else {
-        Some((pad.start_frame, Some(frame.max(pad.start_frame + 1))))
+        let end = frame.max(pad.start_frame + 1);
+        // Dragged to the very end, the clip is no longer cut there.
+        Some((pad.start_frame, (end < frames).then_some(end)))
     }
 }
 
@@ -643,6 +784,21 @@ mod tests {
         assert_eq!(target_label(1, None), "Pair 2");
         assert_eq!(clamped_pair(99), SOUNDBOARD_CHANNELS / 2 - 1);
         assert_eq!(clamped_pair(2), 2);
+    }
+
+    #[test]
+    fn fades_are_drawn_inside_the_trim_at_their_real_length() {
+        let mut p = pad(1, "Horn", "");
+        (p.frames, p.speed) = (96_000, 1.0);
+        (p.start_frame, p.end_frame) = (24_000, Some(72_000));
+        (p.fade_in_ms, p.fade_out_ms) = (250, 500);
+        // A 2 s clip across 200 points at 48 kHz: 1 point is 10 ms.
+        let (a, b) = fade_marks(&p, 48_000.0, 200.0);
+        assert!((a - 75.0).abs() < 0.01 && (b - 100.0).abs() < 0.01, "{a} {b}");
+        // The engine's rate counts, and no fade leaves the kept part.
+        assert!((fade_marks(&p, 96_000.0, 200.0).0 - 100.0).abs() < 0.01);
+        (p.fade_in_ms, p.fade_out_ms) = (10_000, 10_000);
+        assert_eq!(fade_marks(&p, 48_000.0, 200.0), (150.0, 50.0));
     }
 
     #[test]

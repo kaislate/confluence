@@ -727,7 +727,9 @@ fn bus_panel(
                 }
             }
             if p.latency > 0 {
-                ui.label(RichText::new(format!("Latency {} samples (not compensated)", p.latency)).weak());
+                ui.label(
+                    RichText::new(format!("Latency {} samples, compensated on every other path", p.latency)).weak(),
+                );
             }
             if p.has_editor {
                 ui.horizontal(|ui| {

@@ -12,7 +12,7 @@ pub use positions::*;
 pub use state::diff;
 
 /// Protocol version. Bump the major part for incompatible changes.
-pub const API_VERSION: u16 = 28;
+pub const API_VERSION: u16 = 29;
 
 /// The oldest protocol this build speaks. The pipe serves any client in
 /// `MIN_API_VERSION..=API_VERSION` (a newer engine for an older client) and
@@ -47,6 +47,8 @@ pub enum Capability {
     Soundboard,
     /// First-party built-in effects loaded with `LoadBuiltin`.
     BuiltinEffects,
+    /// Start-up settings (rate, block, network reach) kept by the engine.
+    EngineSettings,
 }
 
 impl Capability {
@@ -66,6 +68,7 @@ impl Capability {
             Capability::Scriptlets => 25,
             Capability::Soundboard => 27,
             Capability::BuiltinEffects => 28,
+            Capability::EngineSettings => 29,
         }
     }
 }
@@ -506,6 +509,50 @@ pub enum Command {
         bus: BusRef,
         name: String,
     },
+    /// The settings the engine starts with. Replies [`Response::EngineSettings`].
+    GetEngineSettings,
+    /// Keeps the settings the engine starts with: they apply from its next
+    /// start ([`Command::RestartEngine`]). Kept in their own file, not in the
+    /// journal. Replies [`Response::EngineSettings`].
+    SetEngineSettings {
+        settings: EngineSettings,
+    },
+}
+
+/// Sample rates the internal clock offers.
+pub const ENGINE_RATES: [u32; 6] = [44_100, 48_000, 88_200, 96_000, 176_400, 192_000];
+/// Block sizes the internal clock offers.
+pub const ENGINE_BLOCKS: [u32; 6] = [32, 64, 128, 256, 512, 1024];
+
+/// How the engine starts. An ASIO master clock brings its own rate and block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EngineSettings {
+    /// The internal clock's sample rate, one of [`ENGINE_RATES`].
+    pub rate: u32,
+    /// The internal clock's block size, one of [`ENGINE_BLOCKS`].
+    pub block: u32,
+    /// Network audio and pairing reach other computers, not only this one.
+    pub lan: bool,
+}
+
+impl Default for EngineSettings {
+    fn default() -> Self {
+        EngineSettings { rate: 48_000, block: 256, lan: false }
+    }
+}
+
+impl EngineSettings {
+    /// Why these settings cannot be used, if they cannot.
+    pub fn check(&self) -> Result<(), String> {
+        if !ENGINE_RATES.contains(&self.rate) {
+            return Err(format!("{} Hz is not a rate the engine offers", self.rate));
+        }
+        if !ENGINE_BLOCKS.contains(&self.block) {
+            return Err(format!("{} frames is not a block size the engine offers", self.block));
+        }
+        Ok(())
+    }
 }
 
 /// One channel of a slot: an input or an output, 0-based.
@@ -1215,7 +1262,8 @@ pub struct LoadedPlugin {
     pub bus: u32,
     pub info: PluginInfo,
     pub status: PluginStatus,
-    /// Samples of delay the plugin reports (not compensated yet).
+    /// Samples of delay the plugin reports. The engine delays the other paths
+    /// by as much, so everything still arrives together.
     pub latency: u32,
     /// The plugin has an editor of its own.
     pub has_editor: bool,
@@ -1289,6 +1337,12 @@ pub enum Response {
     Rigs(Vec<RigInfo>),
     /// The soundboard's pads (the reply to [`Command::ListSoundPads`]).
     SoundPads(Vec<SoundPad>),
+    /// The settings the engine starts with, and those it is running with now
+    /// (they differ until a restart, and while start-up flags override them).
+    EngineSettings {
+        saved: EngineSettings,
+        running: EngineSettings,
+    },
 }
 
 /// Live engine numbers: in snapshots and in every telemetry event.
@@ -1996,7 +2050,7 @@ mod tests {
         assert!(!c.is_mutation(), "positions persist in devices.json");
         let s = PositionStatus::Disabled;
         assert_eq!(postcard::from_bytes::<PositionStatus>(&postcard::to_allocvec(&s).unwrap()).unwrap(), s);
-        assert_eq!(API_VERSION, 28, "bump once per batch of appended API");
+        assert_eq!(API_VERSION, 29, "bump once per batch of appended API");
         assert_eq!(MIN_API_VERSION, 13, "a change filtered by shape() keeps the window open");
     }
 
@@ -2801,5 +2855,19 @@ b", "", 0
             other => panic!("not a welcome: {other:?}"),
         };
         assert_eq!(old.capabilities, [Capability::Soundboard], "a v27 client is not told about built-ins");
+    }
+
+    #[test]
+    fn engine_settings_are_appended_checked_and_round_trip() {
+        let last = postcard::to_allocvec(&Command::LoadBuiltin { bus: BusRef::At(0), name: String::new() }).unwrap()[0];
+        assert_eq!(postcard::to_allocvec(&Command::GetEngineSettings).unwrap()[0], last + 1);
+        let set = Command::SetEngineSettings { settings: EngineSettings { rate: 96_000, block: 128, lan: true } };
+        let b = postcard::to_allocvec(&set).unwrap();
+        assert_eq!(postcard::from_bytes::<Command>(&b).unwrap(), set);
+        assert!(!set.is_mutation(), "kept in its own file, not the journal");
+        assert!(EngineSettings::default().check().is_ok());
+        assert!(EngineSettings { rate: 12_345, ..EngineSettings::default() }.check().is_err());
+        assert!(EngineSettings { block: 100, ..EngineSettings::default() }.check().is_err());
+        assert_eq!(Capability::EngineSettings.since(), 29);
     }
 }

@@ -250,3 +250,42 @@ pub fn click_when_still(h: &mut Harness<'static, ConfluenceApp>, label: &str) {
     });
     h.get_by_label(label).click();
 }
+
+/// Opens one of the rail's tools from its menu.
+pub fn open_tool(h: &mut Harness<'static, ConfluenceApp>, label: &str) {
+    h.get_by_label("Tools").click();
+    pump_until(h, label, Duration::from_secs(15), |h| h.query_by_label(label).is_some());
+    // The menu is measured on its first frame and placed on the next.
+    settle(h);
+    h.get_by_label(label).click();
+    settle(h);
+}
+
+/// A minimal 16-bit PCM WAV file.
+pub fn write_wav(path: &std::path::Path, rate: u32, frames: usize) {
+    let samples: Vec<i16> = (0..frames)
+        .map(|i| {
+            // A decaying tone, so its waveform has a shape.
+            let t = i as f32 / frames as f32;
+            ((i as f32 * 0.06).sin() * (1.0 - t) * 20_000.0) as i16
+        })
+        .collect();
+    let data = (samples.len() * 2) as u32;
+    let mut b: Vec<u8> = Vec::new();
+    b.extend_from_slice(b"RIFF");
+    b.extend_from_slice(&(36 + data).to_le_bytes());
+    b.extend_from_slice(b"WAVEfmt ");
+    b.extend_from_slice(&16u32.to_le_bytes());
+    b.extend_from_slice(&1u16.to_le_bytes());
+    b.extend_from_slice(&1u16.to_le_bytes());
+    b.extend_from_slice(&rate.to_le_bytes());
+    b.extend_from_slice(&(rate * 2).to_le_bytes());
+    b.extend_from_slice(&2u16.to_le_bytes());
+    b.extend_from_slice(&16u16.to_le_bytes());
+    b.extend_from_slice(b"data");
+    b.extend_from_slice(&data.to_le_bytes());
+    for s in &samples {
+        b.extend_from_slice(&s.to_le_bytes());
+    }
+    std::fs::write(path, b).unwrap();
+}
