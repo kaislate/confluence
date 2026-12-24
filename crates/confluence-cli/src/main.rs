@@ -1171,8 +1171,16 @@ fn render_tap(t: &TapInfo) -> String {
     )
 }
 
+/// Windows gives a program's first thread 1 MB of stack, and reading this many
+/// commands takes more than that in a build without optimisation.
 #[cfg(windows)]
 fn main() -> ExitCode {
+    let run = std::thread::Builder::new().stack_size(8 << 20).spawn(run);
+    run.ok().and_then(|t| t.join().ok()).unwrap_or(ExitCode::FAILURE)
+}
+
+#[cfg(windows)]
+fn run() -> ExitCode {
     use std::time::Duration;
 
     use confluence_client::{default_pipe_name, Client};

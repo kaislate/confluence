@@ -143,6 +143,16 @@ A resting plugin is never opened by the library, but one that a chain uses keeps
     cargo run -p confluence-cli -- take-photos                        # of kept plugins without one; with paths: of those
     cargo run -p confluence-cli -- stop-photos
 
+### Instruments
+
+A CLAP or VST3 instrument goes on a bus like any effect. It plays on top of what comes into the bus, so a bus that holds nothing else only needs a route out. Every MIDI keyboard plays it until its bus is told otherwise: one device, one channel, a range of keys and a transpose, so two buses can split a keyboard.
+
+    cargo run -p confluence-cli -- note-input 4 --device "My keys" --low 60 --transpose -12
+    cargo run -p confluence-cli -- extract-effect 4 1 Lead               # an effect to a bus of its own
+    cargo run -p confluence-cli -- move-effect-to 4 0 5                  # from bus 4 into the chain of bus 5
+    cargo run -p confluence-cli -- learn-trigger "Verse"                 # the next pad or pedal starts this action list
+    cargo run -p confluence-cli -- panic                                 # lets go of every note
+
 ### Macros, modulators and MIDI
 
 Every insert bus has eight macros and up to four modulators, on the plate over its rack (the **Macros** button shows and hides it). Right-click any knob on an effect to:
