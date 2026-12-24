@@ -50,6 +50,9 @@ windows = { version = "0.62", features = [
     "Win32_System_IO",
 ] }
 
+[build-dependencies]
+winresource = "0.1"
+
 [dev-dependencies]
 confluence-vasio = { path = "../confluence-vasio" }
 confluence-provider-vasio = { path = "../confluence-provider-vasio" }

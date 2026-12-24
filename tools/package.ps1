@@ -1,15 +1,33 @@
-# Stages a Confluence build into dist\ and zips it.
+# Stages a Confluence build into dist\ and zips it; with -Installer it also
+# makes the machine-wide installer.
 # Signing is a separate step (sign.ps1): without a certificate, pass
 # -AllowUnsigned - that package is for development only.
 [CmdletBinding()]
 param(
-    [ValidatePattern('^[0-9A-Za-z._-]+$')][string]$Version = '0.1.0',
+    # Default: the version in crates\confluence-app\Cargo.toml.
+    [ValidatePattern('^[0-9A-Za-z._-]+$')][string]$Version,
     [ValidateSet('debug', 'release')][string]$Configuration = 'release',
     [switch]$SkipBuild,
-    [switch]$AllowUnsigned
+    [switch]$AllowUnsigned,
+    # Needs Inno Setup 7 (its compiler, ISCC.exe).
+    [switch]$Installer,
+    # Default: ISCC.exe on the path, or an installed Inno Setup 7.
+    [string]$Iscc
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
+if (-not $Version) {
+    $manifest = Get-Content -LiteralPath (Join-Path $root 'crates\confluence-app\Cargo.toml') -Raw
+    if ($manifest -notmatch '(?m)^version = "([0-9A-Za-z._-]+)"') { throw 'no version in crates\confluence-app\Cargo.toml' }
+    $Version = $Matches[1]
+}
+if ($Installer -and -not $Iscc) {
+    # Found before the build, which takes minutes.
+    $onPath = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+    $Iscc = @($(if ($onPath) { $onPath.Source }), "$env:ProgramFiles\Inno Setup 7\ISCC.exe", "$env:LOCALAPPDATA\Programs\Inno Setup 7\ISCC.exe") |
+        Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+    if (-not $Iscc) { throw 'ISCC.exe not found: install Inno Setup 7 (https://jrsoftware.org/isdl.php), or pass -Iscc' }
+}
 Push-Location $root
 try {
     if (-not $SkipBuild) {
@@ -51,6 +69,21 @@ try {
 
     Compress-Archive -Path $stage -DestinationPath $zip
     Write-Output $zip
+
+    if ($Installer) {
+        $name = "Confluence-$Version-setup$(if ($Configuration -eq 'debug') { '-debug' })$(if ($AllowUnsigned) { '-unsigned' })"
+        $setup = Join-Path $root "dist\$name.exe"
+        if (Test-Path -LiteralPath $setup) { Remove-Item -LiteralPath $setup -Force }
+        $isccArgs = @("/DVersion=$Version", "/DStage=$stage", "/DOutName=$name", "/O$(Join-Path $root 'dist')", '/Qp')
+        if (-not $AllowUnsigned) {
+            # The compiler calls it for the installer and for the uninstaller inside.
+            $sign = Join-Path $PSScriptRoot 'sign.ps1'
+            $isccArgs += '/DSign', "/Sconfluence=pwsh -NoProfile -ExecutionPolicy Bypass -File `$q$sign`$q -Files `$f"
+        }
+        & $Iscc @isccArgs (Join-Path $PSScriptRoot 'installer\confluence.iss')
+        if ($LASTEXITCODE -ne 0) { throw "the installer did not compile ($LASTEXITCODE)" }
+        Write-Output $setup
+    }
 } finally {
     Pop-Location
 }

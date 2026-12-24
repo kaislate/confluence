@@ -999,6 +999,7 @@ mod app {
         if let Err(e) = disable_power_throttling() {
             eprintln!("confluence-engine: warning: could not disable power throttling: {e}");
         }
+        confluence_client::running::mark();
         let pipe = args.pipe.clone().unwrap_or_else(default_pipe_name);
         // Claim the pipe name before touching any state: a second engine must
         // fail here, not after it has replayed and compacted the journal.

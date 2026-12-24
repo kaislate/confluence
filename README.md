@@ -39,6 +39,8 @@ Click a slot's header to see its clock health. The **Rack** screen holds the eff
 
 **Stage** plays a setlist (made in **Tools > Actions**), large enough to read from two metres away: the song and part, the time since the part began, the output levels and what comes next. Space, Right or Page Down goes to the next part, Left or Page Up goes back, 1 to 9 jump to a part of the song, and so does a click. In full screen (F11) nothing else is shown; Esc leaves it.
 
+The engine keeps the sound running after the window closes. **Settings > Engine > Stop engine** (two presses) or **Stop the audio and quit** in the tray menu stops it, with everything saved for the next start.
+
 A tray icon shows the window, recalls scenes and quits. **Settings > Tray and hotkeys** can make closing the window hide it there instead (off by default), and binds global hotkeys, which work in every program: show or hide the window, recall a scene, next or previous setlist part, play a soundboard pad, mute the selected route. It says so when another program already has the keys.
 
 `--skin <folder>` loads a skin: a `skin.toml` (colours, slot colours, sizes) plus PNG images for the background, panels, cells and slot bands. Anything a skin leaves out uses the built-in look, and problems show as warnings rather than errors.
@@ -126,7 +128,7 @@ Engines on this machine can stream to each other out of the box (`net-out` / `ne
 
 ## VASIO (virtual ASIO for DAWs)
 
-`confluence_vasio.dll` gives DAWs eight ASIO drivers, "Confluence VASIO A" to "H" (1 to 8 on the command line). Register it once from an **administrator** terminal (`regsvr32 /u` removes it):
+`confluence_vasio.dll` gives DAWs eight ASIO drivers, "Confluence VASIO A" to "H" (1 to 8 on the command line). The installer registers them (`pwsh tools/package.ps1 -AllowUnsigned -Installer` makes one; see `tools/PACKAGING.md`). From a build of your own, register them once from an **administrator** terminal (`regsvr32 /u` removes them):
 
     cargo build --release -p confluence-vasio
     regsvr32 "<full path>\confluence_vasio.dll"

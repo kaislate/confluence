@@ -4,7 +4,7 @@
 # It does not register the VASIO driver: its COM registration is machine-wide
 # (HKLM), and pointing that at a DLL under a user's profile would let any
 # process of that user replace code every ASIO host loads. That belongs to a
-# machine-wide install (Program Files), which is not built yet.
+# machine-wide installer (tools\package.ps1 -Installer).
 #
 # It deliberately does NOT install the VAIO kernel driver: that one is test
 # signed today and belongs in a throwaway VM (see tools/PACKAGING.md).

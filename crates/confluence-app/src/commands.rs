@@ -175,6 +175,9 @@ pub enum Edit {
     /// Save the engine's state and stop it, so it can be started again: the
     /// only recovery for a master clock driver reset.
     RestartEngine,
+    /// Save the engine's state and stop it for good. Closing the window does
+    /// not: the sound outlives it.
+    StopEngine,
     /// A custom name for a slot's device (`channel: None`) or one channel.
     SetSlotLabel {
         id: u32,
@@ -326,6 +329,7 @@ impl Edit {
             Edit::SetMaster { pos } => Command::SetMaster { pos: *pos },
             Edit::ClearClip => Command::ClearClip,
             Edit::RestartEngine => Command::RestartEngine,
+            Edit::StopEngine => Command::Shutdown,
             Edit::SetSlotLabel { id, channel, name } => {
                 Command::SetSlotLabel { id: *id, channel: *channel, name: name.clone() }
             }

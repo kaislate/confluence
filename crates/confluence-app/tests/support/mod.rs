@@ -147,6 +147,11 @@ impl Engine {
         Engine(Some(child))
     }
 
+    /// It ended by itself.
+    pub fn ended(&mut self) -> bool {
+        self.0.as_mut().is_none_or(|c| matches!(c.try_wait(), Ok(Some(_))))
+    }
+
     pub fn kill(&mut self) {
         if let Some(mut c) = self.0.take() {
             let _ = c.kill();
