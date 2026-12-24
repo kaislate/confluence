@@ -456,7 +456,7 @@ pub fn show(
             let resp = ui.interact(row, Id::new(("palette-row", k)), Sense::click());
             resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &it.title));
             let on = k == p.at;
-            let t = motion::touch(&resp);
+            let t = paint::touch(ui.ctx(), &resp);
             let chosen = motion::spring(ctx, resp.id.with("chosen"), if on { 1.0 } else { 0.0 }, motion::SETTLE);
             desk::glow_row(ui.painter(), row, skin, 0.7 * t.hover, chosen.clamp(0.0, 1.0));
             let row = row.translate(Vec2::new(4.0 * t.hover.max(chosen), t.press));

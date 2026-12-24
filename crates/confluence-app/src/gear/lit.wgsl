@@ -9,6 +9,8 @@ struct Globals {
     time: f32,
     // x: number of lights, y: linear target, z: strength of reflections, w: unused.
     n: vec4<f32>,
+    // xy: the pointer, or the middle of the window.
+    pointer: vec4<f32>,
     lights: array<Light, 48>,
 };
 @group(0) @binding(0) var<uniform> g: Globals;
@@ -103,10 +105,18 @@ fn shade(s: Surface, at: vec2<f32>, z: f32) -> vec3<f32> {
     return c + s.emit;
 }
 
+// A soft shoulder: highlights roll off, everything below is untouched. The
+// brightest channel decides for all three, so a strong light keeps its hue and
+// only the very hottest goes toward white.
+fn shoulder(c: vec3<f32>) -> vec3<f32> {
+    let m = max(max(c.r, c.g), max(c.b, 1e-5));
+    if (m <= 0.75) { return c; }
+    let to = 0.75 + 0.25 * (1.0 - exp(-(m - 0.75) / 0.25));
+    return mix(c * (to / m), vec3(to), clamp((m - 1.3) * 0.16, 0.0, 0.6));
+}
+
 fn finish(c: vec3<f32>, a: f32) -> vec4<f32> {
-    // A soft shoulder: highlights roll off, everything below is untouched.
-    let over = max(c - 0.75, vec3(0.0));
-    let x = min(c, vec3(0.75)) + 0.25 * (1.0 - exp(-over / 0.25));
+    let x = shoulder(c);
     if (g.n.y > 0.5) { return vec4(x * a, a); }
     return vec4(gamma(max(x, vec3(0.0))) * a, a);
 }
@@ -213,7 +223,8 @@ fn shape_fs(i: Out) -> @location(0) vec4<f32> {
 
     if (kind > 4.5 && kind < 5.5) { // light in the air, added
         let t = clamp(1.0 - max(d, 0.0) / bevel, 0.0, 1.0);
-        let a = t * t * t * i.emit.w * opacity;
+        // Less of it shows in a bright room.
+        let a = t * t * t * i.emit.w * opacity * min(g.n.z + 0.1, 1.0);
         return vec4(gamma(clamp(linear(i.emit.rgb) * a, vec3(0.0), vec3(1.0))), 0.0);
     }
     if (kind > 3.5 && kind < 4.5) { // a cast shadow
@@ -316,6 +327,82 @@ fn shape_fs(i: Out) -> @location(0) vec4<f32> {
             s.albedo = mix(s.albedo, vec3(0.01), line * 0.85);
             s.emit = glow * line;
         }
+    } else if (kind > 7.5) { // a pane of tinted glass: what is below shows through it
+        let e = 1.0 - t;
+        let steep = e / sqrt(max(1.0 - e * e, 0.08)) * height / bevel;
+        let n = normalize(vec3(out_ * steep + p / max(half_, vec2(1.0)) * 0.04, 1.0));
+        let eye = vec3(g.screen * vec2(0.5, 0.42), 900.0);
+        let v = normalize(eye - vec3(i.at, 0.0));
+        let f = 0.05 + 0.95 * pow(1.0 - max(dot(n, v), 0.0), 4.0);
+        let y = p.y / half_.y * 0.5 + 0.5;
+        // The body: darker toward the top, light gathered at the foot.
+        var body = s.albedo * (0.50 + 0.60 * y * y) + s.albedo * 0.40 * exp(-(1.0 - y) * half_.y * 0.16);
+        var c = studio(reflect(-v, n), 0.05) * f * g.n.z * 1.25;
+        // The rim catches the key light on one side and the fill on the other.
+        c += vec3(1.0, 0.98, 0.95) * pow(max(dot(out_, normalize(KEY.xy)), 0.0), 2.0) * e * e * 0.55 * g.n.z;
+        c += vec3(0.55, 0.70, 1.0) * pow(max(-dot(out_, normalize(KEY.xy)), 0.0), 3.0) * e * e * 0.18 * g.n.z;
+        // Two tall windows laid across it; they slide against the pointer.
+        let slide = (g.pointer.x / max(g.screen.x, 1.0) - 0.5) * 0.5;
+        let w = (i.at.x + p.y * 0.62) / 260.0 + slide * 1.4;
+        let bands = smoothstep(0.30, 0.36, fract(w)) * smoothstep(0.62, 0.52, fract(w))
+            + 0.55 * smoothstep(0.68, 0.71, fract(w)) * smoothstep(0.78, 0.75, fract(w));
+        c += vec3(0.80, 0.90, 1.0) * bands * 0.022 * (1.0 - 0.75 * y) * i.more.x * g.n.z;
+        // A gleam that crosses it once: `more.y` is how far it has come.
+        let at_ = (p.x + p.y * 0.6) / (half_.x + half_.y * 0.6);
+        let gleam = i.more.y * 2.8 - 1.4;
+        c += (vec3(0.5) + s.albedo) * exp(-pow((at_ - gleam) * 5.0, 2.0)) * 0.42 * step(0.001, i.more.y) * step(i.more.y, 0.999);
+        // Light in its edge.
+        c += glow * (exp(d / 1.6) * 0.95 + exp(d / 7.0) * 0.30);
+        let count = u32(g.n.x);
+        for (var j = 0u; j < count; j++) {
+            let l = g.lights[j];
+            let q = vec3(l.at.xy - i.at, max(l.at.z, 1.0));
+            let reach = 1.0 - dot(q.xy, q.xy) / (l.at.w * l.at.w);
+            if (reach > 0.0) {
+                let fall = reach * reach;
+                c += l.colour.rgb * fall * (ggx(n, v, normalize(q), 0.24) * 0.08 + 0.014 + 0.30 * e * e * max(dot(n, normalize(q)), 0.0));
+            }
+        }
+        let a = opacity * cover;
+        let shine = gamma(shoulder(max(c, vec3(0.0)))) * cover * min(opacity * 1.6, 1.0);
+        return vec4(gamma(shoulder(body)) * a + shine, min(a + 0.15 * max(shine.r, max(shine.g, shine.b)), 1.0));
+    } else if (kind > 6.5) { // a board drilled with countersunk holes, a pin in each
+        let e = 1.0 - t;
+        let steep = e / sqrt(max(1.0 - e * e, 0.08)) * height / bevel;
+        let tex = grain(i.mat_.z, p, i.mat_.w);
+        s.n = normalize(vec3(out_ * steep + tex.xy, 1.0));
+        s.albedo *= tex.z;
+        let pitch = max(i.more.x, 1.0);
+        let hole = i.more.y;
+        let q = p + half_ - i.more.zw;
+        let inside = all(q > vec2(0.0)) && all(q < 2.0 * (half_ - i.more.zw));
+        if (inside) {
+            let c = (fract(q / pitch) - 0.5) * pitch;
+            let rho = length(c);
+            let dir = c / max(rho, 1e-3);
+            let sink = smoothstep(hole + px, hole - px, rho);
+            if (sink > 0.0) {
+                // The cone down to the hole, then the pin standing in it.
+                let pin = hole * 0.50;
+                let cone = normalize(vec3(-dir * 1.5, 1.0));
+                s.n = normalize(mix(s.n, cone, sink));
+                s.albedo *= mix(1.0, 0.42, sink);
+                s.open = mix(1.0, 0.75, sink);
+                // The upper left wall keeps the light off the floor.
+                s.lit = mix(1.0, smoothstep(-0.1, 0.75, dot(dir, vec2(0.57, 0.82)) * 0.5 + 0.5), sink);
+                let on = smoothstep(pin + px * 0.7, pin - px * 0.7, rho);
+                if (on > 0.0) {
+                    let u = c / max(pin, 0.1);
+                    let z = sqrt(max(1.0 - min(dot(u, u), 1.0), 0.0));
+                    s.n = normalize(mix(s.n, normalize(vec3(u * 0.9, z + 0.25)), on));
+                    s.albedo = mix(s.albedo, linear(i.emit.rgb), on);
+                    s.metal = mix(s.metal, 0.9, on);
+                    s.rough = mix(s.rough, 0.28, on);
+                    s.lit = mix(s.lit, 1.0, on);
+                    s.open = mix(s.open, 0.9, on);
+                }
+            }
+        }
     } else { // glass over what is below: only its reflections, added
         let e = 1.0 - t;
         let steep = e * e * height / bevel;
@@ -380,7 +467,7 @@ fn cable_fs(c: CableOut) -> @location(0) vec4<f32> {
     let flow = c.glow.w * (0.40 + 1.15 * crest);
     let light = linear(c.glow.rgb);
     // Light in the air round it.
-    let air = pow(max(1.0 - abs(u), 0.0), 2.2) * flow * 0.55;
+    let air = pow(max(1.0 - abs(u), 0.0), 2.2) * flow * 0.55 * min(g.n.z + 0.1, 1.0);
     var halo = light * air;
     halo += linear(vec3(1.0, 0.78, 0.25)) * c.wave.w * pow(max(1.0 - abs(u), 0.0), 1.6) * 0.5;
     if (edge <= 0.0) { return vec4(gamma(clamp(halo * c.colour.a, vec3(0.0), vec3(1.0))), 0.0); }

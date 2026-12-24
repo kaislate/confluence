@@ -12,7 +12,7 @@ use eframe::egui::{self, Align2, Color32, Id, Pos2, Rect, Sense, Vec2, WidgetInf
 use crate::app::Screen;
 use crate::gear::icons::{self, Icon};
 use crate::gear::lit::{self, Batch, Cable, Material};
-use crate::gear::motion::{self, Curve, Motion, ENTER, PHOSPHOR_TAU, POP, SETTLE};
+use crate::gear::motion::{Curve, Motion, ENTER, PHOSPHOR_TAU, POP, SETTLE};
 use crate::gear::skins::{self, GearSkin, AMBER, GREEN, RED};
 use crate::gear::{desk, paint};
 use crate::notify::{Note, INFO_FOR};
@@ -226,11 +226,11 @@ pub fn window_buttons(ui: &mut egui::Ui, s: &GearSkin, maximized: bool) -> Optio
         let p = ui.painter();
         let hover = resp.hovered();
         let close = action == WindowAction::Close;
-        let touch = motion::touch(&resp);
+        let touch = paint::touch(ui.ctx(), &resp);
         if touch.hover > 0.01 && lit::on(ui.ctx()) {
             let mut b = Batch::new();
             b.fade(touch.hover);
-            paint::lit_key(&mut b, r.shrink2(Vec2::new(3.0, 2.0)), 7.0, s, touch.press, close.then_some(red));
+            paint::glass_key(&mut b, r.shrink2(Vec2::new(3.0, 2.0)), 7.0, s, touch, close.then_some(red));
             b.paint(p);
             let c = if close { red } else { s.accent };
             lit::light(ui.ctx(), r.center(), 20.0, c, if close { 0.6 } else { 0.3 } * touch.hover, 100.0);
@@ -496,13 +496,13 @@ pub fn rail_latch(ui: &mut egui::Ui, s: &GearSkin, label: &str, icon: Icon, on: 
     }
     let p = ui.painter();
     let k = ui.ctx().animate_bool_with_time(resp.id.with("latch"), on, 0.12);
-    let touch = motion::touch(&resp);
+    let touch = paint::touch(ui.ctx(), &resp);
     let (hover, press) = (touch.hover, touch.press.max(0.5 * k));
     let r = r.translate(Vec2::new(0.0, press - hover));
     let lamp = Rect::from_center_size(Pos2::new(r.center().x, r.bottom() - 4.5), Vec2::new(r.width() - 16.0, 2.4));
     if lit::on(ui.ctx()) {
         let mut b = Batch::new();
-        paint::lit_key(&mut b, r, 7.0, s, press, None);
+        paint::glass_key(&mut b, r, 7.0, s, paint::Touch { hover, press }, None);
         // The lamp warms as the pointer comes on it.
         let k = k.max(0.45 * hover);
         b.glow(lamp, 1.2, 9.0, s.accent, 0.5 * k);
@@ -581,12 +581,13 @@ pub fn segmented(
                 b.glow(k, 7.0, 12.0, s.accent, 0.30 * glow);
                 let face = paint::mix(s.p2, paint::mix(s.accent, Color32::BLACK, 0.10), glow);
                 b.lamp(k, 7.0, 4.0, up, Material::plastic(face), s.accent, 0.30 * glow, 1.0);
+                b.pane(k, 7.0, s.accent, 0.10 * glow, s.accent, 0.6 * glow, hover);
                 lit::light(ui.ctx(), k.center(), 28.0, s.accent, 0.55 * glow, 150.0);
             } else {
                 // Under the pointer it is lit from below, and lights its neighbours.
-                b.glow(k, 7.0, 10.0, s.accent, 0.40 * hover);
-                let face = paint::mix(paint::mix(s.p1, s.p2, 0.5), s.accent, 0.12 * hover);
-                b.key(k, 7.0, 4.0, up, Material { metal: 0.15, rough: 0.34, grain: 0.0, ..Material::coat(face) }, 0.12);
+                b.glow(k, 7.0, 10.0, s.accent, 0.34 * hover);
+                let face = paint::mix(paint::mix(s.p1, s.p2, 0.6), s.accent, 0.10 * hover);
+                b.pane(k, 7.0, face, 0.96, s.accent, 0.95 * hover, hover);
                 lit::light(ui.ctx(), k.center_bottom(), 18.0, s.accent, 0.45 * hover, 120.0);
             }
             // A light runs over the key that has just been chosen.
@@ -985,7 +986,7 @@ pub fn power_up(ctx: &egui::Context, r: Rect, s: &GearSkin, t: f32) {
     let dark = Color32::from_rgb(5, 6, 9);
     p.rect_filled(Rect::from_min_max(r.min, Pos2::new(r.right(), c.y - half)), 0.0, dark);
     p.rect_filled(Rect::from_min_max(Pos2::new(r.left(), c.y + half), r.max), 0.0, dark);
-    let glow = paint::mix(s.accent, Color32::WHITE, 0.35);
+    let glow = s.accent;
     let fade = 1.0 - part(0.72, 0.95);
     if line > 0.0 && fade > 0.0 {
         let w = r.width() * 0.5 * line;
@@ -1023,7 +1024,7 @@ pub fn sweep(ctx: &egui::Context, r: Rect, s: &GearSkin, t: f32) {
     }
     let k = (std::f32::consts::PI * t).sin();
     let at = Pos2::new(r.left() + r.width() * (1.3 * t - 0.15), r.top() + r.height() * 0.35);
-    lit::light(ctx, at, 90.0, paint::mix(s.accent, Color32::WHITE, 0.6), 0.9 * k, r.height().max(300.0) * 0.9);
+    lit::light(ctx, at, 90.0, s.accent, 1.1 * k, r.height().max(300.0) * 0.9);
 }
 
 /// The screen-reveal: `ENTER` from a ground-coloured veil.

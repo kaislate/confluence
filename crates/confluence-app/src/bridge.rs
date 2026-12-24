@@ -140,7 +140,7 @@ pub fn show_bridge(
             for d in all {
                 let mut on = !prefs.hidden_devices.contains(&d.key);
                 let label = format!("Show {} \u{b7} {}", d.tag, d.name);
-                if ui.checkbox(&mut on, label).changed() {
+                if desk::check(ui, &mut on, &label).changed() {
                     if on {
                         prefs.hidden_devices.remove(&d.key);
                     } else {
@@ -155,7 +155,7 @@ pub fn show_bridge(
                                 let key = format!("{}/{dir}/{}", d.key, c.number);
                                 let mut ch_on = !prefs.hidden_channels.contains(&key);
                                 let text = format!("{} {} \u{b7} {}", dir.to_uppercase(), c.number, c.name);
-                                if ui.checkbox(&mut ch_on, text).changed() {
+                                if desk::check(ui, &mut ch_on, &text).changed() {
                                     if ch_on {
                                         prefs.hidden_channels.remove(&key);
                                     } else {

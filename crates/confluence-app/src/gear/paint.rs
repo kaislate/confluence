@@ -18,6 +18,7 @@ use egui::{
 
 use super::knob_maps::{self, KnobMaps, CAP_FRACTION};
 use super::lit::{self, Batch, Material};
+use super::motion::{spring, POP, SETTLE};
 use super::skins::GearSkin;
 
 /// Corner radius of raised panels (cards).
@@ -274,9 +275,37 @@ pub fn lit_panel(b: &mut Batch, r: Rect, s: &GearSkin, tint: Option<Color32>, li
     let k = if s.light() { 0.45 } else { 0.85 };
     b.shadow(r, radius, 22.0 + 10.0 * lift, Vec2::new(7.0 + 4.0 * lift, 11.0 + 6.0 * lift), 0.75 * k);
     b.shadow(r, radius, 4.0, Vec2::new(1.5, 2.5), 0.8 * k);
-    let color = tint.map_or(s.p2, |c| mix(s.p2, c, if s.light() { 0.14 } else { 0.10 }));
-    let m = Material { rough: if s.light() { 0.62 } else { 0.46 }, ..Material::coat(color) };
-    b.slab(r, radius, 5.0, 4.0, m);
+    let body = tint.map_or(s.p2, |c| mix(s.p2, c, if s.light() { 0.10 } else { 0.07 }));
+    // Smoked glass on a dark finish, frosted on a light one; a device's colour
+    // is in its edge, not washed over its face.
+    let (edge, glow) = tint.map_or((Color32::WHITE, 0.0), |c| (c, if s.light() { 0.30 } else { 0.42 }));
+    b.pane(r, radius, body, if s.light() { 0.94 } else { 0.90 }, edge, glow, 0.0);
+}
+
+/// How the pointer stands to a control: `hover` and `press` go 0..1 and back.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Touch {
+    pub hover: f32,
+    pub press: f32,
+}
+
+impl Touch {
+    /// How far a control rises toward the pointer, in points (down is negative).
+    pub fn lift(self) -> f32 {
+        1.5 * self.hover - 2.5 * self.press
+    }
+}
+
+/// `resp`'s [`Touch`], on springs: let go, a control comes up a little past
+/// where it rests. It settles, so a still pointer costs nothing.
+pub fn touch(ctx: &egui::Context, resp: &Response) -> Touch {
+    let on = resp.enabled();
+    let near = on && (resp.hovered() || resp.has_focus() || resp.dragged());
+    let one = |on: bool| if on { 1.0 } else { 0.0 };
+    Touch {
+        hover: spring(ctx, resp.id.with("hover"), one(near), SETTLE).clamp(0.0, 1.0),
+        press: spring(ctx, resp.id.with("press"), one(on && resp.is_pointer_button_down_on()), POP),
+    }
 }
 
 /// A floating panel (pickers, toasts): a deeper cast shadow and an edge light.
@@ -549,6 +578,12 @@ pub fn oled_line(p: &Painter, r: Rect, s: &GearSkin, text: &str, size: f32, colo
 /// A key standing in a well cut round it, dished under the finger and down
 /// by `pressed`; lit from within in `glow`.
 pub fn lit_key(b: &mut Batch, r: Rect, radius: f32, s: &GearSkin, pressed: f32, glow: Option<Color32>) {
+    glass_key(b, r, radius, s, Touch { hover: 0.0, press: pressed }, glow)
+}
+
+/// [`lit_key`] that answers the pointer: its edge lights and a glint crosses it.
+pub fn glass_key(b: &mut Batch, r: Rect, radius: f32, s: &GearSkin, t: Touch, glow: Option<Color32>) {
+    let (pressed, hover) = (t.press, t.hover);
     let up = 1.0 - 0.75 * pressed;
     b.recess(r.expand(2.0), radius + 2.0, 3.0, Material::coat(super::skins::shift(s.ground, -0.45)));
     b.shadow(r, radius, 5.0 * up, Vec2::new(1.5, 3.0) * up, 0.7);
@@ -556,25 +591,26 @@ pub fn lit_key(b: &mut Batch, r: Rect, radius: f32, s: &GearSkin, pressed: f32, 
     match glow {
         Some(c) => {
             let m = Material::plastic(mix(c, Color32::BLACK, 0.12));
-            b.lamp(r, radius, 4.0, 3.2 * up, m, c, 0.28, 1.0);
+            b.lamp(r, radius, 4.0, 3.2 * up, m, c, 0.28 + 0.14 * hover, 1.0);
+            b.pane(r, radius, c, 0.10, c, 0.5 + 0.5 * hover, hover);
+            b.glow(r, radius, 12.0, c, 0.22 + 0.25 * hover);
         }
         None => {
-            let face = mix(s.p1, s.p2, 0.5 + 0.5 * pressed);
-            let m = Material { metal: 0.15, rough: 0.34, grain: 0.0, ..Material::coat(face) };
-            b.key(r, radius, 4.0, 3.2 * up, m, 0.12);
+            b.pane(r, radius, mix(s.p1, s.p2, 0.6 + 0.4 * pressed), 0.96, s.accent, 0.95 * hover, hover);
+            b.glow(r, radius, 10.0, s.accent, 0.22 * hover);
         }
     }
 }
 
 /// The body of a glass pill over `r`: `lit` fills it with the accent.
-fn pill_body(p: &Painter, r: Rect, s: &GearSkin, pressed: f32, lit: bool) {
+fn pill_body(p: &Painter, r: Rect, s: &GearSkin, t: Touch, lit: bool) {
+    let pressed = t.press;
     if lit::on(p.ctx()) {
         let mut b = Batch::new();
-        lit_key(&mut b, r, r.height() / 2.0, s, pressed, lit.then_some(s.accent));
+        glass_key(&mut b, r, r.height() / 2.0, s, t, lit.then_some(s.accent));
         b.paint(p);
-        if lit {
-            lit::light(p.ctx(), r.center(), 26.0, s.accent, 0.5, r.width().max(70.0) * 1.3);
-        }
+        let k = if lit { 0.5 + 0.3 * t.hover } else { 0.35 * t.hover };
+        lit::light(p.ctx(), r.center(), 26.0, s.accent, k, r.width().max(70.0) * 1.3);
         return;
     }
     let radius = CornerRadius::same((r.height() / 2.0) as u8);
@@ -703,15 +739,10 @@ pub fn pill_latched(ui: &mut Ui, label: &str, accessible: &str, on: bool, s: &Ge
         return resp;
     }
     let p = ui.painter();
-    let pressed = ui.ctx().animate_value_with_time(
-        resp.id.with("press"),
-        if resp.is_pointer_button_down_on() { 1.0 } else { 0.0 },
-        0.08,
-    );
-    let hover = ui.ctx().animate_value_with_time(resp.id.with("hover"), if resp.hovered() { 1.0 } else { 0.0 }, 0.12);
+    let Touch { hover, press: pressed } = touch(ui.ctx(), &resp);
     let lit = ui.ctx().animate_bool_with_time(resp.id.with("latch"), on, 0.12);
-    let r = r.translate(Vec2::new(0.0, pressed));
-    pill_body(p, r, s, pressed.max(0.5 * lit), false);
+    let r = r.translate(Vec2::new(0.0, 1.5 * pressed - hover));
+    pill_body(p, r, s, Touch { hover, press: pressed.max(0.5 * lit) }, false);
     let pip = Pos2::new(r.left() + pad / 2.0 + 3.0, r.center().y);
     p.circle_filled(pip, 3.5, alpha(Color32::BLACK, 0.55));
     if lit > 0.01 {
@@ -759,14 +790,9 @@ fn pill_full(ui: &mut Ui, label: &str, accessible: &str, s: &GearSkin, lit: bool
         return resp;
     }
     let p = ui.painter();
-    let pressed = ui.ctx().animate_value_with_time(
-        resp.id.with("press"),
-        if resp.is_pointer_button_down_on() { 1.0 } else { 0.0 },
-        0.08,
-    );
-    let hover = ui.ctx().animate_value_with_time(resp.id.with("hover"), if resp.hovered() { 1.0 } else { 0.0 }, 0.12);
-    let r = r.translate(Vec2::new(0.0, pressed));
-    pill_body(p, r, s, pressed, lit);
+    let Touch { hover, press: pressed } = touch(ui.ctx(), &resp);
+    let r = r.translate(Vec2::new(0.0, 1.5 * pressed - hover));
+    pill_body(p, r, s, Touch { hover, press: pressed }, lit);
     if let Some(t) = tint {
         p.rect_filled(r, CornerRadius::same((PILL_H / 2.0) as u8), alpha(t, 0.35));
     }
@@ -791,7 +817,7 @@ pub fn chevron_button(ui: &mut Ui, r: Rect, open: bool, accessible: &str, s: &Ge
         return resp;
     }
     let p = ui.painter();
-    pill_body(p, r, s, 0.0, false);
+    pill_body(p, r, s, touch(p.ctx(), &resp), false);
     let c = r.center();
     let k = 3.5;
     let pts = if open {
@@ -821,16 +847,12 @@ pub fn icon_key(
         return resp;
     }
     let p = ui.painter();
-    let down = if resp.is_pointer_button_down_on() { 1.0 } else { 0.0 };
-    let pressed = ui.ctx().animate_value_with_time(resp.id.with("press"), down, 0.08);
-    let r = r.translate(Vec2::new(0.0, pressed));
-    if lit::on(ui.ctx()) {
-        let mut b = Batch::new();
-        lit_key(&mut b, r, 5.0, s, pressed, glow);
-        b.paint(p);
-    } else {
-        pill_body(p, r, s, pressed, glow.is_some());
-    }
+    let t = touch(ui.ctx(), &resp);
+    let r = r.translate(Vec2::new(0.0, -0.7 * t.lift()));
+    let mut b = Batch::new();
+    glass_key(&mut b, r, 5.0, s, t, glow);
+    b.paint(p);
+    lit::light(ui.ctx(), r.center(), 20.0, glow.unwrap_or(s.accent), 0.3 * t.hover, 80.0);
     let ink = match glow {
         Some(c) => super::skins::ink_on(c),
         None => s.text(s.ink, if resp.hovered() || resp.has_focus() { 1.0 } else { 0.72 }),
@@ -847,7 +869,7 @@ pub fn swatch(ui: &mut Ui, color: Color32, accessible: &str, s: &GearSkin) -> Re
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, accessible));
     let p = ui.painter();
     let c = r.center();
-    pill_body(p, r, s, 0.0, false);
+    pill_body(p, r, s, touch(p.ctx(), &resp), false);
     p.circle_filled(c, 7.0, color);
     p.circle_filled(c - Vec2::new(2.0, 2.5), 2.5, Color32::from_white_alpha(90));
     p.circle_stroke(c, 7.0, Stroke::new(1.0, Color32::from_black_alpha(100)));

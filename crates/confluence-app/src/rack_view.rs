@@ -940,7 +940,7 @@ fn menu_items(
             ui.label("DAW inputs");
             ui.horizontal(|ui| {
                 for n in SHAPES {
-                    if ui.selectable_label(outs == n, n.to_string()).clicked() {
+                    if desk::choice(ui, outs == n, &n.to_string()).clicked() {
                         actions.push(ScreenAction::Edit(Edit::SetVirtual {
                             pos: p.pos,
                             on: true,
@@ -952,7 +952,7 @@ fn menu_items(
             ui.label("DAW outputs");
             ui.horizontal(|ui| {
                 for n in SHAPES {
-                    if ui.selectable_label(ins == n, n.to_string()).clicked() {
+                    if desk::choice(ui, ins == n, &n.to_string()).clicked() {
                         actions.push(ScreenAction::Edit(Edit::SetVirtual {
                             pos: p.pos,
                             on: true,
@@ -966,8 +966,8 @@ fn menu_items(
             ui.label("Custom (2-128)");
             let (mut daw_out, mut daw_in) = (ins, outs);
             ui.horizontal(|ui| {
-                ui.add(egui::DragValue::new(&mut daw_in).range(2..=128).prefix("in "));
-                ui.add(egui::DragValue::new(&mut daw_out).range(2..=128).prefix("out "));
+                desk::drag(ui, egui::DragValue::new(&mut daw_in).range(2..=128).prefix("in "));
+                desk::drag(ui, egui::DragValue::new(&mut daw_out).range(2..=128).prefix("out "));
                 if ui.button("Set").clicked() {
                     actions.push(ScreenAction::Edit(Edit::SetVirtual {
                         pos: p.pos,
@@ -986,7 +986,7 @@ fn menu_items(
                 ui.label(label);
                 ui.horizontal(|ui| {
                     for n in VAIO_CHANNELS {
-                        if ui.selectable_label(now == n, n.to_string()).clicked() {
+                        if desk::choice(ui, now == n, &n.to_string()).clicked() {
                             let shape = if other_way { (playback, n) } else { (n, recording) };
                             actions.push(ScreenAction::Edit(Edit::SetVirtual {
                                 pos: p.pos,

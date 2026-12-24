@@ -269,7 +269,7 @@ fn pad_key(ui: &mut egui::Ui, pad: &SoundPad, playing: bool, selected: bool, s: 
     let c = pad_color(pad);
     let on = motion::spring(ui.ctx(), resp.id.with("on"), if playing { 1.0 } else { 0.0 }, motion::SETTLE);
     let on = on.clamp(0.0, 1.0);
-    let motion::Touch { hover, press } = motion::touch(&resp);
+    let paint::Touch { hover, press } = paint::touch(ui.ctx(), &resp);
     let r = r.shrink(5.0).translate(Vec2::new(0.0, 2.5 * press - 2.0 * hover));
     let k = 0.16 + 0.30 * hover + 0.75 * on;
     // Dark enough at rest for white lettering on any colour.
@@ -290,6 +290,8 @@ fn pad_key(ui: &mut egui::Ui, pad: &SoundPad, playing: bool, selected: bool, s: 
             k * 0.5,
             1.0,
         );
+        // Glass over the lamp, its edge in the pad's colour.
+        b.pane(r, 10.0, c, 0.10, c, 0.45 + 0.5 * hover.max(on), hover);
         b.paint(p);
         lit::light(ui.ctx(), r.center(), 30.0, c, 0.20 + 0.35 * hover + 0.7 * on, 170.0);
     } else {
@@ -331,15 +333,18 @@ fn pads(
         if add.inner.clicked() {
             sb.dialog.open(Ask::Clips, ui.ctx());
         }
-        ui.add(TextEdit::singleline(&mut sb.filter).margin(desk::FIELD).hint_text("Filter").desired_width(110.0));
+        desk::text(
+            ui,
+            TextEdit::singleline(&mut sb.filter).margin(desk::FIELD).hint_text("Filter").desired_width(110.0),
+        );
         let cats = categories(&board.pads);
         if !cats.is_empty() {
-            if ui.selectable_label(sb.category.is_none(), "All").clicked() {
+            if desk::choice(ui, sb.category.is_none(), "All").clicked() {
                 sb.category = None;
             }
             for c in cats {
                 let on = sb.category.as_deref() == Some(c.as_str());
-                if ui.selectable_label(on, &c).clicked() {
+                if desk::choice(ui, on, &c).clicked() {
                     sb.category = if on { None } else { Some(c) };
                 }
             }
@@ -454,61 +459,73 @@ fn editor(
         });
         egui::Grid::new("pad-fields").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
             ui.label("Gain");
-            changed |= ui.add(DragValue::new(&mut draft.gain_db).range(-60.0..=24.0).suffix(" dB")).changed();
+            changed |= desk::drag(ui, DragValue::new(&mut draft.gain_db).range(-60.0..=24.0).suffix(" dB")).changed();
             ui.end_row();
             ui.label("Pan");
-            changed |= ui.add(DragValue::new(&mut draft.pan).range(-1.0..=1.0).speed(0.01)).changed();
+            changed |= desk::drag(ui, DragValue::new(&mut draft.pan).range(-1.0..=1.0).speed(0.01)).changed();
             ui.end_row();
             ui.label("Fade in");
-            changed |= ui.add(DragValue::new(&mut draft.fade_in_ms).range(0..=10_000).suffix(" ms")).changed();
+            changed |= desk::drag(ui, DragValue::new(&mut draft.fade_in_ms).range(0..=10_000).suffix(" ms")).changed();
             ui.end_row();
             ui.label("Fade out");
-            changed |= ui.add(DragValue::new(&mut draft.fade_out_ms).range(0..=10_000).suffix(" ms")).changed();
+            changed |= desk::drag(ui, DragValue::new(&mut draft.fade_out_ms).range(0..=10_000).suffix(" ms")).changed();
             ui.end_row();
             ui.label("Speed");
-            changed |= ui.add(DragValue::new(&mut draft.speed).range(0.5..=2.0).speed(0.01)).changed();
+            changed |= desk::drag(ui, DragValue::new(&mut draft.speed).range(0.5..=2.0).speed(0.01)).changed();
             ui.end_row();
             ui.label("Mode");
-            ComboBox::from_id_salt("pad-mode").selected_text(draft.mode.label()).show_ui(ui, |ui| {
-                for m in PlayMode::ALL {
-                    changed |= ui.selectable_value(&mut draft.mode, m, m.label()).changed();
-                }
+            desk::combo(ui, |ui| {
+                ComboBox::from_id_salt("pad-mode")
+                    .selected_text(draft.mode.label())
+                    .show_ui(ui, |ui| {
+                        for m in PlayMode::ALL {
+                            changed |= ui.selectable_value(&mut draft.mode, m, m.label()).changed();
+                        }
+                    })
+                    .response
             });
             ui.end_row();
             ui.label("Routing");
-            ComboBox::from_id_salt("pad-target").selected_text(target_label(draft.channel, first_input)).show_ui(
-                ui,
-                |ui| {
-                    for pair in 0..SOUNDBOARD_CHANNELS / 2 {
-                        changed |=
-                            ui.selectable_value(&mut draft.channel, pair, target_label(pair, first_input)).changed();
-                    }
-                },
-            );
+            desk::combo(ui, |ui| {
+                ComboBox::from_id_salt("pad-target")
+                    .selected_text(target_label(draft.channel, first_input))
+                    .show_ui(ui, |ui| {
+                        for pair in 0..SOUNDBOARD_CHANNELS / 2 {
+                            changed |= ui
+                                .selectable_value(&mut draft.channel, pair, target_label(pair, first_input))
+                                .changed();
+                        }
+                    })
+                    .response
+            });
             ui.end_row();
             ui.label("Send to bus");
-            ComboBox::from_id_salt("pad-send")
-                .selected_text(match draft.send_bus {
-                    Some(at) => buses
-                        .iter()
-                        .find(|(b, _)| *b == at)
-                        .map(|(_, n)| n.clone())
-                        .unwrap_or_else(|| "a bus that is gone".into()),
-                    None => "None".into(),
-                })
-                .show_ui(ui, |ui| {
-                    changed |= ui.selectable_value(&mut draft.send_bus, None, "None").changed();
-                    for (at, name) in &buses {
-                        changed |= ui.selectable_value(&mut draft.send_bus, Some(*at), name).changed();
-                    }
-                });
+            desk::combo(ui, |ui| {
+                ComboBox::from_id_salt("pad-send")
+                    .selected_text(match draft.send_bus {
+                        Some(at) => buses
+                            .iter()
+                            .find(|(b, _)| *b == at)
+                            .map(|(_, n)| n.clone())
+                            .unwrap_or_else(|| "a bus that is gone".into()),
+                        None => "None".into(),
+                    })
+                    .show_ui(ui, |ui| {
+                        changed |= ui.selectable_value(&mut draft.send_bus, None, "None").changed();
+                        for (at, name) in &buses {
+                            changed |= ui.selectable_value(&mut draft.send_bus, Some(*at), name).changed();
+                        }
+                    })
+                    .response
+            });
             ui.end_row();
             ui.label("Send level");
-            changed |= ui.add(DragValue::new(&mut draft.send_db).range(-60.0..=24.0).suffix(" dB")).changed();
+            changed |= desk::drag(ui, DragValue::new(&mut draft.send_db).range(-60.0..=24.0).suffix(" dB")).changed();
             ui.end_row();
             ui.label("Shortcut");
             let mut sc = draft.shortcut.clone().unwrap_or_default();
-            if ui.add(TextEdit::singleline(&mut sc).margin(desk::FIELD).desired_width(64.0).hint_text("key")).changed()
+            if desk::text(ui, TextEdit::singleline(&mut sc).margin(desk::FIELD).desired_width(64.0).hint_text("key"))
+                .changed()
             {
                 draft.shortcut = (!sc.trim().is_empty()).then(|| sc.trim().to_string());
                 changed = true;
@@ -532,8 +549,8 @@ fn editor(
             });
             ui.end_row();
             ui.label("Name");
-            changed |=
-                ui.add(TextEdit::singleline(&mut draft.name).margin(desk::FIELD).char_limit(NAME_LIMIT)).changed();
+            changed |= desk::text(ui, TextEdit::singleline(&mut draft.name).margin(desk::FIELD).char_limit(NAME_LIMIT))
+                .changed();
             ui.end_row();
             ui.label("Category");
             changed |= ui
@@ -541,7 +558,8 @@ fn editor(
                 .changed();
             ui.end_row();
             ui.label("Emoji");
-            changed |= ui.add(TextEdit::singleline(&mut draft.emoji).margin(desk::FIELD).desired_width(48.0)).changed();
+            changed |= desk::text(ui, TextEdit::singleline(&mut draft.emoji).margin(desk::FIELD).desired_width(48.0))
+                .changed();
             ui.end_row();
             ui.label("Image");
             ui.horizontal(|ui| {
@@ -578,7 +596,7 @@ fn editor(
 
         ui.separator();
         changed |=
-            ui.checkbox(&mut draft.duck, "Duck").on_hover_text("Turn other audio down while this plays").changed();
+            desk::check(ui, &mut draft.duck, "Duck").on_hover_text("Turn other audio down while this plays").changed();
         let mut duck = board.ducking;
         ducking(ui, state, &mut duck);
         if duck != board.ducking {
@@ -602,7 +620,7 @@ fn editor(
 
 /// What ducking pads turn down, and by how much (one setting for every pad).
 fn ducking(ui: &mut egui::Ui, state: &State, duck: &mut confluence_api::DuckSettings) {
-    ui.checkbox(&mut duck.enabled, "Ducking on").on_hover_text("For every pad that ducks");
+    desk::check(ui, &mut duck.enabled, "Ducking on").on_hover_text("For every pad that ducks");
     egui::Grid::new("duck-fields").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
         ui.label("Turns down");
         let targets: Vec<(&str, u32, u32)> = state
@@ -616,22 +634,29 @@ fn ducking(ui: &mut egui::Ui, state: &State, duck: &mut confluence_api::DuckSett
             Some((name, ..)) => name.to_string(),
             None => format!("Inputs {} to {}", duck.first_input + 1, duck.first_input + duck.channels),
         };
-        ComboBox::from_id_salt("duck-target").width(180.0).truncate().selected_text(text).show_ui(ui, |ui| {
-            for (name, first, n) in targets {
-                if ui.selectable_label((first, n) == (duck.first_input, duck.channels), name).clicked() {
-                    (duck.first_input, duck.channels) = (first, n);
-                }
-            }
+        desk::combo(ui, |ui| {
+            ComboBox::from_id_salt("duck-target")
+                .width(180.0)
+                .truncate()
+                .selected_text(text)
+                .show_ui(ui, |ui| {
+                    for (name, first, n) in targets {
+                        if desk::choice(ui, (first, n) == (duck.first_input, duck.channels), name).clicked() {
+                            (duck.first_input, duck.channels) = (first, n);
+                        }
+                    }
+                })
+                .response
         });
         ui.end_row();
         ui.label("Depth");
-        ui.add(DragValue::new(&mut duck.depth_db).range(-60.0..=0.0).suffix(" dB"));
+        desk::drag(ui, DragValue::new(&mut duck.depth_db).range(-60.0..=0.0).suffix(" dB"));
         ui.end_row();
         ui.label("Attack");
-        ui.add(DragValue::new(&mut duck.attack_ms).range(0..=5_000).suffix(" ms"));
+        desk::drag(ui, DragValue::new(&mut duck.attack_ms).range(0..=5_000).suffix(" ms"));
         ui.end_row();
         ui.label("Release");
-        ui.add(DragValue::new(&mut duck.release_ms).range(0..=5_000).suffix(" ms"));
+        desk::drag(ui, DragValue::new(&mut duck.release_ms).range(0..=5_000).suffix(" ms"));
         ui.end_row();
     });
 }

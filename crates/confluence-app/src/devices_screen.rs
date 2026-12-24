@@ -14,7 +14,7 @@ use eframe::egui::{self, Align, Align2, Color32, Id, Key, Pos2, Rect, Sense, Tex
 use crate::commands::Edit;
 use crate::gear::desk;
 use crate::gear::icons;
-use crate::gear::lit::{self, Batch, Material};
+use crate::gear::lit::{self, Batch};
 use crate::gear::motion::{Curve, Motion, ENTER};
 use crate::gear::oled_meter::{Chan, Group};
 use crate::gear::paint;
@@ -84,12 +84,12 @@ fn vban_form(ui: &mut egui::Ui, form: &mut VbanForm, send: bool, skin: &GearSkin
     let quiet = |text: &str| egui::RichText::new(text).size(11.5).color(skin.text(skin.ink, 0.7));
     ui.horizontal(|ui| {
         desk::field(ui, &mut form.stream, "Stream name", 150.0);
-        ui.add(egui::DragValue::new(&mut form.channels).range(1..=8).suffix(" ch"));
+        desk::drag(ui, egui::DragValue::new(&mut form.channels).range(1..=8).suffix(" ch"));
     });
     ui.horizontal(|ui| {
         desk::field(ui, &mut form.address, if send { "Send to (IP address)" } else { "From (IP address)" }, 150.0);
         ui.label(quiet("port"));
-        ui.add(egui::DragValue::new(&mut form.port).range(1..=u16::MAX));
+        desk::drag(ui, egui::DragValue::new(&mut form.port).range(1..=u16::MAX));
     });
     if send {
         ui.horizontal(|ui| {
@@ -613,7 +613,8 @@ fn channel_editor(
                                     // Untouched fields follow the engine (a name set elsewhere).
                                     draft.clone_from(&current);
                                 }
-                                let field = ui.add(
+                                let field = desk::text(
+                                    ui,
                                     TextEdit::singleline(draft)
                                         .hint_text(device_name)
                                         .char_limit(confluence_api::MAX_LABEL)
@@ -706,7 +707,7 @@ fn bus_tray(
         .margin(egui::Margin::symmetric(8, 4))
         .desired_width(oled.width() - 16.0);
     inner.add(field);
-    inner.add(egui::DragValue::new(&mut st.bus_channels).range(1..=64).suffix(" ch"));
+    desk::drag(&mut inner, egui::DragValue::new(&mut st.bus_channels).range(1..=64).suffix(" ch"));
     let name = st.bus_name.trim().to_string();
     if st.adding_bus {
         inner.add(egui::Spinner::new());
@@ -891,32 +892,24 @@ fn device_row(
         return resp.clicked() && enabled;
     }
     let p = ui.painter();
-    let hot = enabled && (resp.hovered() || resp.has_focus());
-    let plate = r.shrink2(Vec2::new(3.0, 2.0));
-    if lit::on(ui.ctx()) {
-        let mut b = Batch::new();
-        let face = paint::mix(skin.p2, if hot { skin.p1 } else { skin.p3 }, 0.5);
-        b.shadow(plate, 9.0, 5.0, Vec2::new(1.0, 3.0), 0.55);
-        b.slab(plate, 9.0, 3.0, if hot { 3.2 } else { 2.0 }, Material::coat(face));
-        b.paint(p);
-    } else if hot {
-        p.rect_filled(plate, 8.0, paint::alpha(skin.ink, 0.08));
-    }
-    let pic = Rect::from_min_size(plate.min + Vec2::splat(6.0), Vec2::new(64.0, plate.height() - 12.0));
-    crate::picture::window(
-        p,
-        pic,
-        5.0,
-        key,
+    let t = if enabled { paint::touch(ui.ctx(), &resp) } else { paint::Touch::default() };
+    let plate = r.shrink2(Vec2::new(3.0, 2.0)).translate(Vec2::new(2.0 * t.hover, -0.6 * t.lift()));
+    let mut b = Batch::new();
+    b.shadow(plate, 9.0, 5.0 + 4.0 * t.hover, Vec2::new(1.0, 3.0), 0.55);
+    b.glow(plate, 9.0, 12.0, skin.accent, 0.35 * t.hover);
+    b.pane(
+        plate,
+        9.0,
+        paint::mix(skin.p2, skin.accent, 0.10 * t.hover),
+        0.8,
         skin.accent,
-        if !enabled {
-            0.0
-        } else if hot {
-            1.0
-        } else {
-            0.45
-        },
+        0.08 + 0.8 * t.hover,
+        t.hover,
     );
+    b.paint(p);
+    lit::light(ui.ctx(), plate.left_center(), 24.0, skin.accent, 0.4 * t.hover, 180.0);
+    let pic = Rect::from_min_size(plate.min + Vec2::splat(6.0), Vec2::new(64.0, plate.height() - 12.0));
+    crate::picture::window(p, pic, 5.0, key, skin.accent, if enabled { 0.45 + 0.55 * t.hover } else { 0.0 });
     let ink = if enabled { skin.ink } else { paint::alpha(skin.ink, 0.45) };
     let ctx = ui.ctx().clone();
     let (left, room) = (pic.right() + 12.0, plate.right() - pic.right() - 22.0);
@@ -1015,7 +1008,8 @@ fn picker(
                                 st.pid_entry_open = !st.pid_entry_open;
                             }
                             if open {
-                                ui.add(
+                                desk::text(
+                                    ui,
                                     TextEdit::singleline(&mut st.app_name)
                                         .hint_text("process name or PID")
                                         .desired_width(f32::INFINITY),
@@ -1038,7 +1032,7 @@ fn picker(
                     PosGroup::NetOut => {
                         ui.horizontal(|ui| {
                             desk::field(ui, &mut st.net_stream, "stream name", 120.0);
-                            ui.add(egui::DragValue::new(&mut st.net_channels).range(1..=64).suffix(" ch"));
+                            desk::drag(ui, egui::DragValue::new(&mut st.net_channels).range(1..=64).suffix(" ch"));
                         });
                         let stream = st.net_stream.trim().to_string();
                         for d in devices.iter().filter(|d| d.kind == DeviceKind::NetSend) {

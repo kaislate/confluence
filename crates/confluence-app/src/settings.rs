@@ -7,7 +7,7 @@ use eframe::egui::{self, Align, Align2, Color32, Id, Pos2, Rect, Sense, Vec2, Wi
 use crate::commands::Edit;
 use crate::gear::icons::{self, Icon};
 use crate::gear::lit::{self, Batch, Material};
-use crate::gear::motion::{self, Motion};
+use crate::gear::motion::Motion;
 use crate::gear::oled_meter::{self, Chan, Geom, Group, MeterLook, MeterStyle};
 use crate::gear::paint;
 use crate::gear::skins::{Finish, GearSkin};
@@ -116,21 +116,21 @@ pub fn screen(
         resp.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, i == current, format!("{name} section")));
         let p = ui.painter();
         let on = i == current;
-        let hover = if on { 0.0 } else { motion::touch(&resp).hover };
+        let hover = if on { 0.0 } else { paint::touch(ui.ctx(), &resp).hover };
         let r = r.translate(Vec2::new(2.0 * hover, 0.0));
         if lit::on(ui.ctx()) {
             let mut b = Batch::new();
             if on {
                 let bar = Rect::from_min_size(r.min + Vec2::new(6.0, 8.0), Vec2::new(3.0, r.height() - 16.0));
                 b.shadow(r, 8.0, 5.0, Vec2::new(1.0, 3.0), 0.7);
-                b.key(r, 8.0, 4.0, 3.0, Material::coat(paint::mix(skin.p1, skin.p2, 0.4)), 0.1);
+                b.pane(r, 8.0, paint::mix(skin.p2, skin.accent, 0.14), 0.95, skin.accent, 0.55, 0.0);
                 b.glow(bar, 1.5, 12.0, skin.accent, 0.6);
                 b.lamp(bar, 1.5, 1.0, 1.0, Material::plastic(skin.accent), skin.accent, 0.9, 1.0);
                 lit::light(ui.ctx(), bar.center(), 18.0, skin.accent, 0.5, 120.0);
             } else if hover > 0.01 {
                 b.fade(hover);
                 b.glow(r, 8.0, 9.0, skin.accent, 0.28);
-                b.key(r, 8.0, 3.0, 1.6, Material::coat(paint::mix(skin.p2, skin.p3, 0.5)), 0.1);
+                b.pane(r, 8.0, skin.p2, 0.9, skin.accent, 0.8 * hover, hover);
                 lit::light(ui.ctx(), r.left_center(), 16.0, skin.accent, 0.35 * hover, 120.0);
             }
             b.paint(p);
@@ -329,7 +329,7 @@ fn tile(ui: &mut egui::Ui, r: Rect, id: Id, label: &str, selected: bool, skin: &
     if lit::on(ui.ctx()) {
         let mut b = Batch::new();
         // Its light is round the tile, never over it: it goes under.
-        let hover = motion::touch(&resp).hover;
+        let hover = paint::touch(ui.ctx(), &resp).hover;
         b.glow(r, 12.0, 14.0 + 6.0 * hover, skin.accent, if selected { 0.55 } else { 0.42 * hover });
         lit::light(ui.ctx(), r.center_bottom(), 30.0, skin.accent, 0.45 * hover, r.width());
         b.recess(r, 12.0, 3.5, Material::coat(paint::mix(skin.ground, skin.bed, 0.6)));

@@ -43,7 +43,7 @@ fn pad(ui: &mut egui::Ui, name: &str, said: &str, current: bool, run: Option<f32
     let p = ui.painter();
     let on = motion::spring(ui.ctx(), resp.id.with("on"), if current { 1.0 } else { 0.0 }, motion::SETTLE);
     let on = on.clamp(0.0, 1.0);
-    let motion::Touch { hover, press } = motion::touch(&resp);
+    let paint::Touch { hover, press } = paint::touch(ui.ctx(), &resp);
     let r = r.translate(Vec2::new(0.0, 2.0 * press - 1.5 * hover));
     let foot = Rect::from_min_max(r.left_bottom() + Vec2::new(9.0, -6.5), r.right_bottom() + Vec2::new(-9.0, -4.0));
     if lit::on(ui.ctx()) {
@@ -55,12 +55,13 @@ fn pad(ui: &mut egui::Ui, name: &str, said: &str, current: bool, run: Option<f32
             b.glow(r, 8.0, 14.0, s.accent, 0.35 * on);
             let face = paint::mix(s.p2, paint::mix(s.accent, Color32::BLACK, 0.12), on);
             b.lamp(r, 8.0, 5.0, up, Material { rough: 0.45, ..Material::plastic(face) }, s.accent, 0.30 * on, 1.0);
+            b.pane(r, 8.0, s.accent, 0.10 * on, s.accent, 0.6 * on, hover);
             lit::light(ui.ctx(), r.center(), 26.0, s.accent, 0.55 * on, 150.0);
         } else {
             b.glow(r, 8.0, 12.0, s.accent, 0.34 * hover);
             lit::light(ui.ctx(), r.center_bottom(), 20.0, s.accent, 0.40 * hover, 130.0);
-            let face = paint::mix(paint::mix(s.p2, s.p3, 0.5 - 0.5 * hover), s.accent, 0.10 * hover);
-            b.key(r, 8.0, 5.0, up, Material { rough: 0.55, ..Material::plastic(face) }, 0.2);
+            let face = paint::mix(s.p2, s.accent, 0.05 + 0.14 * hover);
+            b.pane(r, 8.0, face, 0.94, s.accent, 0.10 + 0.85 * hover, hover);
             b.recess(foot, 1.2, 1.0, Material::coat(skins::shift(s.p3, -0.4)));
             b.glow(foot, 1.2, 7.0, s.accent, 0.5 * hover);
         }
@@ -166,7 +167,8 @@ pub fn show(
                         let mut secs = s.morph_ms as f32 / 1000.0;
                         ui.horizontal(|ui| {
                             ui.label("Morph");
-                            let d = ui.add(DragValue::new(&mut secs).range(0.0..=10.0).speed(0.05).suffix(" s"));
+                            let d =
+                                desk::drag(ui, DragValue::new(&mut secs).range(0.0..=10.0).speed(0.05).suffix(" s"));
                             if d.changed() {
                                 edits.push(Edit::SetSceneMorph { name: s.name.clone(), morph_ms: ms(secs) });
                             }
@@ -176,7 +178,7 @@ pub fn show(
                             let mut restore = routes.contains(&s.name);
                             let hint = "Recalling it also makes the routes it holds and removes the others. \
                                     Off: it only sets routes that are there.";
-                            if ui.checkbox(&mut restore, "Restores routes").on_hover_text(hint).changed() {
+                            if desk::check(ui, &mut restore, "Restores routes").on_hover_text(hint).changed() {
                                 edits.push(Edit::SetSceneRoutes { name: s.name.clone(), restore });
                                 ui.close();
                             }
@@ -207,13 +209,17 @@ pub fn show(
             }
             ui.add_space(6.0);
             if bar.adding {
-                ui.add(
+                desk::text(
+                    ui,
                     TextEdit::singleline(&mut bar.name)
                         .margin(desk::FIELD)
                         .hint_text("Scene name")
                         .desired_width(120.0),
                 );
-                ui.add(DragValue::new(&mut bar.morph_s).range(0.0..=10.0).speed(0.05).prefix("morph ").suffix(" s"));
+                desk::drag(
+                    ui,
+                    DragValue::new(&mut bar.morph_s).range(0.0..=10.0).speed(0.05).prefix("morph ").suffix(" s"),
+                );
                 let name = bar.name.trim().to_string();
                 let ok = !name.is_empty();
                 let save = ui.add_enabled_ui(ok, |ui| paint::pill_labeled(ui, "Save", "Save scene", skin)).inner;

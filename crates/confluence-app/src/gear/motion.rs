@@ -487,25 +487,6 @@ pub fn spring(ctx: &egui::Context, id: Id, target: f32, params: SpringParams) ->
     s.value
 }
 
-/// How a control answers the pointer.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Touch {
-    /// 0 resting, 1 with the pointer (or the keyboard) on it.
-    pub hover: f32,
-    /// 0 up, 1 held down; springs a little past 0 when let go.
-    pub press: f32,
-}
-
-/// What [`Touch`] `resp` is in now.
-pub fn touch(resp: &egui::Response) -> Touch {
-    let one = |on: bool| if on { 1.0 } else { 0.0 };
-    let near = resp.enabled() && (resp.hovered() || resp.has_focus() || resp.dragged());
-    Touch {
-        hover: spring(&resp.ctx, resp.id.with("near"), one(near), SETTLE),
-        press: spring(&resp.ctx, resp.id.with("down"), one(resp.is_pointer_button_down_on()), POP),
-    }
-}
-
 /// How far a thing that opened a moment ago is on its way (0..1, eased over
 /// `secs`); it opens anew when it was not drawn the frame before.
 pub fn opening(ctx: &egui::Context, id: Id, secs: f32) -> f32 {

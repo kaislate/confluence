@@ -74,9 +74,9 @@ pub fn window(p: &Painter, r: Rect, radius: f32, key: &str, colour: Color32, pow
         return;
     }
     let mut b = Batch::new();
-    let floor = paint::mix(Color32::from_rgb(14, 15, 20), colour, 0.10);
+    let floor = paint::mix(Color32::from_rgb(8, 9, 13), colour, 0.08);
     b.recess(r.expand(2.5), radius + 2.5, 2.5, Material { rough: 0.35, ..Material::brushed(Color32::from_gray(46)) });
-    b.glowing_recess(r, radius, 6.0, Material { rough: 0.45, ..Material::plastic(floor) }, colour, 0.10 * power);
+    b.glowing_recess(r, radius, 6.0, Material { rough: 0.5, ..Material::plastic(floor) }, colour, 0.035 * power);
     match texture {
         Some(t) => {
             b.paint(p);
@@ -85,7 +85,8 @@ pub fn window(p: &Painter, r: Rect, radius: f32, key: &str, colour: Color32, pow
         }
         None => scene(&mut b, r, key, colour, power),
     }
-    b.glass(r, radius, 0.8);
+    // Glass over it, its rim in the device's colour.
+    b.pane(r, radius, Color32::BLACK, 0.06, colour, 0.15 + 0.55 * power, 0.0);
     b.paint(&p.with_clip_rect(p.clip_rect().intersect(r.expand(4.0))));
     lit::light(ctx, Pos2::new(r.center().x, r.top() + r.height() * 0.3), 30.0, colour, 0.30 * power, r.width() * 0.8);
 }

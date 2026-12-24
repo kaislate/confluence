@@ -38,7 +38,8 @@ pub fn show(ctx: &egui::Context, state: &State, picker: &mut Picker, builtins: b
     let modal = egui::Modal::new(egui::Id::new("plugin-picker")).show(ctx, |ui| {
         ui.set_min_width(420.0);
         ui.heading("Load a plugin");
-        ui.add(
+        desk::text(
+            ui,
             TextEdit::singleline(&mut picker.filter)
                 .margin(desk::FIELD)
                 .hint_text("Filter")

@@ -66,11 +66,12 @@ pub fn apply_visuals(ctx: &egui::Context, s: &GearSkin) {
     let mut v = if light { egui::Visuals::light() } else { egui::Visuals::dark() };
     v.override_text_color = Some(s.ground_ink);
     v.panel_fill = s.ground;
-    v.window_fill = s.ground;
+    // What floats is smoked glass with a lit rim.
+    v.window_fill = if light { skins::shift(s.p2, 0.10) } else { paint::mix(s.p3, s.accent, 0.03) };
     v.extreme_bg_color = s.bed;
     v.faint_bg_color = if light { Color32::from_black_alpha(10) } else { Color32::from_white_alpha(8) };
     v.window_stroke =
-        Stroke::new(1.0, if light { Color32::from_black_alpha(60) } else { Color32::from_white_alpha(30) });
+        Stroke::new(1.0, if light { Color32::from_black_alpha(60) } else { paint::alpha(s.accent, 0.45) });
     v.window_corner_radius = CornerRadius::same(12);
     v.menu_corner_radius = CornerRadius::same(10);
     v.selection.bg_fill = s.accent;
@@ -87,7 +88,7 @@ pub fn apply_visuals(ctx: &egui::Context, s: &GearSkin) {
     let (body, hover, active) = if light {
         (Color32::from_black_alpha(18), Color32::from_black_alpha(30), Color32::from_black_alpha(45))
     } else {
-        (Color32::from_white_alpha(14), Color32::from_white_alpha(26), Color32::from_white_alpha(40))
+        (Color32::from_white_alpha(12), paint::alpha(s.accent, 0.20), paint::alpha(s.accent, 0.34))
     };
     let outline = if light { Color32::from_black_alpha(50) } else { Color32::from_white_alpha(28) };
     // Buttons and fields are pills, as on the gear. What the pointer is on

@@ -45,17 +45,12 @@ fn header(ui: &mut Ui, title: &str, sense: Sense, open: Option<bool>) -> Respons
     }
     let s = super::skin(ui.ctx());
     let p = ui.painter();
-    let hot = if open.is_some() { motion::touch(&resp).hover } else { 0.0 };
-    if lit::on(ui.ctx()) {
-        let mut b = Batch::new();
-        let face = paint::mix(s.ground, s.p2, 0.45 + 0.30 * hot);
-        b.glow(r, 7.0, 9.0, s.accent, 0.30 * hot);
-        b.slab(r, 7.0, 2.0, 1.6 + 1.2 * hot, Material { grain: 0.4, ..Material::coat(face) });
-        b.paint(p);
-        lit::light(ui.ctx(), Pos2::new(r.right() - 13.0, r.center().y), 16.0, s.accent, 0.35 * hot, 150.0);
-    } else {
-        p.rect_filled(r, 7.0, paint::alpha(s.ground_ink, 0.05 + 0.05 * hot));
-    }
+    let hot = if open.is_some() { paint::touch(ui.ctx(), &resp).hover } else { 0.0 };
+    let mut b = Batch::new();
+    b.glow(r, 7.0, 9.0, s.accent, 0.30 * hot);
+    b.pane(r, 7.0, paint::mix(s.p2, s.accent, 0.10 + 0.10 * hot), 0.55 + 0.3 * hot, s.accent, 0.16 + 0.7 * hot, hot);
+    b.paint(p);
+    lit::light(ui.ctx(), Pos2::new(r.right() - 13.0, r.center().y), 16.0, s.accent, 0.35 * hot, 150.0);
     let ink = s.text(s.ground_ink, 0.78 + 0.22 * hot);
     let mut x = r.left() + 9.0;
     if let Some(icon) = icon_of(title) {
@@ -201,24 +196,16 @@ impl Widget for Key {
             return resp;
         }
         let p = ui.painter();
-        let motion::Touch { hover, press } = motion::touch(&resp);
-        let r = r.translate(Vec2::new(0.0, 1.3 * press - 0.8 * hover));
+        let t = paint::touch(ui.ctx(), &resp);
+        let hover = t.hover;
+        let r = r.translate(Vec2::new(0.0, -0.8 * t.lift()));
         let glow = self.lit.filter(|_| enabled);
-        if lit::on(ui.ctx()) {
-            let mut b = Batch::new();
-            paint::lit_key(&mut b, r, 8.0, &s, press, glow);
-            b.paint(p);
-            if let Some(c) = glow {
-                lit::light(ui.ctx(), r.center(), 22.0, c, 0.5, r.width().max(70.0) * 1.3);
-            }
-            // Under the pointer it spills light on what is round it.
-            let c = glow.unwrap_or(s.accent);
-            lit::light(ui.ctx(), r.center_bottom(), 16.0, c, 0.30 * hover, r.width().max(60.0) * 1.2);
-        } else {
-            let k = 0.10 + 0.08 * hover;
-            p.rect_filled(r, 8.0, glow.unwrap_or(paint::alpha(s.ink, k)));
-            p.rect_stroke(r, 8.0, Stroke::new(1.0, paint::alpha(s.ink, 0.25)), egui::StrokeKind::Inside);
-        }
+        let mut b = Batch::new();
+        paint::glass_key(&mut b, r, 8.0, &s, t, glow);
+        b.paint(p);
+        // Lit, or under the pointer, it spills light on what is round it.
+        let k = if glow.is_some() { 0.5 + 0.3 * hover } else { 0.35 * hover };
+        lit::light(ui.ctx(), r.center(), 22.0, glow.unwrap_or(s.accent), k, r.width().max(70.0) * 1.3);
         let ink = match glow {
             Some(c) => skins::ink_on(c),
             None if !enabled => paint::alpha(s.ink, 0.40),
@@ -254,7 +241,7 @@ pub const FIELD: egui::Margin = egui::Margin::symmetric(10, 4);
 /// A one-line text field in the desk's metrics (the pill's height and radius,
 /// the app's type). `hint` shows while it is empty.
 pub fn field(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> Response {
-    ui.add(egui::TextEdit::singleline(text).hint_text(hint).margin(FIELD).desired_width(width))
+    self::text(ui, egui::TextEdit::singleline(text).hint_text(hint).margin(FIELD).desired_width(width))
 }
 
 /// The fader's height, and half its cap's width.
@@ -320,7 +307,7 @@ fn fader_face(ui: &Ui, resp: &Response, x0: f32, x1: f32, pos: f32, marks: &[(f3
     let x = x0 + (x1 - x0) * pos.clamp(0.0, 1.0);
     let slot = Rect::from_min_max(Pos2::new(x0 - 5.0, y - 4.0), Pos2::new(x1 + 5.0, y + 4.0));
     let run = Rect::from_min_max(Pos2::new(x0 - 3.0, y - 2.0), Pos2::new(x.max(x0 - 1.0), y + 2.0));
-    let hot = motion::touch(resp).hover;
+    let hot = paint::touch(ui.ctx(), resp).hover;
     let cap = Rect::from_center_size(Pos2::new(x, y), Vec2::new(CAP * 2.0, FADER_H - 5.0) * (1.0 + 0.05 * hot));
     let k = if ui.is_enabled() { 1.0 } else { 0.25 };
     // Ticks beside the slot, where the scale's figures stand.
@@ -476,7 +463,7 @@ pub fn item(ui: &mut Ui, icon: Option<Icon>, label: &str, on: bool) -> Response 
     if !ui.is_rect_visible(r) {
         return resp;
     }
-    let t = motion::touch(&resp);
+    let t = paint::touch(ui.ctx(), &resp);
     let p = ui.painter();
     glow_row(p, r, &s, t.hover, if on { 1.0 } else { 0.0 });
     let r = r.translate(Vec2::new(3.0 * t.hover, t.press));
@@ -498,22 +485,128 @@ pub fn glow_row(p: &egui::Painter, r: Rect, s: &super::skins::GearSkin, hover: f
         return;
     }
     let bar = Rect::from_min_size(r.min + Vec2::new(4.0, 7.0), Vec2::new(3.0, r.height() - 14.0));
-    if !lit::on(p.ctx()) {
-        p.rect_filled(r, 7.0, paint::alpha(s.accent, 0.10 * hover + 0.12 * on));
-        p.rect_filled(bar, 1.5, paint::alpha(s.accent, k));
-        return;
-    }
     let mut b = Batch::new();
     b.fade(k);
     b.shadow(r, 8.0, 6.0, Vec2::new(1.0, 3.0), 0.5);
-    let face = paint::mix(s.p1, s.accent, 0.10 + 0.08 * on);
-    b.slab(r, 8.0, 3.0, 1.0 + 2.0 * k, Material { rough: 0.3, ..Material::coat(face) });
+    b.pane(r, 8.0, paint::mix(s.p2, s.accent, 0.16 + 0.12 * on), 0.85, s.accent, 0.35 + 0.35 * hover, hover);
     b.fade(1.0);
     b.glow(bar, 1.5, 12.0, s.accent, 0.6 * k);
     b.fade(k);
     b.lamp(bar, 1.5, 1.0, 1.0, Material::plastic(s.accent), s.accent, 0.9 * k, 1.0);
     b.paint(p);
     lit::light(p.ctx(), bar.center(), 18.0, s.accent, 0.5 * k, 130.0);
+}
+
+/// Adds one of egui's own controls with `draw`'s glass under it in place of
+/// its flat fill. Without a GPU it stays as egui draws it.
+fn under(
+    ui: &mut Ui,
+    add: impl FnOnce(&mut Ui) -> Response,
+    draw: impl FnOnce(&mut Batch, Rect, &super::skins::GearSkin, paint::Touch),
+) -> Response {
+    let at = lit::on(ui.ctx()).then(|| ui.painter().add(egui::Shape::Noop));
+    let resp = ui
+        .scope(|ui| {
+            if at.is_some() {
+                let v = ui.visuals_mut();
+                v.extreme_bg_color = Color32::TRANSPARENT;
+                v.text_edit_bg_color = Some(Color32::TRANSPARENT);
+                v.selection.stroke = Stroke::NONE;
+                let w = &mut v.widgets;
+                for w in [&mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open, &mut w.noninteractive] {
+                    (w.bg_fill, w.weak_bg_fill, w.bg_stroke) =
+                        (Color32::TRANSPARENT, Color32::TRANSPARENT, Stroke::NONE);
+                    w.expansion = 0.0;
+                }
+            }
+            add(ui)
+        })
+        .inner;
+    if let (Some(at), true) = (at, ui.is_rect_visible(resp.rect)) {
+        let s = super::skin(ui.ctx());
+        let t = paint::touch(ui.ctx(), &resp);
+        let mut b = Batch::new();
+        draw(&mut b, resp.rect, &s, t);
+        if let Some(shape) = b.shape(ui.painter()) {
+            ui.painter().set(at, shape);
+        }
+        lit::light(ui.ctx(), resp.rect.center(), 22.0, s.accent, 0.30 * t.hover, resp.rect.width().max(70.0));
+    }
+    resp
+}
+
+/// A text field: a slot cut in the glass, its edge lit while it is typed in.
+pub fn text(ui: &mut Ui, edit: egui::TextEdit) -> Response {
+    under(
+        ui,
+        |ui| ui.add(edit),
+        |b, r, s, t| {
+            let floor =
+                Material { rough: 0.4, ..Material::coat(skins::shift(s.bed, if s.light() { 0.10 } else { -0.1 })) };
+            b.glow(r, 9.0, 10.0, s.accent, 0.45 * t.hover);
+            b.glowing_recess(r, 9.0, 3.5, floor, s.accent, 0.05 * t.hover);
+        },
+    )
+}
+
+/// The key a number is dragged or typed on, or a choice is opened from.
+fn glass(b: &mut Batch, r: Rect, s: &super::skins::GearSkin, t: paint::Touch) {
+    paint::glass_key(b, r.shrink(0.5), 8.0, s, t, None);
+}
+
+/// A number to drag or type.
+pub fn drag(ui: &mut Ui, value: egui::DragValue) -> Response {
+    under(ui, |ui| ui.add(value), glass)
+}
+
+/// A choice from a list: `add` shows the combo box and returns its response.
+pub fn combo(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> Response) -> Response {
+    under(ui, add, glass)
+}
+
+/// A lamp that latches with its label beside it: a checkbox.
+pub fn check(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
+    let s = super::skin(ui.ctx());
+    let f = paint::font(ui.ctx(), "label-bold", 12.5);
+    let g = ui.painter().layout_no_wrap(label.to_string(), f, Color32::PLACEHOLDER);
+    let gap = if label.is_empty() { 0.0 } else { 8.0 };
+    let (r, mut resp) = ui.allocate_exact_size(Vec2::new(22.0 + gap + g.size().x, paint::PILL_H), Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    let (enabled, is) = (ui.is_enabled(), *on);
+    resp.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, enabled, is, label));
+    if !ui.is_rect_visible(r) {
+        return resp;
+    }
+    let t = paint::touch(ui.ctx(), &resp);
+    let k = motion::spring(ui.ctx(), resp.id.with("on"), if is { 1.0 } else { 0.0 }, motion::POP);
+    let live = if enabled { 1.0 } else { 0.35 };
+    let hole = Rect::from_center_size(Pos2::new(r.left() + 11.0, r.center().y), Vec2::splat(18.0));
+    let mut b = Batch::new();
+    b.fade(live);
+    b.glow(hole, 5.0, 9.0, s.accent, 0.4 * t.hover * live);
+    b.recess(hole, 5.0, 3.0, Material::coat(skins::shift(s.bed, -0.2)));
+    let jewel = Rect::from_center_size(hole.center(), Vec2::splat(11.0 * (0.4 + 0.6 * k.max(0.0)) - t.press.max(0.0)));
+    if k > 0.02 {
+        b.glow(jewel, 3.0, 11.0, s.accent, 0.6 * k * live);
+        b.lamp(jewel, 3.0, 2.5, 2.0, Material::plastic(s.accent), s.accent, 0.55 * k, 1.0);
+    }
+    b.paint(ui.painter());
+    lit::light(ui.ctx(), hole.center(), 14.0, s.accent, (0.45 * k + 0.2 * t.hover) * live, 60.0);
+    let ink = if enabled { s.text(s.ground_ink, 0.84 + 0.16 * t.hover) } else { paint::alpha(s.ground_ink, 0.4) };
+    ui.painter().galley(Pos2::new(hole.right() + gap, r.center().y - g.size().y / 2.0), g, ink);
+    resp
+}
+
+/// One of several choices side by side: lit while it is the one.
+pub fn choice(ui: &mut Ui, on: bool, label: &str) -> Response {
+    let accent = super::skin(ui.ctx()).accent;
+    let enabled = ui.is_enabled();
+    let resp = ui.add(small(label).lit(accent, on));
+    resp.widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, enabled, on, label));
+    resp
 }
 
 #[cfg(test)]

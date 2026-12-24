@@ -70,7 +70,9 @@ pub fn show(ui: &mut egui::Ui, state: &State, f: &mut MonitorUi, editable: bool)
     let filter = |ui: &mut egui::Ui, width: f32, id: &str, text: String, choices: &mut dyn FnMut(&mut egui::Ui)| {
         ui.allocate_ui(egui::vec2(width, height), |ui| {
             ui.spacing_mut().combo_width = 0.0;
-            ComboBox::from_id_salt(id).width(width).truncate().selected_text(text).show_ui(ui, choices);
+            desk::combo(ui, |ui| {
+                ComboBox::from_id_salt(id).width(width).truncate().selected_text(text).show_ui(ui, choices).response
+            });
         });
     };
     let all = "All devices";

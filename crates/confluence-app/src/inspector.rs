@@ -441,20 +441,23 @@ fn curve_picker(ui: &mut egui::Ui, state: &State, control: &MidiControl, actions
     let stored = state.midi_curves.iter().find(|c| &c.control == control);
     let curve = stored.map(|c| c.curve).unwrap_or_default();
     ui.label("Curve");
-    egui::ComboBox::from_id_salt(("curve", &control.device, control.channel, control.cc))
-        .selected_text(curve.label())
-        .show_ui(ui, |ui| {
-            for c in ScaleCurve::ALL {
-                if ui.selectable_label(c == curve, c.label()).clicked() && c != curve {
-                    actions.push(Action::Edit(Edit::SetMidiCurve {
-                        device: control.device.clone(),
-                        channel: control.channel,
-                        cc: control.cc,
-                        curve: c,
-                    }));
+    desk::combo(ui, |ui| {
+        egui::ComboBox::from_id_salt(("curve", &control.device, control.channel, control.cc))
+            .selected_text(curve.label())
+            .show_ui(ui, |ui| {
+                for c in ScaleCurve::ALL {
+                    if desk::choice(ui, c == curve, c.label()).clicked() && c != curve {
+                        actions.push(Action::Edit(Edit::SetMidiCurve {
+                            device: control.device.clone(),
+                            channel: control.channel,
+                            cc: control.cc,
+                            curve: c,
+                        }));
+                    }
                 }
-            }
-        });
+            })
+            .response
+    });
     if stored.is_some() && ui.add(desk::small("Remove curve")).clicked() {
         actions.push(Action::Edit(Edit::RemoveMidiCurve {
             device: control.device.clone(),
@@ -501,8 +504,8 @@ fn group_editor(ui: &mut egui::Ui, state: &State, controls: &[MidiControl], acti
                 if g.kind == WidgetKind::Gang {
                     let mut offset = m.offset;
                     let mut scale = m.scale;
-                    let o = ui.add(DragValue::new(&mut offset).range(-1.0..=1.0).speed(0.01).prefix("off "));
-                    let s = ui.add(DragValue::new(&mut scale).range(0.0..=2.0).speed(0.01).prefix("x "));
+                    let o = desk::drag(ui, DragValue::new(&mut offset).range(-1.0..=1.0).speed(0.01).prefix("off "));
+                    let s = desk::drag(ui, DragValue::new(&mut scale).range(0.0..=2.0).speed(0.01).prefix("x "));
                     let touched = o.changed() || s.changed() || o.drag_stopped() || s.drag_stopped();
                     if touched {
                         if let Some(x) = edited.members.iter_mut().find(|x| x.control == m.control) {
@@ -558,15 +561,18 @@ fn midi_controls(ui: &mut egui::Ui, state: &State, input: u32, output: u32, acti
             curve_picker(ui, state, &control, actions);
             // Joining a group that exists: the group then drives this control too.
             let mut join = None;
-            egui::ComboBox::from_id_salt(("group", &control.device, control.channel, control.cc))
-                .selected_text("Add to group")
-                .show_ui(ui, |ui| {
-                    for g in state.widget_groups.iter().filter(|g| g.member(&control).is_none()) {
-                        if ui.add(desk::key(&g.name)).clicked() {
-                            join = Some(g.name.clone());
+            desk::combo(ui, |ui| {
+                egui::ComboBox::from_id_salt(("group", &control.device, control.channel, control.cc))
+                    .selected_text("Add to group")
+                    .show_ui(ui, |ui| {
+                        for g in state.widget_groups.iter().filter(|g| g.member(&control).is_none()) {
+                            if ui.add(desk::key(&g.name)).clicked() {
+                                join = Some(g.name.clone());
+                            }
                         }
-                    }
-                });
+                    })
+                    .response
+            });
             if let Some(name) = join {
                 if let Some(g) = state.widget_groups.iter().find(|g| g.name == name) {
                     let mut g = g.clone();
@@ -650,7 +656,7 @@ fn rigs(ui: &mut egui::Ui, state: &State, actions: &mut Vec<Action>) {
     let id = egui::Id::new("new-rig-name");
     let mut name: String = ui.memory(|m| m.data.get_temp(id).unwrap_or_default());
     ui.horizontal(|ui| {
-        ui.add(TextEdit::singleline(&mut name).margin(desk::FIELD).hint_text("Rig name").desired_width(120.0));
+        desk::text(ui, TextEdit::singleline(&mut name).margin(desk::FIELD).hint_text("Rig name").desired_width(120.0));
         let trimmed = name.trim().to_string();
         let save = ui.add_enabled(!trimmed.is_empty(), desk::key("Save rig").small());
         if save.clicked() {
@@ -798,7 +804,7 @@ fn lens(ui: &mut egui::Ui, c: Color32, chosen: bool) -> egui::Response {
     let p = ui.painter();
     if lit::on(ui.ctx()) {
         let mut b = lit::Batch::new();
-        let t = crate::gear::motion::touch(&resp);
+        let t = paint::touch(ui.ctx(), &resp);
         let k = if chosen { 1.0 } else { 0.14 + 0.6 * t.hover };
         paint::lit_led(&mut b, r.center(), 8.0 + 1.2 * t.hover - 0.8 * t.press, c, k);
         lit::light(ui.ctx(), r.center(), 16.0, c, 0.5 * t.hover, 90.0);
@@ -857,7 +863,7 @@ fn effects(ui: &mut egui::Ui, bus: u32, chain: &[ChainEffect], error: Color32, a
     for e in chain {
         ui.horizontal(|ui| {
             let mut on = !e.bypassed;
-            let r = ui.checkbox(&mut on, &e.plugin.info.name);
+            let r = desk::check(ui, &mut on, &e.plugin.info.name);
             if r.changed() {
                 let bus = BusRef::IdFx(bus, e.key);
                 actions.push(Action::Edit(Edit::Fx(Command::SetEffectBypass { bus, bypass: !on })));
