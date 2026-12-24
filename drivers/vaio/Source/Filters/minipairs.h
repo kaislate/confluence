@@ -99,7 +99,7 @@ ENDPOINT_MINIPAIR SpeakerMiniports =
 //
 
 /*********************************************************************
-* Topology/Wave bridge connection for mic array  1 (front)           *
+* Topology/Wave bridge connection for the recording endpoint         *
 *                                                                    *
 *              +------+    +------+                                  *
 *              | Topo |    | Wave |                                  *
@@ -122,12 +122,12 @@ static
 ENDPOINT_MINIPAIR MicArray1Miniports =
 {
     eMicArrayDevice1,
-    L"TopologyMicArray1",                   // make sure this or the template name matches with KSNAME_TopologyMicArray1 in the inf's [Strings] section 
+    L"TopologyRecord",                      // make sure this or the template name matches with KSNAME_TopologyRecord in the inf's [Strings] section 
     NULL,                                   // optional template name
     CreateMicArrayMiniportTopology,
     &MicArray1TopoMiniportFilterDescriptor,
     0, NULL,                                // Interface properties
-    L"WaveMicArray1",                       // make sure this or the tempalte name matches with KSNAME_WaveMicArray1 in the inf's [Strings] section
+    L"WaveRecord",                          // make sure this or the tempalte name matches with KSNAME_WaveRecord in the inf's [Strings] section
     NULL,                                   // optional template name
     CreateMiniportWaveRTSimpleAudioSample,
     &MicArrayWaveMiniportFilterDescriptor,
@@ -161,12 +161,9 @@ PENDPOINT_MINIPAIR  g_RenderEndpoints[] =
 // unnessary, this array could contain render endpoints.
 //
 static
-// Confluence VAIO: playback only, so no capture endpoint is installed. The
-// microphone tables above stay in the build but are never registered, and
-// InstallAllCaptureFilters skips the NULL entry.
 PENDPOINT_MINIPAIR  g_CaptureEndpoints[] = 
 {
-    NULL,
+    &MicArray1Miniports,
 };
 
 #define g_cCaptureEndpoints (SIZEOF_ARRAY(g_CaptureEndpoints))

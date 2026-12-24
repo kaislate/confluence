@@ -193,7 +193,7 @@ pub fn unavailable(state: &State, slot: &SlotState) -> Option<(Option<PosId>, &'
             PositionStatus::Off => return Some((Some(p.pos), "switched off")),
             PositionStatus::Disabled => return Some((Some(p.pos), "disabled")),
             // A VASIO position with no DAW attached carries no audio either;
-            // a VAIO with no app playing is its normal idle, not a fault.
+            // a VAIO with no app using it is its normal idle, not a fault.
             PositionStatus::On { online: false } if p.pos.group == confluence_api::PosGroup::Vasio => {
                 return Some((Some(p.pos), "no DAW attached"));
             }

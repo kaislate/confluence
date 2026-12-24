@@ -8,17 +8,14 @@ Module Name:
 
 Abstract:
 
-    Declaration of topology tables for the mic array.
+    Declaration of topology tables for the recording endpoint. Confluence VAIO:
+    one plain microphone, not an array, and no volume or mute node, so Windows
+    applies the endpoint's volume and mute itself.
 
 --*/
 
 #ifndef _SIMPLEAUDIOSAMPLE_MICARRAY1TOPTABLE_H_
 #define _SIMPLEAUDIOSAMPLE_MICARRAY1TOPTABLE_H_
-
-//
-// {6ae81ff4-203e-4fe1-88aa-f2d57775cd4a}
-DEFINE_GUID(MICARRAY1_CUSTOM_NAME,
-    0x6ae81ff4, 0x203e, 0x4fe1, 0x88, 0xaa, 0xf2, 0xd5, 0x77, 0x75, 0xcd, 0x4a);
 
 //=============================================================================
 static
@@ -61,8 +58,8 @@ PCPIN_DESCRIPTOR MicArray1TopoMiniportPins[] =
         MicArray1TopoPinDataRangePointersBridge,                   // DataRanges
         KSPIN_DATAFLOW_IN,                            // DataFlow
         KSPIN_COMMUNICATION_NONE,                     // Communication
-        &KSNODETYPE_MICROPHONE_ARRAY,                 // Category
-        &MICARRAY1_CUSTOM_NAME,                       // Name
+        &KSNODETYPE_MICROPHONE,                       // Category
+        NULL,                                         // Name
         0                                             // Reserved
       }
     },
@@ -91,62 +88,10 @@ PCPIN_DESCRIPTOR MicArray1TopoMiniportPins[] =
 
 //=============================================================================
 static
-PCPROPERTY_ITEM MicArray1PropertiesVolume[] =
-{
-    {
-    &KSPROPSETID_Audio,
-    KSPROPERTY_AUDIO_VOLUMELEVEL,
-    KSPROPERTY_TYPE_GET | KSPROPERTY_TYPE_SET | KSPROPERTY_TYPE_BASICSUPPORT,
-    PropertyHandler_MicArrayTopology
-    }
-};
-
-DEFINE_PCAUTOMATION_TABLE_PROP(AutomationMicArray1Volume, MicArray1PropertiesVolume);
-
-//=============================================================================
-static
-PCPROPERTY_ITEM MicArray1PropertiesMute[] =
-{
-  {
-    &KSPROPSETID_Audio,
-    KSPROPERTY_AUDIO_MUTE,
-    KSPROPERTY_TYPE_GET | KSPROPERTY_TYPE_SET | KSPROPERTY_TYPE_BASICSUPPORT,
-    PropertyHandler_MicArrayTopology
-  }
-};
-
-DEFINE_PCAUTOMATION_TABLE_PROP(AutomationMicArray1Mute, MicArray1PropertiesMute);
-
-//=============================================================================
-static
-PCNODE_DESCRIPTOR MicArray1TopologyNodes[] =
-{
-    // KSNODE_TOPO_VOLUME
-    {
-      0,                              // Flags
-      &AutomationMicArray1Volume,     // AutomationTable
-      &KSNODETYPE_VOLUME,             // Type
-      &KSAUDFNAME_MIC_VOLUME          // Name
-    },
-    // KSNODE_TOPO_MUTE
-    {
-      0,                              // Flags
-      &AutomationMicArray1Mute,       // AutomationTable
-      &KSNODETYPE_MUTE,               // Type
-      &KSAUDFNAME_MIC_MUTE            // Name
-    }
-};
-
-C_ASSERT(KSNODE_TOPO_VOLUME == 0);
-C_ASSERT(KSNODE_TOPO_MUTE == 1);
-
-static
 PCCONNECTION_DESCRIPTOR MicArray1TopoMiniportConnections[] =
 {
     //  FromNode,                 FromPin,                    ToNode,                 ToPin
-    {   PCFILTER_NODE,            KSPIN_TOPO_MIC_ELEMENTS,    KSNODE_TOPO_VOLUME,     1 },
-    {   KSNODE_TOPO_VOLUME,       0,                          KSNODE_TOPO_MUTE,       1 },
-    {   KSNODE_TOPO_MUTE,         0,                          PCFILTER_NODE,          KSPIN_TOPO_BRIDGE }
+    {   PCFILTER_NODE,            KSPIN_TOPO_MIC_ELEMENTS,    PCFILTER_NODE,          KSPIN_TOPO_BRIDGE }
 };
 
 
@@ -166,24 +111,6 @@ PCPROPERTY_ITEM MicArray1PropertiesTopoFilter[] =
         KSPROPERTY_JACK_DESCRIPTION2,
         KSPROPERTY_TYPE_GET | KSPROPERTY_TYPE_BASICSUPPORT,
         PropertyHandler_MicArrayTopoFilter
-    },
-    {
-        &KSPROPSETID_Audio,
-        KSPROPERTY_AUDIO_MIC_ARRAY_GEOMETRY,
-        KSPROPERTY_TYPE_GET | KSPROPERTY_TYPE_BASICSUPPORT,
-        PropertyHandler_MicArrayTopoFilter
-    },
-    {
-        &KSPROPSETID_Audio,
-        KSPROPERTY_AUDIO_MIC_SNR,
-        KSPROPERTY_TYPE_GET | KSPROPERTY_TYPE_BASICSUPPORT,
-        PropertyHandler_MicArrayTopoFilter
-    },
-    {
-        &KSPROPSETID_Audio,
-        KSPROPERTY_AUDIO_MIC_SENSITIVITY2,
-        KSPROPERTY_TYPE_GET | KSPROPERTY_TYPE_BASICSUPPORT,
-        PropertyHandler_MicArrayTopoFilter
     }
 };
 
@@ -199,8 +126,8 @@ PCFILTER_DESCRIPTOR MicArray1TopoMiniportFilterDescriptor =
   SIZEOF_ARRAY(MicArray1TopoMiniportPins),      // PinCount
   MicArray1TopoMiniportPins,                    // Pins
   sizeof(PCNODE_DESCRIPTOR),                    // NodeSize
-  SIZEOF_ARRAY(MicArray1TopologyNodes),         // NodeCount
-  MicArray1TopologyNodes,                       // Nodes
+  0,                                            // NodeCount
+  NULL,                                         // Nodes
   SIZEOF_ARRAY(MicArray1TopoMiniportConnections),// ConnectionCount
   MicArray1TopoMiniportConnections,             // Connections
   0,                                            // CategoryCount

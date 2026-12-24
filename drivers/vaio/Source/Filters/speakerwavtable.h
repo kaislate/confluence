@@ -14,15 +14,9 @@ Abstract:
 #ifndef _SIMPLEAUDIOSAMPLE_SPEAKERWAVTABLE_H_
 #define _SIMPLEAUDIOSAMPLE_SPEAKERWAVTABLE_H_
 
-// To keep the code simple assume device supports only 48KHz, 16-bit, stereo (PCM and NON-PCM)
+#include "vaio_formats.h"
 
-#define SPEAKER_DEVICE_MAX_CHANNELS                 2       // Max Channels.
-
-#define SPEAKER_HOST_MAX_CHANNELS                   2       // Max Channels.
-#define SPEAKER_HOST_MIN_BITS_PER_SAMPLE            32      // Confluence VAIO: 32-bit PCM only
-#define SPEAKER_HOST_MAX_BITS_PER_SAMPLE            32      // Max Bits Per Sample
-#define SPEAKER_HOST_MIN_SAMPLE_RATE                48000   // Min Sample Rate
-#define SPEAKER_HOST_MAX_SAMPLE_RATE                48000   // Max Sample Rate
+#define SPEAKER_DEVICE_MAX_CHANNELS                 8       // Max Channels.
 
 //
 // Max # of pin instances.
@@ -34,31 +28,7 @@ Abstract:
 static 
 KSDATAFORMAT_WAVEFORMATEXTENSIBLE SpeakerHostPinSupportedDeviceFormats[] =
 {
-    { // 0: Confluence VAIO's only format, 48 kHz 32-bit PCM stereo
-        {
-            sizeof(KSDATAFORMAT_WAVEFORMATEXTENSIBLE),
-            0,
-            0,
-            0,
-            STATICGUIDOF(KSDATAFORMAT_TYPE_AUDIO),
-            STATICGUIDOF(KSDATAFORMAT_SUBTYPE_PCM),
-            STATICGUIDOF(KSDATAFORMAT_SPECIFIER_WAVEFORMATEX)
-        },
-        {
-            {
-                WAVE_FORMAT_EXTENSIBLE,
-                2,
-                48000,
-                384000,
-                8,
-                32,
-                sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX)
-            },
-            32,
-            KSAUDIO_SPEAKER_STEREO,
-            STATICGUIDOF(KSDATAFORMAT_SUBTYPE_PCM)
-        }
-    }
+    VAIO_FORMATS(VAIO_FORMAT)
 };
 
 //
@@ -69,7 +39,7 @@ MODE_AND_DEFAULT_FORMAT SpeakerHostPinSupportedDeviceModes[] =
 {
     {
         STATIC_AUDIO_SIGNALPROCESSINGMODE_DEFAULT,
-        &SpeakerHostPinSupportedDeviceFormats[0].DataFormat  // 48KHz
+        &SpeakerHostPinSupportedDeviceFormats[0].DataFormat  // stereo
     }
 };
 
@@ -100,28 +70,22 @@ PIN_DEVICE_FORMATS_AND_MODES SpeakerPinDeviceFormatsAndModes[] =
 static
 KSDATARANGE_AUDIO SpeakerPinDataRangesStream[] =
 {
-    { // 0
-        {
-            sizeof(KSDATARANGE_AUDIO),
-            KSDATARANGE_ATTRIBUTES,         // An attributes list follows this data range
-            0,
-            0,
-            STATICGUIDOF(KSDATAFORMAT_TYPE_AUDIO),
-            STATICGUIDOF(KSDATAFORMAT_SUBTYPE_PCM),
-            STATICGUIDOF(KSDATAFORMAT_SPECIFIER_WAVEFORMATEX)
-        },
-        SPEAKER_HOST_MAX_CHANNELS,           
-        SPEAKER_HOST_MIN_BITS_PER_SAMPLE,    
-        SPEAKER_HOST_MAX_BITS_PER_SAMPLE,    
-        SPEAKER_HOST_MIN_SAMPLE_RATE,            
-        SPEAKER_HOST_MAX_SAMPLE_RATE             
-    }
+    VAIO_RANGE(2),
+    VAIO_RANGE(4),
+    VAIO_RANGE(6),
+    VAIO_RANGE(8),
 };
 
 static
 PKSDATARANGE SpeakerPinDataRangePointersStream[] =
 {
     PKSDATARANGE(&SpeakerPinDataRangesStream[0]),
+    PKSDATARANGE(&PinDataRangeAttributeList),
+    PKSDATARANGE(&SpeakerPinDataRangesStream[1]),
+    PKSDATARANGE(&PinDataRangeAttributeList),
+    PKSDATARANGE(&SpeakerPinDataRangesStream[2]),
+    PKSDATARANGE(&PinDataRangeAttributeList),
+    PKSDATARANGE(&SpeakerPinDataRangesStream[3]),
     PKSDATARANGE(&PinDataRangeAttributeList),
 };
 

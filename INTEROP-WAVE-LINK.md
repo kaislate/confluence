@@ -61,7 +61,7 @@ engine plus a UI or CLI.
   to the engine. The DAW runs on the engine's rate and block size and cannot
   change them; VASIO adds two blocks of round-trip latency.
 - **VAIO.** A virtual Windows playback device whose audio goes *into* the
-  engine (see the direction note below). It requires the engine at 48 kHz.
+  engine, and a recording device whose audio comes *out* of it (see below). It requires the engine at 48 kHz.
 - **Network audio.** Engines can stream to each other over RTP/UDP
   (`net-out` / `net-in`), bound to `127.0.0.1` by default.
 - **Scenes, scripts and MIDI.** Saved mixes with morphing, Luau scripts, and
@@ -134,19 +134,19 @@ an input:
 Either way, make it a one-way handoff. Do not also send that Wave Link channel
 back into the mix Confluence is capturing.
 
-### VAIO is the other direction
+### VAIO goes both ways, but is not usable yet
 
-The repository's VAIO driver is often suggested as a Confluence-to-Wave Link
-path, but its direction is the opposite. `drivers/vaio` is a **playback** device:
-apps play to "Confluence VAIO" and the engine receives that audio as two inputs.
-Wave Link can select it as an output device, so it is a **Wave Link to
-Confluence** handoff, not the reverse.
+`drivers/vaio` adds a **playback** device, whose audio the engine receives as
+inputs, and a **recording** device, which delivers engine outputs (two of each
+by default). An app that can pick an output device can hand its audio to
+Confluence through the first, and one that can pick a microphone can take a
+Confluence mix from the second. Neither has been tried with Wave Link.
 
-It is also not usable on a normal PC today. The driver is test-signed only, so
+It is not usable on a normal PC today. The driver is test-signed only, so
 it loads only with test signing enabled; the project says to build and test it
 in the throwaway VM from `tools/vaio-vm`, never on your own machine. It is
 therefore hidden from a normal install. If signed builds land, it will be the
-cleanest handoff in that direction: 48 kHz, no resampling, matching Wave Link's
+cleanest handoff: 48 kHz, no resampling, matching Wave Link's
 fixed rate.
 
 ### What not to try

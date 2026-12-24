@@ -82,7 +82,8 @@
         <SynchronousCommand wcm:action="add"><Order>1</Order><CommandLine>bcdedit /set testsigning on</CommandLine></SynchronousCommand>
         <SynchronousCommand wcm:action="add"><Order>2</Order><CommandLine>powercfg /change standby-timeout-ac 0</CommandLine></SynchronousCommand>
         <SynchronousCommand wcm:action="add"><Order>3</Order><CommandLine>powercfg /change monitor-timeout-ac 0</CommandLine></SynchronousCommand>
-        <SynchronousCommand wcm:action="add"><Order>4</Order><CommandLine>cmd /c mkdir C:\vaio &amp;&amp; echo done &gt; C:\vaio\setup-done.txt</CommandLine></SynchronousCommand>
+        <SynchronousCommand wcm:action="add"><Order>4</Order><CommandLine>net accounts /maxpwage:unlimited</CommandLine></SynchronousCommand>
+        <SynchronousCommand wcm:action="add"><Order>5</Order><CommandLine>cmd /c mkdir C:\vaio &amp;&amp; echo done &gt; C:\vaio\setup-done.txt</CommandLine></SynchronousCommand>
       </FirstLogonCommands>
     </component>
   </settings>

@@ -33,7 +33,7 @@ before your first non-trivial change.
   still runs on the internal clock (`crates/confluence-engine/src/main.rs:891-914, 999-1002`), and
   the tests use simulated devices (`crates/confluence-engine/src/sim.rs:1-2`). To pass audio you
   need at least one of: an installed ASIO driver, a Windows playback or capture endpoint, a DAW
-  connected through VASIO (no hardware at all), or the VAIO playback endpoint.
+  connected through VASIO (no hardware at all), or the VAIO endpoints.
 - **PowerShell 7 (`pwsh`)** for the driver, VM and packaging scripts.
 - **Hyper-V** for the VAIO test VM (`tools/vaio-vm/New-VaioTestVm.ps1:53-62`). You do not need it
   unless you touch the kernel driver.
@@ -178,15 +178,16 @@ What each step is doing:
   network is needed.
 - `Install-VaioInVm.ps1` installs the package as `ROOT\ConfluenceVaio` and turns on Driver
   Verifier (`tools/vaio-vm/Install-VaioInVm.ps1:1-4, 15-42`).
-- `Invoke-VaioVmTests.ps1` builds `confluence-provider-vaio --test vm` on the host with
+- `Invoke-VaioVmTests.ps1` builds `confluence-provider-vaio`'s `vm` and `vm_hostile` tests on the host with
   `+crt-static` (a clean Windows has no Visual C++ runtime), copies it in, and runs it with
   `CONFLUENCE_VM_VAIO=1 --ignored --test-threads=1`
-  (`tools/vaio-vm/Invoke-VaioVmTests.ps1:1-28`, `crates/confluence-provider-vaio/tests/vm.rs:1-2`).
+  (`tools/vaio-vm/Invoke-VaioVmTests.ps1`, `crates/confluence-provider-vaio/tests/vm.rs:1-2`). It
+  refuses to start while the VM is busy (updates, scans), which would make the audio late.
 
 The engine side of VAIO only runs at 48 kHz (`crates/confluence-provider-vaio/src/lib.rs:36-58`),
 and the position is hidden from normal builds unless a developer sets `CONFLUENCE_VAIO=1`
-(`crates/confluence-engine/src/positions.rs:22-29`). Without an engine the endpoint keeps playing
-into silence, so apps never stall (`README.md:113`).
+(`crates/confluence-engine/src/positions.rs:22-29`). Without an engine apps play into
+silence and record silence, and never stall (`README.md:113`).
 
 ### Packaging
 

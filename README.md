@@ -8,7 +8,7 @@ Status: Milestone 0 in progress. Done so far:
 - the headless engine;
 - ASIO (several drivers in one process), WASAPI and per-application capture;
 - VASIO, a virtual ASIO driver that connects DAWs to the engine;
-- VAIO, a virtual Windows playback device whose audio goes to the engine (test-signed for now);
+- VAIO, a virtual Windows playback and recording device connected to the engine (test-signed for now);
 - a desktop window (matrix, effect rack, devices, signal flow, stage, pairing, settings), with four finishes;
 - insert buses that run chains of up to eight CLAP and VST3 plugins and built-in effects, with bypass, presets and delay compensation;
 - scenes, MIDI control, Luau scripts, a soundboard, and encrypted network audio between paired engines.
@@ -157,15 +157,17 @@ Then serve an instance from the engine and route to and from it like any other d
 
 VASIO runs on the engine's clock at the engine's sample rate and block size (the DAW cannot change them), and adds two blocks of round-trip latency. If the engine is not running, the DAW keeps running on silence and reconnects by itself when the engine starts.
 
-## VAIO (virtual Windows playback device)
+## VAIO (virtual Windows playback and recording device)
 
-`drivers/vaio` is a separate program (MS-PL/MIT; see its README). It is a kernel driver that adds a playback device, "Confluence VAIO". Apps play to it, and
+`drivers/vaio` is a separate program (MS-PL/MIT; see its README). It is a kernel driver that adds a playback device, "Speakers (Confluence VAIO)", and a recording device, "Microphone (Confluence VAIO)". Then
 
     cargo run -p confluence-cli -- add-device vaio 1
 
-brings that audio into the engine as two inputs, on the engine's clock (no resampling). The engine must run at 48 kHz. Without an engine the device keeps playing into silence, so apps never stall.
+gives the engine two inputs, what apps play to VAIO, and two outputs, what apps record from it (pick the microphone in a call or a recorder). Both run on the engine's clock, with no resampling, and the engine must run at 48 kHz. `1:PxR` gives other channel counts, P for playback and R for recording, each 2, 4, 6 or 8: `add-device vaio 1:8x2`. Windows mixes ordinary apps in stereo on both devices; apps that open them in exclusive mode can use 4, 6 or 8 channels. Channels that only one side has are dropped, or silent.
 
-Any interactive user of the PC (including over Remote Desktop) can open the driver's control device and receive what is played to Confluence VAIO, so on a shared PC treat it like an open audio cable.
+Without an engine, apps play into silence and record silence, and never stall. An engine and a driver of different ages work together with playback only, or the engine says the driver refused it.
+
+Any interactive user of the PC (including over Remote Desktop) can open the driver's control device and receive what is played to Confluence VAIO, and, just as well, decide what its microphone delivers to the apps that record from it. One program at a time can do so: while an engine is attached, no other can. On a shared PC treat it like an open audio cable, in both directions.
 
 Until signed builds exist, the driver only loads with test signing on. Build, sign and test it in the throwaway VM from `tools/vaio-vm`, never on your own PC:
 

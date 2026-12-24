@@ -6,6 +6,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{DeviceKind, Rgb};
 
+/// The channel counts either VAIO endpoint may have (its driver's formats).
+pub const VAIO_CHANNELS: [u32; 4] = [2, 4, 6, 8];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum PosGroup {
     Vasio,

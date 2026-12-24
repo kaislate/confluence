@@ -1,4 +1,4 @@
-//! The audio thread's side of the ring: one engine block per engine block.
+//! The audio thread's side of the playback ring: one engine block per engine block.
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -29,7 +29,8 @@ impl Reader {
     }
 
     /// Takes `block` frames, calling `out(channel, frame, sample)`. Returns
-    /// false (and takes nothing) when fewer are queued. Real-time safe.
+    /// false (and takes nothing) when fewer are queued, or a sound has just
+    /// started. Real-time safe.
     pub fn read(&mut self, block: usize, mut out: impl FnMut(usize, usize, f32)) -> bool {
         let h = self.region.header();
         h.engine_heartbeat.fetch_add(1, Ordering::Release);
@@ -40,10 +41,15 @@ impl Reader {
         }
         let written = h.write_frames.load(Ordering::Acquire);
         let queued = written.wrapping_sub(self.read);
-        if queued > u64::from(self.region.capacity()) {
+        if queued > u64::from(self.region.shape().capacity) {
             // Nonsense (or a restart): don't trust it, pick up from the writer.
             self.read = written;
             h.read_frames.store(self.read, Ordering::Release);
+            return false;
+        }
+        // A sound starts with the whole target queued: the driver fills the ring
+        // hardly faster than real time, so the margin would be missing at first.
+        if streaming && !self.primed && queued < u64::from(self.region.shape().target) {
             return false;
         }
         if queued < block as u64 {
@@ -54,9 +60,9 @@ impl Reader {
             return false;
         }
         for f in 0..block {
-            let [l, r] = self.region.frame(self.read + f as u64);
-            out(0, f, pcm_to_f32(l));
-            out(1, f, pcm_to_f32(r));
+            for ch in 0..self.region.shape().playback {
+                out(ch, f, pcm_to_f32(self.region.playback(self.read + f as u64, ch)));
+            }
         }
         self.read += block as u64;
         h.read_frames.store(self.read, Ordering::Release);

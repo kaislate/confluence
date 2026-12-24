@@ -15,13 +15,9 @@ Abstract:-
 #ifndef _SIMPLEAUDIOSAMPLE_MICARRAYWAVTABLE_H_
 #define _SIMPLEAUDIOSAMPLE_MICARRAYWAVTABLE_H_
 
-//
-// Mic array range.
-//
-#define MICARRAY_RAW_CHANNELS                   2       // Channels for raw mode
-#define MICARRAY_DEVICE_MAX_CHANNELS            2       // Max channels overall
-#define MICARRAY_32_BITS_PER_SAMPLE_PCM         32      // 32 Bits Per Sample
-#define MICARRAY_RAW_SAMPLE_RATE                48000   // Raw sample rate
+#include "vaio_formats.h"
+
+#define MICARRAY_DEVICE_MAX_CHANNELS            8       // Max channels overall
 
 //
 // Max # of pin instances.
@@ -32,32 +28,7 @@ Abstract:-
 static
 KSDATAFORMAT_WAVEFORMATEXTENSIBLE MicArrayPinSupportedDeviceFormats[] =
 {
-    // 48 KHz 32-bit 2 channels
-    {
-        {
-            sizeof(KSDATAFORMAT_WAVEFORMATEXTENSIBLE),
-            0,
-            0,
-            0,
-            STATICGUIDOF(KSDATAFORMAT_TYPE_AUDIO),
-            STATICGUIDOF(KSDATAFORMAT_SUBTYPE_PCM),
-            STATICGUIDOF(KSDATAFORMAT_SPECIFIER_WAVEFORMATEX)
-        },
-        {
-            {
-                WAVE_FORMAT_EXTENSIBLE,
-                2,
-                48000,
-                384000,
-                8,
-                32,
-                sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX)
-            },
-            32,
-            KSAUDIO_SPEAKER_STEREO,
-            STATICGUIDOF(KSDATAFORMAT_SUBTYPE_PCM)
-        }
-    }
+    VAIO_FORMATS(VAIO_FORMAT)
 };
 
 //
@@ -67,8 +38,8 @@ static
 MODE_AND_DEFAULT_FORMAT MicArrayPinSupportedDeviceModes[] =
 {
     {
-        STATIC_AUDIO_SIGNALPROCESSINGMODE_RAW,
-        &MicArrayPinSupportedDeviceFormats[0].DataFormat
+        STATIC_AUDIO_SIGNALPROCESSINGMODE_DEFAULT,
+        &MicArrayPinSupportedDeviceFormats[0].DataFormat  // stereo
     }
 };
 
@@ -101,31 +72,25 @@ PIN_DEVICE_FORMATS_AND_MODES MicArrayPinDeviceFormatsAndModes[] =
 // See CMiniportWaveRT::DataRangeIntersection.
 //
 static
-KSDATARANGE_AUDIO MicArrayPinDataRangesRawStream[] =
+KSDATARANGE_AUDIO MicArrayPinDataRangesStream[] =
 {
-    {
-        {
-            sizeof(KSDATARANGE_AUDIO),
-            KSDATARANGE_ATTRIBUTES,         // An attributes list follows this data range
-            0,
-            0,
-            STATICGUIDOF(KSDATAFORMAT_TYPE_AUDIO),
-            STATICGUIDOF(KSDATAFORMAT_SUBTYPE_PCM),
-            STATICGUIDOF(KSDATAFORMAT_SPECIFIER_WAVEFORMATEX)
-        },
-        MICARRAY_RAW_CHANNELS,
-        MICARRAY_32_BITS_PER_SAMPLE_PCM,
-        MICARRAY_32_BITS_PER_SAMPLE_PCM,
-        MICARRAY_RAW_SAMPLE_RATE,
-        MICARRAY_RAW_SAMPLE_RATE
-    },
+    VAIO_RANGE(2),
+    VAIO_RANGE(4),
+    VAIO_RANGE(6),
+    VAIO_RANGE(8),
 };
 
 static
 PKSDATARANGE MicArrayPinDataRangePointersStream[] =
 {
     // All supported device formats should be listed in the DataRange.
-    PKSDATARANGE(&MicArrayPinDataRangesRawStream[0]),
+    PKSDATARANGE(&MicArrayPinDataRangesStream[0]),
+    PKSDATARANGE(&PinDataRangeAttributeList),
+    PKSDATARANGE(&MicArrayPinDataRangesStream[1]),
+    PKSDATARANGE(&PinDataRangeAttributeList),
+    PKSDATARANGE(&MicArrayPinDataRangesStream[2]),
+    PKSDATARANGE(&PinDataRangeAttributeList),
+    PKSDATARANGE(&MicArrayPinDataRangesStream[3]),
     PKSDATARANGE(&PinDataRangeAttributeList),
 };
 

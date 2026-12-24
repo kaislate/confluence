@@ -1424,7 +1424,7 @@ pub struct SlotHealth {
     /// `None` for slots where this does not apply.
     pub attached: Option<bool>,
     /// When `attached` is `Some(false)`: why, in the slot's own terms (e.g.
-    /// "no app playing" for VAIO).
+    /// "no app playing or recording" for VAIO).
     #[serde(default)]
     pub idle_note: Option<String>,
     /// For a network receive stream: what arrived.
@@ -1481,8 +1481,9 @@ pub enum DeviceKind {
     /// (instance N, 2 channels each way), `N:C` (C each way) or `N:IxO`
     /// (I DAW inputs, O DAW outputs).
     Vasio,
-    /// The Confluence VAIO virtual Windows playback endpoint. `name` is `1`
-    /// (Milestone 0 has one endpoint). What apps play to it becomes two engine inputs.
+    /// The Confluence VAIO virtual Windows playback and recording device.
+    /// `name` is `1` (there is one, stereo each way) or `1:PxR`: what apps play
+    /// to it becomes P engine inputs, and they record R engine outputs from it.
     Vaio,
     /// Audio sent to another Confluence engine. `name` is
     /// `<peer>/<stream>[:<channels>]`; `<peer>` is an engine name or an IPv4

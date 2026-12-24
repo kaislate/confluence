@@ -261,11 +261,12 @@ The manifest is the authority for each row; the role comes from the crate's own 
 
 | | |
 | --- | --- |
-| Role | The engine side of VAIO, the virtual Windows playback endpoint: a strict two-input slot at 48 kHz that drains the driver's shared ring (`crates/confluence-provider-vaio/src/lib.rs:1-5`). |
+| Role | The engine side of VAIO, the virtual Windows playback and recording endpoints: a strict slot at 48 kHz that drains the driver's playback ring and fills its recording ring (`crates/confluence-provider-vaio/src/lib.rs:1-7`). |
 | Workspace | `confluence-core`. |
 | External | `thiserror`. |
 | Target (`cfg(windows)`) | `windows` - Foundation, Security, Storage_FileSystem, System_IO, System_Memory, System_Threading. |
-| Dev-only (Windows) | `confluence-provider-wasapi`: the VM-only test plays a 997 Hz tone to the real VAIO endpoint through WASAPI and reads it back through `VaioSlot` (`tests/vm.rs:1-2,19-46`). |
+| Dev-only (Windows) | `confluence-provider-wasapi`: the VM-only test plays a 997 Hz tone to the real VAIO endpoint through WASAPI, reads it back through `VaioSlot`, and records what `VaioSlot` sends (`tests/vm.rs`). |
+| Dev-only | `assert_no_alloc` (the audio path allocates nothing, `tests/no_alloc.rs`); on Windows also the `windows` features Devices_DeviceAndDriverInstallation and Media_KernelStreaming, for the hostile clients in `tests/vm_hostile.rs`. |
 
 ### confluence-vasio
 
@@ -446,7 +447,7 @@ Windows-only code is gated rather than assumed: `confluence-rt` is `#![cfg(windo
 | `confluence-provider-asio` | `confluence-core` | The opt-in hardware test uses core's `RateEstimator` (`tests/hardware.rs:14`). |
 | `confluence-provider-wasapi` | `confluence-core` | The opt-in hardware test uses core's `RateEstimator` (`tests/hardware.rs:12`). |
 | `confluence-provider-vasio` | `confluence-shm` | The slot test uses shm's `Client` and ring ends (`tests/slot.rs:9,17-18`). |
-| `confluence-provider-vaio` | `confluence-provider-wasapi` (Windows) | The VM-only test plays a tone to the real VAIO endpoint through WASAPI and reads it back (`tests/vm.rs:13,19-46`). |
+| `confluence-provider-vaio` | `confluence-provider-wasapi` (Windows) | The VM-only tests play to and record from the real VAIO endpoints through WASAPI (`tests/vm.rs`, `tests/vm_hostile.rs`). |
 | `confluence-net` | `tempfile` | Identity files in a scratch directory. |
 | `confluence-script` | `tempfile` | Scriptlet files. |
 | `confluence-backup` | `tempfile` | Setup directories. |
@@ -476,7 +477,7 @@ The Control API is a wire contract, and `postcard` encodes enum variants by thei
 - Tests enforce the order: `change_variants_are_append_only`, `appended_state_fields_stay_at_the_end`, and the per-command round-trip tests (`crates/confluence-api/src/lib.rs:1994-2181`, `src/state.rs:529-573`). One test message is the instruction: "bump once per batch of appended API" (`lib.rs:1999`).
 - The journal has its own format version, separate from the API: `JOURNAL_VERSION = 1` (`crates/confluence-engine/src/journal.rs:17-20`).
 
-Version numbers also guard the non-API layouts: `confluence-shm` has `VERSION: u32 = 2` (`crates/confluence-shm/src/lib.rs:32`), checked when a client opens a mapping (`src/win.rs:359`), and VAIO's ABI has `VERSION: u32 = 1` (`crates/confluence-provider-vaio/src/abi.rs:8`). A layout change is a version bump, and old stream generations are kept under separate names on purpose (`crates/confluence-shm/src/lib.rs:12-16`).
+Version numbers also guard the non-API layouts: `confluence-shm` has `VERSION: u32 = 2` (`crates/confluence-shm/src/lib.rs:32`), checked when a client opens a mapping (`src/win.rs:359`), and VAIO's ABI has `VERSION: u32 = 2` (`crates/confluence-provider-vaio/src/abi.rs`), with version 1 still understood on both sides. A layout change is a version bump, and old stream generations are kept under separate names on purpose (`crates/confluence-shm/src/lib.rs:12-16`).
 
 ### MSRV
 

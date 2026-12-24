@@ -179,8 +179,8 @@ Routine Description:
   The DataRangeIntersection function determines the highest quality 
   intersection of two data ranges.
 
-  This sample just sets the ResultantFormat to be the only supported
-  format for the MicArray endpoint.
+  Every channel count has its own data range. For the recording endpoint the
+  result is that count's format; the class handler does the playback endpoint's.
 
 Arguments:
 
@@ -191,8 +191,7 @@ Arguments:
                     property request. 
 
   MyDataRange -         Pin's data range to be compared with client's data 
-                        range. In this case we actually ignore our own data 
-                        range, because we know that we only support one range.
+                        range. 
 
   OutputBufferLength -  Size of the buffer pointed to by the resultant format 
                         parameter. 
@@ -221,11 +220,41 @@ Arguments:
         return STATUS_NOT_IMPLEMENTED;
     }
 
-    //If called for the mic array pin, set ResultantFormat to be the endpoint's only supported format.
+    // Confluence VAIO: the client's range must be as long as it is read below.
+    if (ClientDataRange->FormatSize < sizeof(KSDATARANGE_AUDIO) || MyDataRange->FormatSize < sizeof(KSDATARANGE_AUDIO))
+    {
+        return STATUS_NO_MATCH;
+    }
+    const ULONG channels = ((PKSDATARANGE_AUDIO)MyDataRange)->MaximumChannels;
+
+    //If called for the mic array pin, set ResultantFormat to be the endpoint's format with these channels.
     //Otherwise, allow the class handler to set ResultantFormat.  
     if ((this->m_DeviceType) == eMicArrayDevice1)
     {
         requiredSize = sizeof(KSDATAFORMAT_WAVEFORMATEXTENSIBLE);
+
+        // A count without a format of its own gets stereo, as every client did
+        // when that was the only one.
+        const ULONG wanted = ((PKSDATARANGE_AUDIO)ClientDataRange)->MaximumChannels;
+        const KSDATAFORMAT_WAVEFORMATEXTENSIBLE * format = NULL;
+        BOOLEAN known = FALSE;
+        for (ULONG i = 0; i < SIZEOF_ARRAY(MicArrayPinSupportedDeviceFormats); i++)
+        {
+            const ULONG count = MicArrayPinSupportedDeviceFormats[i].WaveFormatExt.Format.nChannels;
+            known = known || count == wanted;
+            if (!format && count == channels)
+            {
+                format = &MicArrayPinSupportedDeviceFormats[i];
+            }
+        }
+        if (channels != (known ? wanted : 2))
+        {
+            return STATUS_NO_MATCH;
+        }
+        if (!format)
+        {
+            return STATUS_NO_MATCH;
+        }
 
         //
         // Validate return buffer size, if the request is only for the
@@ -242,10 +271,7 @@ Arguments:
             return STATUS_BUFFER_TOO_SMALL;
         }
 
-        //Set ResultantFormat to be the only supported format for the MicArray endpoint. 
-        PKSDATAFORMAT_WAVEFORMATEXTENSIBLE resultantFormat;
-        resultantFormat = (PKSDATAFORMAT_WAVEFORMATEXTENSIBLE)ResultantFormat;
-        *resultantFormat = *MicArrayPinSupportedDeviceFormats;
+        *(PKSDATAFORMAT_WAVEFORMATEXTENSIBLE)ResultantFormat = *format;
         *ResultantFormatLength = requiredSize;
 
         return STATUS_SUCCESS;
@@ -1108,10 +1134,13 @@ CMiniportWaveRT::IsFormatSupported
         if (!IsEqualGUIDAligned(pFormat->DataFormat.MajorFormat, _pDataFormat->MajorFormat)) { continue; }
         if (!IsEqualGUIDAligned(pFormat->DataFormat.SubFormat, _pDataFormat->SubFormat)) { continue; }
         if (!IsEqualGUIDAligned(pFormat->DataFormat.Specifier, _pDataFormat->Specifier)) { continue; }
-        if (pFormat->DataFormat.FormatSize < sizeof(KSDATAFORMAT_WAVEFORMATEX)) { continue; }
+        // Confluence VAIO: the caller's size (the sample checked its own table's).
+        if (_pDataFormat->FormatSize < sizeof(KSDATAFORMAT_WAVEFORMATEX)) { continue; }
 
         // WAVEFORMATEX VALIDATION
         PWAVEFORMATEX pWaveFormat = reinterpret_cast<PWAVEFORMATEX>(_pDataFormat + 1);
+        // NewStream copies cbSize bytes past the WAVEFORMATEX: they must be there.
+        if (pWaveFormat->cbSize > _pDataFormat->FormatSize - sizeof(KSDATAFORMAT_WAVEFORMATEX)) { continue; }
         
         if (pWaveFormat->wFormatTag != WAVE_FORMAT_EXTENSIBLE)
         {
@@ -1128,6 +1157,7 @@ CMiniportWaveRT::IsFormatSupported
         }
 
         // WAVEFORMATEXTENSIBLE VALIDATION
+        if (_pDataFormat->FormatSize < sizeof(KSDATAFORMAT_WAVEFORMATEXTENSIBLE)) { continue; }
         if (pWaveFormat->cbSize < sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX)) { continue; }
 
         PWAVEFORMATEXTENSIBLE pWaveFormatExt = reinterpret_cast<PWAVEFORMATEXTENSIBLE>(pWaveFormat);
