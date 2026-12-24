@@ -87,6 +87,8 @@ impl ParamSpec {
             "dB" => format!("{value:+.1} dB"),
             "st" => format!("{value:+.1} st"),
             "%" => format!("{value:.0}%"),
+            "Hz" if value >= 100.0 => format!("{value:.0} Hz"),
+            "Hz" if value >= 20.0 => format!("{value:.1} Hz"),
             "Hz" => format!("{value:.2} Hz"),
             "ct" => format!("{value:+.1} ct"),
             "deg" => format!("{value:.0}\u{b0}"),
@@ -487,7 +489,7 @@ mod tests {
     #[test]
     fn an_off_position_reads_off_and_small_times_keep_a_decimal() {
         let cut = ParamSpec::new(0, "Low Cut", 20.0, 500.0, 20.0).unit("Hz").off_at(20.0);
-        assert_eq!((cut.text(20.0), cut.text(80.0)), ("Off".to_string(), "80.00 Hz".to_string()));
+        assert_eq!((cut.text(20.0), cut.text(80.0)), ("Off".to_string(), "80.0 Hz".to_string()));
         let attack = ParamSpec::new(0, "Attack", 0.1, 100.0, 1.0).unit("ms");
         assert_eq!((attack.text(0.5), attack.text(25.0)), ("0.5 ms".to_string(), "25 ms".to_string()));
         assert_eq!(ParamSpec::new(0, "Ratio", 1.0, 20.0, 4.0).unit(":1").text(4.0), "4.0:1");

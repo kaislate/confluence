@@ -45,7 +45,7 @@ const P_OUTPUT: u32 = 8;
 
 const CHORD_NAMES: &[&str] = &["Octave", "Fifth", "Major", "Minor", "Sus4"];
 /// The semitones above the shifted root each chord adds.
-const CHORDS: [&[i32]; 5] = [&[12], &[7], &[4, 7], &[3, 7], &[5, 7]];
+pub(crate) const CHORDS: [&[i32]; 5] = [&[12], &[7], &[4, 7], &[3, 7], &[5, 7]];
 /// The most chord tones one chord adds.
 const MAX_HARMONY: usize = 2;
 
@@ -146,7 +146,7 @@ fn crossfade(f: f32, center: f32, width: f32) -> f32 {
 
 /// How much band `b` takes of a source frequency `f`. The three weights always
 /// sum to one, so the bands crossfade instead of switching.
-fn band_weight(b: usize, f: f32) -> f32 {
+pub(crate) fn band_weight(b: usize, f: f32) -> f32 {
     let low_mid = crossfade(f, CROSSOVER_1, CROSSOVER_WIDTH_1);
     let mid_high = crossfade(f, CROSSOVER_2, CROSSOVER_WIDTH_2);
     match b {

@@ -2,8 +2,8 @@
 //! or a summary when nothing is selected.
 
 use confluence_api::{
-    ClockRole, MidiBinding, MidiControl, PluginStatus, PointState, ScaleCurve, SlotState, State, WidgetGroup,
-    WidgetKind, WidgetMember,
+    BusRef, ChainEffect, ClockRole, Command, MidiBinding, MidiControl, PluginStatus, PointState, ScaleCurve, SlotState,
+    State, WidgetGroup, WidgetKind, WidgetMember,
 };
 use std::collections::VecDeque;
 
@@ -49,6 +49,8 @@ pub enum Action {
     RemoveSlot(u32),
     /// Open the plugin picker for this bus.
     PickPlugin(u32),
+    /// Show this bus on the Rack screen.
+    OpenInRack(u32),
     /// Unfold a matrix band (inputs or outputs) by its layout key.
     Unfold {
         input: bool,
@@ -685,6 +687,35 @@ fn colour_row(ui: &mut egui::Ui, look: &Look, slot: &SlotState, actions: &mut Ve
     });
 }
 
+/// The way from a bus to its rack, where its effect has a faceplate.
+fn open_in_rack(ui: &mut egui::Ui, bus: u32, actions: &mut Vec<Action>) {
+    if ui.button("Open in Rack").clicked() {
+        actions.push(Action::OpenInRack(bus));
+    }
+}
+
+/// The effects of a chain, each with its switch. Their controls are in the Rack.
+fn effects(ui: &mut egui::Ui, bus: u32, chain: &[ChainEffect], error: Color32, actions: &mut Vec<Action>) {
+    for e in chain {
+        ui.horizontal(|ui| {
+            let mut on = !e.bypassed;
+            let r = ui.checkbox(&mut on, &e.plugin.info.name);
+            if r.changed() {
+                let bus = BusRef::IdFx(bus, e.key);
+                actions.push(Action::Edit(Edit::Fx(Command::SetEffectBypass { bus, bypass: !on })));
+            }
+            match &e.plugin.status {
+                PluginStatus::Running => {}
+                PluginStatus::Faulted => drop(ui.label(RichText::new("Stopped after an error").color(error))),
+                PluginStatus::Failed(why) => {
+                    ui.label(RichText::new("Missing").color(error)).on_hover_text(why);
+                }
+            }
+        });
+    }
+    open_in_rack(ui, bus, actions);
+}
+
 /// An insert bus: its channels, its plugin and the plugin's parameters.
 fn bus_panel(
     ui: &mut egui::Ui,
@@ -705,9 +736,16 @@ fn bus_panel(
             range_text(slot.first_input, slot.inputs)
         ),
     );
-    desk::section(ui, "Plugin");
     let bus = slot.id;
+    let chain = state.bus_chains.iter().find(|c| c.bus == bus).map_or(&[][..], |c| &c.effects);
+    if chain.len() > 1 {
+        desk::section(ui, "Effects");
+        effects(ui, bus, chain, error, actions);
+    } else {
+        desk::section(ui, "Plugin");
+    }
     match state.bus_plugins.iter().find(|p| p.bus == bus) {
+        _ if chain.len() > 1 => {}
         _ if plugin_ui.loading == Some(bus) => {
             ui.horizontal(|ui| {
                 ui.add(egui::Spinner::new());
@@ -717,9 +755,12 @@ fn bus_panel(
         None => {
             ui.label("Plugin: none");
             ui.label(RichText::new("Passes audio through").weak());
-            if ui.button("Load plugin…").clicked() {
-                actions.push(Action::PickPlugin(bus));
-            }
+            ui.horizontal(|ui| {
+                if ui.button("Load plugin…").clicked() {
+                    actions.push(Action::PickPlugin(bus));
+                }
+                open_in_rack(ui, bus, actions);
+            });
         }
         Some(p) => {
             ui.label(RichText::new(&p.info.name).strong());
@@ -763,6 +804,7 @@ fn bus_panel(
                 if ui.button("Unload").clicked() {
                     actions.push(Action::Edit(Edit::UnloadPlugin { bus }));
                 }
+                open_in_rack(ui, bus, actions);
             });
             ui.add_space(4.0);
             egui::ScrollArea::vertical().id_salt("plugin-params").show(ui, |ui| {
@@ -956,6 +998,7 @@ mod display_tests {
             last_event: None,
             snapshots: 1,
             meters: None,
+            effect_levels: Vec::new(),
             capabilities: Vec::new(),
         }
     }
@@ -1039,6 +1082,14 @@ mod display_tests {
             h.run();
         }
         out
+    }
+
+    #[test]
+    fn a_bus_opens_in_the_rack_with_or_without_an_effect() {
+        for plugin in [None, Some(gain_plugin(confluence_api::PluginStatus::Running))] {
+            let actions = bus_panel_actions(&bus_view(plugin), |h| h.get_by_label("Open in Rack").click());
+            assert!(matches!(actions[..], [Action::OpenInRack(2)]));
+        }
     }
 
     #[test]

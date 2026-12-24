@@ -47,10 +47,10 @@ pub(crate) const PARAMS: &[ParamSpec] = &[
 
 /// How fast the peak envelope lets go: short enough to catch a hit, long
 /// enough that a tone's own ripple does not read as one.
-const FAST_RELEASE_MS: f32 = 60.0;
+pub(crate) const FAST_RELEASE_MS: f32 = 60.0;
 /// The reference envelope of the peak: it follows a sound's average level.
-const SLOW_ATTACK_MS: f32 = 120.0;
-const SLOW_RELEASE_MS: f32 = 250.0;
+pub(crate) const SLOW_ATTACK_MS: f32 = 120.0;
+pub(crate) const SLOW_RELEASE_MS: f32 = 250.0;
 /// The normalized lead below which an envelope movement is just ripple.
 const DEAD_ZONE: f32 = 0.2;
 /// The most a band's gain can be shaped either way.
@@ -79,7 +79,7 @@ fn make(rate: f64, block: usize, channels: usize) -> (Instance, Box<dyn Processo
 }
 
 /// The one-pole coefficient for a time constant of `ms` at `rate`.
-fn one_pole_ms(ms: f32, rate: f32) -> f32 {
+pub(crate) fn one_pole_ms(ms: f32, rate: f32) -> f32 {
     if rate <= 0.0 {
         return 1.0;
     }
@@ -88,7 +88,7 @@ fn one_pole_ms(ms: f32, rate: f32) -> f32 {
 
 /// One envelope follower step: instant to rise (`attack` 1) and exponential
 /// to fall.
-fn follow(env: &mut f32, x: f32, attack: f32, release: f32) -> f32 {
+pub(crate) fn follow(env: &mut f32, x: f32, attack: f32, release: f32) -> f32 {
     let x = if x.is_finite() { x } else { 0.0 };
     let coeff = if x > *env { attack } else { release };
     *env += (x - *env) * coeff;
@@ -101,7 +101,7 @@ fn follow(env: &mut f32, x: f32, attack: f32, release: f32) -> f32 {
 
 /// A band's shaped gain: `hit` follows how far the peak leads the reference,
 /// `body` how far it trails, both past a dead zone so steady signals pass.
-fn band_gain(peak: f32, reference: f32, hit: f32, body: f32, punch: f32) -> f32 {
+pub(crate) fn band_gain(peak: f32, reference: f32, hit: f32, body: f32, punch: f32) -> f32 {
     let lead = ((peak - reference) / (reference + 1.0e-3) - DEAD_ZONE).clamp(0.0, 8.0);
     let trail = ((reference - peak) / (peak + 1.0e-3) - DEAD_ZONE).clamp(0.0, 8.0);
     let gain = (1.0 + hit * lead * punch + body * trail * punch).clamp(MIN_GAIN, MAX_GAIN);

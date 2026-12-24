@@ -84,6 +84,12 @@ fn make(rate: f64, block: usize, channels: usize) -> (Instance, Box<dyn Processo
     (instance, Box::new(effect))
 }
 
+/// The time constant (seconds) of a frozen bin, `position` 0 at the bottom of
+/// the spectrum and 1 at the top.
+pub(crate) fn ring_seconds(decay: f32, position: f32) -> f32 {
+    (0.1 * 2f32.powf(decay / 12.5) * (1.0 - 0.85 * position)).max(0.005)
+}
+
 /// The effect itself: one STFT memory per bus channel.
 pub struct SpectralMemory {
     rate: f32,
@@ -124,12 +130,10 @@ impl SpectralMemory {
     /// Fills the per-bin decay factors: each bin's time constant shrinks with
     /// frequency, so the top of a frozen spectrum goes first.
     fn update_decay(&mut self, decay: f32) {
-        let base = 0.1 * 2f32.powf(decay / 12.5);
         let dt = HOP as f32 / self.rate;
         let half = (self.decay.len() - 1) as f32;
         for (k, factor) in self.decay.iter_mut().enumerate() {
-            let time = (base * (1.0 - 0.85 * k as f32 / half)).max(0.005);
-            *factor = (-dt / time).exp();
+            *factor = (-dt / ring_seconds(decay, k as f32 / half)).exp();
         }
     }
 }

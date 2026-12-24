@@ -14,7 +14,7 @@ pub use positions::*;
 pub use state::diff;
 
 /// Protocol version. Bump the major part for incompatible changes.
-pub const API_VERSION: u16 = 31;
+pub const API_VERSION: u16 = 32;
 
 /// The oldest protocol this build speaks. The pipe serves any client in
 /// `MIN_API_VERSION..=API_VERSION` (a newer engine for an older client) and
@@ -2014,6 +2014,28 @@ pub enum Event {
     Changed { version: u64, changes: Vec<Change> },
     /// Unversioned, about 10 Hz.
     Telemetry { status: EngineStatus, health: Vec<SlotHealth> },
+    /// With every `Meters`, while a bus runs more than one effect (since API 32).
+    EffectMeters(Vec<EffectLevel>),
+}
+
+impl Event {
+    /// The API version that introduced it: an older client cannot decode it.
+    pub fn since(&self) -> u16 {
+        match self {
+            Event::EffectMeters(_) => 32,
+            _ => 13,
+        }
+    }
+}
+
+/// The level coming out of one effect of a chain. The one before it is what
+/// goes in; the first effect gets the bus's sends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectLevel {
+    pub bus: u32,
+    pub key: u32,
+    /// Its loudest channel's peak (see [`meter_byte`]).
+    pub peak: u8,
 }
 
 /// The engine channel space a tap reads.
@@ -2305,7 +2327,7 @@ mod tests {
         assert!(!c.is_mutation(), "positions persist in devices.json");
         let s = PositionStatus::Disabled;
         assert_eq!(postcard::from_bytes::<PositionStatus>(&postcard::to_allocvec(&s).unwrap()).unwrap(), s);
-        assert_eq!(API_VERSION, 31, "bump once per batch of appended API");
+        assert_eq!(API_VERSION, 32, "bump once per batch of appended API");
         assert_eq!(MIN_API_VERSION, 13, "a change filtered by shape() keeps the window open");
     }
 
@@ -2473,6 +2495,15 @@ mod tests {
             "a v25 client knows the scriptlets but not the tail"
         );
         assert_eq!(shape(event(all()), API_VERSION), event(all()), "the current version knows them all");
+    }
+
+    #[test]
+    fn effect_meters_are_appended_and_only_for_clients_that_know_them() {
+        let e = Event::EffectMeters(vec![EffectLevel { bus: 1, key: 2, peak: 200 }]);
+        let b = postcard::to_allocvec(&e).unwrap();
+        assert_eq!(b[0], 3, "after Telemetry");
+        assert_eq!(postcard::from_bytes::<Event>(&b).unwrap(), e);
+        assert_eq!((e.since(), Event::Meters(MeterFrame::default()).since()), (32, 13));
     }
 
     #[test]

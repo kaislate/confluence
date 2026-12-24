@@ -13,7 +13,7 @@ pub struct Picker {
 
 /// Whether a plugin or built-in effect named `name` by `vendor` matches
 /// `filter` (any case, name or vendor).
-fn matches_filter(name: &str, vendor: &str, filter: &str) -> bool {
+pub(crate) fn matches_filter(name: &str, vendor: &str, filter: &str) -> bool {
     let f = filter.trim().to_lowercase();
     f.is_empty() || name.to_lowercase().contains(&f) || vendor.to_lowercase().contains(&f)
 }

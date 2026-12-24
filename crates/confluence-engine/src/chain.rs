@@ -9,7 +9,7 @@
 //! effects (their latency) has passed. Nothing here allocates, locks or frees:
 //! effects are built on the control side and go back there.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use confluence_api::MAX_CHAIN;
@@ -44,13 +44,36 @@ impl Io<'_> {
     }
 }
 
+/// What the audio side tells the control side about one effect.
+#[derive(Default)]
+pub(crate) struct Watch {
+    /// Faults of this effect (a panic or a processing error).
+    pub faults: AtomicU64,
+    /// Its loudest sample since the last read, as bits. Only measured in a
+    /// chain: a bus's lone effect puts out what the bus does.
+    peak: AtomicU32,
+}
+
+impl Watch {
+    pub(crate) fn take_peak(&self) -> f32 {
+        f32::from_bits(self.peak.swap(0, Ordering::Relaxed))
+    }
+
+    fn measure(&self, out: &PlanarBuffer, channels: usize) {
+        // A NaN compares false: ignored.
+        let louder = |m: f32, x: &f32| if x.abs() > m { x.abs() } else { m };
+        let peak = (0..channels).fold(0.0, |m, c| out.channel(c).iter().fold(m, louder));
+        // Non-negative floats order like their bits.
+        self.peak.fetch_max(peak.to_bits(), Ordering::Relaxed);
+    }
+}
+
 /// One effect on the audio side.
 pub(crate) struct Effect {
     pub key: u32,
     /// `None`: an effect that could not be loaded. It passes silence.
     pub processor: Option<Box<dyn Processor>>,
-    /// Faults of this effect (a panic or a processing error).
-    faults: Arc<AtomicU64>,
+    watch: Arc<Watch>,
     /// It faulted: it is not called again, and passes silence.
     faulted: bool,
     bypass: bool,
@@ -65,16 +88,16 @@ impl Effect {
     pub(crate) fn new(
         key: u32,
         processor: Option<Box<dyn Processor>>,
-        faults: Arc<AtomicU64>,
+        watch: Arc<Watch>,
         latency: usize,
         channels: usize,
     ) -> Effect {
         let dry = if latency > 0 { (0..channels).map(|_| Delay::new(latency)).collect() } else { Vec::new() };
-        Effect { key, processor, faults, faulted: false, bypass: false, wet: 1.0, latency, dry }
+        Effect { key, processor, watch, faulted: false, bypass: false, wet: 1.0, latency, dry }
     }
 
     fn fault(&mut self, bus_faults: &AtomicU64) {
-        self.faults.fetch_add(1, Ordering::Relaxed);
+        self.watch.faults.fetch_add(1, Ordering::Relaxed);
         bus_faults.fetch_add(1, Ordering::Relaxed);
         self.faulted = true;
     }
@@ -340,6 +363,7 @@ impl Chain {
                 }
                 e.wet = end;
             }
+            e.watch.measure(&self.next, channels);
             std::mem::swap(&mut self.work, &mut self.next);
         }
         let target = if self.pending.is_empty() && self.hold == 0 { 1.0 } else { 0.0 };

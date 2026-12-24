@@ -50,11 +50,11 @@ pub(crate) const PARAMS: &[ParamSpec] = &[
 ];
 
 /// The most singers one choir holds.
-const MAX_VOICES: usize = 8;
+pub(crate) const MAX_VOICES: usize = 8;
 /// The centre of the chorus delay, in seconds.
-const BASE_DELAY_S: f32 = 0.012;
+pub(crate) const BASE_DELAY_S: f32 = 0.012;
 /// How far the wobble sweeps around it.
-const DEPTH_S: f32 = 0.003;
+pub(crate) const DEPTH_S: f32 = 0.003;
 /// How far the slow drift wanders.
 const DRIFT_S: f32 = 0.004;
 /// The longest delay any voice reads.
@@ -62,17 +62,17 @@ const MAX_DELAY_S: f32 = 0.024;
 /// How long a drift target holds before a new one is drawn, in seconds.
 const WANDER_S: f32 = 0.05;
 /// Per-voice detune: no two voices share a rate.
-const DETUNE: [f32; MAX_VOICES] = [1.0, 1.037, 0.966, 1.071, 0.941, 1.017, 0.988, 1.053];
+pub(crate) const DETUNE: [f32; MAX_VOICES] = [1.0, 1.037, 0.966, 1.071, 0.941, 1.017, 0.988, 1.053];
 /// Per-voice phase offsets: the golden ratio, wrapped.
-const PHASE_OFFSET: [f32; MAX_VOICES] = [0.0, 0.618, 0.236, 0.854, 0.472, 0.090, 0.708, 0.326];
+pub(crate) const PHASE_OFFSET: [f32; MAX_VOICES] = [0.0, 0.618, 0.236, 0.854, 0.472, 0.090, 0.708, 0.326];
 /// Per-voice formant offsets, -1..1 (voice 0 sits at the centre).
-const FORMANT_OFFSET: [f32; MAX_VOICES] = [0.0, -0.7, 0.7, -0.35, 0.35, -0.9, 0.9, -0.5];
+pub(crate) const FORMANT_OFFSET: [f32; MAX_VOICES] = [0.0, -0.7, 0.7, -0.35, 0.35, -0.9, 0.9, -0.5];
 /// Per-voice timing offsets, in seconds.
-const TIMING_OFFSET: [f32; MAX_VOICES] = [0.0, 0.0021, 0.0013, 0.0034, 0.0007, 0.0028, 0.0018, 0.0039];
+pub(crate) const TIMING_OFFSET: [f32; MAX_VOICES] = [0.0, 0.0021, 0.0013, 0.0034, 0.0007, 0.0028, 0.0018, 0.0039];
 /// The formant filter's damping (Q ≈ 3).
 const FORMANT_K: f32 = 0.35;
 /// How far voices spread around the formant centre at full Formant.
-const FORMANT_SPREAD: f32 = 0.6;
+pub(crate) const FORMANT_SPREAD: f32 = 0.6;
 /// A hard bound on every filter state.
 const LIMIT: f32 = 64.0;
 

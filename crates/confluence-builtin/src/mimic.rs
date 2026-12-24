@@ -51,9 +51,9 @@ pub(crate) const PARAMS: &[ParamSpec] = &[
 ];
 
 /// The bandpass bank.
-const BANDS: usize = 16;
-const LOW_HZ: f32 = 100.0;
-const HIGH_HZ: f32 = 8_000.0;
+pub(crate) const BANDS: usize = 16;
+pub(crate) const LOW_HZ: f32 = 100.0;
+pub(crate) const HIGH_HZ: f32 = 8_000.0;
 /// The bandpass quality: wide enough that neighbouring bands overlap.
 const Q: f32 = 3.0;
 /// Points in the carrier's sine table.

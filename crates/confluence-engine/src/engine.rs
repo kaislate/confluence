@@ -809,7 +809,7 @@ impl Engine {
         let faults = Arc::new(AtomicU64::new(0));
         let id = self.next_id;
         let has_processor = processor.is_some();
-        let first = processor.map(|p| Box::new(Effect::new(0, Some(p), Arc::new(AtomicU64::new(0)), 0, ch as usize)));
+        let first = processor.map(|p| Box::new(Effect::new(0, Some(p), Default::default(), 0, ch as usize)));
         let entry = Box::new(BusEntry {
             id,
             first_send: first_output as usize,

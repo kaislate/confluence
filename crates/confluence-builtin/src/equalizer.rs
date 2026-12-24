@@ -100,7 +100,7 @@ fn make(rate: f64, _block: usize, channels: usize) -> (Instance, Box<dyn Process
 
 /// A band's kind, with the ids of its parameters.
 #[derive(Clone, Copy)]
-enum Shape {
+pub(crate) enum Shape {
     LowCut(u32),
     LowShelf(u32, u32),
     Bell(u32, u32, u32),
@@ -108,7 +108,7 @@ enum Shape {
     HighCut(u32),
 }
 
-const SHAPES: [Shape; 7] = [
+pub(crate) const SHAPES: [Shape; 7] = [
     Shape::LowCut(P_LOW_CUT),
     Shape::LowShelf(P_LOW_FREQ, P_LOW_GAIN),
     Shape::Bell(P_BELL1_FREQ, P_BELL1_GAIN, P_BELL1_Q),
@@ -141,7 +141,7 @@ impl Band {
 }
 
 impl Shape {
-    fn target(self, v: &ParamValues) -> [f64; 4] {
+    pub(crate) fn target(self, v: &ParamValues) -> [f64; 4] {
         let flat = FLAT_Q.log2();
         let on = |id: u32| if v.is_off(id) { 0.0 } else { 1.0 };
         match self {
@@ -151,7 +151,7 @@ impl Shape {
         }
     }
 
-    fn coeffs(self, [octave, db, q, _]: &[f64; 4], rate: f32) -> Coeffs {
+    pub(crate) fn coeffs(self, [octave, db, q, _]: &[f64; 4], rate: f32) -> Coeffs {
         let (hz, q) = (octave.exp2(), q.exp2());
         match self {
             Shape::LowCut(_) => Coeffs::high_pass(hz, q, rate),
@@ -298,6 +298,6 @@ mod tests {
     fn the_cuts_read_off_at_the_end_of_their_range() {
         assert_eq!(PARAMS[P_LOW_CUT as usize].text(20.0), "Off");
         assert_eq!(PARAMS[P_HIGH_CUT as usize].text(20_000.0), "Off");
-        assert_eq!(PARAMS[P_HIGH_CUT as usize].text(9_000.0), "9000.00 Hz");
+        assert_eq!(PARAMS[P_HIGH_CUT as usize].text(9_000.0), "9000 Hz");
     }
 }

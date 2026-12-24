@@ -42,6 +42,9 @@ const XRUN_FLASH: Duration = Duration::from_secs(1);
 /// After a restart is asked for, the engine's controls say so for this long
 /// instead of offering to start a second engine.
 const RESTART_WAIT: Duration = Duration::from_secs(15);
+/// Ctrl and one of these opens the tab in that place.
+const TAB_KEYS: [Key; 9] =
+    [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
 
 pub struct AppConfig {
     pub pipe: String,
@@ -207,12 +210,14 @@ pub fn rack_panel_width(window_w: f32) -> f32 {
     (window_w * 0.22).clamp(220.0, 320.0)
 }
 
-/// The two screens the central panel switches between.
+/// The screens the central panel switches between.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Screen {
     Matrix,
+    Rack,
     Devices,
     Flow,
+    Stage,
     Pairing,
     Settings,
 }
@@ -253,6 +258,10 @@ pub struct ConfluenceApp {
     screen: Screen,
     screen_state: crate::devices_screen::ScreenState,
     flow_state: crate::flow::ScreenState,
+    rack_state: crate::rack_screen::RackState,
+    stage: crate::stage::ScreenState,
+    /// Something had the keyboard last frame: Esc was its key, not ours.
+    had_focus: bool,
     pairing_state: crate::pairing_screen::ScreenState,
     /// The engine's start-up settings, for the Settings screen.
     engine_settings: crate::settings::EngineView,
@@ -260,6 +269,8 @@ pub struct ConfluenceApp {
     picker: Option<crate::plugins::Picker>,
     /// Parameter values sent and not yet confirmed: (bus, param) → value.
     param_pending: HashMap<(u32, u32), f64>,
+    /// The same for the effects of a chain: by bus, key and parameter.
+    fx_pending: HashMap<(u32, u32, u32), f64>,
     /// A bus whose plugin is being loaded.
     plugin_loading: Option<u32>,
     scene_bar: crate::scenes::SceneBar,
@@ -291,6 +302,35 @@ pub struct ConfluenceApp {
     clip: Option<crate::zone::Clip>,
     /// The command palette, while open.
     palette: Option<crate::palette::Palette>,
+    /// The tray icon and global hotkeys (`None` in tests, or before main
+    /// starts them), and whether the icon is up.
+    tray: Option<crate::tray::Link>,
+    tray_icon: Option<bool>,
+    /// The window is in the tray.
+    hidden: bool,
+    /// It was in the tray for this whole frame: nothing is drawn.
+    asleep: bool,
+    /// Quit was chosen: closing closes.
+    quitting: bool,
+    hotkeys: crate::hotkeys::Editor,
+    /// What Windows said to each hotkey.
+    bound: HashMap<crate::hotkeys::Chord, crate::hotkeys::Bound>,
+    /// Where in the setlist a hotkey last stepped to, and when.
+    place: Option<(usize, Instant)>,
+}
+
+/// The bus an edit loads an effect into, while that may take a while.
+fn loads_into(edit: &Edit) -> Option<u32> {
+    let to = match edit {
+        Edit::LoadPlugin { bus, .. } | Edit::LoadBuiltin { bus, .. } => return Some(*bus),
+        Edit::Fx(Command::InsertEffect { bus, .. } | Command::LoadChainPreset { bus, .. }) => bus,
+        Edit::Fx(Command::CopyEffect { to, .. }) => to,
+        _ => return None,
+    };
+    match to.bus() {
+        confluence_api::BusRef::Id(id) => Some(id),
+        _ => None,
+    }
 }
 
 /// The engine owns plugin editor windows; Windows lets a background process
@@ -302,6 +342,18 @@ fn allow_engine_to_the_front() {
         // SAFETY: no pointers; failure only means the editor may open behind.
         let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
     }
+}
+
+/// A screen that has nothing to draw yet: the engine is connected, its state
+/// still on its way.
+fn waiting(ui: &egui::Ui, skin: &GearSkin) {
+    let (at, text) = (ui.max_rect().center(), "Waiting for the engine\u{2026}");
+    paint::etched_text(ui.painter(), at, Align2::CENTER_CENTER, text, skin, skin.ground_ink, 13.0, false, 0.0, 0.7);
+}
+
+/// Whether the window fills the screen (F11).
+fn full_screen(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.viewport().fullscreen.unwrap_or(false))
 }
 
 impl ConfluenceApp {
@@ -360,10 +412,14 @@ impl ConfluenceApp {
             screen: Screen::Matrix,
             screen_state: crate::devices_screen::ScreenState::default(),
             flow_state: crate::flow::ScreenState::default(),
+            rack_state: crate::rack_screen::RackState::default(),
+            stage: crate::stage::ScreenState::default(),
+            had_focus: false,
             pairing_state: crate::pairing_screen::ScreenState::default(),
             engine_settings: crate::settings::EngineView::default(),
             picker: None,
             param_pending: HashMap::new(),
+            fx_pending: HashMap::new(),
             plugin_loading: None,
             scene_bar: crate::scenes::SceneBar::default(),
             actions_open: false,
@@ -384,6 +440,14 @@ impl ConfluenceApp {
             matrix_area: Vec2::new(800.0, 600.0),
             clip: None,
             palette: None,
+            tray: None,
+            tray_icon: None,
+            hidden: false,
+            asleep: false,
+            quitting: false,
+            hotkeys: crate::hotkeys::Editor::default(),
+            bound: HashMap::new(),
+            place: None,
         }
     }
 
@@ -411,9 +475,14 @@ impl ConfluenceApp {
             Edit::SetParam { bus, param, value } => {
                 self.param_pending.insert((bus, param), value);
             }
-            Edit::LoadPlugin { bus, .. } | Edit::LoadBuiltin { bus, .. } => self.plugin_loading = Some(bus),
-            Edit::ShowEditor { .. } => allow_engine_to_the_front(),
+            Edit::SetFxParam { bus, key, param, value } => {
+                self.fx_pending.insert((bus, key, param), value);
+            }
+            Edit::ShowEditor { .. } | Edit::Fx(Command::ShowEditor { .. }) => allow_engine_to_the_front(),
             _ => {}
+        }
+        if let Some(bus) = loads_into(&edit) {
+            self.plugin_loading = Some(bus);
         }
         self.pending.sent(&edit);
         self.worker.send(edit);
@@ -485,8 +554,13 @@ impl ConfluenceApp {
         let live = matches!(view.conn, ConnState::Live);
         // Without the engine only the window's own things can be done.
         let state = view.state.as_ref().filter(|_| live);
+        // Only where an effect is added rather than put in another's place.
+        let rack = view.state.as_ref().filter(|_| has(Capability::EffectChains));
+        let rack = rack.and_then(|s| crate::rack_screen::shown_bus(self.rack_state.bus, &crate::rack_screen::buses(s)));
         let skin = GearSkin::preset(self.finish);
-        let Some(done) = crate::palette::show(ctx, p, &skin, state, &tools, has(Capability::History)) else { return };
+        let Some(done) = crate::palette::show(ctx, p, &skin, state, &tools, has(Capability::History), rack) else {
+            return;
+        };
         self.palette = None;
         ctx.memory_mut(|m| m.surrender_focus(Id::new("palette-query")));
         match done {
@@ -507,6 +581,12 @@ impl ConfluenceApp {
             Some(Act::Routes { label, edits, select }) => {
                 self.selection = select;
                 self.send_together(label, edits);
+            }
+            Some(Act::AddEffect { bus, name }) => {
+                self.screen = Screen::Rack;
+                self.selection = Selection::Slot(bus);
+                let at = confluence_api::MAX_CHAIN;
+                self.send(crate::rack_screen::Pick::Builtin(name).insert(bus, at));
             }
             Some(Act::Select(s)) => {
                 self.selection = s;
@@ -542,6 +622,11 @@ impl ConfluenceApp {
             Outcome::Reply { edit, response } => match edit {
                 Edit::Pairing(_) => self.pairing_state.reply(*response),
                 Edit::EngineSettings(_) => self.engine_settings.reply(*response),
+                Edit::Fx(_) => match *response {
+                    confluence_api::Response::EffectPresets(all) => self.rack_state.effect_presets = all,
+                    confluence_api::Response::ChainPresets(all) => self.rack_state.chain_presets = all,
+                    _ => {}
+                },
                 _ => {}
             },
         }
@@ -555,10 +640,13 @@ impl ConfluenceApp {
                 self.param_pending.remove(&(*bus, *param));
             }
         }
-        if let Edit::LoadPlugin { bus, .. } | Edit::LoadBuiltin { bus, .. } = edit {
-            if self.plugin_loading == Some(*bus) {
-                self.plugin_loading = None;
+        if let Edit::SetFxParam { bus, key, param, value } = edit {
+            if self.fx_pending.get(&(*bus, *key, *param)) == Some(value) {
+                self.fx_pending.remove(&(*bus, *key, *param));
             }
+        }
+        if loads_into(edit).is_some_and(|bus| self.plugin_loading == Some(bus)) {
+            self.plugin_loading = None;
         }
     }
 
@@ -567,9 +655,24 @@ impl ConfluenceApp {
         if let Edit::AddBus { name, .. } = edit {
             self.screen_state.adding_bus = false;
             self.screen_state.bus_name.clear();
+            self.rack_state.bus_added(ids.first().copied());
             self.notes.info(format!("Added insert bus {name}"), now);
             if let Some(id) = ids.first() {
                 self.selection = Selection::Slot(*id);
+            }
+        }
+        if let Edit::Fx(c) = edit {
+            let said = match c {
+                Command::SaveEffectPreset { name, .. } => Some(format!("Saved preset {name}")),
+                Command::SaveChainPreset { name, .. } => Some(format!("Saved rack preset {name}")),
+                Command::DeleteEffectPreset { name, .. } | Command::DeleteChainPreset { name } => {
+                    Some(format!("Deleted preset {name}"))
+                }
+                _ => None,
+            };
+            if let Some(said) = said {
+                self.notes.info(said, now);
+                self.rack_state.presets_known = false;
             }
         }
         if let Edit::AddDevice { kind, name } = edit {
@@ -597,6 +700,9 @@ impl ConfluenceApp {
             let what = pos.map_or("the internal clock".to_string(), |p| p.label());
             self.notes.info(format!("The master clock will be {what} from the next start"), now);
         }
+        if let Edit::SetSongPart { song, part } = edit {
+            self.stage.clock.restart(song, part, now);
+        }
         if let Edit::RestartEngine = edit {
             self.restart_at = Some(now);
             self.notes.info("Restarting the engine…".to_string(), now);
@@ -607,6 +713,10 @@ impl ConfluenceApp {
         self.param_answered(edit);
         if let Edit::AddBus { .. } = edit {
             self.screen_state.adding_bus = false;
+            self.rack_state.bus_added(None);
+        }
+        if let Edit::SetSongPart { .. } = edit {
+            self.stage.refused();
         }
         if let Edit::FillPosition { pos, .. } = edit {
             self.screen_state.filling.remove(pos);
@@ -618,31 +728,116 @@ impl ConfluenceApp {
         matches!(self.view.conn, ConnState::Live)
     }
 
-    pub fn draw(&mut self, ui: &mut egui::Ui) {
+    /// What happens whether or not the window is seen: it runs before every
+    /// frame, and alone while the window is minimized. Hotkeys and the tray
+    /// act here.
+    pub fn tick(&mut self, ctx: &egui::Context) {
         let now = Instant::now();
-        let ctx = ui.ctx().clone();
-        if let Ok(mut r) = self.repaint.lock() {
-            if r.is_none() {
-                // First frame: load the skin (textures need the context) and style egui.
-                if let Some(dir) = self.skin_dir.clone() {
-                    let (look, warnings) = Look::load(&ctx, &dir);
-                    self.cell = look.skin.cell;
-                    self.look = look;
-                    for w in warnings {
-                        self.notes.error(w, now);
+        let window = ctx.input(|i| i.viewport().clone());
+        let was_hidden = self.hidden;
+        let away = was_hidden || window.visible() == Some(false);
+        if away {
+            // Nothing is on screen: no meter or graph may wake us.
+            self.meters_live.store(false, Ordering::Relaxed);
+            self.graphs_live.store(false, Ordering::Relaxed);
+            self.hotkeys.cancel(); // or they would stay released
+            self.housekeeping(ctx, now);
+        }
+        for e in self.tray.as_ref().map(|t| t.events()).unwrap_or_default() {
+            use crate::hotkeys::Action;
+            use crate::tray::Event;
+            match e {
+                Event::Show => self.show_window(ctx),
+                Event::Do(Action::ToggleWindow) if away || window.focused == Some(false) => self.show_window(ctx),
+                Event::Do(Action::ToggleWindow) => self.hide_window(ctx),
+                Event::Do(a) => self.act(&a, now),
+                Event::Quit => {
+                    self.quitting = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Event::Icon(up) => {
+                    self.tray_icon = Some(up);
+                    if !up && self.hidden {
+                        self.show_window(ctx); // nothing else would bring it back
                     }
                 }
-                self.look.apply(&ctx);
-                crate::gear::install_fonts(&ctx);
-                ctx.options_mut(|o| o.input_options.max_click_dist = CLICK_DIST);
-                *r = Some(ctx.clone());
+                Event::Bound(b) => self.bound = b,
             }
         }
-        if self.skin_dir.is_none() && self.styled_for != Some(self.finish) {
-            crate::gear::apply_visuals(&ctx, &self.skin());
-            self.styled_for = Some(self.finish);
+        let to_tray = self.prefs.close_to_tray && self.tray_icon == Some(true) && !self.quitting;
+        if window.close_requested() && to_tray {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.hide_window(ctx);
         }
-        self.motion.begin_frame(&ctx);
+        self.asleep = was_hidden && self.hidden;
+        self.tell_tray();
+    }
+
+    fn show_window(&mut self, ctx: &egui::Context) {
+        self.hidden = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        if ctx.input(|i| i.viewport().minimized) == Some(true) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
+    }
+
+    /// Into the tray, or to the taskbar while there is no icon to come back by.
+    fn hide_window(&mut self, ctx: &egui::Context) {
+        if self.tray_icon == Some(true) {
+            self.hidden = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+    }
+
+    /// Does what a hotkey or the tray asks of the engine.
+    fn act(&mut self, action: &crate::hotkeys::Action, now: Instant) {
+        let state = self.view.state.as_ref();
+        let edit = match state.filter(|_| self.live()) {
+            Some(s) => action.edit(s, &mut self.place, now),
+            None => Err("The engine is not running".into()),
+        };
+        let title = action.title(state);
+        match edit {
+            Ok(e) => self.send(e),
+            Err(why) => self.notes.error(format!("{title}: {why}"), now),
+        }
+    }
+
+    fn tell_tray(&mut self) {
+        let live = self.live();
+        let Some(tray) = &mut self.tray else { return };
+        let state = self.view.state.as_ref().filter(|_| live);
+        let scene =
+            |s: &confluence_api::State, name: &str| (name.to_string(), s.current_scene.as_deref() == Some(name));
+        tray.want(crate::tray::Wanted {
+            scenes: state.map(|s| s.scenes.iter().map(|x| scene(s, &x.name)).collect()).unwrap_or_default(),
+            live: state.is_some(),
+            // A held chord would never reach the pane that is waiting for keys.
+            bindings: if self.hotkeys.listening() { Vec::new() } else { self.prefs.hotkeys.clone() },
+        });
+    }
+
+    /// The tray icon and hotkeys, once there is a window.
+    pub fn set_tray(&mut self, tray: crate::tray::Link) {
+        self.tray = Some(tray);
+    }
+
+    /// What the tray was last asked to show and hold (for tests).
+    pub fn tray_wanted(&self) -> Option<&crate::tray::Wanted> {
+        self.tray.as_ref()?.wanted()
+    }
+
+    /// The window is in the tray.
+    pub fn hidden(&self) -> bool {
+        self.hidden
+    }
+
+    /// The engine's news, the outcome of edits, and restarts.
+    fn housekeeping(&mut self, ctx: &egui::Context, now: Instant) {
         self.view = self.store.view();
         for o in self.worker.outcomes() {
             self.on_outcome(o, now);
@@ -682,33 +877,87 @@ impl ConfluenceApp {
             self.pending.clear();
             // Another engine, or the same one restarted: ask it again.
             self.engine_settings = crate::settings::EngineView::default();
+            self.rack_state.presets_known = false;
         }
         if let Some(state) = &view.state {
             self.pending.reconcile(state);
+            self.stage.follow(&state.setlist, now);
             if !selection_valid(&self.selection, &state.slots) {
                 self.selection = Selection::None;
             }
         }
+    }
+
+    pub fn draw(&mut self, ui: &mut egui::Ui) {
+        if self.asleep {
+            return;
+        }
+        let now = Instant::now();
+        let ctx = ui.ctx().clone();
+        if let Ok(mut r) = self.repaint.lock() {
+            if r.is_none() {
+                // First frame: load the skin (textures need the context) and style egui.
+                if let Some(dir) = self.skin_dir.clone() {
+                    let (look, warnings) = Look::load(&ctx, &dir);
+                    self.cell = look.skin.cell;
+                    self.look = look;
+                    for w in warnings {
+                        self.notes.error(w, now);
+                    }
+                }
+                self.look.apply(&ctx);
+                crate::gear::install_fonts(&ctx);
+                ctx.options_mut(|o| o.input_options.max_click_dist = CLICK_DIST);
+                *r = Some(ctx.clone());
+            }
+        }
+        if self.skin_dir.is_none() && self.styled_for != Some(self.finish) {
+            crate::gear::apply_visuals(&ctx, &self.skin());
+            self.styled_for = Some(self.finish);
+        }
+        self.motion.begin_frame(&ctx);
+        self.housekeeping(&ctx, now);
+        let view = self.view.clone();
         self.notes.prune(now);
         self.shortcuts(ui);
 
-        let graphs = self.inspector_open && matches!(self.selection, Selection::Slot(_));
+        // The show has the whole window: the inspector is not on it, and in
+        // full screen neither are the rails.
+        let on_stage = self.screen == Screen::Stage;
+        let bare = on_stage && full_screen(&ctx);
+        let minimized = ctx.input(|i| i.viewport().minimized == Some(true));
+        let graphs = self.inspector_open && !on_stage && matches!(self.selection, Selection::Slot(_));
         self.graphs_live.store(graphs, Ordering::Relaxed);
-        // Meters are on screen on the Devices and Flow screens and in the
-        // popped-out bridge.
+        // Meters are on screen everywhere but on Pairing and Settings, and in
+        // the popped-out bridge.
         self.meters_live.store(
-            matches!(self.screen, Screen::Devices | Screen::Matrix | Screen::Flow) || self.prefs.bridge.popped,
+            matches!(self.screen, Screen::Devices | Screen::Matrix | Screen::Rack | Screen::Flow)
+                || (on_stage && !minimized)
+                || self.prefs.bridge.popped,
             Ordering::Relaxed,
         );
-        shell::edge_resize(&ctx);
-        self.rail(ui, &view, now);
-        self.scene_rail(ui, &view);
-        self.side_panels(ui, &view, now);
+        if !full_screen(&ctx) {
+            shell::edge_resize(&ctx);
+        }
+        if !bare {
+            self.rail(ui, &view, now);
+        }
+        self.banner(ui, &view, now);
+        if !bare {
+            self.scene_rail(ui, &view);
+        }
+        // The rail may just have changed the screen.
+        if self.screen != Screen::Stage {
+            self.side_panels(ui, &view, now);
+        }
         if self.screen != Screen::Devices {
             // A picker belongs to the Devices screen: leaving it closes the
             // picker (and stops its running-app reader).
             self.screen_state.picker = None;
             self.screen_state.apps = None;
+        }
+        if self.screen != Screen::Settings {
+            self.hotkeys.cancel();
         }
         // A name being typed on the matrix is dropped once the grid is not
         // drawn: its box would come back without focus, on a slot id that an
@@ -730,7 +979,13 @@ impl ConfluenceApp {
                 Screen::Devices => {
                     self.devices_screen(ui, &view);
                 }
+                Screen::Rack => self.rack_screen(ui, &view),
                 Screen::Flow => self.flow_screen(ui, &view),
+                Screen::Stage if minimized => {}
+                Screen::Stage => {
+                    self.stage_keys(ui, &view);
+                    self.stage_screen(ui, &view, bare);
+                }
                 Screen::Pairing => self.pairing_screen(ui, &view),
                 Screen::Settings => {}
             }
@@ -751,13 +1006,21 @@ impl ConfluenceApp {
         if self.notes.has_info() || self.xruns.1.is_some() {
             ctx.request_repaint_after(Duration::from_millis(500));
         }
+        self.had_focus = ctx.memory(|m| m.focused().is_some());
         self.motion.end_frame(&ctx);
     }
 
-    /// Ctrl+1 to Ctrl+5 switch screens in the order of their tabs; Ctrl+0 fits
-    /// the matrix.
+    /// Ctrl and a number switch screens in the order of their tabs; Ctrl+0 fits
+    /// the matrix; F11 is full screen, and Esc leaves it on the Stage screen.
     fn shortcuts(&mut self, ui: &egui::Ui) {
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::F11)) {
+            let full = full_screen(ui.ctx());
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(!full));
+        }
         // Ctrl+K opens the palette from anywhere, a text field included.
+        if self.hotkeys.listening() {
+            return; // the Settings pane waits for keys
+        }
         if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::K)) {
             self.palette = if self.palette.is_some() { None } else { Some(crate::palette::Palette::new()) };
         }
@@ -767,19 +1030,15 @@ impl ConfluenceApp {
         if ui.ctx().memory(|m| m.focused().is_some()) {
             return;
         }
-        let (one, two, three, four, five, zero) = ui.input(|i| {
-            let c = i.modifiers.command;
-            (
-                c && i.key_pressed(Key::Num1),
-                c && i.key_pressed(Key::Num2),
-                c && i.key_pressed(Key::Num3),
-                c && i.key_pressed(Key::Num4),
-                c && i.key_pressed(Key::Num5),
-                c && i.key_pressed(Key::Num0),
-            )
-        });
-        for (pressed, (screen, _)) in [one, two, three, four, five].into_iter().zip(shell::TABS) {
-            if pressed {
+        // A menu or a field that is open takes Esc for itself.
+        let esc = ui.input(|i| i.key_pressed(Key::Escape)) && !self.had_focus && !egui::Popup::is_any_open(ui.ctx());
+        if esc && self.screen == Screen::Stage && full_screen(ui.ctx()) {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        }
+        let ctrl = |key: Key| ui.input(|i| i.modifiers.command && i.key_pressed(key));
+        let zero = ctrl(Key::Num0);
+        for (key, (screen, _)) in TAB_KEYS.into_iter().zip(shell::TABS) {
+            if ctrl(key) {
                 self.screen = screen;
             }
         }
@@ -895,7 +1154,8 @@ impl ConfluenceApp {
                 // double-click to maximize. (Registered first: the pills on
                 // it take their own clicks.)
                 let ctx = ui.ctx().clone();
-                let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                let full = full_screen(&ctx);
+                let maximized = full || ctx.input(|i| i.viewport().maximized.unwrap_or(false));
                 let drag = ui.interact(r, egui::Id::new("title-drag"), egui::Sense::click_and_drag());
                 let press = ctx.input(|i| i.pointer.press_origin());
                 let at_edge = press.is_some_and(|p| {
@@ -904,11 +1164,17 @@ impl ConfluenceApp {
                 // The rail's controls, as laid out last frame: a press there is theirs.
                 let blocked: Vec<Rect> = ctx.data(|d| d.get_temp(egui::Id::new("title-blocked"))).unwrap_or_default();
                 let free = press.is_some_and(|p| shell::may_drag_window(p, &blocked, at_edge));
-                if drag.drag_started() && free {
+                if drag.drag_started() && free && !full {
                     ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                 }
+                // Restore leaves full screen before it unmaximizes.
+                let resized = if full {
+                    egui::ViewportCommand::Fullscreen(false)
+                } else {
+                    egui::ViewportCommand::Maximized(!maximized)
+                };
                 if drag.double_clicked() && free {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                    ctx.send_viewport_cmd(resized.clone());
                 }
                 let inner = Rect::from_min_max(r.min + Vec2::new(10.0, 6.0), r.max - Vec2::new(10.0, 8.0));
                 // The right end first: what it leaves decides what the left can show.
@@ -921,9 +1187,7 @@ impl ConfluenceApp {
                         Some(shell::WindowAction::Minimize) => {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                         }
-                        Some(shell::WindowAction::ToggleMaximized) => {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
-                        }
+                        Some(shell::WindowAction::ToggleMaximized) => ctx.send_viewport_cmd(resized),
                         Some(shell::WindowAction::Close) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                         None => {}
                     }
@@ -931,7 +1195,12 @@ impl ConfluenceApp {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     // Latching toggles, not tabs: the lit accent stays with the
                     // current screen, the one primary thing on the rail.
-                    if paint::pill_latched(ui, "Inspector", "Inspector", *inspector, &skin).clicked() {
+                    // The Stage screen has no room for the inspector.
+                    let there = *screen != Screen::Stage;
+                    let pill = ui.add_enabled_ui(there, |ui| {
+                        paint::pill_latched(ui, "Inspector", "Inspector", *inspector && there, &skin)
+                    });
+                    if pill.inner.clicked() {
                         *inspector = !*inspector;
                     }
                     let mut tools: Vec<(&mut bool, &str)> = Vec::new();
@@ -953,17 +1222,18 @@ impl ConfluenceApp {
                 let mut row =
                     ui.new_child(egui::UiBuilder::new().max_rect(left).layout(Layout::left_to_right(Align::Center)));
                 row.spacing_mut().item_spacing.x = 6.0;
-                let fit = shell::rail_fit(left.width(), shell::tabs_width(&row, &skin));
+                let compact = shell::tabs_compact(left.width(), shell::tabs_width(&row, &skin, false));
+                let fit = shell::rail_fit(left.width(), shell::tabs_width(&row, &skin, compact));
                 if fit.wordmark {
                     shell::wordmark(&mut row, &skin);
                 }
                 let tabs_from = row.cursor().min.x;
-                shell::segmented(&mut row, &skin, screen);
+                shell::segmented(&mut row, &skin, screen, compact);
                 let tabs = Rect::from_min_max(
                     Pos2::new(tabs_from, inner.top()),
                     Pos2::new(row.cursor().min.x, inner.bottom()),
                 );
-                row.add_space(14.0);
+                row.add_space(if fit.tight { 6.0 } else { 14.0 });
                 shell::engine_cluster(&mut row, &skin, motion, &text, status.as_ref(), flashing, dsp_warn, fit);
                 ctx.data_mut(|d| d.insert_temp(egui::Id::new("title-blocked"), vec![tabs, right]));
             },
@@ -971,7 +1241,6 @@ impl ConfluenceApp {
         if palette != self.palette.is_some() {
             self.palette = palette.then(crate::palette::Palette::new);
         }
-        self.banner(ui, view, now);
     }
 
     /// A thin strip under the rail while the engine is away or quiet, or while
@@ -1123,9 +1392,27 @@ impl ConfluenceApp {
         }
         let engine = (known && self.live()).then_some(&self.engine_settings);
         let master = self.view.status.as_ref().map(|s| s.master.clone()).unwrap_or_default();
-        let (prefs, motion) = (&mut self.prefs, &mut self.motion);
+        let (prefs, motion, hotkeys) = (&mut self.prefs, &mut self.motion, &mut self.hotkeys);
+        let around = crate::hotkeys::Around {
+            state: self.view.state.as_ref(),
+            selection: self.selection,
+            bound: &self.bound,
+            icon: self.tray_icon,
+        };
         let edits = egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-            crate::settings::screen(ui, &skin, &mut finish, &mut reduce, prefs, motion, tail, engine, &master)
+            crate::settings::screen(
+                ui,
+                &skin,
+                &mut finish,
+                &mut reduce,
+                prefs,
+                motion,
+                tail,
+                engine,
+                &master,
+                hotkeys,
+                &around,
+            )
         });
         for e in edits.inner {
             self.send(e);
@@ -1137,6 +1424,11 @@ impl ConfluenceApp {
     /// The matrix's scroll offset (grid points).
     pub fn matrix_scroll(&self) -> Vec2 {
         self.grid_state.offset
+    }
+
+    /// Light travels on the Flow screen (for tests).
+    pub fn river_flowing(&self) -> bool {
+        self.flow_state.flowing()
     }
 
     /// How many times the minimap has built its route dots (for tests).
@@ -1187,6 +1479,48 @@ impl ConfluenceApp {
         }
     }
 
+    /// The Rack screen: the buses' effects on their faceplates.
+    fn rack_screen(&mut self, ui: &mut egui::Ui, view: &StoreView) {
+        let skin = self.skin();
+        // The rack shows the bus that is selected anywhere; selecting
+        // something else leaves the rack where it is.
+        if let (Selection::Slot(id), Some(state)) = (self.selection, &view.state) {
+            if state.slots.iter().any(|s| s.id == id && s.is_bus()) {
+                self.rack_state.bus = Some(id);
+            }
+        }
+        let actions = egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| {
+                paint::ground(ui.painter(), ui.max_rect(), &skin);
+                let Some(state) = &view.state else {
+                    waiting(ui, &skin);
+                    return Vec::new();
+                };
+                let views = crate::rack_screen::Views {
+                    state,
+                    meters: view.meters.as_ref(),
+                    pending: &self.param_pending,
+                    fx_pending: &self.fx_pending,
+                    effect_levels: &view.effect_levels,
+                    chains: view.capabilities.contains(&Capability::EffectChains),
+                    loading: self.plugin_loading,
+                    palette: &self.look.skin.slot_colors,
+                    builtins: view.capabilities.contains(&Capability::BuiltinEffects),
+                    editable: matches!(self.view.conn, ConnState::Live),
+                };
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect()));
+                crate::rack_screen::show(&mut child, &views, &skin, &mut self.rack_state, &mut self.motion)
+            })
+            .inner;
+        for a in actions {
+            match a {
+                crate::rack_screen::RackAction::Edit(e) => self.send(e),
+                crate::rack_screen::RackAction::Select(id) => self.selection = Selection::Slot(id),
+            }
+        }
+    }
+
     /// The Flow screen: the signal path as a graph, the issues the state shows,
     /// and the outputs ranked by health.
     fn flow_screen(&mut self, ui: &mut egui::Ui, view: &StoreView) {
@@ -1199,24 +1533,16 @@ impl ConfluenceApp {
             .show(ui, |ui| {
                 paint::ground(ui.painter(), ui.max_rect(), &skin);
                 let Some(state) = &view.state else {
-                    paint::etched_text(
-                        ui.painter(),
-                        ui.max_rect().center(),
-                        Align2::CENTER_CENTER,
-                        "Waiting for the engine\u{2026}",
-                        &skin,
-                        skin.ground_ink,
-                        13.0,
-                        false,
-                        0.0,
-                        0.7,
-                    );
+                    waiting(ui, &skin);
                     return Vec::new();
                 };
+                // Levels from an engine that has gone quiet are old: nothing
+                // may seem to flow.
+                let heard = editable && view.last_event.is_some_and(|t| t.elapsed() < QUIET);
                 let views = crate::flow::Views {
                     state,
                     health: &view.health,
-                    meters: view.meters.as_ref(),
+                    meters: view.meters.as_ref().filter(|_| heard),
                     palette: &palette,
                     selection,
                 };
@@ -1228,6 +1554,79 @@ impl ConfluenceApp {
             match a {
                 crate::flow::FlowAction::Edit(e) => self.send(e),
                 crate::flow::FlowAction::Select(s) => self.selection = s,
+            }
+        }
+    }
+
+    /// Moves the show to `at` in the setlist.
+    fn go(&mut self, view: &StoreView, at: crate::stage::Pos) {
+        let Some(state) = &view.state else { return };
+        if let Some((song, part)) = crate::stage::names(&state.setlist.songs, at) {
+            self.stage.ask(song, part, Instant::now());
+            self.send(Edit::SetSongPart { song: song.to_string(), part: part.to_string() });
+        }
+    }
+
+    /// The Stage screen's keys. A held key moves once: a pedal kept down must
+    /// not run through the set.
+    fn stage_keys(&mut self, ui: &egui::Ui, view: &StoreView) {
+        let ctx = ui.ctx();
+        let taken = ctx.text_edit_focused() || ctx.memory(|m| m.top_modal_layer().is_some());
+        let (Some(state), true) = (&view.state, self.live() && self.palette.is_none() && !taken) else { return };
+        // A key tabbed to, or a slider, has Space and the arrows.
+        let focused = ctx.memory(|m| m.focused().is_some());
+        let pads = &state.soundboard.pads;
+        let plays = |k: Key| {
+            let of = |p: &confluence_api::SoundPad| p.shortcut.as_deref().and_then(crate::soundboard::shortcut_key);
+            self.soundboard_open && pads.iter().any(|p| of(p) == Some(k))
+        };
+        let pressed: Vec<Key> = ui.input(|i| {
+            let first = |e: &egui::Event| match e {
+                egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. }
+                    if !(modifiers.ctrl || modifiers.alt || modifiers.command) =>
+                {
+                    Some(*key)
+                }
+                _ => None,
+            };
+            i.events.iter().filter_map(first).collect()
+        });
+        let theirs = |k: Key| focused && matches!(k, Key::Space | Key::ArrowLeft | Key::ArrowRight);
+        let moves: Vec<_> =
+            pressed.into_iter().filter(|k| !theirs(*k) && !plays(*k)).filter_map(crate::stage::key_move).collect();
+        for m in moves {
+            let from = self.stage.from(&state.setlist);
+            if let Some(to) = crate::stage::target(&state.setlist.songs, from, m) {
+                self.go(view, to);
+            }
+        }
+    }
+
+    /// The Stage screen: the show, for whoever is performing it.
+    fn stage_screen(&mut self, ui: &mut egui::Ui, view: &StoreView, full: bool) {
+        let skin = self.skin();
+        let editable = self.live();
+        let (st, motion) = (&mut self.stage, &mut self.motion);
+        let actions = egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| match &view.state {
+                Some(state) => crate::stage::show(ui, state, view.meters.as_ref(), st, &skin, motion, editable, full),
+                None => {
+                    paint::ground(ui.painter(), ui.max_rect(), &skin);
+                    let (c, ink) = (ui.max_rect().center(), skin.ground_ink);
+                    let text = "Waiting for the engine\u{2026}";
+                    paint::etched_text(ui.painter(), c, Align2::CENTER_CENTER, text, &skin, ink, 13.0, false, 0.0, 0.7);
+                    Vec::new()
+                }
+            })
+            .inner;
+        for a in actions {
+            match a {
+                crate::stage::StageAction::Go(at) => self.go(view, at),
+                crate::stage::StageAction::OpenActions => self.actions_open = true,
+                crate::stage::StageAction::FullScreen(on) => {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+                }
             }
         }
     }
@@ -1361,6 +1760,10 @@ impl ConfluenceApp {
                 crate::inspector::Action::Unfold { input, key } => {
                     let l = &mut self.prefs.layout;
                     if input { &mut l.folded_inputs } else { &mut l.folded_outputs }.remove(&key);
+                }
+                crate::inspector::Action::OpenInRack(bus) => {
+                    self.rack_state.bus = Some(bus);
+                    self.screen = Screen::Rack;
                 }
                 crate::inspector::Action::PickPlugin(bus) => {
                     self.picker = Some(crate::plugins::Picker { bus, filter: String::new() })
@@ -1703,6 +2106,15 @@ impl ConfluenceApp {
 }
 
 impl eframe::App for ConfluenceApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.tick(ctx);
+    }
+
+    /// The icon and the hotkeys go with the window, not when Windows notices.
+    fn on_exit(&mut self) {
+        self.tray = None;
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.draw(ui);
     }

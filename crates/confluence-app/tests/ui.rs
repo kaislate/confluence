@@ -968,13 +968,16 @@ fn a_sixteen_channel_vasio_gets_a_double_card() {
 }
 
 #[test]
-fn ctrl_5_opens_settings_and_advanced_options_start_off() {
+fn its_number_opens_settings_and_advanced_options_start_off() {
     let d = EngineDir::new("settings-screen");
     let _engine = Engine::spawn(&d);
     let mut h = harness_sized(app_for(&d), 1400.0, 900.0);
     pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
     assert!(h.query_by_label("Settings…").is_none(), "no Settings window button any more");
-    h.key_press_modifiers(eframe::egui::Modifiers::COMMAND, eframe::egui::Key::Num5);
+    // Ctrl and its place among the tabs.
+    let place = confluence_app::shell::TABS.iter().position(|(_, name)| *name == "Settings").unwrap() + 1;
+    let key = eframe::egui::Key::from_name(&place.to_string()).unwrap();
+    h.key_press_modifiers(eframe::egui::Modifiers::COMMAND, key);
     pump_until(&mut h, "the Settings screen", LONG, |h| h.query_by_label("Enable advanced options").is_some());
     assert_eq!(h.state().screen(), confluence_app::app::Screen::Settings);
     assert!(!h.state().prefs().advanced);
@@ -1952,6 +1955,138 @@ fn engine_settings_are_kept_and_offer_the_restart_that_applies_them() {
     });
 }
 
+/// The value of parameter `id` of the effect on `bus`, as the engine has it.
+fn engine_param(d: &EngineDir, bus: u32, id: u32) -> Option<f64> {
+    let (state, _sub) = confluence_client::Subscription::connect(&d.pipe, Duration::from_secs(5)).unwrap();
+    let p = state.bus_plugins.iter().find(|p| p.bus == bus)?;
+    p.params.iter().find(|q| q.id == id).map(|q| q.value)
+}
+
+#[test]
+fn an_effect_is_loaded_from_the_rack_and_its_knob_turns_the_engine() {
+    let d = EngineDir::new("rack-load");
+    let _engine = Engine::spawn(&d);
+    let mut app = app_for(&d);
+    app.inspector_open = false;
+    let mut h = harness_fast(app);
+    pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+    h.get_by_label("Rack").click();
+    pump_until(&mut h, "the empty screen", LONG, |h| h.query_by_label("Add the first bus").is_some());
+    click_when_still(&mut h, "Add the first bus");
+    pump_until(&mut h, "the empty rack", LONG, |h| h.query_by_label("This rack is empty").is_some());
+    let bus = {
+        let (state, _sub) = confluence_client::Subscription::connect(&d.pipe, Duration::from_secs(5)).unwrap();
+        state.slots.iter().find(|s| s.is_bus()).unwrap().id
+    };
+    // The search brings its row to the top of the browser.
+    h.get_by(|n| n.placeholder() == Some("Search effects")).click();
+    h.step();
+    h.get_by(|n| n.placeholder() == Some("Search effects")).type_text("compressor");
+    settle(&mut h);
+    double_click(&mut h, "Load Compressor");
+    pump_until(&mut h, "the faceplate", LONG, |h| h.query_by_label("Compressor faceplate").is_some());
+    settle(&mut h);
+    let before = engine_param(&d, bus, 0).unwrap();
+    let knob = h.get_by_label("Threshold").rect().center();
+    drag(&mut h, knob, knob - eframe::egui::Vec2::new(0.0, 40.0));
+    pump_until(&mut h, "the engine's new threshold", LONG, |_| engine_param(&d, bus, 0).unwrap() > before + 1.0);
+    // And it comes off again.
+    h.get_by_label("Unload Compressor").click();
+    pump_until(&mut h, "the rack empty again", LONG, |h| h.query_by_label("This rack is empty").is_some());
+    client(&d).call(Command::Shutdown).unwrap();
+}
+
+#[test]
+fn a_chain_is_built_bypassed_given_a_preset_and_undone_from_the_rack() {
+    let d = EngineDir::new("rack-chain");
+    let _engine = Engine::spawn(&d);
+    let mut c = client(&d);
+    let add = Command::AddBus { name: "FX".into(), channels: 2, first_input: None, first_output: None };
+    let Response::Added { ids, .. } = c.call(add).unwrap() else { panic!() };
+    let mut app = app_for(&d);
+    app.inspector_open = false;
+    let mut h = harness_fast(app);
+    pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+    h.get_by_label("Rack").click();
+    pump_until(&mut h, "the empty rack", LONG, |h| h.query_by_label("This rack is empty").is_some());
+    let chain = |h: &egui_kittest::Harness<'static, confluence_app::app::ConfluenceApp>| {
+        let chains = &h.state().state().unwrap().bus_chains;
+        chains.iter().filter(|c| c.bus == ids[0]).flat_map(|c| c.effects.clone()).collect::<Vec<_>>()
+    };
+    for (n, (search, name)) in [("compressor", "Compressor"), ("noise gate", "Noise Gate")].into_iter().enumerate() {
+        h.get_by_role(Role::TextInput).click();
+        h.step();
+        h.key_press_modifiers(eframe::egui::Modifiers::COMMAND, eframe::egui::Key::A);
+        h.step();
+        h.get_by_role(Role::TextInput).type_text(search);
+        settle(&mut h);
+        double_click(&mut h, &format!("Load {name}"));
+        pump_until(&mut h, "the effect", LONG, |h| chain(h).len() == n + 1);
+        settle(&mut h);
+    }
+    let first = chain(&h)[0].clone();
+    assert_eq!(first.plugin.info.name, "Compressor", "the second went after it");
+    h.get_by_label("Compressor on").click();
+    pump_until(&mut h, "the bypass", LONG, |h| chain(h)[0].bypassed);
+    // Its presets came with the engine.
+    pump_until(&mut h, "still", LONG, |h| h.query_by_label("Presets for Compressor").is_some());
+    settle(&mut h);
+    h.get_by_label("Presets for Compressor").click();
+    settle(&mut h);
+    let Response::EffectPresets(all) =
+        c.call(Command::ListEffectPresets { effect: Some("compressor".into()) }).unwrap()
+    else {
+        panic!()
+    };
+    h.get_by_label(&all[0].name).click();
+    pump_until(&mut h, "the preset's values", LONG, |h| chain(h)[0].plugin.params != first.plugin.params);
+    h.get_by_label("Clear the rack").click();
+    pump_until(&mut h, "an empty rack", LONG, |h| h.query_by_label("This rack is empty").is_some());
+    h.get_by_label("Undo").click();
+    pump_until(&mut h, "both back", LONG, |h| chain(h).len() == 2 && chain(h)[0].bypassed);
+    c.call(Command::Shutdown).unwrap();
+}
+
+#[test]
+fn the_inspector_opens_a_bus_in_the_rack() {
+    let d = EngineDir::new("rack-open");
+    let _engine = Engine::spawn(&d);
+    let mut c = client(&d);
+    for name in ["Verb", "Echo"] {
+        let add = Command::AddBus { name: name.into(), channels: 2, first_input: None, first_output: None };
+        assert!(matches!(c.call(add).unwrap(), Response::Added { .. }));
+    }
+    let mut h = harness(app_for(&d));
+    pump_until(&mut h, "the bus header", LONG, |h| h.query_by_label("Echo outputs").is_some());
+    h.get_by_label("Echo outputs").click();
+    pump_until(&mut h, "the bus panel", LONG, |h| h.query_by_label("Open in Rack").is_some());
+    click_when_still(&mut h, "Open in Rack");
+    pump_until(&mut h, "the rack", LONG, |h| h.query_by_label("Bus Echo").is_some());
+    assert_eq!(h.state().screen(), confluence_app::app::Screen::Rack);
+    let on = |h: &egui_kittest::Harness<'static, confluence_app::app::ConfluenceApp>, l: &str| {
+        h.get_by_label(l).accesskit_node().toggled() == Some(eframe::egui::accesskit::Toggled::True)
+    };
+    assert!(on(&h, "Bus Echo") && !on(&h, "Bus Verb"), "the inspector's bus is the one shown");
+    c.call(Command::Shutdown).unwrap();
+}
+
+#[test]
+fn ctrl_and_a_number_open_the_screens_in_the_order_of_their_tabs() {
+    use eframe::egui::{Key, Modifiers};
+    let d = EngineDir::new("tab-keys");
+    let _engine = Engine::spawn(&d);
+    let mut h = harness_fast(app_for(&d));
+    pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+    let keys = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7];
+    for (key, (screen, name)) in keys.into_iter().zip(confluence_app::shell::TABS).rev() {
+        h.key_press_modifiers(Modifiers::COMMAND, key);
+        h.step();
+        h.step();
+        assert_eq!(h.state().screen(), screen, "{name}");
+    }
+    client(&d).call(Command::Shutdown).unwrap();
+}
+
 #[test]
 fn a_route_is_undone_and_redone_and_a_safe_channel_survives_a_scene() {
     let d = EngineDir::new("undo");
@@ -2065,4 +2200,214 @@ fn the_palette_makes_a_route_from_its_two_names() {
     settle(&mut h);
     h.key_press(Key::Escape);
     pump_until(&mut h, "it to close", LONG, |h| h.query_by_label("Find or route").is_none());
+}
+
+/// The Stage screen plays a setlist: keys, clicks and the engine's own word.
+#[test]
+fn the_stage_plays_a_setlist_from_keys_and_clicks() {
+    use confluence_api::{Action, ActionList, Setlist, Song, Trigger};
+    use eframe::egui::{Key, Modifiers, ViewportCommand, ViewportId};
+    let d = EngineDir::new("stage");
+    let _engine = Engine::spawn(&d);
+    let mut c = client(&d);
+    let mut h = harness_sized(app_for(&d), 1100.0, 700.0);
+    pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+    h.get_by_label("Stage").click();
+    // No songs: it says so, and opens where they are made.
+    pump_until(&mut h, "the empty stage", LONG, |h| h.query_by_label("No setlist yet").is_some());
+    h.get_by_label("Open Actions").click();
+    pump_until(&mut h, "the Actions window", LONG, |h| h.query_by_label("Add song").is_some());
+    let song =
+        |name: &str, parts: &[&str]| Song { name: name.into(), parts: parts.iter().map(|p| p.to_string()).collect() };
+    let songs = vec![song("Glass Harbour", &["Verse", "Chorus"]), song("Low Tide", &["Intro", "Outro"])];
+    c.call(Command::PutSetlist { setlist: Setlist { songs } }).unwrap();
+    c.call(Command::SaveScene { name: "Loud".into(), morph_ms: 1500 }).unwrap();
+    let list = ActionList {
+        name: "Into the chorus".into(),
+        trigger: Trigger::SongPart { song: "Glass Harbour".into(), part: "Chorus".into() },
+        actions: vec![Action::RecallScene { name: "Loud".into() }],
+    };
+    c.call(Command::PutActionList { list }).unwrap();
+    pump_until(&mut h, "the setlist", LONG, |h| h.query_by_label("Ready to start").is_some());
+    let at = |h: &egui_kittest::Harness<'static, confluence_app::app::ConfluenceApp>| {
+        let s = &h.state().state().unwrap().setlist;
+        (s.song.clone().unwrap_or_default(), s.part.clone().unwrap_or_default())
+    };
+    let is = |song: &str, part: &str| (song.to_string(), part.to_string());
+    // The new list has moved the window's fields: only now do they stay put.
+    pump_until(&mut h, "the list in the window", LONG, |h| h.query_by_label("Open Into the chorus").is_some());
+    settle(&mut h);
+    h.get_all_by_role(Role::TextInput).next().unwrap().focus();
+    settle(&mut h);
+    assert!(h.ctx.text_edit_focused());
+    h.key_press(Key::Space);
+    settle(&mut h);
+    std::thread::sleep(Duration::from_millis(300));
+    settle(&mut h);
+    assert_eq!(at(&h), is("", ""), "a space typed in a field moved the show");
+    h.key_press(Key::Escape); // out of the field
+    settle(&mut h);
+
+    h.key_press(Key::Space);
+    pump_until(&mut h, "the first part", LONG, |h| at(h) == is("Glass Harbour", "Verse"));
+    pump_until(&mut h, "it on the display", LONG, |h| h.query_by_label("Now: Glass Harbour, Verse").is_some());
+    assert!(h.query_by_label_contains("In this part for 0:0").is_some(), "the clock starts with the part");
+    // Two presses before the engine answers are two parts, across the song's end.
+    h.key_press(Key::PageDown);
+    h.key_press(Key::ArrowRight);
+    pump_until(&mut h, "the next song", LONG, |h| at(h) == is("Low Tide", "Intro"));
+    pump_until(&mut h, "what the engine ran", LONG, |h| {
+        h.state().state().unwrap().current_scene.as_deref() == Some("Loud")
+    });
+    h.key_press(Key::Num2);
+    pump_until(&mut h, "the last part", LONG, |h| at(h) == is("Low Tide", "Outro"));
+    pump_until(&mut h, "no more to come", LONG, |h| h.query_by_label("Next").is_some());
+    h.key_press(Key::ArrowLeft);
+    pump_until(&mut h, "one back", LONG, |h| at(h) == is("Low Tide", "Intro"));
+    h.get_by_label("Song 1: Glass Harbour").click();
+    pump_until(&mut h, "the first song", LONG, |h| at(h) == is("Glass Harbour", "Verse"));
+    pump_until(&mut h, "its parts", LONG, |h| h.query_by_label("Part 2: Chorus").is_some());
+    h.get_by_label("Part 2: Chorus").click();
+    pump_until(&mut h, "its chorus", LONG, |h| at(h) == is("Glass Harbour", "Chorus"));
+    pump_until(&mut h, "Next naming the song it opens", LONG, |h| h.query_by_label("Next: Low Tide, Intro").is_some());
+    // Another client moves the show: the screen follows.
+    c.call(Command::SetSongPart { song: "Low Tide".into(), part: "Outro".into() }).unwrap();
+    pump_until(&mut h, "the other client's move", LONG, |h| h.query_by_label("Now: Low Tide, Outro").is_some());
+
+    // F11 fills the screen; the rails go, and Esc leaves it.
+    let cmds = |h: &egui_kittest::Harness<'static, confluence_app::app::ConfluenceApp>| {
+        h.output().viewport_output[&ViewportId::ROOT].commands.clone()
+    };
+    h.key_down(Key::F11);
+    h.step();
+    assert!(cmds(&h).contains(&ViewportCommand::Fullscreen(true)), "{:?}", cmds(&h));
+    h.key_up(Key::F11);
+    assert!(h.query_by_label("Devices").is_some());
+    h.input_mut().viewports.get_mut(&ViewportId::ROOT).unwrap().fullscreen = Some(true);
+    settle(&mut h);
+    assert!(h.query_by_label("Devices").is_none() && h.query_by_label("+ Scene").is_none(), "the rails are gone");
+    h.key_down(Key::Escape);
+    h.step();
+    assert!(cmds(&h).contains(&ViewportCommand::Fullscreen(false)), "{:?}", cmds(&h));
+    h.key_up(Key::Escape);
+    h.input_mut().viewports.get_mut(&ViewportId::ROOT).unwrap().fullscreen = Some(false);
+    settle(&mut h);
+    // Elsewhere the keys are not the show's.
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Num1);
+    settle(&mut h);
+    assert_eq!(h.state().screen(), confluence_app::app::Screen::Matrix);
+    h.key_press(Key::PageUp);
+    settle(&mut h);
+    std::thread::sleep(Duration::from_millis(300));
+    settle(&mut h);
+    assert_eq!(at(&h), is("Low Tide", "Outro"));
+    c.call(Command::Shutdown).unwrap();
+}
+
+#[test]
+fn a_hotkey_is_bound_in_settings_and_recalls_its_scene() {
+    use confluence_app::hotkeys::{Action, Bound, Chord};
+    use confluence_app::tray::{Event, Link};
+    use eframe::egui::{Key, Modifiers};
+    let d = EngineDir::new("hotkeys");
+    let _engine = Engine::spawn(&d);
+    let mut c = client(&d);
+    let (i, o) = add_vasio(&mut c, 1);
+    c.call(Command::SetPoint { input: i, output: o, gain_db: 0.0, mute: false, invert: false }).unwrap();
+    let bare = confluence_api::Scene { name: "Bare".into(), morph_ms: 0, points: vec![], params: vec![] };
+    c.call(Command::PutFullScene { scene: bare }).unwrap();
+    let mut app = app_for(&d);
+    let (link, windows) = Link::detached();
+    app.set_tray(link);
+    let mut h = harness_sized(app, 1600.0, 1000.0);
+    pump_until(&mut h, "the scene in the tray's menu", LONG, |h| {
+        h.state().tray_wanted().is_some_and(|w| w.live && w.scenes == [("Bare".to_string(), false)])
+    });
+    h.get_by_label("Settings").click();
+    pump_until(&mut h, "the hotkeys", LONG, |h| h.query_by_label("Add a hotkey").is_some());
+    h.get_by_label("Add a hotkey").scroll_to_me();
+    settle(&mut h);
+    h.get_by_label("Add a hotkey").click();
+    pump_until(&mut h, "the choices", LONG, |h| h.query_by_label("Recall Bare").is_some());
+    settle(&mut h);
+    h.get_by_label("Recall Bare").click();
+    pump_until(&mut h, "it to listen", LONG, |h| h.query_by_label("Keys for Recall Bare").is_some());
+    // A key alone is needed for typing; the undo of the window itself is a fine hotkey, and undoes nothing here.
+    h.key_press(Key::Z);
+    pump_until(&mut h, "the reason", LONG, |h| h.query_by_label_contains("Add Ctrl or Alt").is_some());
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    let chord = Chord::parse("Ctrl+Z").unwrap();
+    pump_until(&mut h, "the binding", LONG, |h| {
+        h.state().tray_wanted().is_some_and(|w| w.bindings.iter().any(|b| b.chord == chord))
+    });
+    assert_eq!(h.state().prefs().hotkeys.len(), 1);
+    assert!(engine_points(&mut c).contains(&(i, o)), "the keys went to the pane");
+    // Windows says another program has it.
+    windows.send(Event::Bound([(chord, Bound::Taken)].into())).unwrap();
+    pump_until(&mut h, "the clash", LONG, |h| h.query_by_label_contains("Another program has these keys").is_some());
+    // Pressed, it recalls; while its keys are changed, none are held.
+    windows.send(Event::Do(Action::Scene("Bare".into()))).unwrap();
+    pump_until(&mut h, "the recall", LONG, |_| !engine_points(&mut c).contains(&(i, o)));
+    h.get_by_label("Keys for Recall Bare").click();
+    pump_until(&mut h, "nothing held", LONG, |h| h.state().tray_wanted().is_some_and(|w| w.bindings.is_empty()));
+    h.key_press(Key::Escape);
+    pump_until(&mut h, "it held again", LONG, |h| h.state().tray_wanted().is_some_and(|w| w.bindings.len() == 1));
+    h.get_by_label("Remove hotkey Ctrl+Z").click();
+    pump_until(&mut h, "it gone", LONG, |h| h.state().tray_wanted().is_some_and(|w| w.bindings.is_empty()));
+}
+
+#[test]
+fn closing_hides_to_the_tray_only_when_asked_and_only_with_an_icon() {
+    use confluence_app::hotkeys::Action;
+    use confluence_app::tray::{Event, Link};
+    use eframe::egui::{ViewportEvent, ViewportId};
+    type Window = egui_kittest::Harness<'static, confluence_app::app::ConfluenceApp>;
+    fn close(h: &mut Window) {
+        h.input_mut().viewports.entry(ViewportId::ROOT).or_default().events.push(ViewportEvent::Close);
+        h.step();
+        h.input_mut().viewports.entry(ViewportId::ROOT).or_default().events.clear();
+        settle(h);
+    }
+    let d = EngineDir::new("tray");
+    let mut app = app_for(&d);
+    let (link, windows) = Link::detached();
+    app.set_tray(link);
+    let mut h = harness_sized(app, 1600.0, 1000.0);
+    windows.send(Event::Icon(true)).unwrap();
+    settle(&mut h);
+    close(&mut h);
+    assert!(!h.state().hidden(), "closing closes unless Settings says otherwise");
+    h.get_by_label("Settings").click();
+    pump_until(&mut h, "the switch", LONG, |h| h.query_by_label("Close to the tray").is_some());
+    h.get_by_label("Close to the tray").scroll_to_me();
+    settle(&mut h);
+    h.get_by_label("Close to the tray").click();
+    settle(&mut h);
+    assert!(h.state().prefs().close_to_tray);
+    close(&mut h);
+    assert!(h.state().hidden());
+    assert!(h.query_by_label("Settings").is_none(), "nothing is drawn in the tray");
+    windows.send(Event::Show).unwrap();
+    settle(&mut h);
+    assert!(!h.state().hidden() && h.query_by_label("Settings").is_some());
+    // The hotkey hides and shows.
+    for hidden in [true, false] {
+        windows.send(Event::Do(Action::ToggleWindow)).unwrap();
+        settle(&mut h);
+        assert_eq!(h.state().hidden(), hidden);
+    }
+    // An icon lost while hidden brings the window back; without one, closing closes.
+    close(&mut h);
+    assert!(h.state().hidden());
+    windows.send(Event::Icon(false)).unwrap();
+    settle(&mut h);
+    assert!(!h.state().hidden());
+    close(&mut h);
+    assert!(!h.state().hidden());
+    // Quit closes even so.
+    windows.send(Event::Icon(true)).unwrap();
+    windows.send(Event::Quit).unwrap();
+    settle(&mut h);
+    close(&mut h);
+    assert!(!h.state().hidden());
 }

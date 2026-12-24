@@ -71,7 +71,7 @@ fn make(rate: f64, _block: usize, channels: usize) -> (Instance, Box<dyn Process
 }
 
 /// The gain (in dB, never above zero) for a level of `level` dB.
-fn reduction(level: f32, threshold: f32, ratio: f32, knee: f32) -> f32 {
+pub(crate) fn reduction(level: f32, threshold: f32, ratio: f32, knee: f32) -> f32 {
     let over = level - threshold;
     let slope = 1.0 / ratio.max(1.0) - 1.0;
     if knee > 0.0 && over.abs() * 2.0 < knee {

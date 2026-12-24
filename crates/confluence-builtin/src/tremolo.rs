@@ -32,7 +32,7 @@ const P_OUTPUT: u32 = 4;
 const SINE: usize = 0;
 const TRIANGLE: usize = 1;
 const SQUARE: usize = 2;
-const HARMONIC: usize = 3;
+pub(crate) const HARMONIC: usize = 3;
 
 pub(crate) const PARAMS: &[ParamSpec] = &[
     ParamSpec::new(P_RATE, "Rate", 0.1, 20.0, 5.0).unit("Hz"),
@@ -71,7 +71,7 @@ fn make(rate: f64, _block: usize, channels: usize) -> (Instance, Box<dyn Process
 }
 
 /// How far down shape `kind` is at `phase` (in cycles): 0 up, 1 down.
-fn dip(kind: usize, phase: f32) -> f32 {
+pub(crate) fn dip(kind: usize, phase: f32) -> f32 {
     let phase = phase.fract();
     match kind {
         SINE | HARMONIC => 0.5 - 0.5 * (TAU * phase).cos(),

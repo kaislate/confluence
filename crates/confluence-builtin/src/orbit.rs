@@ -151,6 +151,19 @@ impl Processor for OrbitSpatial {
     }
 }
 
+/// The orbit itself is modulated: a slow wobble in radius and height, so the
+/// distance (and the Doppler) keeps breathing. This is the radius's.
+fn wobble(angle: f32) -> f32 {
+    1.0 + 0.18 * (0.37 * angle).sin()
+}
+
+/// Where the source is at `angle` radians, in metres: right, forward, up.
+pub(crate) fn position(radius: f32, height: f32, angle: f32) -> [f32; 3] {
+    let (sin, cos) = angle.sin_cos();
+    let r = radius * wobble(angle);
+    [r * cos, r * sin * SQUASH, height + 0.15 * radius * (0.53 * angle).sin()]
+}
+
 impl OrbitSpatial {
     /// One sample: move the source, read its delayed image, absorb, pan, mix.
     fn tick(&mut self, n: usize) {
@@ -164,14 +177,8 @@ impl OrbitSpatial {
         let gain = self.smooth.output.step();
 
         self.angle = (self.angle + TAU * rate_hz / rate).rem_euclid(TAU);
-        let (sin, cos) = self.angle.sin_cos();
-        // The orbit itself is modulated: a slow wobble in radius and height,
-        // so the distance (and the Doppler) keeps breathing.
-        let wobble = 1.0 + 0.18 * (0.37 * self.angle).sin();
-        let r = radius * wobble;
-        let x = r * cos;
-        let y = r * sin * SQUASH;
-        let z = height + 0.15 * radius * (0.53 * self.angle).sin();
+        let [x, y, z] = position(radius, height, self.angle);
+        let r = radius * wobble(self.angle);
         let dist = (x * x + y * y + z * z).sqrt().max(0.01);
 
         let dry_l = if self.in_l[n].is_finite() { self.in_l[n] } else { 0.0 };

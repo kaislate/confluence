@@ -64,11 +64,11 @@ const MAX_DELAY_S: f32 = 3.0;
 /// The motor's spin-up/down time constant.
 const SPIN_TAU_S: f32 = 0.1;
 /// Wow depth at 100%, as a fraction of the read speed.
-const WOW_DEPTH: f32 = 0.03;
+pub(crate) const WOW_DEPTH: f32 = 0.03;
 /// Flutter depth at 100%.
-const FLUTTER_DEPTH: f32 = 0.008;
-const WOW_HZ: f32 = 0.6;
-const FLUTTER_HZ: f32 = 6.5;
+pub(crate) const FLUTTER_DEPTH: f32 = 0.008;
+pub(crate) const WOW_HZ: f32 = 0.6;
+pub(crate) const FLUTTER_HZ: f32 = 6.5;
 /// The capstan servo's pull toward the nominal spacing.
 const SERVO_GAIN: f32 = 0.1;
 /// The servo's authority while the tape is heard: at most a percent of

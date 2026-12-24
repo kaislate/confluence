@@ -88,6 +88,21 @@ fn effects_run_in_the_order_of_the_chain() {
 }
 
 #[test]
+fn each_effect_of_a_chain_has_its_own_level() {
+    let (mut e, mut a, b) = chain_bus();
+    insert(&mut e, b, 0, gain(0.5));
+    run(&mut e, &mut a, 4, |_| 1.0);
+    assert!(e.effect_levels().is_empty(), "one effect puts out what the bus does");
+    insert(&mut e, b, 1, gain(0.25));
+    run(&mut e, &mut a, 60, |_| 1.0);
+    e.effect_levels();
+    run(&mut e, &mut a, 4, |_| 1.0);
+    let db: Vec<f32> = e.effect_levels().iter().map(|l| confluence_api::byte_db(l.peak)).collect();
+    assert!((db[0] + 6.0).abs() < 0.4 && (db[1] + 18.1).abs() < 0.4, "{db:?}");
+    assert!(e.effect_levels().iter().all(|l| l.peak == 0), "read once");
+}
+
+#[test]
 fn a_move_an_insert_and_a_removal_are_faded() {
     let (mut e, mut a, b) = chain_bus();
     insert(&mut e, b, 0, gain(0.5));

@@ -48,7 +48,7 @@ pub(crate) const PARAMS: &[ParamSpec] = &[
 ];
 
 /// The sweep either way at full depth.
-const OCTAVES: f32 = 2.0;
+pub(crate) const OCTAVES: f32 = 2.0;
 /// A hard bound on every stage's state.
 const LIMIT: f32 = 1.0e7;
 
@@ -99,7 +99,7 @@ impl Phaser {
 }
 
 /// How many stages choice `index` stands for.
-fn stage_count(index: usize) -> usize {
+pub(crate) fn stage_count(index: usize) -> usize {
     ((index + 1) * 2).min(MAX_STAGES)
 }
 

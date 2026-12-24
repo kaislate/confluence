@@ -1,0 +1,442 @@
+//! The controls on a faceplate: knobs, keys, latches and readouts. Each is
+//! worked with the mouse, the wheel, the keyboard or a screen reader, types
+//! its value when the figure under it is clicked, and is announced by its
+//! parameter's whole name.
+
+use confluence_api::ParamState;
+use confluence_builtin::ParamSpec;
+use eframe::egui::accesskit::{Action, ActionData};
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, CursorIcon, EventFilter, Id, Key, Pos2, Rect, Response, Sense, Stroke,
+    StrokeKind, TextEdit, Ui, Vec2, WidgetInfo, WidgetType,
+};
+
+use super::plan::{Kind, Size, KEY_H, LABEL_H};
+use super::{plan, travel, Change};
+use crate::gear::motion::{Motion, SETTLE};
+use crate::gear::paint::{self, KnobLook};
+use crate::gear::skins::{self, Finish, GearSkin};
+
+/// Points of drag for a knob's whole travel, and how much slower Shift is.
+const DRAG_TRAVEL: f32 = 190.0;
+const FINE: f32 = 0.1;
+/// Points of wheel for one step along the travel (a mouse wheel's click).
+const WHEEL_STEP: f32 = 40.0;
+
+/// What the hands are doing on one unit: kept from frame to frame.
+#[derive(Default)]
+pub struct Hands {
+    /// The knob held or wheeled, and where it has got to. The travel is
+    /// counted here, so a stepped knob collects small movements.
+    grip: Option<(u32, f32)>,
+    /// Wheel movement not yet worth a step.
+    wheel: (u32, f32),
+    /// The value being typed, and whether its box has had focus yet.
+    typing: Option<(u32, String, bool)>,
+    /// The parameter last pointed at this frame (the header reads it out).
+    pub touched: Option<u32>,
+}
+
+/// What every control on a plate is drawn with.
+pub struct Desk<'a> {
+    pub skin: &'a GearSkin,
+    pub accent: Color32,
+    pub motion: &'a mut Motion,
+    pub hands: &'a mut Hands,
+    pub out: &'a mut Vec<Change>,
+    /// The unit's own id: two of the same effect do not share their knobs.
+    pub id: Id,
+}
+
+/// `accent` as it is drawn on the plate itself: darkened on a light finish
+/// until it is a readable mark, and the plate's ink on one moulded in it.
+pub fn on_plate(accent: Color32, s: &GearSkin) -> Color32 {
+    if s.mould {
+        return s.ink;
+    }
+    let mut c = accent;
+    for _ in 0..12 {
+        if skins::contrast(c, s.p2) >= skins::MARK_FLOOR {
+            break;
+        }
+        c = if s.light() { paint::mix(c, Color32::BLACK, 0.12) } else { paint::mix(c, Color32::WHITE, 0.12) };
+    }
+    c
+}
+
+/// What the knobs' caps are made of in this finish.
+pub fn cap(s: &GearSkin) -> Color32 {
+    match s.finish {
+        Finish::Graphite => Color32::from_rgb(0x2c, 0x2e, 0x34),
+        Finish::Silver => Color32::from_rgb(0xd6, 0xd8, 0xda),
+        Finish::Candy => Color32::from_rgb(0xf4, 0xf0, 0xe8),
+        Finish::Broadcast => Color32::from_rgb(0x3a, 0x37, 0x2f),
+    }
+}
+
+impl Desk<'_> {
+    fn set(&mut self, p: &ParamState, value: f64) {
+        if value.is_finite() && value != p.value {
+            self.out.push(Change::Set { param: p.id, value });
+        }
+    }
+
+    fn id(&self, p: &ParamState, part: &str) -> Id {
+        self.id.with((part, p.id))
+    }
+
+    /// Draws `p`'s control in its cell with `label` under it.
+    pub fn control(
+        &mut self,
+        ui: &mut Ui,
+        cell: Rect,
+        p: &ParamState,
+        spec: Option<&ParamSpec>,
+        label: &str,
+        size: Size,
+    ) {
+        let labels = plan::labels(spec);
+        match plan::kind(p, labels) {
+            Kind::Knob => self.knob(ui, cell, p, spec, label, size),
+            Kind::Keys => self.keys(ui, cell, p, labels, label),
+            Kind::Latch => self.latch(ui, cell, p, label),
+            Kind::Readout => self.readout(ui, cell, p, label),
+        }
+    }
+
+    fn label(&self, ui: &Ui, cell: Rect, y: f32, label: &str) {
+        let f = paint::font(ui.ctx(), "label-bold", 11.0);
+        let ink = self.skin.text(self.skin.ink, 0.72);
+        paint::truncated(
+            ui.painter(),
+            Pos2::new(cell.center().x, y),
+            Align2::CENTER_CENTER,
+            label,
+            f,
+            ink,
+            cell.width() - 2.0,
+        );
+    }
+
+    /// Drags, wheels, arrow keys and screen readers turn it; returns the new
+    /// position when it moved.
+    fn turned(&mut self, ui: &Ui, resp: &Response, p: &ParamState) -> Option<f32> {
+        let at = travel::position(p, p.value);
+        let held = |hands: &Hands| hands.grip.filter(|(id, _)| *id == p.id).map(|(_, x)| x);
+        let mut new = None;
+        let fine = ui.input(|i| i.modifiers.shift);
+        if resp.dragged() {
+            let d = resp.drag_delta();
+            let by = (d.x * 0.35 - d.y) / DRAG_TRAVEL * if fine { FINE } else { 1.0 };
+            let to = (held(self.hands).unwrap_or(at) + by).clamp(0.0, 1.0);
+            self.hands.grip = Some((p.id, to));
+            if by != 0.0 {
+                new = Some(to);
+            }
+        } else if held(self.hands).is_some() {
+            self.hands.grip = None;
+        }
+        if resp.hovered() && !resp.dragged() {
+            // Shift turns a wheel sideways: both axes count. The knob keeps
+            // the wheel, so the rack does not scroll away under it.
+            let wheel = ui.input_mut(|i| {
+                let d = i.smooth_scroll_delta;
+                i.smooth_scroll_delta = Vec2::ZERO;
+                d.x + d.y
+            });
+            if wheel != 0.0 {
+                let kept = if self.hands.wheel.0 == p.id { self.hands.wheel.1 } else { 0.0 };
+                let sum = kept + wheel / WHEEL_STEP;
+                let steps = if p.stepped { sum.trunc() } else { sum };
+                self.hands.wheel = (p.id, sum - steps);
+                if steps != 0.0 {
+                    let by = steps * travel::step(p) * if fine && !p.stepped { FINE } else { 1.0 };
+                    new = Some((at + by).clamp(0.0, 1.0));
+                }
+            }
+        }
+        let mut steps = ui.input(|i| {
+            i.num_accesskit_action_requests(resp.id, Action::Increment) as f32
+                - i.num_accesskit_action_requests(resp.id, Action::Decrement) as f32
+        });
+        if resp.has_focus() {
+            let filter = EventFilter { vertical_arrows: true, horizontal_arrows: true, ..Default::default() };
+            ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, filter));
+            steps += ui.input(|i| {
+                let n = |k| i.num_presses(k) as f32;
+                n(Key::ArrowUp) + n(Key::ArrowRight) - n(Key::ArrowDown) - n(Key::ArrowLeft)
+            });
+        }
+        if steps != 0.0 {
+            new = Some((at + steps * travel::step(p) * if fine && !p.stepped { FINE } else { 1.0 }).clamp(0.0, 1.0));
+        }
+        new
+    }
+
+    /// Announces `resp` as a slider over `p`'s range and answers a screen
+    /// reader that sets it.
+    pub fn announce(&mut self, ui: &Ui, resp: &Response, p: &ParamState) {
+        let enabled = ui.is_enabled();
+        resp.widget_info(|| WidgetInfo::slider(enabled, p.value, &p.name));
+        ui.ctx().accesskit_node_builder(resp.id, |b| {
+            b.set_min_numeric_value(p.min);
+            b.set_max_numeric_value(p.max);
+            b.set_value(p.text.clone());
+            for a in [Action::SetValue, Action::Increment, Action::Decrement] {
+                b.add_action(a);
+            }
+        });
+        let asked = ui.input(|i| {
+            i.accesskit_action_requests(resp.id, Action::SetValue)
+                .filter_map(|r| match r.data {
+                    Some(ActionData::NumericValue(v)) => Some(v),
+                    _ => None,
+                })
+                .last()
+        });
+        if let Some(v) = asked {
+            let v = v.clamp(p.min, p.max);
+            self.set(p, if p.stepped { v.round() } else { v });
+        }
+    }
+
+    fn knob(&mut self, ui: &mut Ui, cell: Rect, p: &ParamState, spec: Option<&ParamSpec>, label: &str, size: Size) {
+        let side = size.knob();
+        let cap_r = side * crate::gear::knob_maps::CAP_FRACTION / 2.0;
+        let arc_r = cap_r * 1.62;
+        let c = Pos2::new(cell.center().x, cell.top() + arc_r + 5.0);
+        let face = Rect::from_center_size(c, Vec2::splat(side));
+        let grab = Rect::from_center_size(c, Vec2::splat((arc_r + 4.0) * 2.0)).intersect(cell);
+        let resp = ui.interact(grab, self.id(p, "knob"), Sense::click_and_drag());
+        let resp = resp.on_hover_cursor(CursorIcon::ResizeVertical);
+        if let Some(at) = self.turned(ui, &resp, p) {
+            self.set(p, travel::value(p, at));
+        }
+        self.announce(ui, &resp, p);
+        if resp.double_clicked() {
+            self.hands.grip = None;
+            self.set(p, p.default);
+        }
+        if resp.hovered() || resp.dragged() || resp.has_focus() {
+            self.hands.touched = Some(p.id);
+        }
+        let at = match self.hands.grip {
+            // Under the hand it goes where the hand is.
+            Some((id, at)) if id == p.id => {
+                let at = travel::position(p, travel::value(p, at));
+                self.motion.snap(self.id(p, "shown"), at, SETTLE);
+                at
+            }
+            _ => self.motion.spring(self.id(p, "shown"), travel::position(p, p.value), SETTLE).clamp(0.0, 1.0),
+        };
+        let look = KnobLook {
+            at,
+            from: travel::origin(p),
+            arc: on_plate(self.accent, self.skin),
+            cap: cap(self.skin),
+            panel: self.skin.p2,
+            grabbed: resp.dragged(),
+            notches: travel::notches(p),
+        };
+        if ui.is_rect_visible(cell) {
+            paint::knob_face(ui.painter(), face, &look, self.skin);
+            if resp.has_focus() {
+                let ring = Stroke::new(1.5, on_plate(self.skin.accent, self.skin));
+                ui.painter().circle_stroke(c, cap_r + 2.5, ring);
+            }
+        }
+        let y = c.y + arc_r * 0.78 + 9.0;
+        self.label(ui, cell, y, label);
+        let value = Rect::from_min_max(Pos2::new(cell.left(), y + 7.0), Pos2::new(cell.right(), y + 22.0));
+        self.figure(ui, value, p, spec);
+    }
+
+    /// The value as text: click it to type another.
+    fn figure(&mut self, ui: &mut Ui, r: Rect, p: &ParamState, spec: Option<&ParamSpec>) {
+        if self.hands.typing.as_ref().is_some_and(|t| t.0 == p.id) {
+            self.typed(ui, r, p, spec);
+            return;
+        }
+        let resp = ui.interact(r.shrink2(Vec2::new(4.0, 0.0)), self.id(p, "figure"), Sense::click());
+        let resp = resp.on_hover_cursor(CursorIcon::Text);
+        let enabled = ui.is_enabled();
+        resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, format!("Type {}", p.name)));
+        if resp.clicked() {
+            let text = p.text.split_whitespace().next().unwrap_or("").trim_start_matches('+').to_string();
+            self.hands.typing = Some((p.id, text, false));
+        }
+        if resp.hovered() {
+            self.hands.touched = Some(p.id);
+            ui.painter().rect_filled(
+                r.shrink2(Vec2::new(4.0, 0.0)),
+                CornerRadius::same(4),
+                paint::alpha(self.skin.ink, 0.10),
+            );
+        }
+        let f = paint::font(ui.ctx(), "label-bold", 11.5);
+        let ink = self.skin.text(self.skin.ink, 1.0);
+        paint::truncated(ui.painter(), r.center(), Align2::CENTER_CENTER, &p.text, f, ink, r.width() - 2.0);
+    }
+
+    fn typed(&mut self, ui: &mut Ui, r: Rect, p: &ParamState, spec: Option<&ParamSpec>) {
+        let Some((_, text, focused)) = &mut self.hands.typing else { return };
+        ui.painter().rect_filled(r, CornerRadius::same(4), Color32::from_rgb(8, 8, 10));
+        ui.painter().rect_stroke(r, CornerRadius::same(4), Stroke::new(1.0, self.accent), StrokeKind::Inside);
+        let edit = TextEdit::singleline(text)
+            .id(self.id.with(("typing", p.id)))
+            .font(paint::font(ui.ctx(), "label-bold", 11.5))
+            .text_color(self.accent)
+            .horizontal_align(egui::Align::Center)
+            .vertical_align(egui::Align::Center)
+            .margin(egui::Margin::symmetric(3, 0))
+            .frame(egui::Frame::NONE);
+        let resp = ui.put(r, edit);
+        if !*focused {
+            *focused = true;
+            resp.request_focus();
+            let id = resp.id;
+            let all = egui::text::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(text.chars().count()),
+            );
+            let mut state = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
+            state.cursor.set_char_range(Some(all));
+            state.store(ui.ctx(), id);
+            return;
+        }
+        if resp.lost_focus() {
+            let cancelled = ui.input(|i| i.key_pressed(Key::Escape));
+            let read = travel::parse(p, plan::labels(spec), spec.and_then(|s| s.off), text);
+            self.hands.typing = None;
+            if let (false, Some(v)) = (cancelled, read) {
+                self.set(p, v);
+            }
+        }
+    }
+
+    /// One key per choice, in a column; the chosen one is lit.
+    fn keys(&mut self, ui: &mut Ui, cell: Rect, p: &ParamState, labels: &[&str], label: &str) {
+        let h = labels.len() as f32 * KEY_H;
+        let bed = Rect::from_min_size(cell.min + Vec2::new(4.0, 0.0), Vec2::new(cell.width() - 8.0, h));
+        paint::tray(ui.painter(), bed, self.skin);
+        let chosen = (p.value - p.min).round().max(0.0) as usize;
+        let lit = self.accent;
+        for (i, name) in labels.iter().enumerate() {
+            let r = Rect::from_min_size(bed.min + Vec2::new(0.0, i as f32 * KEY_H), Vec2::new(bed.width(), KEY_H));
+            let resp = ui.interact(r, self.id(p, "key").with(i), Sense::click());
+            let (enabled, on) = (ui.is_enabled(), i == chosen);
+            let what = format!("{}: {name}", p.name);
+            resp.widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, enabled, on, &what));
+            if resp.clicked() {
+                self.set(p, p.min + i as f64);
+            }
+            if resp.hovered() {
+                self.hands.touched = Some(p.id);
+            }
+            let key = r.shrink2(Vec2::new(2.0, 1.0));
+            let glow = self.motion.phosphor(self.id(p, "lit").with(i), if on { 1.0 } else { 0.0 }, 0.09);
+            let s = self.skin;
+            let face = if resp.hovered() { s.p1 } else { paint::mix(s.p1, s.p2, 0.6) };
+            let painter = ui.painter();
+            painter.rect_filled(key, CornerRadius::same(4), paint::mix(face, s.p3, 0.55 * glow));
+            let edge = [key.left_top() + Vec2::new(4.0, 0.5), key.right_top() + Vec2::new(-4.0, 0.5)];
+            painter.line_segment(edge, Stroke::new(1.0, Color32::from_white_alpha((20.0 + 90.0 * s.hl) as u8)));
+            let lamp = Rect::from_center_size(Pos2::new(key.left() + 8.0, key.center().y), Vec2::new(4.0, 8.0));
+            painter.rect_filled(lamp, CornerRadius::same(2), Color32::from_black_alpha(130));
+            if glow > 0.01 {
+                painter.rect_filled(lamp.expand(2.5), CornerRadius::same(4), paint::alpha(lit, 0.25 * glow));
+                painter.rect_filled(lamp, CornerRadius::same(2), paint::alpha(lit, glow));
+            }
+            let f = paint::font(ui.ctx(), "label-bold", 11.0);
+            let ink = s.text(s.ink, if on { 1.0 } else { 0.62 });
+            let at = Pos2::new(key.left() + 16.0, key.center().y);
+            paint::truncated(painter, at, Align2::LEFT_CENTER, name, f, ink, key.right() - at.x - 3.0);
+        }
+        self.label(ui, cell, cell.bottom() - LABEL_H / 2.0 + 2.0, label);
+    }
+
+    /// A key that latches, with a lamp in it.
+    fn latch(&mut self, ui: &mut Ui, cell: Rect, p: &ParamState, label: &str) {
+        let r = Rect::from_center_size(Pos2::new(cell.center().x, cell.top() + 26.0), Vec2::new(46.0, 40.0));
+        let resp = ui.interact(r, self.id(p, "latch"), Sense::click());
+        let on = p.value > (p.min + p.max) / 2.0;
+        let enabled = ui.is_enabled();
+        resp.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, enabled, on, &p.name));
+        if resp.clicked() {
+            self.set(p, if on { p.min } else { p.max });
+        }
+        if resp.hovered() || resp.has_focus() {
+            self.hands.touched = Some(p.id);
+        }
+        let glow = self.motion.phosphor(self.id(p, "glow"), if on { 1.0 } else { 0.0 }, 0.09);
+        let s = self.skin;
+        let painter = ui.painter();
+        paint::tray(painter, r, s);
+        let down = if resp.is_pointer_button_down_on() || on { 1.0 } else { 0.0 };
+        let key = r.shrink(3.0).translate(Vec2::new(0.0, down));
+        paint::rounded_shade(painter, key, 6.0, |q, _, _| {
+            let k = ((q.y - key.top()) / key.height()).clamp(0.0, 1.0);
+            let plain = paint::mix(paint::mix(s.p1, Color32::WHITE, 0.10 * s.hl), s.p3, k);
+            paint::mix(plain, paint::mix(self.accent, Color32::WHITE, 0.25 * (1.0 - k)), 0.85 * glow)
+        });
+        painter.rect_stroke(
+            key,
+            CornerRadius::same(6),
+            Stroke::new(1.0, Color32::from_black_alpha(70)),
+            StrokeKind::Inside,
+        );
+        let ink = if on { skins::ink_on(self.accent) } else { s.text(s.ink, 0.6) };
+        let f = paint::font(ui.ctx(), "label-bold", 11.0);
+        painter.text(key.center(), Align2::CENTER_CENTER, if on { "ON" } else { "OFF" }, f, ink);
+        self.label(ui, cell, cell.top() + 58.0, label);
+    }
+
+    /// A value the effect reports, on a small display.
+    fn readout(&mut self, ui: &mut Ui, cell: Rect, p: &ParamState, label: &str) {
+        let r = Rect::from_min_size(cell.min + Vec2::new(5.0, 6.0), Vec2::new(cell.width() - 10.0, 28.0));
+        let resp = ui.interact(r, self.id(p, "readout"), Sense::hover());
+        resp.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, format!("{} {}", p.name, p.text)));
+        paint::oled_line(ui.painter(), r, self.skin, &p.text, paint::OLED_S, self.accent);
+        self.label(ui, cell, cell.top() + 46.0, label);
+    }
+
+    /// A crosspoint on a screen: dragged and wheeled like a knob, without
+    /// one. Returns whether it is under the hand.
+    pub fn pad(&mut self, ui: &Ui, r: Rect, p: &ParamState) -> bool {
+        let resp =
+            ui.interact(r, self.id(p, "pad"), Sense::click_and_drag()).on_hover_cursor(CursorIcon::ResizeVertical);
+        if let Some(at) = self.turned(ui, &resp, p) {
+            self.set(p, travel::value(p, at));
+        }
+        self.announce(ui, &resp, p);
+        if resp.double_clicked() {
+            self.hands.grip = None;
+            self.set(p, p.default);
+        }
+        let hot = resp.hovered() || resp.dragged() || resp.has_focus();
+        if hot {
+            self.hands.touched = Some(p.id);
+        }
+        hot
+    }
+
+    /// Something on a screen that is dragged: a band, a threshold. Returns
+    /// the response, already announced as `p`.
+    pub fn grab(&mut self, ui: &Ui, r: Rect, p: &ParamState, what: &str) -> Response {
+        let resp = ui.interact(r, self.id(p, what), Sense::click_and_drag());
+        if resp.hovered() || resp.dragged() {
+            self.hands.touched = Some(p.id);
+        }
+        resp
+    }
+
+    /// Sets `p` to where `at` (0..1) is along its travel.
+    pub fn put(&mut self, p: &ParamState, at: f32) {
+        self.set(p, travel::value(p, at));
+    }
+
+    /// Puts `p` back to its default.
+    pub fn reset(&mut self, p: &ParamState) {
+        self.set(p, p.default);
+    }
+}

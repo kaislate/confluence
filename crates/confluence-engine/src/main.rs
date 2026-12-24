@@ -1245,7 +1245,8 @@ mod app {
                 let mut s = lock(&state);
                 if s.publisher.has_meter_subscribers() {
                     let frame = s.engine.meter_frame();
-                    s.publisher.meters(frame);
+                    let effects = s.engine.effect_levels();
+                    s.publisher.meters(frame, effects);
                 }
             }
             if now < next_tick {

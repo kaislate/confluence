@@ -40,6 +40,11 @@ pub enum Act {
         select: Selection,
     },
     Select(Selection),
+    /// Put a built-in effect at the end of a bus.
+    AddEffect {
+        bus: u32,
+        name: &'static str,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -278,7 +283,7 @@ fn routes(query: &str, state: &State) -> Vec<Item> {
 }
 
 /// Everything found by name.
-fn commands(state: Option<&State>, tools: &[Tool], history: bool) -> Vec<Item> {
+fn commands(state: Option<&State>, tools: &[Tool], history: bool, rack: Option<u32>) -> Vec<Item> {
     let mut all = Vec::new();
     for (n, (screen, name)) in crate::shell::TABS.iter().enumerate() {
         all.push(item(*name, format!("Screen \u{b7} Ctrl+{}", n + 1), Act::Go(*screen)));
@@ -302,6 +307,16 @@ fn commands(state: Option<&State>, tools: &[Tool], history: bool) -> Vec<Item> {
         for p in &state.soundboard.pads {
             all.push(item(format!("Play {}", p.name), "Soundboard", Act::Send(Edit::PlaySoundClip { id: p.id })));
         }
+        if let Some(bus) = state.slots.iter().find(|s| Some(s.id) == rack) {
+            for e in confluence_builtin::effects() {
+                let act = Act::AddEffect { bus: bus.id, name: e.name };
+                all.push(item(
+                    format!("Add {}", e.display),
+                    format!("Effect on {}", names::device(bus, &bus.name, true)),
+                    act,
+                ));
+            }
+        }
         for s in &state.slots {
             all.push(item(names::device(s, &s.name, true), "Show device", Act::Select(Selection::Slot(s.id))));
         }
@@ -321,8 +336,8 @@ fn commands(state: Option<&State>, tools: &[Tool], history: bool) -> Vec<Item> {
 }
 
 /// What `query` finds, best first; everything when it is empty.
-pub fn find(query: &str, state: Option<&State>, tools: &[Tool], history: bool) -> Vec<Item> {
-    let all = commands(state, tools, history);
+pub fn find(query: &str, state: Option<&State>, tools: &[Tool], history: bool, rack: Option<u32>) -> Vec<Item> {
+    let all = commands(state, tools, history, rack);
     if query.trim().is_empty() {
         return all;
     }
@@ -342,6 +357,7 @@ pub fn show(
     state: Option<&State>,
     tools: &[Tool],
     history: bool,
+    rack: Option<u32>,
 ) -> Option<Option<Act>> {
     let screen = ctx.content_rect();
     let mut done = None;
@@ -365,7 +381,7 @@ pub fn show(
     let area = egui::Area::new(Id::new("palette")).order(egui::Order::Tooltip).fixed_pos(top);
     area.show(ctx, |ui| {
         let before = p.query.clone();
-        let found = find(&p.query, state, tools, history);
+        let found = find(&p.query, state, tools, history, rack);
         let rows = found.len().min(SHOWN);
         let h = 74.0 + rows.max(1) as f32 * ROW_H + 12.0;
         let (r, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
@@ -480,7 +496,7 @@ mod tests {
     }
 
     fn top(state: &State, q: &str) -> (String, Vec<(u32, u32, f32)>) {
-        let it = find(q, Some(state), &[], true).remove(0);
+        let it = find(q, Some(state), &[], true, None).remove(0);
         let cells = match &it.act {
             Act::Routes { edits, .. } => edits
                 .iter()
@@ -493,6 +509,17 @@ mod tests {
             _ => vec![],
         };
         (it.title, cells)
+    }
+
+    #[test]
+    fn an_effect_is_added_to_the_racks_bus() {
+        let slots = vec![slot(4, "FX", (0, 2), (0, 2), &[])];
+        let mut s = crate::flow::tests::state(slots, Vec::new(), Vec::new());
+        let bus = s.slots[0].id;
+        s.slots[0].device = confluence_api::BUS_DEVICE.into();
+        let act = Act::AddEffect { bus, name: "compressor" };
+        assert_eq!(find("add compressor", Some(&s), &[], true, Some(bus)).remove(0).act, act);
+        assert!(find("add compressor", Some(&s), &[], true, None).iter().all(|i| i.act != act));
     }
 
     #[test]
@@ -515,26 +542,26 @@ mod tests {
         assert_eq!(top(&s, "mic to stream").1, vec![(0, 3, 0.0)], "only what is missing");
         assert_eq!(top(&s, "remove mic to stream").1, vec![(0, 2, f32::NEG_INFINITY)]);
         assert_eq!(top(&s, "mute mic to stream"), ("Mute GoXLR Mic to Stream".into(), vec![(0, 2, -4.0)]));
-        let shown = find("unmute mic to stream", Some(&s), &[], true).remove(0);
+        let shown = find("unmute mic to stream", Some(&s), &[], true, None).remove(0);
         assert!(matches!(shown.act, Act::Select(_)), "nothing to do: {shown:?}");
     }
 
     #[test]
     fn screens_tools_and_devices_are_found_by_name() {
         let s = desk();
-        let first = |q: &str| find(q, Some(&s), &[Tool::Scripts, Tool::Scriptlets], true).remove(0).act;
+        let first = |q: &str| find(q, Some(&s), &[Tool::Scripts, Tool::Scriptlets], true, None).remove(0).act;
         assert_eq!(first("set"), Act::Go(Screen::Settings));
         assert_eq!(first("scripts"), Act::Open(Tool::Scripts));
         assert_eq!(first("speak"), Act::Select(Selection::Slot(3)));
-        assert!(find("zzz", Some(&s), &[], true).is_empty());
-        assert!(find("", None, &[], false).len() >= 5, "works without an engine");
+        assert!(find("zzz", Some(&s), &[], true, None).is_empty());
+        assert!(find("", None, &[], false, None).len() >= 5, "works without an engine");
     }
 
     #[test]
     fn half_typed_queries_are_harmless() {
         let s = desk();
         for q in ["to", " to ", "mic to", "to str", "mute", "remove", "-", "> >", "-6 db", "db", "mic to str -"] {
-            let _ = find(q, Some(&s), &[], true);
+            let _ = find(q, Some(&s), &[], true, None);
         }
     }
 }

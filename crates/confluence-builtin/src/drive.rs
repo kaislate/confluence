@@ -52,10 +52,10 @@ pub(crate) const PARAMS: &[ParamSpec] = &[
 ];
 
 /// The gain into the shape at full drive.
-const MAX_DRIVE_DB: f32 = 40.0;
+pub(crate) const MAX_DRIVE_DB: f32 = 40.0;
 /// How much of that is taken off again after it, so turning the drive up adds
 /// distortion more than level.
-const MAKEUP: f32 = -0.25;
+pub(crate) const MAKEUP: f32 = -0.25;
 /// The part of the drive's decibels the folder uses.
 const FOLD_DRIVE: f32 = 0.65;
 /// Below this the midrange type leaves the signal clean.
@@ -84,7 +84,7 @@ fn make(rate: f64, _block: usize, channels: usize) -> (Instance, Box<dyn Process
 
 /// One sample through shape `kind`: `x` with `low` its clean bass, driven by
 /// `pre`. Every shape gives zero for zero and is bounded.
-fn shape(kind: usize, x: f32, low: f32, pre: f32) -> f32 {
+pub(crate) fn shape(kind: usize, x: f32, low: f32, pre: f32) -> f32 {
     match kind {
         MIDRANGE => low + saturate((x - low) * pre),
         TUBE => {

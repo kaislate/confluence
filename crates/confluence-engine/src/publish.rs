@@ -7,7 +7,9 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 
 use std::sync::mpsc::TrySendError;
 
-use confluence_api::{diff, Command, DeviceInfo, EngineStatus, Event, MeterFrame, Response, SlotHealth, State};
+use confluence_api::{
+    diff, Command, DeviceInfo, EffectLevel, EngineStatus, Event, MeterFrame, Response, SlotHealth, State,
+};
 
 use crate::devices::DeviceManager;
 use crate::Engine;
@@ -61,11 +63,13 @@ impl Publisher {
 
     /// Sends a meter frame to the subscribers that asked for meters. A full
     /// queue skips this frame for that subscriber; it is not dropped for it.
-    pub fn meters(&mut self, frame: MeterFrame) {
-        let event = Event::Meters(frame);
-        self.subscribers.retain(|(tx, meters)| {
-            !*meters || !matches!(tx.try_send(event.clone()), Err(TrySendError::Disconnected(_)))
-        });
+    pub fn meters(&mut self, frame: MeterFrame, effects: Vec<EffectLevel>) {
+        let chains = (!effects.is_empty()).then_some(Event::EffectMeters(effects));
+        for event in std::iter::once(Event::Meters(frame)).chain(chains) {
+            self.subscribers.retain(|(tx, meters)| {
+                !*meters || !matches!(tx.try_send(event.clone()), Err(TrySendError::Disconnected(_)))
+            });
+        }
     }
 
     /// Ends every subscription (at shutdown).
@@ -204,7 +208,7 @@ mod tests {
             .try_iter()
             .filter_map(|e| match e {
                 Event::Changed { version, .. } => Some(version),
-                Event::Telemetry { .. } | Event::Meters(_) => None,
+                Event::Telemetry { .. } | Event::Meters(_) | Event::EffectMeters(_) => None,
             })
             .collect();
         assert_eq!(versions, vec![1, 2]);

@@ -7,7 +7,7 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use confluence_api::{BusRef, Command, DeviceKind, Response};
+use confluence_api::{BusRef, Command, DeviceKind, EffectSource, Response};
 use confluence_client::Client;
 
 /// Gain changes to one point are sent at most this often.
@@ -61,6 +61,16 @@ pub enum Edit {
         param: u32,
         value: f64,
     },
+    /// A parameter of the effect `key` in a bus's chain.
+    SetFxParam {
+        bus: u32,
+        key: u32,
+        param: u32,
+        value: f64,
+    },
+    /// Anything else about effect chains and presets. A list of presets comes
+    /// back as `Outcome::Reply`.
+    Fx(Command),
     ShowEditor {
         bus: u32,
     },
@@ -247,6 +257,7 @@ pub enum Edit {
 enum MergeKey {
     Point(u32, u32),
     Param(u32, u32),
+    FxParam(u32, u32, u32),
     Color(u32),
     SoundPad(u32),
     Ducking,
@@ -300,6 +311,9 @@ impl Edit {
             Edit::SetParam { bus, param, value } => {
                 Command::SetParam { bus: BusRef::Id(*bus), param: *param, value: *value }
             }
+            Edit::SetFxParam { bus, key, param, value } => {
+                Command::SetParam { bus: BusRef::IdFx(*bus, *key), param: *param, value: *value }
+            }
             Edit::AddBus { name, channels } => {
                 Command::AddBus { name: name.clone(), channels: *channels, first_input: None, first_output: None }
             }
@@ -315,7 +329,7 @@ impl Edit {
             Edit::SetSlotLabel { id, channel, name } => {
                 Command::SetSlotLabel { id: *id, channel: *channel, name: name.clone() }
             }
-            Edit::Pairing(c) | Edit::EngineSettings(c) => c.clone(),
+            Edit::Pairing(c) | Edit::EngineSettings(c) | Edit::Fx(c) => c.clone(),
             Edit::PutActionList { list } => Command::PutActionList { list: list.clone() },
             Edit::DeleteActionList { name } => Command::DeleteActionList { name: name.clone() },
             Edit::PutSetlist { setlist } => Command::PutSetlist { setlist: setlist.clone() },
@@ -356,7 +370,7 @@ impl Edit {
         matches!(
             self,
             Edit::AddDevice { .. } | Edit::FillPosition { .. } | Edit::LoadPlugin { .. } | Edit::LoadSoundClip { .. }
-        )
+        ) || matches!(self, Edit::Fx(c) if loads_plugins(c))
     }
 
     /// Gains and parameter values: merged while queued and rate limited.
@@ -371,11 +385,22 @@ impl Edit {
         match *self {
             Edit::SetPoint { input, output, .. } => Some(MergeKey::Point(input, output)),
             Edit::SetParam { bus, param, .. } => Some(MergeKey::Param(bus, param)),
+            Edit::SetFxParam { bus, key, param, .. } => Some(MergeKey::FxParam(bus, key, param)),
             // A colour picker sends a colour per frame while it is dragged.
             Edit::SetSlotColor { id, .. } => Some(MergeKey::Color(id)),
             _ => None,
         }
     }
+}
+
+/// Whether a chain command may have to load a plugin.
+fn loads_plugins(c: &Command) -> bool {
+    matches!(
+        c,
+        Command::InsertEffect { source: EffectSource::Plugin { .. }, .. }
+            | Command::CopyEffect { .. }
+            | Command::LoadChainPreset { .. }
+    )
 }
 
 /// What became of an edit.
@@ -414,9 +439,11 @@ impl Outbox {
         if let Some(k) = edit.merge_key() {
             let about = |e: &Edit| match k {
                 MergeKey::Point(i, o) => e.point() == Some((i, o)),
-                MergeKey::Param(..) | MergeKey::Color(_) | MergeKey::SoundPad(_) | MergeKey::Ducking => {
-                    e.merge_key() == Some(k)
-                }
+                MergeKey::Param(..)
+                | MergeKey::FxParam(..)
+                | MergeKey::Color(_)
+                | MergeKey::SoundPad(_)
+                | MergeKey::Ducking => e.merge_key() == Some(k),
             };
             if let Some(last) = self.queue.iter_mut().rev().find(|e| about(e)) {
                 if last.merge_key() == Some(k) {
@@ -622,6 +649,10 @@ fn send(caller: &mut Option<Caller>, pipe: &str, edit: Edit, timeout: Duration) 
     }
     let outcome = match result {
         Ok(Response::Applied { version }) => Outcome::Done { edit, version: Some(version), ids: Vec::new() },
+        Ok(Response::EffectAdded { version, .. }) => Outcome::Done { edit, version: Some(version), ids: Vec::new() },
+        Ok(response @ (Response::EffectPresets(_) | Response::ChainPresets(_))) => {
+            Outcome::Reply { edit, response: Box::new(response) }
+        }
         Ok(Response::Added { ids, version }) => Outcome::Done { edit, version: Some(version), ids },
         // Pairing answers (a refusal too) go back to the screen they came from,
         // not to the toast rail: the screen polls, so a toast would repeat.
@@ -662,6 +693,20 @@ mod tests {
             param(4, 1, -6.0).command(),
             Command::SetParam { bus: confluence_api::BusRef::Id(4), param: 1, value: -6.0 }
         );
+    }
+
+    #[test]
+    fn a_knob_in_a_chain_names_its_effect() {
+        let turn = |key, value| Edit::SetFxParam { bus: 4, key, param: 1, value };
+        let mut o = Outbox::default();
+        o.push(turn(0, -1.0));
+        o.push(turn(3, -2.0)); // another effect: kept
+        o.push(turn(3, -3.0));
+        assert_eq!(o.len(), 2);
+        assert_eq!(turn(3, -3.0).command(), Command::SetParam { bus: BusRef::IdFx(4, 3), param: 1, value: -3.0 });
+        let insert = |source| Edit::Fx(Command::InsertEffect { bus: BusRef::Id(4), position: 0, source, key: None });
+        assert!(insert(EffectSource::Plugin { path: "x".into(), plugin_id: "x".into() }).is_slow());
+        assert!(!insert(EffectSource::Builtin { name: "tuner".into() }).is_slow(), "in order with the knobs");
     }
 
     #[test]

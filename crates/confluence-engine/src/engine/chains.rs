@@ -6,17 +6,18 @@
 //! before chains existed means by "the bus's plugin".
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use confluence_api::{
-    BusChain, BusRef, ChainEffect, Command, EffectSource, LoadedPlugin, PluginInfo, PluginStatus, Response, MAX_CHAIN,
+    meter_byte, BusChain, BusRef, ChainEffect, Command, EffectLevel, EffectSource, LoadedPlugin, PluginInfo,
+    PluginStatus, Response, MAX_CHAIN,
 };
 use confluence_core::processor::Processor;
 
 use super::{builtin, Engine, EngineError, PluginControl, PluginParts, RackState, SlotStats, EDIT_SAVE_INTERVAL};
 use crate::audio::AudioMsg;
-use crate::chain::{ChainOp, Effect};
+use crate::chain::{ChainOp, Effect, Watch};
 
 /// Largest plugin state chunk that is journaled. Below the protocol's frame
 /// limit: older engines read journal records of at most 1 MiB.
@@ -43,8 +44,8 @@ pub(super) enum EffectPlugin {
 pub(super) struct EffectSlot {
     pub key: u32,
     bypassed: bool,
-    /// Faults of this effect since it was loaded.
-    faults: Arc<AtomicU64>,
+    /// Its faults since it was loaded, and its level.
+    watch: Arc<Watch>,
     pub plugin: EffectPlugin,
 }
 
@@ -114,18 +115,18 @@ impl Engine {
         std::mem::take(&mut self.returned_processors)
     }
 
-    /// The audio half of an effect, and its fault counter.
+    /// The audio half of an effect, and what it reports.
     pub(super) fn audio_effect(
         &self,
         bus: u32,
         key: u32,
         processor: Option<Box<dyn Processor>>,
         latency: u32,
-    ) -> (Box<Effect>, Arc<AtomicU64>) {
-        let faults = Arc::new(AtomicU64::new(0));
+    ) -> (Box<Effect>, Arc<Watch>) {
+        let watch = Arc::new(Watch::default());
         let longest = (self.cfg.sample_rate * MAX_DRY_DELAY_S) as usize;
         let channels = self.bus_place(bus).map_or(0, |(_, n)| n as usize);
-        (Box::new(Effect::new(key, processor, faults.clone(), (latency as usize).min(longest), channels)), faults)
+        (Box::new(Effect::new(key, processor, watch.clone(), (latency as usize).min(longest), channels)), watch)
     }
 
     fn send_chain(&mut self, bus: u32, op: ChainOp, at_once: bool) -> Result<(), EngineError> {
@@ -193,10 +194,10 @@ impl Engine {
             (Some(key), _) => key,
         };
         let i = self.effect_index(bus, key).ok_or(EngineError::NoEffect(bus, key))?;
-        let (effect, faults) = self.audio_effect(bus, key, processor, latency);
+        let (effect, watch) = self.audio_effect(bus, key, processor, latency);
         self.send_chain(bus, ChainOp::Replace(effect), true)?;
         if let Some(c) = self.chains.get_mut(&bus) {
-            c.effects[i] = EffectSlot { key, bypassed: false, faults, plugin };
+            c.effects[i] = EffectSlot { key, bypassed: false, watch, plugin };
         }
         self.effect_gone(bus, key);
         self.rack_changed(bus, true);
@@ -251,10 +252,10 @@ impl Engine {
             return Err(EngineError::EffectKey(bus, key));
         }
         let at = (position as usize).min(len);
-        let (effect, faults) = self.audio_effect(bus, key, processor, latency);
+        let (effect, watch) = self.audio_effect(bus, key, processor, latency);
         self.send_chain(bus, ChainOp::Insert { effect, position: at }, at_once)?;
         let chain = self.chains.entry(bus).or_default();
-        chain.effects.insert(at, EffectSlot { key, bypassed: false, faults, plugin });
+        chain.effects.insert(at, EffectSlot { key, bypassed: false, watch, plugin });
         chain.next_key = chain.next_key.max(key.saturating_add(1));
         self.rack_changed(bus, true);
         // Its latency changes every path through the bus.
@@ -439,6 +440,17 @@ impl Engine {
         })
     }
 
+    /// How loud each effect was since the last call, for the buses that run
+    /// more than one.
+    pub fn effect_levels(&self) -> Vec<EffectLevel> {
+        let level = |bus: u32, e: &EffectSlot| {
+            let peak = meter_byte(20.0 * e.watch.take_peak().max(1e-9).log10());
+            EffectLevel { bus, key: e.key, peak }
+        };
+        let chains = self.chains.iter().filter(|(_, c)| c.effects.len() > 1);
+        chains.flat_map(|(bus, c)| c.effects.iter().map(|e| level(*bus, e))).collect()
+    }
+
     /// The first effect of each bus that has one, sorted by bus id.
     pub fn bus_plugins(&mut self) -> Vec<LoadedPlugin> {
         self.bus_chains().into_iter().filter_map(|c| c.effects.into_iter().next()).map(|e| e.plugin).collect()
@@ -455,7 +467,7 @@ impl Engine {
                 plugin: match &mut e.plugin {
                     EffectPlugin::Loaded(control) => {
                         control.poll();
-                        let faulted = e.faults.load(Ordering::Relaxed) > 0;
+                        let faulted = e.watch.faults.load(Ordering::Relaxed) > 0;
                         LoadedPlugin {
                             bus,
                             info: control.info(),

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use confluence_api::{Capability, Change, EngineStatus, Event, MeterFrame, SlotHealth, State};
+use confluence_api::{Capability, Change, EffectLevel, EngineStatus, Event, MeterFrame, SlotHealth, State};
 
 use crate::Subscription;
 
@@ -113,6 +113,8 @@ pub struct StoreView {
     pub snapshots: u64,
     /// The latest meter levels (only when following with meters).
     pub meters: Option<MeterFrame>,
+    /// The latest levels inside the chains of more than one effect.
+    pub effect_levels: Vec<EffectLevel>,
     /// What the engine said it can do at the last connection (its Welcome).
     pub capabilities: Vec<Capability>,
 }
@@ -148,6 +150,7 @@ impl Store {
                 last_event: None,
                 snapshots: 0,
                 meters: None,
+                effect_levels: Vec::new(),
                 capabilities: Vec::new(),
             },
             history: Arc::default(),
@@ -199,6 +202,7 @@ impl Store {
                 }
             }
             Event::Meters(frame) => self.view.meters = Some(frame),
+            Event::EffectMeters(levels) => self.view.effect_levels = levels,
             Event::Telemetry { status, health } => {
                 let gap_pending = self.gap_pending;
                 self.with_history(|history| {
@@ -330,7 +334,7 @@ impl StateStore {
                         let what = match e {
                             Event::Telemetry { .. } => Update::Telemetry,
                             Event::Changed { .. } => Update::State,
-                            Event::Meters(_) => Update::Meters,
+                            Event::Meters(_) | Event::EffectMeters(_) => Update::Meters,
                         };
                         if store.event(e, Instant::now()).is_err() {
                             how = SessionEnd::Gap; // resubscribe for a fresh snapshot
