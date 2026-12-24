@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use confluence_core::meter::MeterBank;
 
+use crate::chain::{Chain, ChainOp, Effect, Io};
 use crate::soundboard::{DuckAudio, SoundClipEntry, SoundboardAudio};
 use crate::tap::TapSide;
 use confluence_core::bridge::{InputEngineSide, OutputEngineSide};
@@ -17,7 +18,6 @@ use confluence_core::clock::{RateEstimator, DEFAULT_RATE_BANDWIDTH_HZ};
 use confluence_core::mailbox::{Receiver, Sender};
 use confluence_core::matrix::MatrixRouter;
 use confluence_core::plan::{PlanRunner, Step};
-use confluence_core::processor::{BusIo, Processor};
 
 /// Maximum soft input plus soft output slots the audio side can hold.
 pub const MAX_SLOTS: usize = 64;
@@ -66,14 +66,10 @@ pub(crate) struct BusEntry {
     pub first_send: usize,
     pub first_return: usize,
     pub channels: usize,
-    /// `None`: a summing bus (returns = sends).
-    pub processor: Option<Box<dyn Processor>>,
-    /// Faults of its processor (a panic or a processing error).
+    /// Its effects; without any it is a summing bus (returns = sends).
+    pub chain: Chain,
+    /// Faults of all its effects, ever.
     pub faults: Arc<AtomicU64>,
-    /// The processor faulted: it is not called again until replaced.
-    pub faulted: bool,
-    /// Pass nothing, even without a processor (a plugin that failed to load).
-    pub silent: bool,
     /// A rack that moved out of a scene: its inputs are muted and it keeps
     /// running until its output is silent (or its timeout cuts it).
     pub draining: bool,
@@ -89,23 +85,14 @@ pub(crate) struct BusEntry {
 }
 
 impl BusEntry {
-    fn run(&mut self, sends: &PlanarBuffer, returns: &mut PlanarBuffer) {
-        let (fs, fr, ch) = (self.first_send, self.first_return, self.channels);
-        if self.suspended || self.faulted || self.silent {
-            BusIo::new(sends, fs, returns, fr, ch).silence();
-            return;
-        }
-        let Some(p) = self.processor.as_mut() else {
-            BusIo::new(sends, fs, returns, fr, ch).passthrough();
-            return;
-        };
-        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            p.process(BusIo::new(sends, fs, &mut *returns, fr, ch))
-        }));
-        if !matches!(ran, Ok(Ok(()))) {
-            BusIo::new(sends, fs, returns, fr, ch).silence();
-            self.faults.fetch_add(1, Ordering::Relaxed);
-            self.faulted = true;
+    fn run(&mut self, sends: &PlanarBuffer, returns: &mut PlanarBuffer, give_back: &mut impl FnMut(Box<Effect>)) {
+        let (first_send, first_return, channels) = (self.first_send, self.first_return, self.channels);
+        let mut io = Io { sends, first_send, returns, first_return, channels };
+        if self.suspended {
+            io.bus().silence();
+            self.chain.idle(give_back);
+        } else {
+            self.chain.run(io, &self.faults, give_back);
         }
     }
 
@@ -163,14 +150,12 @@ pub(crate) enum AudioMsg {
     AddOutput(Box<OutputEntry>),
     AddStrict(Box<StrictEntry>),
     AddBus(Box<BusEntry>),
-    /// Replace a bus's processor; the old one is stopped and returned.
-    SetProcessor {
+    /// Change a bus's chain; an effect that leaves it is stopped and returned.
+    /// `at_once`: no fade when the bus has no other effect.
+    Chain {
         bus: u32,
-        processor: Option<Box<dyn Processor>>,
-    },
-    SetSilent {
-        bus: u32,
-        silent: bool,
+        op: ChainOp,
+        at_once: bool,
     },
     Remove(u32),
     /// The channels to meter from now on; the previous ranges are returned.
@@ -181,7 +166,7 @@ pub(crate) enum AudioMsg {
     RemoveTap(u32),
     /// Replace the delay compensation; the old one is returned.
     SetDelays(Box<DelayBank>),
-    /// A short MIDI message for a bus's processor (held notes, patch persist).
+    /// A short MIDI message for a bus's effects (held notes, patch persist).
     Midi {
         bus: u32,
         bytes: [u8; 3],
@@ -218,7 +203,7 @@ pub(crate) enum Returned {
     Output(Box<OutputEntry>),
     Strict(Box<StrictEntry>),
     Bus(Box<BusEntry>),
-    Processor(Box<dyn Processor>),
+    Effect(Box<Effect>),
     MeterRanges(Box<MeterRanges>),
     Tap(Box<dyn TapSide>),
     Delays(Box<DelayBank>),
@@ -419,7 +404,7 @@ impl AudioEngine {
                                     outputs.channel_mut(ch).fill(0.0);
                                 }
                             }
-                            b.run(outputs, inputs);
+                            b.run(outputs, inputs, &mut |e| give_back(returns, Returned::Effect(e)));
                             if b.draining {
                                 let frames = outputs.frames();
                                 if b.drain_block(
@@ -503,25 +488,20 @@ impl AudioEngine {
                         self.give_back(Returned::Bus(e));
                     }
                 }
-                AudioMsg::SetProcessor { bus, processor } => {
-                    if let Some(b) = self.buses.iter_mut().find(|b| b.id == bus) {
-                        let old = std::mem::replace(&mut b.processor, processor);
-                        b.faulted = false;
-                        b.draining = false;
-                        b.suspended = false;
-                        b.drain_frames = 0;
-                        b.silent_frames = 0;
-                        if let Some(mut old) = old {
-                            old.stop();
-                            self.give_back(Returned::Processor(old));
+                AudioMsg::Chain { bus, op, at_once } => {
+                    let Self { buses, returns, .. } = self;
+                    if let Some(b) = buses.iter_mut().find(|b| b.id == bus) {
+                        // A new effect wakes a rack the scene left; the control
+                        // side drains it again if nothing feeds it.
+                        if matches!(op, ChainOp::Insert { .. } | ChainOp::Replace(_) | ChainOp::Remove { .. }) {
+                            b.draining = false;
+                            b.suspended = false;
+                            b.drain_frames = 0;
+                            b.silent_frames = 0;
                         }
-                    } else if let Some(p) = processor {
-                        self.give_back(Returned::Processor(p));
-                    }
-                }
-                AudioMsg::SetSilent { bus, silent } => {
-                    if let Some(b) = self.buses.iter_mut().find(|b| b.id == bus) {
-                        b.silent = silent;
+                        b.chain.change(op, at_once, &mut |e| give_back(returns, Returned::Effect(e)));
+                    } else if let ChainOp::Insert { effect, .. } | ChainOp::Replace(effect) = op {
+                        give_back(returns, Returned::Effect(effect));
                     }
                 }
                 AudioMsg::SetMeterRanges(r) => {
@@ -535,20 +515,9 @@ impl AudioEngine {
                 }
                 AudioMsg::Midi { bus, bytes } => {
                     // Held notes keep reaching a draining (or suspended) rack:
-                    // its processor is still there to take the note-off.
+                    // its effects are still there to take the note-off.
                     if let Some(b) = self.buses.iter_mut().find(|b| b.id == bus) {
-                        // A faulted plugin is not called at all, as for audio.
-                        if !b.faulted {
-                            if let Some(p) = b.processor.as_mut() {
-                                // A plugin that panics on MIDI faults like one
-                                // that panics on audio: it is not called again.
-                                let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.midi(&bytes)));
-                                if ran.is_err() {
-                                    b.faults.fetch_add(1, Ordering::Relaxed);
-                                    b.faulted = true;
-                                }
-                            }
-                        }
+                        b.chain.midi(&bytes, &b.faults);
                     }
                 }
                 AudioMsg::DrainBus(bus) => {
@@ -606,9 +575,7 @@ impl AudioEngine {
                 AudioMsg::Remove(id) => {
                     if let Some(i) = self.buses.iter().position(|e| e.id == id) {
                         let mut e = self.buses.swap_remove(i);
-                        if let Some(p) = e.processor.as_mut() {
-                            p.stop();
-                        }
+                        e.chain.stop();
                         for ch in e.first_return..e.first_return + e.channels {
                             self.inputs.channel_mut(ch).fill(0.0);
                         }
@@ -640,11 +607,15 @@ impl AudioEngine {
     }
 
     fn give_back(&mut self, r: Returned) {
-        if let Err(r) = self.returns.try_send(r) {
-            // The return queue is sized for every slot plus every message in
-            // flight, so this cannot happen; leaking beats freeing here.
-            std::mem::forget(r);
-        }
+        give_back(&mut self.returns, r);
+    }
+}
+
+fn give_back(returns: &mut Sender<Returned>, r: Returned) {
+    if let Err(r) = returns.try_send(r) {
+        // The return queue is sized for every slot plus every message in
+        // flight, so this cannot happen; leaking beats freeing here.
+        std::mem::forget(r);
     }
 }
 
@@ -663,7 +634,7 @@ impl Delay {
         self.buf.len()
     }
 
-    fn process(&mut self, x: &mut [f32]) {
+    pub(crate) fn process(&mut self, x: &mut [f32]) {
         for v in x {
             // What comes out is what went in `buf.len()` frames ago.
             std::mem::swap(&mut self.buf[self.at], v);

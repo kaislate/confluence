@@ -247,13 +247,13 @@ fn a_full_return_mailbox_does_not_allocate() {
     let pad = engine.soundboard_pads()[0].clone();
     // Reloading the same pad returns the old PCM every block; the returns are
     // never taken (no tick), so the queue fills and further ones are forgotten.
-    for n in 0..600 {
+    for n in 0..1200 {
         engine.handle(&Command::LoadSoundClip { pad: Box::new(pad.clone()) });
         audio.process_block(n as f64 * 0.005);
     }
     for n in 0..10 {
         engine.handle(&Command::LoadSoundClip { pad: Box::new(pad.clone()) });
-        assert_no_alloc(|| audio.process_block(3.0 + n as f64 * 0.005));
+        assert_no_alloc(|| audio.process_block(6.0 + n as f64 * 0.005));
     }
 }
 
@@ -301,4 +301,59 @@ fn drain_bookkeeping_does_not_allocate() {
             audio.process_block(n as f64 * 0.005);
         }
     });
+}
+
+/// Everything that can happen to a chain while it plays: effects joining,
+/// moving, bypassed, replaced and leaving, all of them real built-ins, and a
+/// rack drained with changes still waiting.
+#[test]
+fn chain_changes_do_not_allocate() {
+    use confluence_api::{BusRef, EffectSource, Response};
+
+    let mut cfg = EngineConfig::new(48_000.0, 256);
+    cfg.max_inputs = 16;
+    cfg.max_outputs = 16;
+    let (mut engine, mut audio) = Engine::new(cfg);
+    let bus = engine
+        .add_bus(&BusSpec { name: "Chain".into(), channels: 2, first_input: Some(8), first_output: Some(8) })
+        .unwrap();
+    engine.handle(&Command::SetPoint { input: 0, output: 8, gain_db: 0.0, mute: false, invert: false });
+    let id = BusRef::Id(bus);
+    let insert = |position, name: &str| Command::InsertEffect {
+        bus: id,
+        position,
+        source: EffectSource::Builtin { name: name.into() },
+        key: None,
+    };
+    let fx = |key| BusRef::IdFx(bus, key);
+    let steps: Vec<Vec<Command>> = vec![
+        vec![insert(0, "limiter"), insert(1, "equalizer"), insert(2, "prism-shifter"), insert(3, "drive")],
+        vec![Command::MoveEffect { bus: fx(0), position: 3 }],
+        vec![Command::SetEffectBypass { bus: fx(0), bypass: true }],
+        vec![Command::LoadBuiltin { bus: fx(1), name: "compressor".into() }],
+        vec![Command::SetEffectBypass { bus: fx(0), bypass: false }, Command::UnloadPlugin { bus: fx(2) }],
+        // Muted: the rack drains while a change waits for its fade.
+        vec![
+            Command::MoveEffect { bus: fx(3), position: 0 },
+            Command::SetPoint { input: 0, output: 8, gain_db: 0.0, mute: true, invert: false },
+        ],
+        vec![Command::ClearChain { bus: id }, insert(0, "tremolo"), insert(1, "chorus")],
+    ];
+    let mut n = 0;
+    for step in steps {
+        for c in &step {
+            let r = engine.handle(c);
+            assert!(!matches!(r, Response::Error(_)), "{c:?}: {r:?}");
+        }
+        engine.tick();
+        assert_no_alloc(|| {
+            for _ in 0..60 {
+                audio.process_block(n as f64 * 0.005);
+                n += 1;
+            }
+        });
+    }
+    engine.tick();
+    // Compressor's predecessor, the shifter, and the four cleared or replaced.
+    assert_eq!(engine.take_returned_processors().len(), 5);
 }

@@ -434,6 +434,7 @@ mod tests {
             scriptlet_chain: Vec::new(),
             tail: Default::default(),
             soundboard: Default::default(),
+            bus_chains: Vec::new(),
         }
     }
 

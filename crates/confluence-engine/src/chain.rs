@@ -1,0 +1,365 @@
+//! The real-time half of an insert bus's effect chain: up to [`MAX_CHAIN`]
+//! processors run in order, each with a bypass that crossfades to the dry
+//! signal. The dry signal is delayed by the effect's latency, so a bypass
+//! never shifts the sound in time, and a bypassed effect keeps running, so it
+//! comes back without a jump.
+//!
+//! A change of the chain's order or contents while it plays fades the bus out,
+//! is made in silence, and fades back in once the sound still inside the
+//! effects (their latency) has passed. Nothing here allocates, locks or frees:
+//! effects are built on the control side and go back there.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use confluence_api::MAX_CHAIN;
+use confluence_core::buffer::PlanarBuffer;
+use confluence_core::processor::{BusIo, Processor};
+
+use crate::audio::Delay;
+
+/// How long a bypass crossfade, and each half of the fade around a change of
+/// the chain, takes.
+pub(crate) const FADE_S: f64 = 0.01;
+
+/// Longest wait for old sound to leave the effects after a change.
+const MAX_HOLD_S: f64 = 0.5;
+
+/// Most changes waiting for a fade-out. Past it they are all made at once: a
+/// click is better than losing one.
+const MAX_PENDING: usize = 64;
+
+/// Where a block comes from and goes to.
+pub(crate) struct Io<'a> {
+    pub sends: &'a PlanarBuffer,
+    pub first_send: usize,
+    pub returns: &'a mut PlanarBuffer,
+    pub first_return: usize,
+    pub channels: usize,
+}
+
+impl Io<'_> {
+    pub(crate) fn bus(&mut self) -> BusIo<'_> {
+        BusIo::new(self.sends, self.first_send, self.returns, self.first_return, self.channels)
+    }
+}
+
+/// One effect on the audio side.
+pub(crate) struct Effect {
+    pub key: u32,
+    /// `None`: an effect that could not be loaded. It passes silence.
+    pub processor: Option<Box<dyn Processor>>,
+    /// Faults of this effect (a panic or a processing error).
+    faults: Arc<AtomicU64>,
+    /// It faulted: it is not called again, and passes silence.
+    faulted: bool,
+    bypass: bool,
+    /// Where the bypass crossfade is: 1 the effect, 0 the dry signal.
+    wet: f32,
+    latency: usize,
+    /// Per channel, the dry signal's delay (empty without latency).
+    dry: Vec<Delay>,
+}
+
+impl Effect {
+    pub(crate) fn new(
+        key: u32,
+        processor: Option<Box<dyn Processor>>,
+        faults: Arc<AtomicU64>,
+        latency: usize,
+        channels: usize,
+    ) -> Effect {
+        let dry = if latency > 0 { (0..channels).map(|_| Delay::new(latency)).collect() } else { Vec::new() };
+        Effect { key, processor, faults, faulted: false, bypass: false, wet: 1.0, latency, dry }
+    }
+
+    fn fault(&mut self, bus_faults: &AtomicU64) {
+        self.faults.fetch_add(1, Ordering::Relaxed);
+        bus_faults.fetch_add(1, Ordering::Relaxed);
+        self.faulted = true;
+    }
+
+    /// Runs the processor; silence without a working one, so a bad effect
+    /// never lets the untreated signal through.
+    fn run(&mut self, io: &mut Io<'_>, bus_faults: &AtomicU64) {
+        let Some(p) = self.processor.as_mut().filter(|_| !self.faulted) else {
+            io.bus().silence();
+            return;
+        };
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.process(io.bus())));
+        if !matches!(ran, Ok(Ok(()))) {
+            io.bus().silence();
+            self.fault(bus_faults);
+        }
+    }
+
+    fn wet_target(&self) -> f32 {
+        if self.bypass {
+            0.0
+        } else {
+            1.0
+        }
+    }
+}
+
+/// A change of a chain.
+pub(crate) enum ChainOp {
+    Insert {
+        effect: Box<Effect>,
+        position: usize,
+    },
+    /// Takes the place of the effect with the same key, or joins as the first.
+    Replace(Box<Effect>),
+    Remove {
+        key: u32,
+    },
+    Move {
+        key: u32,
+        position: usize,
+    },
+    Bypass {
+        key: u32,
+        bypass: bool,
+    },
+}
+
+pub(crate) struct Chain {
+    // Effects stay boxed: they arrive in a Box, and unboxing them would free
+    // that allocation here on the audio thread.
+    #[allow(clippy::vec_box)]
+    effects: Vec<Box<Effect>>,
+    /// Changes waiting for the bus to be silent.
+    pending: Vec<ChainOp>,
+    /// The signal between effects, and the one being written.
+    work: PlanarBuffer,
+    next: PlanarBuffer,
+    /// The dry signal of the effect being run.
+    dry: PlanarBuffer,
+    /// The bus's output gain in the fade around a change.
+    gain: f32,
+    /// Frames to stay silent after a change.
+    hold: usize,
+    max_hold: usize,
+    /// Gain per frame of every fade.
+    step: f32,
+    /// It has played: changes can be heard from now on.
+    playing: bool,
+}
+
+impl Chain {
+    pub(crate) fn new(first: Option<Box<Effect>>, channels: usize, block: usize, rate: f64) -> Chain {
+        let mut effects = Vec::with_capacity(MAX_CHAIN);
+        effects.extend(first);
+        Chain {
+            effects,
+            pending: Vec::with_capacity(MAX_PENDING),
+            work: PlanarBuffer::new(channels, block),
+            next: PlanarBuffer::new(channels, block),
+            dry: PlanarBuffer::new(channels, block),
+            gain: 1.0,
+            hold: 0,
+            max_hold: (rate * MAX_HOLD_S) as usize,
+            step: (1.0 / (rate * FADE_S)) as f32,
+            playing: false,
+        }
+    }
+
+    /// The effects, for the control side once the bus came back.
+    pub(crate) fn take_processors(&mut self) -> Vec<Box<dyn Processor>> {
+        let waiting = self.pending.drain(..).filter_map(|op| match op {
+            ChainOp::Insert { effect, .. } | ChainOp::Replace(effect) => Some(effect),
+            _ => None,
+        });
+        self.effects.drain(..).chain(waiting).filter_map(|e| e.processor).collect()
+    }
+
+    /// Stops every processor (the bus is being removed).
+    pub(crate) fn stop(&mut self) {
+        for e in &mut self.effects {
+            if let Some(p) = e.processor.as_mut() {
+                p.stop();
+            }
+        }
+    }
+
+    /// Takes a change in: a bypass starts its crossfade, anything else waits
+    /// for a fade-out. `at_once` changes a bus with one effect (or none) right
+    /// away, and so does a chain nobody hears. Effects no longer in the chain
+    /// go to `give_back`.
+    pub(crate) fn change(&mut self, op: ChainOp, at_once: bool, give_back: &mut impl FnMut(Box<Effect>)) {
+        if !self.playing || self.pending.len() == MAX_PENDING {
+            self.settle(give_back);
+            self.apply(op, give_back);
+            return;
+        }
+        if self.pending.is_empty() {
+            let alone = match &op {
+                ChainOp::Bypass { key, bypass } => {
+                    if let Some(e) = self.effects.iter_mut().find(|e| e.key == *key) {
+                        e.bypass = *bypass;
+                    }
+                    return;
+                }
+                ChainOp::Insert { .. } => self.effects.is_empty(),
+                ChainOp::Replace(_) | ChainOp::Remove { .. } => self.effects.len() <= 1,
+                ChainOp::Move { .. } => false,
+            };
+            if at_once && alone {
+                self.apply(op, give_back);
+                return;
+            }
+        }
+        self.pending.push(op);
+    }
+
+    /// Makes every waiting change now and ends all fades.
+    fn settle(&mut self, give_back: &mut impl FnMut(Box<Effect>)) {
+        self.apply_pending(give_back);
+        self.gain = 1.0;
+        self.hold = 0;
+        for e in &mut self.effects {
+            e.wet = e.wet_target();
+        }
+    }
+
+    fn apply_pending(&mut self, give_back: &mut impl FnMut(Box<Effect>)) {
+        // Taken out so `apply` can borrow the chain; an empty Vec holds no
+        // allocation, and this one is put back.
+        let mut pending = std::mem::take(&mut self.pending);
+        for op in pending.drain(..) {
+            self.apply(op, give_back);
+        }
+        self.pending = pending;
+    }
+
+    /// Makes one change. Only for a silent (or unheard) chain, or a bus that
+    /// has always switched at once.
+    fn apply(&mut self, op: ChainOp, give_back: &mut impl FnMut(Box<Effect>)) {
+        match op {
+            ChainOp::Insert { effect, position } => {
+                if self.effects.len() < self.effects.capacity() {
+                    let at = position.min(self.effects.len());
+                    self.effects.insert(at, effect);
+                } else {
+                    give_back(effect);
+                }
+            }
+            ChainOp::Replace(effect) => match self.effects.iter_mut().find(|e| e.key == effect.key) {
+                Some(e) => {
+                    let mut old = std::mem::replace(e, effect);
+                    if let Some(p) = old.processor.as_mut() {
+                        p.stop();
+                    }
+                    give_back(old);
+                }
+                None => self.apply(ChainOp::Insert { effect, position: 0 }, give_back),
+            },
+            ChainOp::Remove { key } => {
+                if let Some(i) = self.effects.iter().position(|e| e.key == key) {
+                    let mut old = self.effects.remove(i);
+                    if let Some(p) = old.processor.as_mut() {
+                        p.stop();
+                    }
+                    give_back(old);
+                }
+            }
+            ChainOp::Move { key, position } => {
+                if let Some(i) = self.effects.iter().position(|e| e.key == key) {
+                    let e = self.effects.remove(i);
+                    self.effects.insert(position.min(self.effects.len()), e);
+                }
+            }
+            ChainOp::Bypass { key, bypass } => {
+                if let Some(e) = self.effects.iter_mut().find(|e| e.key == key) {
+                    e.bypass = bypass;
+                    e.wet = e.wet_target();
+                }
+            }
+        }
+    }
+
+    /// The bus is not processing: nobody hears a change, so make them all.
+    pub(crate) fn idle(&mut self, give_back: &mut impl FnMut(Box<Effect>)) {
+        self.settle(give_back);
+        self.playing = false;
+    }
+
+    /// A MIDI message, for every effect. One that panics on it faults like one
+    /// that panics on audio.
+    pub(crate) fn midi(&mut self, bytes: &[u8], bus_faults: &AtomicU64) {
+        for e in &mut self.effects {
+            let Some(p) = e.processor.as_mut().filter(|_| !e.faulted) else { continue };
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.midi(bytes))).is_err() {
+                e.fault(bus_faults);
+            }
+        }
+    }
+
+    /// One block, from the bus's sends to its returns.
+    pub(crate) fn run(&mut self, mut io: Io<'_>, bus_faults: &AtomicU64, give_back: &mut impl FnMut(Box<Effect>)) {
+        self.playing = true;
+        if self.gain == 0.0 && !self.pending.is_empty() {
+            self.apply_pending(give_back);
+            let latency: usize = self.effects.iter().map(|e| e.latency).sum();
+            self.hold = latency.min(self.max_hold);
+        }
+        let steady = self.pending.is_empty() && self.gain == 1.0;
+        match self.effects.as_mut_slice() {
+            [] if steady => return io.bus().passthrough(),
+            // The usual bus: one effect straight from sends to returns.
+            [e] if steady && !e.bypass && e.wet == 1.0 && e.dry.is_empty() => return e.run(&mut io, bus_faults),
+            _ => {}
+        }
+        let mut bus = io.bus();
+        let (channels, frames) = (bus.channels(), bus.frames());
+        for b in [&mut self.work, &mut self.next, &mut self.dry] {
+            b.set_frames(frames);
+        }
+        for c in 0..channels {
+            self.work.channel_mut(c).copy_from_slice(bus.send(c));
+        }
+        for e in &mut self.effects {
+            for (c, line) in e.dry.iter_mut().enumerate().take(channels) {
+                let d = self.dry.channel_mut(c);
+                d.copy_from_slice(self.work.channel(c));
+                line.process(d);
+            }
+            let (sends, returns) = (&self.work, &mut self.next);
+            e.run(&mut Io { sends, first_send: 0, returns, first_return: 0, channels }, bus_faults);
+            let target = e.wet_target();
+            if e.wet != 1.0 || target != 1.0 {
+                let dry = if e.dry.is_empty() { &self.work } else { &self.dry };
+                let mut end = e.wet;
+                for c in 0..channels {
+                    end = e.wet;
+                    for (y, x) in self.next.channel_mut(c).iter_mut().zip(dry.channel(c)) {
+                        end = toward(end, target, self.step);
+                        // Fully dry: the effect's own output (even a NaN) is out.
+                        *y = if end == 0.0 { *x } else { *x + (*y - *x) * end };
+                    }
+                }
+                e.wet = end;
+            }
+            std::mem::swap(&mut self.work, &mut self.next);
+        }
+        let target = if self.pending.is_empty() && self.hold == 0 { 1.0 } else { 0.0 };
+        let mut end = self.gain;
+        for c in 0..channels {
+            end = self.gain;
+            for (y, x) in bus.ret(c).iter_mut().zip(self.work.channel(c)) {
+                end = toward(end, target, self.step);
+                *y = if end == 0.0 { 0.0 } else { *x * end };
+            }
+        }
+        self.gain = end;
+        self.hold = self.hold.saturating_sub(frames);
+    }
+}
+
+fn toward(x: f32, target: f32, step: f32) -> f32 {
+    if x < target {
+        (x + step).min(target)
+    } else {
+        (x - step).max(target)
+    }
+}
