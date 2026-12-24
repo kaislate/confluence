@@ -9,6 +9,8 @@ use eframe::egui::{
 
 use crate::art;
 use crate::gear::paint::{self, alpha, mix};
+use crate::library::{kind_by_name, kind_of, Kind};
+use crate::photos;
 
 /// The ground every picture was made on.
 pub const NIGHT: Color32 = Color32::from_rgb(0x0b, 0x0c, 0x11);
@@ -16,40 +18,63 @@ pub const NIGHT: Color32 = Color32::from_rgb(0x0b, 0x0c, 0x11);
 /// How many pictures are decoded in one frame at most.
 const A_FRAME: u32 = 2;
 
-/// An effect's picture. A plugin has its format's, in its maker's colour,
-/// under its own letters.
+/// An effect's picture. A plugin has its photo; until there is one, a picture
+/// of its kind in its maker's colour, under its own letters.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Portrait {
     pub art: &'static str,
     pub accent: Color32,
     pub letters: Option<String>,
+    /// What a plugin's photo is found by.
+    pub photo: Option<u128>,
 }
 
 impl Portrait {
     pub fn effect(e: &EffectInfo) -> Portrait {
         let accent = super::plan::plan(e.name).map_or(Color32::WHITE, |p| p.accent);
-        Portrait { art: art::effect_key(e.name).unwrap_or("plugin"), accent, letters: None }
+        Portrait { art: art::effect_key(e.name).unwrap_or("plugin"), accent, letters: None, photo: None }
     }
 
-    pub fn plugin(path: &str, name: &str, maker: &str) -> Portrait {
-        let path = path.to_ascii_lowercase();
-        let art = if path.ends_with(".clap") {
-            "plugin-clap"
-        } else if path.contains(".vst3") {
-            "plugin-vst3"
-        } else {
-            "plugin"
-        };
-        Portrait { art, accent: maker_color(maker), letters: Some(monogram(name)) }
+    /// The picture `art` in `accent`.
+    pub fn plain(art: &'static str, accent: Color32) -> Portrait {
+        Portrait { art, accent, letters: None, photo: None }
+    }
+
+    pub fn plugin(path: &str, id: &str, name: &str, maker: &str) -> Portrait {
+        Portrait {
+            art: stand_in(kind_by_name(name), path),
+            accent: maker_color(maker),
+            letters: Some(monogram(name)),
+            photo: Some(confluence_api::photo_key(path, id)),
+        }
+    }
+
+    /// As the plugin library shows it, in its own colour for the maker.
+    pub fn listed(one: &confluence_api::LibraryPlugin, accent: Color32) -> Portrait {
+        let letters = Some(monogram(&one.name));
+        Portrait { art: stand_in(kind_of(one), &one.path), accent, letters, photo: Some(photos::key_of(one)) }
     }
 
     /// What multiplies the picture.
     fn tint(&self) -> Color32 {
         if self.letters.is_some() {
-            mix(self.accent, Color32::WHITE, 0.10)
+            // The full colour: what is bright in the picture stays coloured.
+            let c = Hsva::from(self.accent);
+            Hsva { s: (c.s * 1.35).min(1.0), v: c.v * 0.94, ..c }.into()
         } else {
             Color32::WHITE
         }
+    }
+}
+
+/// The picture of its kind; one that says only the format when that is all
+/// there is to say.
+fn stand_in(kind: Kind, path: &str) -> &'static str {
+    let path = path.to_ascii_lowercase();
+    match kind {
+        Kind::Other if path.ends_with(".clap") => "plugin-clap",
+        Kind::Other if path.contains(".vst3") => "plugin-vst3",
+        kind => kind.art(),
     }
 }
 
@@ -249,16 +274,106 @@ pub struct Light {
     pub foot: f32,
     /// How near the picture is: 1 fills the pane, less leaves room at its foot.
     pub zoom: f32,
+    /// A photo is shown to its edges, over its own colours, not cropped.
+    pub whole: bool,
 }
 
 impl Light {
-    pub const FULL: Light = Light { power: 1.0, fade: 1.0, foot: 0.0, zoom: 1.0 };
+    pub const FULL: Light = Light { power: 1.0, fade: 1.0, foot: 0.0, zoom: 1.0, whole: false };
 }
 
 /// The picture on a dark pane over `r`.
 pub fn paint(p: &Painter, r: Rect, radius: f32, lean: &Lean, who: &Portrait, l: Light) {
     let ground = mix(NIGHT, who.accent, 0.05 * l.power.min(1.0));
     pane(p, r, radius, lean, None, |_| alpha(ground, l.fade));
+    let photo = who.photo.and_then(|key| {
+        let area = r.size() * Vec2::new(1.0, l.zoom) * lean.grow * p.ctx().pixels_per_point();
+        Some((key, photos::get(p.ctx(), key, area)?))
+    });
+    let covered = photo.map_or(0.0, |(_, s)| s.k);
+    if covered < 1.0 {
+        let art = who.photo.and_then(|key| photos::kind(p.ctx(), key)).filter(|k| *k != Kind::Other);
+        let who = Portrait { art: art.map_or(who.art, Kind::art), ..who.clone() };
+        // Its letters go before the photo is all there.
+        stand(p, r, radius, lean, &who, l, (1.0 - covered * 2.0).max(0.0));
+    }
+    if let Some((key, shown)) = photo {
+        let l = Light { fade: l.fade * covered, ..l };
+        hang(p, r, radius, lean, who.accent, key, shown, l);
+    }
+}
+
+/// How far the photo slides behind the glass, of its size.
+const SLIDE: f32 = 0.10;
+/// A crop that leaves less than this of a photo shows it whole instead.
+const CROP: f32 = 0.52;
+
+/// A plugin's photo in the pane `r`.
+#[allow(clippy::too_many_arguments)]
+fn hang(p: &Painter, r: Rect, radius: f32, lean: &Lean, accent: Color32, key: u128, shown: photos::Shown, l: Light) {
+    // Only lettering at its foot takes room from it.
+    let zoom = if l.foot > 0.0 { l.zoom } else { 1.0 };
+    let area = Rect::from_min_size(r.min, r.size() * Vec2::new(1.0, zoom));
+    let k = l.power.clamp(0.0, 1.0);
+    // A dark one is lit from behind, and nothing is brighter than it was.
+    let lit = |k: f32, dim: f32| Color32::from_gray((255.0 * (0.14 + 0.86 * k) * dim).min(255.0) as u8);
+    let (fit, fill) = {
+        let k = area.size() / shown.size;
+        (k.min_elem(), k.max_elem())
+    };
+    let whole = l.whole || (fit / fill < CROP && area.width() >= 90.0);
+    let foot = |q: Pos2| {
+        let y = (q.y - r.top()) / r.height();
+        let under = if zoom < 1.0 { ((area.bottom() - q.y) / (area.height() * 0.22)).clamp(0.0, 1.0) } else { 1.0 };
+        under * (1.0 - l.foot * ((y - 0.45) / 0.45).clamp(0.0, 1.0))
+    };
+    if !whole {
+        let size = shown.size * fill * (1.0 + SLIDE);
+        // More of its head than of its foot: that is where the name is.
+        let spare = size - area.size();
+        let seen = Rect::from_min_size(area.min - spare * Vec2::new(0.5, 0.38), size);
+        let slide = lean.turn * -0.5 * SLIDE;
+        let uv = |q: Pos2| (((q - seen.min) / seen.size()) + slide).to_pos2();
+        let tint = lit(k, shown.dim);
+        pane(p, r, radius, lean, Some((shown.texture, &uv)), |q| {
+            let d = (q - area.center()) / (area.size() * 0.5);
+            let edge = (d.x.abs().max(d.y.abs()) - 0.55).max(0.0) / 0.45;
+            alpha(mix(tint, NIGHT, 0.42 * edge * edge), l.fade * foot(q))
+        });
+        return;
+    }
+    // Its own colours, deep and soft, fill what it leaves free.
+    if let Some(b) = photos::blurred(p.ctx(), key) {
+        let size = b.size * (r.size() / b.size).max_elem() * 1.25;
+        let seen = Rect::from_center_size(r.center(), size);
+        let slide = lean.turn * 0.3;
+        let uv = |q: Pos2| (((q - seen.min) / seen.size()) + slide).to_pos2();
+        let tint = mix(mix(lit(k, b.dim), accent, 0.25), Color32::BLACK, 0.52);
+        pane(p, r, radius, lean, Some((b.texture, &uv)), |q| {
+            let d = (q - r.center()) / (r.size() * 0.5);
+            let edge = (d.x * d.x + d.y * d.y).min(2.0) / 2.0;
+            alpha(mix(tint, NIGHT, 0.75 * edge), l.fade * foot(q))
+        });
+    }
+    let gap = (area.width().min(area.height()) * 0.055).clamp(2.0, 22.0);
+    let room = area.shrink(gap);
+    let size = shown.size * (room.size() / shown.size).min_elem();
+    let seen = Rect::from_center_size(room.center(), size);
+    let corner = (radius * 0.45).min(size.min_elem() * 0.08);
+    for k in 1..=4 {
+        let out = gap * 0.28 * k as f32;
+        let under = seen.expand(out).translate(Vec2::new(out * 0.2, out * 0.45)).intersect(r);
+        pane(p, under, corner + out, lean, None, |_| alpha(Color32::BLACK, 0.20 * l.fade));
+    }
+    let uv = |q: Pos2| ((q - seen.min) / seen.size()).to_pos2();
+    let tint = lit(k, 0.5 + 0.5 * shown.dim);
+    pane(p, seen, corner, lean, Some((shown.texture, &uv)), |_| alpha(tint, l.fade));
+    rim(p, seen, corner, lean, Stroke::new(1.0, alpha(mix(accent, Color32::WHITE, 0.2), 0.55 * l.fade * k)));
+}
+
+/// The picture that stands for it: a built-in's own, or a plugin's kind in its
+/// maker's colour under its letters (`letters` strong).
+fn stand(p: &Painter, r: Rect, radius: f32, lean: &Lean, who: &Portrait, l: Light, letters: f32) {
     // The picture covers the width, or the part of the height it may have.
     let h = (r.height() * l.zoom).max(r.width() / 1.6);
     let seen = Rect::from_min_size(Pos2::new(r.center().x - h * 0.8, r.top()), Vec2::new(h * 1.6, h));
@@ -281,21 +396,22 @@ pub fn paint(p: &Painter, r: Rect, radius: f32, lean: &Lean, who: &Portrait, l: 
         };
         pane(p, r, radius, lean, Some((t, &uv)), shade);
     }
-    if let Some(text) = &who.letters {
+    if let Some(text) = who.letters.as_ref().filter(|_| letters > 0.0) {
+        let fade = l.fade * letters;
         let c = lean.at(Pos2::new(r.center().x, r.top() + r.height() * l.zoom * 0.47), 16.0);
-        let size = (r.height() * l.zoom * 0.40).min(r.width() * 0.44).clamp(8.0, 120.0).round();
+        let size = (r.height() * l.zoom * 0.25).min(r.width() * 0.30).clamp(8.0, 120.0).round();
         let f = paint::font(p.ctx(), "label-bold", size);
-        let ink = mix(who.accent, Color32::WHITE, 0.72);
+        let ink = mix(who.accent, Color32::WHITE, 0.60);
         for (d, a) in [(size * 0.05, 0.55), (size * 0.09, 0.25)] {
             p.text(
                 c + Vec2::splat(d),
                 Align2::CENTER_CENTER,
                 text,
                 f.clone(),
-                Color32::from_black_alpha((a * l.fade * 255.0) as u8),
+                Color32::from_black_alpha((a * fade * 255.0) as u8),
             );
         }
-        p.text(c, Align2::CENTER_CENTER, text, f, alpha(ink, l.fade * (0.35 + 0.65 * k)));
+        p.text(c, Align2::CENTER_CENTER, text, f, alpha(ink, fade * (0.35 + 0.65 * k)));
     }
 }
 
@@ -328,8 +444,11 @@ mod tests {
         assert_eq!(["Pro Q", "ValhallaRoom", "surge", "", "3-Band EQ"].map(monogram), ["PQ", "VR", "S", "?", "3B"]);
         assert_eq!(maker_color("Fern"), maker_color("FERN"));
         assert_ne!(maker_color("Fern"), maker_color("Quartz"));
-        let p = Portrait::plugin("C:/x/Y.vst3/Contents/x86_64-win/Y.vst3", "Y", "Z");
-        assert_eq!((p.art, Portrait::plugin("a.clap", "", "").art), ("plugin-vst3", "plugin-clap"));
+        let path = "C:/x/Y.vst3/Contents/x86_64-win/Y.vst3";
+        let p = Portrait::plugin(path, "ID", "Y", "Z");
+        assert_eq!((p.art, Portrait::plugin("a.clap", "", "", "").art), ("plugin-vst3", "plugin-clap"));
+        assert_eq!(Portrait::plugin(path, "ID", "Big Room", "Z").art, "membrane-reverb", "the picture of its kind");
+        assert_eq!(p.photo, Some(confluence_api::photo_key(path, "ID")));
         for e in confluence_builtin::effects() {
             assert_eq!(Portrait::effect(e).art, e.name);
         }

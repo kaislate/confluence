@@ -14,7 +14,7 @@ pub(crate) enum WinEvent {
 
 #[cfg(windows)]
 mod imp {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::ffi::CString;
     use std::sync::OnceLock;
 
@@ -25,11 +25,12 @@ mod imp {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, RegisterClassW, SetForegroundWindow,
-        SetWindowLongPtrW, SetWindowPos, ShowWindow, CW_USEDEFAULT, GWLP_USERDATA, GWL_STYLE, SIZE_MINIMIZED,
-        SWP_NOMOVE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, WINDOW_STYLE, WM_CLOSE, WM_DPICHANGED, WM_SIZE,
-        WNDCLASSW, WS_CAPTION, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED,
-        WS_SYSMENU, WS_THICKFRAME,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GetSystemMetrics, GetWindowLongPtrW, RegisterClassW,
+        SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, CW_USEDEFAULT, GWLP_USERDATA, GWL_STYLE,
+        SIZE_MINIMIZED, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WINDOW_STYLE, WM_CLOSE,
+        WM_DPICHANGED, WM_SIZE, WNDCLASSW, WS_CAPTION, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
     };
 
     use super::WinEvent;
@@ -42,6 +43,37 @@ mod imp {
 
     thread_local! {
         static EVENTS: RefCell<Vec<WinEvent>> = const { RefCell::new(Vec::new()) };
+        /// Editors opened on this thread are for a photo, not for the user.
+        static HIDDEN: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// From now on, whether editors opened on this thread stay outside every
+    /// monitor and never take the keyboard.
+    pub(crate) fn out_of_sight(on: bool) {
+        HIDDEN.with(|h| h.set(on));
+    }
+
+    fn hidden() -> bool {
+        HIDDEN.with(Cell::get)
+    }
+
+    /// The rectangle round every monitor.
+    fn monitors() -> RECT {
+        // SAFETY: read-only queries.
+        let [x, y, w, h] = [SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN]
+            .map(|m| unsafe { GetSystemMetrics(m) });
+        RECT { left: x, top: y, right: x + w, bottom: y + h }
+    }
+
+    /// Where windows go that no one is to see.
+    pub(crate) fn hidden_corner() -> (i32, i32) {
+        let m = monitors();
+        (m.right + 200, m.top)
+    }
+
+    pub(crate) fn on_screen(r: &RECT) -> bool {
+        let m = monitors();
+        r.right > r.left && r.right > m.left && r.left < m.right && r.bottom > m.top && r.top < m.bottom
     }
 
     /// What the window procedures reported since the last call.
@@ -120,22 +152,29 @@ mod imp {
         unsafe {
             let style = WINDOW_STYLE(GetWindowLongPtrW(hwnd, GWL_STYLE) as u32);
             let _ = AdjustWindowRectExForDpi(&mut r, style, false, WS_EX_APPWINDOW, GetDpiForWindow(hwnd));
-            let _ = SetWindowPos(hwnd, None, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER);
+            let quiet = if hidden() { SWP_NOACTIVATE } else { Default::default() };
+            let flags = SWP_NOMOVE | SWP_NOZORDER | quiet;
+            let _ = SetWindowPos(hwnd, None, 0, 0, r.right - r.left, r.bottom - r.top, flags);
         }
     }
 
-    /// Opens a hidden top-level window for a plugin editor owned by the host
-    /// (VST3 attaches its view to it).
+    /// Opens a hidden top-level window for a plugin editor owned by the host.
     pub(crate) fn create_plugin_window(title: &str, plugin: u64) -> Result<HWND, String> {
+        let (look, style, (x, y)) = if hidden() {
+            (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, WS_POPUP | WS_CLIPCHILDREN, hidden_corner())
+        } else {
+            let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+            (WS_EX_APPWINDOW, style, (CW_USEDEFAULT, CW_USEDEFAULT))
+        };
         // SAFETY: a new top-level window on this thread.
         let hwnd = unsafe {
             CreateWindowExW(
-                WS_EX_APPWINDOW,
+                look,
                 class(),
                 &HSTRING::from(title),
-                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
+                style,
+                x,
+                y,
                 DEFAULT_SIZE.0 as i32,
                 DEFAULT_SIZE.1 as i32,
                 None,
@@ -154,6 +193,10 @@ mod imp {
     pub(crate) fn show_plugin_window(hwnd: HWND) {
         // SAFETY: our own window.
         unsafe {
+            if hidden() {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                return;
+            }
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
         }
@@ -188,26 +231,7 @@ mod imp {
         let gui = handle.get_extension::<PluginGui>().ok_or_else(|| format!("{name} has no editor"))?;
         let refused = || format!("{name}'s editor could not be opened");
         if gui.is_api_supported(&handle, win32(false)) {
-            // SAFETY: a new top-level window on this thread.
-            let hwnd = unsafe {
-                CreateWindowExW(
-                    WS_EX_APPWINDOW,
-                    class(),
-                    &HSTRING::from(title),
-                    WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
-                    CW_USEDEFAULT,
-                    CW_USEDEFAULT,
-                    DEFAULT_SIZE.0 as i32,
-                    DEFAULT_SIZE.1 as i32,
-                    None,
-                    None,
-                    GetModuleHandleW(None).ok().map(Into::into),
-                    None,
-                )
-            }
-            .map_err(|_| refused())?;
-            // SAFETY: our own window.
-            unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, id as isize) };
+            let hwnd = create_plugin_window(title, id).map_err(|_| refused())?;
             let fail = |why: String| {
                 // SAFETY: our own window.
                 let _ = unsafe { DestroyWindow(hwnd) };
@@ -217,7 +241,7 @@ mod imp {
             // SAFETY: valid window.
             let dpi = unsafe { GetDpiForWindow(hwnd) };
             let _ = gui.set_scale(&handle, f64::from(dpi.max(96)) / 96.0);
-            if gui.can_resize(&handle) {
+            if gui.can_resize(&handle) && !hidden() {
                 // SAFETY: our own window.
                 unsafe {
                     let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 | (WS_THICKFRAME | WS_MAXIMIZEBOX).0;
@@ -231,14 +255,11 @@ mod imp {
                 return Err(fail(refused()));
             }
             set_client_size(hwnd, size.width, size.height);
-            // SAFETY: our own window.
-            unsafe {
-                let _ = ShowWindow(hwnd, SW_SHOW);
-            }
+            show_plugin_window(hwnd);
             let _ = gui.show(&handle);
-            // SAFETY: as above.
-            unsafe {
-                let _ = SetForegroundWindow(hwnd);
+            if !hidden() {
+                // SAFETY: our own window.
+                let _ = unsafe { SetForegroundWindow(hwnd) };
             }
             Ok(Editor { hwnd: Some(hwnd) })
         } else if gui.is_api_supported(&handle, win32(true)) {
@@ -296,7 +317,15 @@ mod imp {
     pub(crate) fn plugin_visibility(editor: &Editor, show: bool) {
         if let Some(hwnd) = editor.hwnd {
             // SAFETY: our own window.
-            let _ = unsafe { ShowWindow(hwnd, if show { SW_SHOW } else { SW_HIDE }) };
+            let on = if hidden() { SW_SHOWNOACTIVATE } else { SW_SHOW };
+            let _ = unsafe { ShowWindow(hwnd, if show { on } else { SW_HIDE }) };
+        }
+    }
+
+    impl Editor {
+        /// The window it is in, if that is ours.
+        pub(crate) fn window(&self) -> Option<isize> {
+            self.hwnd.map(|h| h.0 as isize)
         }
     }
 
@@ -323,6 +352,12 @@ mod imp {
     use crate::host::Host;
 
     pub(crate) struct Editor;
+
+    impl Editor {
+        pub(crate) fn window(&self) -> Option<isize> {
+            None
+        }
+    }
 
     pub(crate) fn take_events() -> Vec<WinEvent> {
         Vec::new()

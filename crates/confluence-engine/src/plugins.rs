@@ -8,9 +8,7 @@ use std::path::{Path, PathBuf};
 #[cfg(not(windows))]
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
-#[cfg(not(windows))]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use confluence_api::PluginInfo;
 use serde::{Deserialize, Serialize};
@@ -70,37 +68,81 @@ fn read_all(mut r: Box<dyn Read + Send>) -> std::sync::mpsc::Receiver<String> {
 enum Ended {
     Exited(i32),
     TimedOut,
+    Stopped,
 }
 
 /// Runs `exe` with `args` (a scan process) and returns its stdout, or why it
 /// failed. A `gentle` one gives way to everything else on this computer.
 fn run_scan(exe: &Path, args: &[&std::ffi::OsStr], file: &Path, gentle: bool) -> Result<String, String> {
-    let (ended, out, err) = spawn_scan(exe, args, gentle)?;
-    let collect = |rx: std::sync::mpsc::Receiver<String>| rx.recv_timeout(OUTPUT_GRACE).unwrap_or_default();
+    let (ended, out, err) = spawn_scan(exe, args, gentle, SCAN_TIMEOUT, &|| false)?;
     match ended {
-        Ended::TimedOut => Err(format!("{} {TOO_SLOW}", file.display())),
+        Ended::TimedOut | Ended::Stopped => Err(format!("{} {TOO_SLOW}", file.display())),
         Ended::Exited(0) => Ok(collect(out)),
         Ended::Exited(SCAN_FAILED) => Err(collect(err).trim().to_string()),
         Ended::Exited(_) => Err(format!("{} crashed while loading; it was not loaded", file.display())),
     }
 }
 
+fn collect(rx: std::sync::mpsc::Receiver<String>) -> String {
+    rx.recv_timeout(OUTPUT_GRACE).unwrap_or_default()
+}
+
+/// Why a plugin has no photo.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotTaken {
+    /// The user stopped it.
+    Stopped,
+    Failed(String),
+}
+
+/// Has a helper process open plugin `id` of `file` out of sight and write its
+/// photo to `out`. The process is ended after `limit`, or once `stop` says so.
+pub fn photograph(
+    exe: &Path,
+    file: &Path,
+    id: &str,
+    out: &Path,
+    limit: Duration,
+    stop: &dyn Fn() -> bool,
+) -> Result<(), NotTaken> {
+    let args: [&std::ffi::OsStr; 6] =
+        ["--scan".as_ref(), file.as_os_str(), "--plugin".as_ref(), id.as_ref(), "--photo".as_ref(), out.as_os_str()];
+    let (ended, _, err) = spawn_scan(exe, &args, true, limit, stop).map_err(NotTaken::Failed)?;
+    match ended {
+        Ended::Stopped => Err(NotTaken::Stopped),
+        Ended::Exited(0) => Ok(()),
+        Ended::Exited(SCAN_FAILED) => Err(NotTaken::Failed(collect(err).trim().to_string())),
+        Ended::Exited(_) => Err(NotTaken::Failed("it crashed while its editor was opened".into())),
+        Ended::TimedOut => Err(NotTaken::Failed(format!("its editor was not ready in {} s", limit.as_secs().max(1)))),
+    }
+}
+
+/// How long until `stop` is asked again.
+const STOP_CHECK: Duration = Duration::from_millis(100);
+
 /// Starts a scan process inside a job that kills it if the engine ends
-/// (`win::spawn_in_job`), waits for it up to the scan timeout, and returns
+/// (`win::spawn_in_job`), waits for it up to `limit` or until `stop`, and returns
 /// how it ended with readers of its output.
 #[cfg(windows)]
 fn spawn_scan(
     exe: &Path,
     args: &[&std::ffi::OsStr],
     gentle: bool,
+    limit: Duration,
+    stop: &dyn Fn() -> bool,
 ) -> Result<(Ended, std::sync::mpsc::Receiver<String>, std::sync::mpsc::Receiver<String>), String> {
     let child = win::spawn_in_job(exe, args, gentle).map_err(|e| format!("{NOT_STARTED}: {e}"))?;
     let (out, err) = (read_all(Box::new(child.stdout)), read_all(Box::new(child.stderr)));
-    let ended = match child.process.wait(SCAN_TIMEOUT) {
-        Some(code) => Ended::Exited(code),
-        None => {
+    let deadline = Instant::now() + limit;
+    let ended = loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if let Some(code) = child.process.wait(left.min(STOP_CHECK)) {
+            break Ended::Exited(code);
+        }
+        let stopped = stop();
+        if stopped || left.is_zero() {
             child.process.kill();
-            Ended::TimedOut
+            break if stopped { Ended::Stopped } else { Ended::TimedOut };
         }
     };
     Ok((ended, out, err))
@@ -111,6 +153,8 @@ fn spawn_scan(
     exe: &Path,
     args: &[&std::ffi::OsStr],
     gentle: bool,
+    limit: Duration,
+    stop: &dyn Fn() -> bool,
 ) -> Result<(Ended, std::sync::mpsc::Receiver<String>, std::sync::mpsc::Receiver<String>), String> {
     let mut child = Command::new(exe)
         .args(args)
@@ -123,11 +167,11 @@ fn spawn_scan(
     let empty = || -> Box<dyn Read + Send> { Box::new(std::io::empty()) };
     let out = read_all(child.stdout.take().map(|o| Box::new(o) as Box<dyn Read + Send>).unwrap_or_else(empty));
     let err = read_all(child.stderr.take().map(|o| Box::new(o) as Box<dyn Read + Send>).unwrap_or_else(empty));
-    let deadline = Instant::now() + SCAN_TIMEOUT;
+    let deadline = Instant::now() + limit;
     let ended = loop {
         match child.try_wait() {
             Ok(Some(st)) => break Ended::Exited(st.code().unwrap_or(-1)),
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            Ok(None) if Instant::now() < deadline && !stop() => std::thread::sleep(Duration::from_millis(20)),
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -136,6 +180,14 @@ fn spawn_scan(
         }
     };
     Ok((ended, out, err))
+}
+
+/// Ends this process at once, whatever its other threads are doing.
+#[cfg(windows)]
+pub fn end_now() {
+    use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+    // SAFETY: the pseudo handle of this process.
+    let _ = unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }
 
 /// Scan processes created inside a kill-on-close job, so none outlives the

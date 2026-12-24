@@ -28,8 +28,8 @@ mod sheets;
 mod wall;
 
 pub use model::{
-    ago, groups, kept, kind_of, monogram, shelves, size_text, Chip, Group, Grouping, Kind, MakerColors, Query, Shelf,
-    ShelfKind,
+    ago, groups, kept, kind_by_name, kind_of, monogram, shelves, size_text, Chip, Group, Grouping, Kind, MakerColors,
+    Query, Shelf, ShelfKind,
 };
 pub use parts::{picture, sign};
 use wall::{Event, WallView};
@@ -82,6 +82,7 @@ enum Sheet {
     Options,
     Learn,
     Failed,
+    Photos,
 }
 
 #[derive(Default)]
@@ -109,6 +110,21 @@ pub struct LibraryUi {
     focus: Option<Id>,
     /// Asked to keep only what this chip holds.
     only: Option<Chip>,
+}
+
+/// The engine photographs the plugins in `paths`, or with none all that have
+/// no photo yet.
+fn take_photos(paths: Vec<String>) -> Action {
+    Action::Send(Edit::Library(Command::TakePhotos { paths }))
+}
+
+fn can_photograph(p: &LibraryPlugin) -> bool {
+    p.keep == Keep::Kept && matches!(p.scan, FileScan::Done(_))
+}
+
+/// How many kept plugins have no photo, and were not tried in vain.
+fn photos_missing(lib: &Library) -> usize {
+    lib.plugins.iter().flat_map(|p| p.without_photo()).filter(|p| p.missed.is_none()).count()
 }
 
 fn now_secs() -> u64 {
@@ -175,6 +191,35 @@ impl LibraryUi {
         }
     }
 
+    /// Takes over `lib` if only its photos are other ones: the wall, and a
+    /// stroke being painted on it, stay as they are.
+    fn only_photos(&mut self, lib: &mut Library) -> bool {
+        let Some(old) = &mut self.lib else { return false };
+        let (dir, revision) = (std::mem::take(&mut lib.photos_dir), lib.revision);
+        let photos: Vec<_> = lib.plugins.iter_mut().map(|p| std::mem::take(&mut p.photos)).collect();
+        old.photos_dir.clear();
+        old.revision = revision;
+        old.plugins.iter_mut().for_each(|p| p.photos.clear());
+        // What the stroke changed so far is not the engine's to know yet.
+        let mut painted = Vec::new();
+        for i in self.wall.painting() {
+            if let (Some(o), Some(p)) = (old.plugins.get(i), lib.plugins.get_mut(i)) {
+                painted.push((i, p.keep, p.decided));
+                (p.keep, p.decided) = (o.keep, o.decided);
+            }
+        }
+        let same = old == lib;
+        if !same {
+            for (i, keep, decided) in painted {
+                (lib.plugins[i].keep, lib.plugins[i].decided) = (keep, decided);
+            }
+        }
+        let to = if same { old } else { lib };
+        to.photos_dir = dir;
+        to.plugins.iter_mut().zip(photos).for_each(|(p, photos)| p.photos = photos);
+        same
+    }
+
     /// Shows `lib`.
     pub fn set(&mut self, mut lib: Library, motion: &Motion) {
         if self.outstanding == 0 {
@@ -184,6 +229,9 @@ impl LibraryUi {
             if let Some(keep) = self.unanswered.get(&p.path) {
                 (p.keep, p.decided) = (*keep, true);
             }
+        }
+        if self.only_photos(&mut lib) {
+            return;
         }
         let old: HashMap<&str, usize> =
             self.lib.iter().flat_map(|l| l.plugins.iter().enumerate()).map(|(i, p)| (p.path.as_str(), i)).collect();
@@ -310,6 +358,11 @@ impl LibraryUi {
         self.sheet = Some(Sheet::Learn);
     }
 
+    /// Opens the sheet about photos (for tests and pictures).
+    pub fn open_photos(&mut self) {
+        self.sheet = Some(Sheet::Photos);
+    }
+
     /// Something moves on its own.
     pub fn moving(&self, motion: &Motion) -> bool {
         self.wall.moving(motion.now()) || self.deck.as_ref().is_some_and(deck::Deck::moving)
@@ -381,6 +434,16 @@ impl LibraryUi {
                 out.push(Action::Send(Edit::Library(Command::StarPlugins { paths: vec![p.path.clone()], on: p.star })));
             }
         }
+        if hit(Modifiers::NONE, Key::P) {
+            if let (Some(i), Some(lib)) = (at, &self.lib) {
+                let one = &lib.plugins[i];
+                out.push(if can_photograph(one) {
+                    take_photos(vec![one.path.clone()])
+                } else {
+                    Action::Say(format!("Only kept plugins are photographed: {} is not one", one.name))
+                });
+            }
+        }
         if hit(Modifiers::NONE, Key::F) {
             self.wall.fit(motion);
         }
@@ -419,6 +482,9 @@ impl LibraryUi {
         motion: &mut Motion,
     ) -> Vec<Action> {
         let mut out = Vec::new();
+        if let Some(lib) = &self.lib {
+            crate::photos::follow(ui.ctx(), lib);
+        }
         let full = ui.max_rect();
         paint::ground(ui.painter(), full, s);
         if !editable {
@@ -451,7 +517,7 @@ impl LibraryUi {
         }
         self.header(ui, head, status, s, motion, &mut out);
         self.chips(ui, chips, status, s, motion, &mut out);
-        self.strip(ui, foot, s, motion, &mut out);
+        self.strip(ui, foot, status, s, motion, &mut out);
         if let Some(sheet) = self.sheet {
             self.show_sheet(ui, stage, sheet, status, s, motion, &mut out);
         }
@@ -516,6 +582,7 @@ impl LibraryUi {
         match deck.show(&mut child, r.shrink(3.0), lib, &self.wall.colors, now_secs(), keys, s, motion) {
             Some(deck::Move::Decide(these, keep)) => self.choose(&these, keep, None, motion, out),
             Some(deck::Move::Leave) => self.deal(false),
+            Some(deck::Move::Photo(i)) => out.push(take_photos(vec![lib.plugins[i].path.clone()])),
             None => {}
         }
     }
@@ -597,6 +664,7 @@ impl LibraryUi {
     fn readout(&self, ui: &mut Ui, r: Rect, status: &LibraryStatus, s: &GearSkin) {
         let work =
             status.scanning.as_ref().map(|w| ("Scanning", w)).or(status.learning.as_ref().map(|w| ("Reading", w)));
+        let work = work.or(status.photographing.as_ref().map(|w| ("Photographing", w)));
         let kept = self
             .lib
             .as_ref()
@@ -853,7 +921,16 @@ impl LibraryUi {
     }
 
     /// The bottom line: the plugin under the pointer, or what a search found.
-    fn strip(&mut self, ui: &mut Ui, r: Rect, s: &GearSkin, motion: &Motion, out: &mut Vec<Action>) {
+    #[allow(clippy::too_many_arguments)]
+    fn strip(
+        &mut self,
+        ui: &mut Ui,
+        r: Rect,
+        status: &LibraryStatus,
+        s: &GearSkin,
+        motion: &Motion,
+        out: &mut Vec<Action>,
+    ) {
         let Some(lib) = &self.lib else { return };
         let ctx = ui.ctx().clone();
         let inner = r.shrink2(Vec2::new(14.0, 0.0));
@@ -874,6 +951,19 @@ impl LibraryUi {
             let (at, l) = end.allocate_exact_size(g.size(), Sense::hover());
             l.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, format!("{n} found")));
             end.painter().galley(at.min, g, ink(1.0));
+        }
+        // The way to the photos, while there is something to do about them.
+        let missing = photos_missing(lib);
+        if let Some(w) = &status.photographing {
+            let text = format!("Photos {} of {}\u{2026}", (w.done + 1).min(w.total), w.total);
+            if paint::pill_lit(&mut end, &text, "Photos are being taken: show them", true, s).clicked() {
+                self.sheet = Some(Sheet::Photos);
+            }
+        } else if missing > 0 && self.found.is_none() {
+            let text = format!("Take photos\u{2026}  {missing}");
+            if paint::pill_labeled(&mut end, &text, &format!("Take photos of {missing} plugins"), s).clicked() {
+                self.sheet = Some(Sheet::Photos);
+            }
         }
         let shown = if self.deck.is_some() { None } else { self.wall.hovered.or(self.wall.cursor) };
         let p = ui.painter();
@@ -935,7 +1025,7 @@ impl LibraryUi {
                 let text = if self.deck.is_some() {
                     "Drag the card, or use the arrow keys. Ctrl+Z takes a decision back."
                 } else {
-                    "Drag to light, right-drag to put out. Wheel moves, Ctrl+wheel zooms, F shows all, / searches, D deals."
+                    "Drag to light, right-drag to put out. Wheel moves, Ctrl+wheel zooms, F shows all, / searches, D deals, P takes a photo."
                 };
                 paint::truncated(
                     p,

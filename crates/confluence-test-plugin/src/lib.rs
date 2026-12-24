@@ -1,4 +1,4 @@
-//! Two CLAP plugins for Confluence's tests, in one file:
+//! CLAP plugins for Confluence's tests, in one file:
 //!
 //! - **Confluence Test Gain** (`dev.confluence.test.gain`): stereo gain (with an
 //!   editor of its own on Windows, see `gui`) and a
@@ -11,6 +11,8 @@
 //!   without an editor of its own.
 //! - **Confluence Test Exit** (`dev.confluence.test.exit`): ends the process with
 //!   exit code 0 when created (a check must not mistake that for success).
+//! - **Confluence Test Stuck** (`dev.confluence.test.stuck`): the gain plugin,
+//!   but opening its editor asks something first and waits for the answer.
 
 use std::ffi::CStr;
 use std::fmt::Write as _;
@@ -44,6 +46,8 @@ pub const PLAIN_ID: &str = "dev.confluence.test.plain";
 pub const ECHO_ID: &str = "dev.confluence.test.echo";
 /// Ends the process "successfully" (exit code 0) when created.
 pub const EXIT_ID: &str = "dev.confluence.test.exit";
+/// The gain plugin whose editor waits for an answer to a message box.
+pub const STUCK_ID: &str = "dev.confluence.test.stuck";
 /// Gain in dB, −60…+12.
 pub const PARAM_GAIN: u32 = 1;
 /// 0 or 1: at 1, processing fails.
@@ -82,18 +86,22 @@ pub struct GainShared {
     edited: std::sync::atomic::AtomicBool,
     /// This instance offers an editor.
     with_gui: bool,
+    /// Its editor asks something first.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    asks: bool,
     /// This instance reports the host's changes back.
     echo: bool,
 }
 
 impl GainShared {
-    fn new(with_gui: bool, echo: bool) -> Self {
+    fn new(with_gui: bool, echo: bool, asks: bool) -> Self {
         GainShared {
             gain_db: AtomicF64::zero(),
             fail: AtomicF64::zero(),
             peak: AtomicF64::zero(),
             edited: std::sync::atomic::AtomicBool::new(false),
             with_gui,
+            asks,
             echo,
         }
     }
@@ -347,11 +355,12 @@ pub struct Factory {
     exit: PluginDescriptor,
     plain: PluginDescriptor,
     echo: PluginDescriptor,
+    stuck: PluginDescriptor,
 }
 
 impl PluginFactoryImpl for Factory {
     fn plugin_count(&self) -> u32 {
-        5
+        6
     }
 
     fn plugin_descriptor(&self, index: u32) -> Option<&PluginDescriptor> {
@@ -361,16 +370,17 @@ impl PluginFactoryImpl for Factory {
             2 => Some(&self.exit),
             3 => Some(&self.plain),
             4 => Some(&self.echo),
+            5 => Some(&self.stuck),
             _ => None,
         }
     }
 
     fn create_plugin<'a>(&'a self, host_info: HostInfo<'a>, plugin_id: &CStr) -> Option<PluginInstance<'a>> {
-        let gain = |descriptor, with_gui, echo| {
+        let gain = |descriptor, with_gui, echo, asks| {
             PluginInstance::new::<TestGain>(
                 host_info,
                 descriptor,
-                move |_host| Ok(GainShared::new(with_gui, echo)),
+                move |_host| Ok(GainShared::new(with_gui, echo, asks)),
                 |_host, shared| {
                     Ok(GainMain {
                         shared,
@@ -381,11 +391,13 @@ impl PluginFactoryImpl for Factory {
             )
         };
         if plugin_id.to_bytes() == GAIN_ID.as_bytes() {
-            Some(gain(&self.gain, true, false))
+            Some(gain(&self.gain, true, false, false))
         } else if plugin_id.to_bytes() == PLAIN_ID.as_bytes() {
-            Some(gain(&self.plain, false, false))
+            Some(gain(&self.plain, false, false, false))
         } else if plugin_id.to_bytes() == ECHO_ID.as_bytes() {
-            Some(gain(&self.echo, false, true))
+            Some(gain(&self.echo, false, true, false))
+        } else if plugin_id.to_bytes() == STUCK_ID.as_bytes() {
+            Some(gain(&self.stuck, true, false, true))
         } else if plugin_id.to_bytes() == CRASH_ID.as_bytes() {
             Some(PluginInstance::new::<TestCrash>(
                 host_info,
@@ -406,7 +418,7 @@ impl PluginFactoryImpl for Factory {
     }
 }
 
-/// The file's entry: one factory with all five plugins.
+/// The file's entry: one factory with all the plugins.
 pub struct Entry {
     factory: PluginFactoryWrapper<Factory>,
 }
@@ -437,6 +449,10 @@ impl clack_plugin::entry::Entry for Entry {
                     .with_version("1.0.0")
                     .with_features([AUDIO_EFFECT, STEREO]),
                 echo: PluginDescriptor::new(ECHO_ID, "Confluence Test Echo")
+                    .with_vendor("Confluence")
+                    .with_version("1.0.0")
+                    .with_features([AUDIO_EFFECT, STEREO]),
+                stuck: PluginDescriptor::new(STUCK_ID, "Confluence Test Stuck")
                     .with_vendor("Confluence")
                     .with_version("1.0.0")
                     .with_features([AUDIO_EFFECT, STEREO]),

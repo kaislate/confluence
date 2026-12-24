@@ -62,6 +62,8 @@ pub struct Unit<'a> {
     pub vendor: &'a str,
     /// A plugin's file.
     pub path: &'a str,
+    /// Its id in that file.
+    pub id: &'a str,
     /// The built-in it is; `None` for a CLAP or VST3 plugin.
     pub effect: Option<&'static EffectInfo>,
     pub params: Cow<'a, [ParamState]>,
@@ -198,7 +200,7 @@ impl Unit<'_> {
     pub fn portrait(&self) -> Portrait {
         match self.effect {
             Some(e) => Portrait::effect(e),
-            None => Portrait::plugin(self.path, self.name, self.vendor),
+            None => Portrait::plugin(self.path, self.id, self.name, self.vendor),
         }
     }
 
@@ -419,6 +421,7 @@ fn window(
         fade: 1.0,
         foot: 0.0,
         zoom: (art.width() / art.height()).min(1.0),
+        whole: false,
     };
     picture::paint(p, art, radius, &Lean { turn: Vec2::ZERO, ..lean }, &unit.portrait(), light);
     let mut b = lit::Batch::new();

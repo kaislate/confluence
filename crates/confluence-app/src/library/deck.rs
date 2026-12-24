@@ -47,6 +47,8 @@ pub struct Deck {
 pub enum Move {
     /// These become `keep`.
     Decide(Vec<usize>, Keep),
+    /// This one is to be photographed.
+    Photo(usize),
     Leave,
 }
 
@@ -59,6 +61,17 @@ pub fn waiting(lib: &Library) -> Vec<usize> {
         (p.keep != Keep::Undecided, std::cmp::Reverse(p.projects), p.maker.to_lowercase(), *i)
     });
     out
+}
+
+/// Where the picture of `one` is on its card `q`.
+fn window(ctx: &egui::Context, q: Rect, one: &LibraryPlugin) -> Rect {
+    let tight = q.height() < 230.0;
+    let u = (q.height() / 330.0).max(1.0);
+    let pad = if tight { 18.0 } else { 26.0 * u };
+    let high = q.height() - 2.0 * pad - if tight { 70.0 } else { 106.0 * u };
+    let photo = crate::photos::has(ctx, crate::photos::key_of(one));
+    let wide = (high * if photo { 1.55 } else { 1.15 }).min(q.width() * 0.52);
+    Rect::from_min_size(Pos2::new(q.right() - pad - wide, q.top() + pad), Vec2::new(wide, high))
 }
 
 fn open(p: &LibraryPlugin) -> bool {
@@ -163,8 +176,20 @@ impl Deck {
         }
         lit::light(&ctx, q.center_bottom() + Vec2::new(0.0, 40.0), 60.0, color, 0.8 + 0.4 * warm, 460.0);
         self.pane(&p, q, color, &st, s);
-        self.card(&p, q, lib, color, top, &same, now_secs, lean);
+        self.card(&p, q, lib, color, top, &same, now_secs, lean, warm);
         self.flying(&p, motion);
+        let art = window(&ctx, q, one);
+        let bare = one.without_photo().next().is_some();
+        if super::can_photograph(one) && self.drag == 0.0 && (bare || ui.rect_contains_pointer(art)) {
+            let at = Rect::from_center_size(Pos2::new(art.center().x, art.bottom() - 20.0), Vec2::new(94.0, 26.0));
+            let text = if bare { "Take photo" } else { "New photo" };
+            let pill = ui.scope_builder(egui::UiBuilder::new().max_rect(at), |ui| {
+                paint::pill_labeled(ui, text, &format!("Take a photo of {}", one.name), s)
+            });
+            if pill.inner.clicked() || (keys && ui.input(|i| i.modifiers.is_none() && i.key_pressed(Key::P))) {
+                out = Some(Move::Photo(top));
+            }
+        }
 
         // Keys, the drag, and the row of buttons.
         let mut act = None;
@@ -257,7 +282,18 @@ impl Deck {
 
     /// All that is known about plugin `i`.
     #[allow(clippy::too_many_arguments)]
-    fn card(&self, p: &Painter, q: Rect, lib: &Library, color: Color32, i: usize, same: &[usize], now: u64, lean: f32) {
+    fn card(
+        &self,
+        p: &Painter,
+        q: Rect,
+        lib: &Library,
+        color: Color32,
+        i: usize,
+        same: &[usize],
+        now: u64,
+        lean: f32,
+        warm: f32,
+    ) {
         let one = &lib.plugins[i];
         let ctx = p.ctx();
         let bright = mix(color, Color32::WHITE, 0.30);
@@ -265,14 +301,9 @@ impl Deck {
         let u = (q.height() / 330.0).max(1.0);
         let pad = if tight { 18.0 } else { 26.0 * u };
         let kind = kind_of(one);
-        let side = q.height() * if tight { 0.40 } else { 0.42 };
-        let art =
-            Rect::from_min_size(Pos2::new(q.right() - pad - side * 1.15, q.top() + pad), Vec2::new(side * 1.15, side));
-        if !parts::picture(p, art, 10.0 * u, one, 1.0) {
-            for (w, a) in [(9.0 * u, 0.10), (5.0 * u, 0.20), (2.2 * u, 0.95)] {
-                parts::sign(p, art.shrink(6.0), kind, Stroke::new(w, alpha(bright, a)));
-            }
-        }
+        let from = q.bottom() - pad - if tight { 62.0 } else { 88.0 * u };
+        let art = window(ctx, q, one);
+        parts::picture(p, art, 10.0 * u, one, color, 1.0, warm, true);
         let x = q.left() + pad;
         let room = art.left() - x - 12.0;
         let maker = if one.maker.is_empty() { "Maker not said" } else { &one.maker };
@@ -295,7 +326,10 @@ impl Deck {
         } else {
             state
         };
-        head(top + if tight { 43.0 } else { 56.0 * u }, &state, if tight { 11.5 } else { 13.0 * u }, false, ink(0.75));
+        let f = paint::font(ctx, "label", if tight { 11.5 } else { 13.0 * u });
+        let mut job = egui::text::LayoutJob::simple(state, f, ink(0.75), room);
+        job.wrap.max_rows = if tight { 2 } else { 4 };
+        p.galley(Pos2::new(x, top + if tight { 43.0 } else { 58.0 * u }), p.layout_job(job), ink(0.75));
         // The facts, in two rows.
         let learnt = lib.learned.at > 0;
         let used = match one.projects {
@@ -312,7 +346,6 @@ impl Deck {
             ("Size", size_text(one.bytes)),
             ("In the mix", if one.in_use.is_empty() { "No".into() } else { one.in_use.join(", ") }),
         ];
-        let from = q.bottom() - pad - if tight { 62.0 } else { 88.0 * u };
         let (cw, rh) = ((q.width() - 2.0 * pad) / 3.0, if tight { 34.0 } else { 46.0 * u });
         for (n, (k, v)) in facts.iter().enumerate() {
             let at = Pos2::new(x + cw * (n % 3) as f32, from + rh * (n / 3) as f32);

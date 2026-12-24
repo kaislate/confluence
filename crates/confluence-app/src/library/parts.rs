@@ -5,6 +5,7 @@ use confluence_api::LibraryPlugin;
 use eframe::egui::{self, Align2, Color32, Mesh, Painter, Pos2, Rect, Shape, Stroke, Vec2};
 
 use super::model::{monogram, Kind};
+use crate::faces::picture::{self as portrait, Lean, Light, Portrait};
 use crate::gear::lit::{self, Batch, Material};
 use crate::gear::paint::{self, alpha, mix};
 use crate::gear::skins::GearSkin;
@@ -87,11 +88,31 @@ pub fn spill(ctx: &egui::Context, r: Rect, color: Color32, k: f32) {
     lit::light(ctx, r.center_bottom() + Vec2::new(0.0, 4.0), 30.0, color, k, r.width().max(90.0) * 1.7);
 }
 
-/// The picture of plugin `one` over `r`, lit at `power`; false without one.
-pub fn picture(p: &Painter, r: Rect, radius: f32, one: &LibraryPlugin, power: f32) -> bool {
-    let Some(t) = crate::picture::picture(p.ctx(), super::kind_of(one).art(), r.width()) else { return false };
-    crate::picture::cover(p, r, radius, &t, power);
-    true
+/// The picture of plugin `one` behind a glass over `r`, lit at `power`; its
+/// photo `whole` or filling it. `hover` brings up the light on the glass.
+#[allow(clippy::too_many_arguments)]
+pub fn picture(
+    p: &Painter,
+    r: Rect,
+    radius: f32,
+    one: &LibraryPlugin,
+    color: Color32,
+    power: f32,
+    hover: f32,
+    whole: bool,
+) {
+    let who = Portrait::listed(one, color);
+    let lean = Lean::flat(r);
+    let light = Light { power: 0.95 * power + 0.2 * hover, fade: power.clamp(0.0, 1.0), whole, ..Light::FULL };
+    portrait::paint(p, r, radius, &lean, &who, light);
+    let mut b = Batch::new();
+    b.fade(light.fade).pane(r, radius, mix(color, Color32::BLACK, 0.8), 0.08, color, 0.9 + 1.4 * hover, hover);
+    b.glass(r, radius, 0.7);
+    b.paint(p);
+    portrait::glint(p, r, radius, &lean, p.ctx().pointer_hover_pos(), hover * light.fade * 0.7);
+    let edge =
+        Stroke::new(1.0 + 0.5 * hover, alpha(mix(color, Color32::WHITE, 0.15), (0.5 + 0.5 * hover) * light.fade));
+    portrait::rim(p, r.shrink(0.5), radius, &lean, edge);
 }
 
 /// The sign of a kind, in lines.

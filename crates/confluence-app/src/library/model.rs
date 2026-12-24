@@ -119,7 +119,7 @@ fn neon(hue: f32) -> Color32 {
 const SAYS: [(Kind, &[&str]); 14] = [
     (Kind::Instrument, &["instrument", "synth", "synthesizer", "sampler", "piano", "drum", "organ"]),
     (Kind::Channel, &["channel strip", "channelstrip", "console", "strip"]),
-    (Kind::Reverb, &["reverb", "verb", "room", "plate", "hall", "spring"]),
+    (Kind::Reverb, &["reverb", "verb", "room", "plate", "hall", "spring", "chamber"]),
     (Kind::Delay, &["delay", "echo", "echoes"]),
     (Kind::Eq, &["eq", "equalizer", "equaliser", "pro-q", "pultec"]),
     (
@@ -135,6 +135,7 @@ const SAYS: [(Kind, &[&str]); 14] = [
             "de-esser",
             "deesser",
             "maximizer",
+            "leveler",
         ],
     ),
     (
@@ -143,38 +144,48 @@ const SAYS: [(Kind, &[&str]); 14] = [
     ),
     (Kind::Modulation, &["modulation", "chorus", "flanger", "phaser", "tremolo", "vibrato", "rotary"]),
     (Kind::Pitch, &["pitch shift", "pitch", "pitch-shifter", "pitch-correction", "tune", "harmony", "vocoder"]),
-    (Kind::Filter, &["filter"]),
+    (Kind::Filter, &["filter", "wah"]),
     (Kind::Spatial, &["spatial", "surround", "panner", "imager", "width", "stereo imager"]),
-    (Kind::Restoration, &["restoration", "denoise", "de-noise", "declick", "repair"]),
+    (Kind::Restoration, &["restoration", "denoise", "de-noise", "denoiser", "declick", "repair"]),
     (Kind::Meter, &["analyzer", "analyser", "meter", "loudness", "scope", "spectrum"]),
     (Kind::Utility, &["tools", "utility", "gain", "network", "generator"]),
 ];
+
+/// Whether the word `w` stands in `name`: a hyphen is as good as a space.
+fn says(name: &str, w: &str) -> bool {
+    let same = |a: u8, b: u8| a == b || (matches!(a, b'-' | b'_' | b' ') && matches!(b, b'-' | b' '));
+    let (n, w) = (name.as_bytes(), w.as_bytes());
+    let ends = |b: Option<&u8>| b.is_none_or(|b| b.is_ascii() && !b.is_ascii_alphanumeric());
+    (0..(n.len() + 1).saturating_sub(w.len())).any(|i| {
+        let end = i + w.len();
+        n[i..end].iter().zip(w).all(|(a, b)| same(*a, *b)) && ends(i.checked_sub(1).map(|i| &n[i])) && ends(n.get(end))
+    })
+}
 
 /// The kind the plugin says it is, else the one its name suggests.
 pub fn kind_of(p: &LibraryPlugin) -> Kind {
     if p.instrument {
         return Kind::Instrument;
     }
-    let told: Vec<String> = p.kinds.iter().map(|k| k.to_lowercase()).collect();
     // An effect that lists a synth word is still an effect.
-    let said = SAYS[1..].iter().find(|(_, w)| told.iter().any(|t| w.contains(&t.as_str())));
+    let said = SAYS[1..].iter().find(|(_, w)| p.kinds.iter().any(|t| w.iter().any(|w| t.eq_ignore_ascii_case(w))));
     if let Some((kind, _)) = said {
         return *kind;
     }
-    let name = format!(" {} ", p.name.to_lowercase().replace(['-', '_'], " "));
-    let guess =
-        SAYS.iter().find(|(_, words)| words.iter().any(|w| name.contains(&format!(" {} ", w.replace('-', " ")))));
-    let guess = guess.or_else(|| {
-        // Run together, as names are: `ValhallaRoom`, `TAL-Reverb4`.
-        let long = |w: &&&str| w.len() >= 5;
-        SAYS.iter().find(|(_, words)| words.iter().filter(long).any(|w| name.contains(*w)))
-    });
-    match guess {
+    match kind_by_name(&p.name) {
         // Only the plugin itself can say it has no input.
-        Some((Kind::Instrument, _)) if !told.is_empty() => Kind::Other,
-        Some((kind, _)) => *kind,
-        None => Kind::Other,
+        Kind::Instrument if !p.kinds.is_empty() => Kind::Other,
+        kind => kind,
     }
+}
+
+/// The kind a name suggests.
+pub fn kind_by_name(name: &str) -> Kind {
+    let name = name.to_lowercase();
+    let whole = SAYS.iter().find(|(_, words)| words.iter().any(|w| says(&name, w)));
+    // Run together, as names are: `GrandRoom`, `ABC-Reverb4`.
+    let part = || SAYS.iter().find(|(_, words)| words.iter().any(|w| w.len() >= 5 && name.contains(w)));
+    whole.or_else(part).map_or(Kind::Other, |(kind, _)| *kind)
 }
 
 /// The colours makers are told apart by: full ones, far enough from each other.

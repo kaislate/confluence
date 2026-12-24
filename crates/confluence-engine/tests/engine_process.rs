@@ -623,12 +623,12 @@ fn a_plugin_on_a_bus_keeps_its_settings_across_restarts() {
     let Response::Plugins(found) = c.call(Command::ListPlugins).unwrap() else { panic!() };
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     let mut found = found;
-    while found.len() < 5 && std::time::Instant::now() < deadline {
+    while found.len() < 6 && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(100));
         let Response::Plugins(f) = c.call(Command::ListPlugins).unwrap() else { panic!() };
         found = f;
     }
-    assert_eq!(found.len(), 5, "{found:?}");
+    assert_eq!(found.len(), 6, "{found:?}");
     shutdown(child, &mut c);
 
     let child = spawn_with_plugins(&pipe, &journal, &clap_dir);
@@ -794,8 +794,21 @@ fn a_plugins_editor_is_opened_by_the_engine_and_its_changes_are_saved() {
     assert_eq!(c.call(Command::ShowEditor { bus }).unwrap(), Response::Ok);
     let w = editor_window(&title).expect("the editor window");
     wait_until("editor_open", || bus_plugins(&pipe)[0].editor_open);
+
+    // A moment later the library has a photo of it, and another as it closes.
+    let taken = |c: &mut Client| {
+        let Response::Library(l) = c.call(Command::GetLibrary).unwrap() else { panic!() };
+        let photo = l.plugins.iter().flat_map(|p| &p.photos).find(|p| p.id == "dev.confluence.test.gain");
+        (photo.map_or(0, |p| p.stamp), l.photos_dir)
+    };
+    assert_eq!(taken(&mut c).0, 0, "not before it has drawn itself");
+    wait_until("a photo of the editor", || taken(&mut c).0 > 0);
+    let (first, photos_dir) = taken(&mut c);
+    assert_eq!(std::path::Path::new(&photos_dir), dir.path().join("plugin-photos"));
+    assert_eq!(std::fs::read_dir(&photos_dir).unwrap().count(), 1);
     assert_eq!(c.call(Command::HideEditor { bus }).unwrap(), Response::Ok);
     assert!(editor_window(&title).is_none());
+    wait_until("the photo of it closing", || taken(&mut c).0 > first);
 
     // Unloading with the editor open closes it.
     assert_eq!(c.call(Command::ShowEditor { bus }).unwrap(), Response::Ok);

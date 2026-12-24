@@ -297,7 +297,7 @@ fn pick_of(info: &PluginInfo) -> Pick {
 fn portrait(info: &PluginInfo) -> Portrait {
     match builtin_of(info) {
         Some(e) => Portrait::effect(e),
-        None => Portrait::plugin(&info.path, &info.name, &info.vendor),
+        None => Portrait::plugin(&info.path, &info.id, &info.name, &info.vendor),
     }
 }
 
@@ -745,7 +745,7 @@ fn bus_key(
     let art = Rect::from_min_size(r.min + Vec2::splat(5.0), Vec2::new(art_w, h - 10.0)).translate(Vec2::new(3.0, 0.0));
     let who = match holds.first() {
         Some(h) => portrait(&h.plugin.info),
-        None => Portrait { art: "bus", accent: own, letters: None },
+        None => Portrait::plain("bus", own),
     };
     let k = paint::meter_frac(loud) * glow;
     let p = ui.painter();
@@ -771,7 +771,7 @@ fn bus_key(
     }
     let pointer = ui.ctx().pointer_hover_pos();
     let dim = if holds.is_empty() { 0.55 } else { 0.92 };
-    let light = Light { power: dim + 0.3 * k + 0.12 * near, fade: 1.0, foot: 0.0, zoom: 1.0 };
+    let light = Light { power: dim + 0.3 * k + 0.12 * near, fade: 1.0, foot: 0.0, zoom: 1.0, whole: false };
     picture::paint(p, art, 6.0, &Lean { grow: 1.0, ..Lean::toward(art, pointer, near * 0.6) }, &who, light);
     let mut b = Batch::new();
     b.glass(art, 6.0, 1.0);
@@ -867,7 +867,14 @@ fn floating(p: &egui::Painter, r: Rect, who: &Portrait, name: &str, turn: Vec2, 
     lit::light(p.ctx(), r.center(), 46.0, who.accent, 0.6 * k, 220.0);
     let lean = Lean { centre: r.center(), turn, grow: 1.0 };
     let foot = if name.is_empty() { 0.0 } else { 0.9 };
-    picture::paint(p, r, 12.0, &lean, who, Light { power: 1.1, fade: 1.0, foot, zoom: 1.0 - 0.14 * foot });
+    picture::paint(
+        p,
+        r,
+        12.0,
+        &lean,
+        who,
+        Light { power: 1.1, fade: 1.0, foot, zoom: 1.0 - 0.14 * foot, whole: false },
+    );
     picture::glint(p, r, 12.0, &lean, Some(r.left_top() + r.size() * (0.3 + turn.x)), 0.8);
     let rim = Stroke::new(1.6, paint::mix(who.accent, Color32::WHITE, 0.25));
     picture::rim(p, r.shrink(0.8), 12.0, &lean, rim);
@@ -1028,7 +1035,7 @@ fn chain_strip(ui: &mut Ui, r: Rect, c: &mut Scene, bus: u32, holds: &[Held], pl
     b.paint(ui.painter());
     for (at, who, k, near, on) in pictures {
         let lean = Lean::toward(at, pointer, near);
-        let light = Light { power: 0.25 + 0.75 * k + 0.2 * near, fade: 1.0, foot: 0.0, zoom: 1.0 };
+        let light = Light { power: 0.25 + 0.75 * k + 0.2 * near, fade: 1.0, foot: 0.0, zoom: 1.0, whole: false };
         picture::paint(ui.painter(), at, 4.0, &lean, &who, light);
         let rim = if on { Color32::WHITE } else { paint::alpha(who.accent, 0.35 + 0.65 * near) };
         picture::rim(ui.painter(), at.shrink(0.5), 4.0, &lean, Stroke::new(1.2, rim));
@@ -1228,6 +1235,7 @@ fn rack_column(ui: &mut Ui, r: Rect, c: &mut Scene, slot: &SlotState, st: &mut R
                     name: &u.info.name,
                     vendor: &u.info.vendor,
                     path: &u.info.path,
+                    id: &u.info.id,
                     effect,
                     params: with_pending(u, effect, pending),
                     status: &u.status,
@@ -1322,7 +1330,7 @@ fn rack_column(ui: &mut Ui, r: Rect, c: &mut Scene, slot: &SlotState, st: &mut R
         let got = Got {
             pick: (*pick).clone(),
             key: held.as_ref().map(|h| h.key.clone()).unwrap_or_default(),
-            who: held.map_or(Portrait { art: "plugin", accent: s.accent, letters: None }, |h| h.who),
+            who: held.map_or(Portrait::plain("plugin", s.accent), |h| h.who),
             from: Rect::from_min_size(at, Vec2::new(132.0, 92.0)),
             stay: false,
         };
@@ -1529,7 +1537,7 @@ fn no_bus(ui: &mut Ui, r: Rect, c: &mut Scene, st: &mut RackState) {
     let side = (r.height() * 0.34).clamp(0.0, 150.0);
     if side > 70.0 {
         let art = Rect::from_center_size(mid - Vec2::new(0.0, 66.0 + side / 2.0), Vec2::new(side * 1.5, side));
-        let who = Portrait { art: "bus", accent: s.accent, letters: None };
+        let who = Portrait::plain("bus", s.accent);
         let mut b = Batch::new();
         b.glow(art, 12.0, 30.0, s.accent, 0.25);
         b.paint(ui.painter());

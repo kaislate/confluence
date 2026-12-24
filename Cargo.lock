@@ -1235,6 +1235,7 @@ dependencies = [
  "confluence-shm",
  "confluence-vasio",
  "flate2",
+ "image",
  "serde",
  "serde_json",
  "symphonia",

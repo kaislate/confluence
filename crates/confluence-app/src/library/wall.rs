@@ -23,6 +23,8 @@ const REGROUP: f32 = 0.55;
 /// How far a wave of light travels in a second, in wall units.
 const WAVE_SPEED: f32 = 1500.0;
 const WAVE_FOR: f32 = 0.9;
+/// The line of a tile that is a name in two rows.
+const TWO_ROWS: u8 = 3;
 const READING: f32 = 0.92;
 const ZOOM_MAX: f32 = 3.0;
 
@@ -508,6 +510,11 @@ impl WallView {
         out
     }
 
+    /// The plugins a stroke in progress has changed.
+    pub(super) fn painting(&self) -> impl Iterator<Item = usize> + '_ {
+        self.stroke.iter().flat_map(|s| s.done.iter().map(|d| d.0))
+    }
+
     /// The brush on tile `i`.
     fn touch(&mut self, i: usize, stroke: &mut Brush, lib: &mut Library, motion: &Motion) {
         let p = &mut lib.plugins[i];
@@ -709,12 +716,16 @@ impl WallView {
         asks.then(|| lib.plugins.iter().position(pressed)).flatten()
     }
 
+    /// Line `key` of a tile; a name beside a photo may take two.
     fn galley(&mut self, p: &Painter, key: (usize, u8), text: &str, size: f32, bold: bool, width: f32) -> Arc<Galley> {
         let (size2, width2) = ((size * 4.0).round() as u16, (width / 4.0).max(1.0) as u16);
         let make = || {
             let font = paint::font(p.ctx(), if bold { "label-bold" } else { "label" }, f32::from(size2) / 4.0);
             let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), font, Color32::PLACEHOLDER);
             job.wrap = egui::text::TextWrapping::truncate_at_width(f32::from(width2) * 4.0);
+            if key.1 == TWO_ROWS {
+                (job.wrap.max_rows, job.wrap.break_anywhere) = (2, false);
+            }
             p.layout_job(job)
         };
         self.galleys.entry((key.0, key.1, size2, width2)).or_insert_with(make).clone()
@@ -729,6 +740,7 @@ impl WallView {
         let lit = st.on.max(st.waiting * 0.7);
         let k = self.landed(i, now) * (0.42 + 0.55 * lit + 0.2 * st.hover + 0.25 * st.rise) * (1.0 - 0.62 * st.dim);
         let tall = q.height() > h * 1.5;
+        let photo = q.height() >= 54.0 && crate::photos::has(p.ctx(), crate::photos::key_of(one));
         let pad = (7.0 * self.camera.zoom).max(3.0);
         if h < 13.0 {
             return self.marks(p, q, one, st, pad);
@@ -739,20 +751,23 @@ impl WallView {
             Vec2::new(h * 0.36, h * 0.30),
         );
         let shade = mix(color, Color32::WHITE, 0.45);
-        if tall {
-            // Room for the kind's sign as a picture.
-            let art = Rect::from_min_max(
-                Pos2::new(q.right() - q.height() * 0.78, q.top() + q.height() * 0.16),
-                Pos2::new(q.right() - pad * 1.4, q.bottom() - q.height() * 0.24),
-            );
-            if !parts::picture(p, art, 6.0 * self.camera.zoom, one, k.min(1.0)) {
-                parts::sign(p, art, kind_of(one), Stroke::new((h * 0.05).max(1.2), alpha(shade, 0.75 * k)));
-            }
+        // Room for its picture, as wide as a photo is worth.
+        let window = if photo || tall {
+            let high = q.height() - 2.0 * pad;
+            let wide = high * if photo { 1.42 } else { 1.0 };
+            let wide = wide.min(q.width() * if tall { 0.56 } else { 0.5 });
+            Some(Rect::from_min_max(Pos2::new(q.right() - pad - wide, q.top() + pad), q.max - Vec2::splat(pad)))
+        } else {
+            None
+        };
+        if let Some(art) = window {
+            parts::picture(p, art, 5.0 * self.camera.zoom.min(1.6), one, color, k.min(1.0), st.hover, false);
         } else if h >= 24.0 && q.width() > 70.0 {
             parts::sign(p, sign, kind_of(one), Stroke::new((h * 0.03).max(1.0), alpha(shade, 0.8 * k)));
         }
-        let width = if tall { q.width() - q.height() * 0.80 } else { q.width() - 2.0 * pad };
-        let name = self.galley(p, (i, 0), &one.name, size, true, width.max(12.0));
+        let width = window.map_or(q.right(), |w| w.left()) - q.left() - 2.0 * pad;
+        let row = if window.is_some() && h >= 40.0 { TWO_ROWS } else { 0 };
+        let name = self.galley(p, (i, row), &one.name, size, true, width.max(12.0));
         let text = ink(k);
         if h < 26.0 {
             p.galley(Pos2::new(q.left() + pad, q.center().y - name.size().y / 2.0), name, text);
@@ -762,13 +777,21 @@ impl WallView {
             p.galley(Pos2::new(q.left() + pad, y), name, text);
             let sub =
                 if by == Grouping::Maker || one.maker.is_empty() { kind_of(one).label() } else { one.maker.as_str() };
-            let sub =
-                self.galley(p, (i, 1), sub, size * 0.84, false, (width - if tall { 0.0 } else { h * 0.4 }).max(12.0));
-            p.galley(Pos2::new(q.left() + pad, under + h * 0.02), sub, ink(k * 0.78));
+            let sub = self.galley(
+                p,
+                (i, 1),
+                sub,
+                size * 0.84,
+                false,
+                (width - if window.is_some() { 0.0 } else { h * 0.4 }).max(12.0),
+            );
+            if under + sub.size().y < q.bottom() - pad * 0.5 {
+                p.galley(Pos2::new(q.left() + pad, under + h * 0.02), sub, ink(k * 0.78));
+            }
         }
         if tall && one.projects > 0 {
             let used = format!("{} projects", one.projects);
-            let g = self.galley(p, (i, 2), &used, size * 0.84, true, q.width() * 0.6);
+            let g = self.galley(p, (i, 2), &used, size * 0.84, true, width.max(12.0));
             p.galley(Pos2::new(q.left() + pad, q.bottom() - pad - g.size().y), g, alpha(shade, k));
         }
         if self.landed(i, now) > 0.5 {

@@ -775,6 +775,15 @@ pub enum Command {
     },
     /// Stops reading project files; what was known before stays.
     StopLearning,
+    /// Opens kept plugins one after another, each in a process of its own and
+    /// out of sight, and takes a photo of their editors: those in the files
+    /// `paths`, or with none named every one that has no photo and was not
+    /// tried before. Adds to the photos being taken already.
+    TakePhotos {
+        paths: Vec<String>,
+    },
+    /// Takes no more photos; those taken stay.
+    StopPhotos,
 }
 
 /// Channels a scene recall leaves alone: their routes keep their values, and
@@ -3633,6 +3642,8 @@ b", "", 0
             Command::RescanPlugins { paths: Vec::new() },
             Command::LearnFromProjects { folders: vec!["C:/Music".into()] },
             Command::StopLearning,
+            Command::TakePhotos { paths: vec![path()] },
+            Command::StopPhotos,
         ];
         for (i, c) in all.iter().enumerate() {
             let b = postcard::to_allocvec(c).unwrap();
@@ -3648,6 +3659,7 @@ b", "", 0
                 kinds: vec!["Fx".into(), "Reverb".into()],
                 scan: FileScan::Failed("crashed".into()),
                 in_use: vec!["FX 1".into()],
+                photos: vec![PluginPhoto { id: "verb".into(), stamp: 9, missed: Some("it has no editor".into()) }],
                 ..Default::default()
             }],
             shelves: vec![LibraryShelf { name: "Vocals".into(), plugins: vec![0] }],
@@ -3701,6 +3713,7 @@ b", "", 0
             added: 1 << 40,
             last_used: 1 << 40,
             projects: 9999,
+            photos: vec![PluginPhoto { id: "A".repeat(32), stamp: u64::MAX, missed: None }],
             ..Default::default()
         };
         let library = Library { plugins: vec![plugin; MAX_LIBRARY], ..Default::default() };
