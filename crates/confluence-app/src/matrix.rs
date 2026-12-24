@@ -387,6 +387,26 @@ pub enum Selection {
         inputs: (u32, u32),
         outputs: (u32, u32),
     },
+    /// A rectangle of cells, by two opposite corners: (input, output) each.
+    /// `from` stays put while the zone is stretched to `to`.
+    Zone {
+        from: (u32, u32),
+        to: (u32, u32),
+    },
+}
+
+/// The selection stretched to a cell: a zone from where it started.
+pub fn stretched(s: &Selection, to: (u32, u32)) -> Selection {
+    let from = match *s {
+        Selection::Cell { input, output } => (input, output),
+        Selection::Zone { from, .. } => from,
+        _ => to,
+    };
+    if from == to {
+        Selection::Cell { input: to.0, output: to.1 }
+    } else {
+        Selection::Zone { from, to }
+    }
 }
 
 /// False when the selected slot or channels no longer exist.
@@ -400,6 +420,10 @@ pub fn selection_valid(selection: &Selection, slots: &[SlotState]) -> bool {
             let has = |a: &Axis, (s, e): (u32, u32)| s < e && a.index_of(s).is_some() && a.index_of(e - 1).is_some();
             has(&l.rows, inputs) && has(&l.cols, outputs)
         }
+        Selection::Zone { from, to } => {
+            let l = GridLayout::new(slots, CELL_DEFAULT);
+            l.cell_of(from.0, from.1).is_some() && l.cell_of(to.0, to.1).is_some()
+        }
     }
 }
 
@@ -407,6 +431,7 @@ pub fn selection_valid(selection: &Selection, slots: &[SlotState]) -> bool {
 pub fn selection_cell(l: &GridLayout, s: &Selection) -> Option<(usize, usize)> {
     match *s {
         Selection::Cell { input, output } => l.cell_of(input, output),
+        Selection::Zone { to, .. } => l.cell_of(to.0, to.1),
         Selection::Block { inputs, outputs } => Some((l.rows.index_of(inputs.0)?, l.cols.index_of(outputs.0)?)),
         Selection::None | Selection::Slot(_) => None,
     }

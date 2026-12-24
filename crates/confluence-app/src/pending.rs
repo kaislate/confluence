@@ -21,20 +21,21 @@ pub struct Pending {
     map: HashMap<(u32, u32), Entry>,
 }
 
-/// The point an edit changes and the value it gives it.
-fn edit_value(edit: &Edit) -> Option<((u32, u32), Option<PointState>)> {
+/// The points an edit changes and the values it gives them.
+fn edit_values(edit: &Edit) -> Vec<((u32, u32), Option<PointState>)> {
     match *edit {
         Edit::SetPoint { input, output, gain_db, mute, invert } => {
-            Some(((input, output), Some(PointState { input, output, gain_db, mute, invert })))
+            vec![((input, output), Some(PointState { input, output, gain_db, mute, invert }))]
         }
-        Edit::RemovePoint { input, output } => Some(((input, output), None)),
-        _ => None,
+        Edit::RemovePoint { input, output } => vec![((input, output), None)],
+        Edit::Batch { ref edits, .. } => edits.iter().flat_map(edit_values).collect(),
+        _ => Vec::new(),
     }
 }
 
 impl Pending {
     pub fn sent(&mut self, edit: &Edit) {
-        if let Some((p, value)) = edit_value(edit) {
+        for (p, value) in edit_values(edit) {
             self.map.insert(p, Entry { value, version: None });
         }
     }
@@ -42,30 +43,33 @@ impl Pending {
     /// The engine applied `edit`. It confirms the pending value only if that
     /// value is still this edit's (a newer one may be pending meanwhile).
     pub fn done(&mut self, edit: &Edit, version: Option<u64>) {
-        let Some((p, value)) = edit_value(edit) else { return };
-        if let Some(e) = self.map.get_mut(&p) {
-            if e.value == value {
-                match version {
-                    Some(v) => e.version = Some(v),
-                    None => {
-                        self.map.remove(&p);
-                    }
+        for (p, value) in edit_values(edit) {
+            let Some(e) = self.map.get_mut(&p).filter(|e| e.value == value) else { continue };
+            match version {
+                Some(v) => e.version = Some(v),
+                None => {
+                    self.map.remove(&p);
                 }
             }
         }
     }
 
     pub fn failed(&mut self, edit: &Edit) {
-        let Some((p, value)) = edit_value(edit) else { return };
-        if self.map.get(&p).is_some_and(|e| e.value == value) {
-            self.map.remove(&p);
+        for (p, value) in edit_values(edit) {
+            if self.map.get(&p).is_some_and(|e| e.value == value) {
+                self.map.remove(&p);
+            }
         }
     }
 
     /// Drops values the state now shows, or whose version it has reached.
     pub fn reconcile(&mut self, state: &State) {
+        if self.map.is_empty() {
+            return;
+        }
+        let actual: HashMap<(u32, u32), &PointState> = state.points.iter().map(|x| ((x.input, x.output), x)).collect();
         self.map.retain(|p, e| {
-            let actual = state.points.iter().find(|x| (x.input, x.output) == *p);
+            let actual = actual.get(p).copied();
             let shown = actual == e.value.as_ref();
             let reached = e.version.is_some_and(|v| state.version >= v);
             !(shown || reached)
