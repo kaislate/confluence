@@ -310,6 +310,8 @@ pub struct ConfluenceApp {
     hidden: bool,
     /// It was in the tray for this whole frame: nothing is drawn.
     asleep: bool,
+    /// Quit was chosen along with stopping the engine, then.
+    stopping: Option<Instant>,
     /// Quit was chosen: closing closes.
     quitting: bool,
     hotkeys: crate::hotkeys::Editor,
@@ -444,6 +446,7 @@ impl ConfluenceApp {
             tray_icon: None,
             hidden: false,
             asleep: false,
+            stopping: None,
             quitting: false,
             hotkeys: crate::hotkeys::Editor::default(),
             bound: HashMap::new(),
@@ -707,6 +710,9 @@ impl ConfluenceApp {
             self.restart_at = Some(now);
             self.notes.info("Restarting the engine…".to_string(), now);
         }
+        if let Edit::StopEngine = edit {
+            self.notes.info("The engine stopped. Everything is saved for the next start.".to_string(), now);
+        }
     }
 
     fn on_failed(&mut self, edit: &Edit, _now: Instant) {
@@ -754,6 +760,12 @@ impl ConfluenceApp {
                 Event::Quit => {
                     self.quitting = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Event::StopAndQuit => {
+                    if self.live() {
+                        self.send(Edit::StopEngine);
+                    }
+                    self.stopping = Some(now);
                 }
                 Event::Icon(up) => {
                     self.tray_icon = Some(up);
@@ -839,6 +851,15 @@ impl ConfluenceApp {
     /// The engine's news, the outcome of edits, and restarts.
     fn housekeeping(&mut self, ctx: &egui::Context, now: Instant) {
         self.view = self.store.view();
+        // Quit once the engine has stopped, or after a while if it will not.
+        if let Some(t) = self.stopping {
+            if !self.live() || now.saturating_duration_since(t) >= Duration::from_secs(5) {
+                self.stopping = None;
+                self.quitting = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
         for o in self.worker.outcomes() {
             self.on_outcome(o, now);
         }

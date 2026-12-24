@@ -1955,6 +1955,37 @@ fn engine_settings_are_kept_and_offer_the_restart_that_applies_them() {
     });
 }
 
+#[test]
+fn stopping_the_engine_takes_two_presses() {
+    let d = EngineDir::new("engine-stop");
+    let mut engine = Engine::spawn(&d);
+    let mut h = harness_sized(app_for(&d), 1300.0, 1900.0);
+    pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+    h.get_by_label("Settings").click();
+    pump_until(&mut h, "the button", LONG, |h| h.query_by_label("Stop the engine").is_some());
+    settle(&mut h);
+    h.get_by_label("Stop the engine").click();
+    pump_until(&mut h, "the question", LONG, |h| h.query_by_label("Press again to stop the engine").is_some());
+    let mut c = confluence_client::Client::connect(&d.pipe, Duration::from_secs(2)).unwrap();
+    assert!(matches!(c.call(Command::Status), Ok(Response::Status(_))), "one press changes nothing");
+    h.get_by_label("Press again to stop the engine").click();
+    pump_until(&mut h, "the engine gone", LONG, |_| engine.ended());
+    pump_until(&mut h, "no more Live", LONG, |h| h.query_by_label("Live").is_none());
+}
+
+#[test]
+fn the_tray_can_stop_the_engine_on_the_way_out() {
+    let d = EngineDir::new("tray-stop");
+    let mut engine = Engine::spawn(&d);
+    let mut app = app_for(&d);
+    let (link, windows) = confluence_app::tray::Link::detached();
+    app.set_tray(link);
+    let mut h = harness_sized(app, 1300.0, 900.0);
+    pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+    windows.send(confluence_app::tray::Event::StopAndQuit).unwrap();
+    pump_until(&mut h, "the engine gone", LONG, |_| engine.ended());
+}
+
 /// The value of parameter `id` of the effect on `bus`, as the engine has it.
 fn engine_param(d: &EngineDir, bus: u32, id: u32) -> Option<f64> {
     let (state, _sub) = confluence_client::Subscription::connect(&d.pipe, Duration::from_secs(5)).unwrap();

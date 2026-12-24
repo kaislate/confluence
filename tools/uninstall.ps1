@@ -12,9 +12,10 @@ $base = Join-Path $env:LOCALAPPDATA 'Confluence'
 $dest = Join-Path $base 'app'
 $vasio = Join-Path $dest 'confluence_vasio.dll'
 
-# The eight ASIO entries live in HKLM: never delete the DLL out from under them.
-$registered = (Test-Path 'HKLM:\SOFTWARE\ASIO\Confluence VASIO 1') -or
-    (Test-Path 'HKLM:\SOFTWARE\WOW6432Node\ASIO\Confluence VASIO 1')
+# The ASIO entries live in HKLM: never delete the DLL out from under them. An
+# entry that points at another copy belongs to the machine-wide install.
+$class = 'HKLM:\SOFTWARE\Classes\CLSID\{5E2A7C31-9B4D-4F6A-8C1E-3D7B9A0F2101}\InprocServer32'
+$registered = (Test-Path $class) -and ((Get-Item $class).GetValue('') -eq $vasio)
 if ($registered) {
     if (-not $UnregisterVasio) {
         throw 'VASIO is still registered machine-wide: run again with -UnregisterVasio (before the DLL is removed)'
@@ -24,7 +25,7 @@ if ($registered) {
     }
     $proc = Start-Process regsvr32.exe -ArgumentList "/u /s `"$vasio`"" -Verb RunAs -Wait -PassThru
     if ($proc.ExitCode -ne 0) { throw "regsvr32 failed ($($proc.ExitCode))" }
-    if (Test-Path 'HKLM:\SOFTWARE\ASIO\Confluence VASIO 1') { throw 'the VASIO registration is still there' }
+    if (Test-Path $class) { throw 'the VASIO registration is still there' }
 }
 
 $running = Get-Process confluence, confluence-engine -ErrorAction SilentlyContinue

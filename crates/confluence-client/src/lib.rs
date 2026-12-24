@@ -10,6 +10,8 @@ use confluence_api::{read_envelope, write_frame, Command, Envelope, FrameError, 
 mod subscription;
 pub use subscription::Subscription;
 
+pub mod running;
+
 mod store;
 pub use store::{ConnState, Gap, HealthSample, History, SessionEnd, StateStore, Store, StoreView, Update, HISTORY_LEN};
 

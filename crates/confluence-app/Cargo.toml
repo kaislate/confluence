@@ -39,6 +39,9 @@ windows = { version = "0.62", features = [
     "Win32_Storage_FileSystem",
 ] }
 
+[build-dependencies]
+winresource = "0.1"
+
 [dev-dependencies]
 # snapshot + wgpu render the desk to PNGs (tests/shots.rs): a visual record,
 # run on a workstation with a GPU, not in CI.
