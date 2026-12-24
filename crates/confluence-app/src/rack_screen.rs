@@ -1,0 +1,992 @@
+//! The Rack screen: every insert bus is a rack of effects. The buses stand
+//! along the top, a browser of effects on the left, and the selected bus's
+//! units in the middle, each with its own faceplate (see [`crate::faces`]).
+//!
+//! The middle is a list of units, whatever their number: today a bus holds
+//! one, and [`units`] is the only place that knows it.
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+
+use confluence_api::{LoadedPlugin, PluginInfo, SlotState, State};
+use confluence_builtin::EffectInfo;
+use eframe::egui::{
+    self, Align, Align2, Color32, CornerRadius, CursorIcon, DragAndDrop, Id, Layout, Pos2, Rect, ScrollArea, Sense,
+    Stroke, StrokeKind, Ui, UiBuilder, Vec2, WidgetInfo, WidgetType,
+};
+
+use crate::commands::Edit;
+use crate::faces::plan::Category;
+use crate::faces::{self, Bench, Change, Levels, Memory, Unit};
+use crate::flow::peak_db;
+use crate::gear::motion::Motion;
+use crate::gear::skins::{self, GearSkin, GREEN, RED};
+use crate::gear::{desk, paint};
+use crate::plugins::matches_filter;
+
+/// The strip of buses along the top.
+const BUSES_H: f32 = 58.0;
+/// How wide the browser is, and the least room the rack keeps beside it.
+/// With less than both the two take turns.
+const BROWSER_W: (f32, f32) = (196.0, 280.0);
+const RACK_MIN: f32 = 400.0;
+/// The widest a unit is drawn; a wider rack stands in the middle.
+const UNIT_MAX: f32 = 1_060.0;
+const MARGIN: f32 = 14.0;
+/// A row in the browser.
+const ROW_H: f32 = 42.0;
+
+/// What the user did on the Rack screen.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RackAction {
+    Edit(Edit),
+    /// Select a bus (the inspector and the matrix follow).
+    Select(u32),
+}
+
+/// Something the browser can put into a rack.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Pick {
+    Builtin(&'static str),
+    Plugin { path: String, id: String },
+}
+
+impl Pick {
+    /// The edit that loads it into `bus`.
+    pub fn load(&self, bus: u32) -> Edit {
+        match self {
+            Pick::Builtin(name) => Edit::LoadBuiltin { bus, name: (*name).to_string() },
+            Pick::Plugin { path, id } => Edit::LoadPlugin { bus, path: path.clone(), plugin_id: id.clone() },
+        }
+    }
+}
+
+/// Which shelf of the browser is open.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Shelf {
+    #[default]
+    All,
+    Built(Category),
+    Plugins,
+}
+
+/// What the screen keeps from frame to frame.
+#[derive(Default)]
+pub struct RackState {
+    /// The bus whose rack is shown (the first one when it is gone).
+    pub bus: Option<u32>,
+    pub filter: String,
+    pub shelf: Shelf,
+    /// Too narrow for both: the browser is shown instead of the rack.
+    browsing: bool,
+    /// The tray for a new bus is open; its name, and whether it is on its way.
+    adding: bool,
+    pub waiting: bool,
+    name: String,
+    channels: u32,
+    memories: HashMap<u32, Memory>,
+}
+
+/// What the screen draws from.
+pub struct Views<'a> {
+    pub state: &'a State,
+    pub meters: Option<&'a confluence_api::MeterFrame>,
+    /// Parameter edits the engine has not answered yet.
+    pub pending: &'a HashMap<(u32, u32), f64>,
+    /// The bus a plugin is being loaded into.
+    pub loading: Option<u32>,
+    pub palette: &'a [Color32],
+    /// Whether this engine has built-in effects.
+    pub builtins: bool,
+    pub editable: bool,
+}
+
+/// The insert buses, in slot order.
+pub fn buses(state: &State) -> Vec<&SlotState> {
+    state.slots.iter().filter(|s| s.is_bus()).collect()
+}
+
+/// The bus to show: the one asked for if it is still there, else the first.
+pub fn shown_bus(asked: Option<u32>, buses: &[&SlotState]) -> Option<u32> {
+    asked.filter(|id| buses.iter().any(|b| b.id == *id)).or_else(|| buses.first().map(|b| b.id))
+}
+
+/// The effects on a bus in the order they run.
+pub fn units(state: &State, bus: u32) -> Vec<&LoadedPlugin> {
+    state.bus_plugins.iter().filter(|p| p.bus == bus).collect()
+}
+
+/// The built-in effect a loaded plugin is, if it is one.
+pub fn builtin_of(info: &PluginInfo) -> Option<&'static EffectInfo> {
+    if !info.path.is_empty() {
+        return None;
+    }
+    confluence_builtin::effect(info.id.strip_prefix("confluence.")?)
+}
+
+/// The loudest channel into a bus (its sends) and out of it (its returns).
+fn levels(meters: Option<&confluence_api::MeterFrame>, slot: &SlotState) -> Levels {
+    let peak = |input: bool, first: u32, n: u32| {
+        (first..first + n).filter_map(|c| peak_db(meters, input, c)).fold(Levels::SILENT.input, f32::max)
+    };
+    Levels { input: peak(false, slot.first_output, slot.outputs), output: peak(true, slot.first_input, slot.inputs) }
+}
+
+/// The parameters with the edits still on their way on top, so that a knob
+/// stays where it was put.
+fn with_pending<'a>(
+    p: &'a LoadedPlugin,
+    effect: Option<&'static EffectInfo>,
+    pending: &HashMap<(u32, u32), f64>,
+) -> Cow<'a, [confluence_api::ParamState]> {
+    if !p.params.iter().any(|q| pending.contains_key(&(p.bus, q.id))) {
+        return Cow::Borrowed(&p.params);
+    }
+    let mut params = p.params.clone();
+    for q in &mut params {
+        let Some(v) = pending.get(&(p.bus, q.id)).filter(|v| **v != q.value) else { continue };
+        q.value = *v;
+        q.text = match effect.and_then(|e| e.params.iter().find(|s| s.id == q.id)) {
+            Some(s) => s.text(*v),
+            None => format!("{v:.2}"),
+        };
+    }
+    Cow::Owned(params)
+}
+
+/// How the screen divides `width`: the browser's share and the rack's.
+/// `None` when there is no room for both.
+pub fn split(width: f32) -> Option<(f32, f32)> {
+    let browser = (width * 0.25).clamp(BROWSER_W.0, BROWSER_W.1);
+    (width - browser >= RACK_MIN).then_some((browser, width - browser))
+}
+
+/// A line of the browser.
+struct Entry<'a> {
+    pick: Pick,
+    name: &'a str,
+    /// What it does, or who makes it.
+    about: &'a str,
+    accent: Color32,
+}
+
+/// The shelves that have something on them for `filter`: a title, and what
+/// stands under it.
+fn shelves<'a>(state: &'a State, builtins: bool, shelf: Shelf, filter: &str) -> Vec<(&'static str, Vec<Entry<'a>>)> {
+    let mut out = Vec::new();
+    for c in Category::ALL.into_iter().filter(|c| builtins && matches!(shelf, Shelf::All) || shelf == Shelf::Built(*c))
+    {
+        let found = confluence_builtin::effects()
+            .iter()
+            .filter_map(|e| Some((e, faces::plan::plan(e.name)?)))
+            .filter(|(e, p)| {
+                p.category == c
+                    && (matches_filter(e.display, e.description, filter) || matches_filter(c.title(), "", filter))
+            })
+            .map(|(e, p)| Entry {
+                pick: Pick::Builtin(e.name),
+                name: e.display,
+                about: e.description,
+                accent: p.accent,
+            })
+            .collect::<Vec<_>>();
+        if !found.is_empty() {
+            out.push((c.title(), found));
+        }
+    }
+    if matches!(shelf, Shelf::All | Shelf::Plugins) {
+        let found = crate::plugins::matching(&state.plugins, filter)
+            .into_iter()
+            .map(|p| Entry {
+                pick: Pick::Plugin { path: p.path.clone(), id: p.id.clone() },
+                name: &p.name,
+                about: &p.vendor,
+                accent: Color32::from_gray(0x9a),
+            })
+            .collect::<Vec<_>>();
+        if !found.is_empty() {
+            out.push(("Installed plugins", found));
+        }
+    }
+    out
+}
+
+/// Draws the screen over all of `ui`.
+pub fn show(ui: &mut Ui, views: &Views, s: &GearSkin, st: &mut RackState, motion: &mut Motion) -> Vec<RackAction> {
+    let mut actions = Vec::new();
+    let area = ui.max_rect();
+    let buses = buses(views.state);
+    let bus = shown_bus(st.bus, &buses);
+    st.memories.retain(|id, _| buses.iter().any(|b| b.id == *id));
+    let both = split(area.width());
+
+    let top = Rect::from_min_size(area.min, Vec2::new(area.width(), BUSES_H));
+    bus_strip(ui, top, views, &buses, bus, both.is_none(), s, st, motion, &mut actions);
+    let below = Rect::from_min_max(top.left_bottom(), area.max);
+    let (browser, rack) = match both {
+        Some((w, _)) => {
+            let edge = below.left() + w;
+            paint::seam(ui.painter(), below.left_top(), below.right_top(), s);
+            let (l, r) = (
+                Rect::from_min_max(below.min, Pos2::new(edge, below.bottom())),
+                Rect::from_min_max(Pos2::new(edge, below.top()), below.max),
+            );
+            (Some(l), Some(r))
+        }
+        None if st.browsing => (Some(below), None),
+        None => (None, Some(below)),
+    };
+    if let Some(r) = browser {
+        let slot = buses.iter().find(|b| Some(b.id) == bus).copied();
+        browse(ui, r, views, slot, s, st, &mut actions);
+    }
+    if let Some(r) = rack {
+        rack_column(ui, r, views, &buses, bus, s, st, motion, &mut actions);
+    }
+    carried(ui, s);
+    if !views.editable {
+        // Without an engine there is nobody to send an edit to.
+        actions.retain(|a| matches!(a, RackAction::Select(_)));
+    }
+    if let Some(RackAction::Select(id)) = actions.iter().rev().find(|a| matches!(a, RackAction::Select(_))) {
+        st.bus = Some(*id);
+    }
+    actions
+}
+
+/// The buses along the top: a lamp each for its signal, and "+ Bus".
+#[allow(clippy::too_many_arguments)]
+fn bus_strip(
+    ui: &mut Ui,
+    r: Rect,
+    views: &Views,
+    buses: &[&SlotState],
+    bus: Option<u32>,
+    narrow: bool,
+    s: &GearSkin,
+    st: &mut RackState,
+    motion: &mut Motion,
+    actions: &mut Vec<RackAction>,
+) {
+    let row = Rect::from_min_max(r.min + Vec2::new(MARGIN, 10.0), r.max - Vec2::new(MARGIN, 10.0));
+    let mut ui = ui.new_child(UiBuilder::new().max_rect(row).layout(Layout::left_to_right(Align::Center)));
+    ui.spacing_mut().item_spacing.x = 8.0;
+    if narrow && !buses.is_empty() {
+        let (label, what) = if st.browsing { ("Rack", "Back to the rack") } else { ("Effects", "Browse effects") };
+        if paint::pill_labeled(&mut ui, label, what, s).clicked() {
+            st.browsing = !st.browsing;
+        }
+    }
+    if st.adding {
+        bus_tray(&mut ui, s, st, actions);
+        return;
+    }
+    // "+ Bus" keeps its place at the right; the buses scroll beside it.
+    let (add_w, row_w) = (74.0, ui.available_width());
+    ScrollArea::horizontal()
+        .id_salt("rack-buses")
+        .max_width(row_w - add_w)
+        .auto_shrink([true, true])
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .show(&mut ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                for slot in buses {
+                    let holds = units(views.state, slot.id);
+                    let on = Some(slot.id) == bus;
+                    if bus_key(ui, slot, &holds, on, levels(views.meters, slot), views.palette, s, motion).clicked() {
+                        actions.push(RackAction::Select(slot.id));
+                        st.browsing = false;
+                    }
+                }
+            });
+        });
+    let add = ui.add_enabled_ui(views.editable, |ui| paint::pill_labeled(ui, "+ Bus", "Add a bus", s)).inner;
+    if add.clicked() && views.editable {
+        open_tray(st, buses);
+    }
+}
+
+fn open_tray(st: &mut RackState, buses: &[&SlotState]) {
+    st.adding = true;
+    st.waiting = false;
+    st.channels = 2;
+    // The first free "FX n".
+    let taken = |name: &str| buses.iter().any(|b| b.name.eq_ignore_ascii_case(name));
+    st.name = (1..).map(|n| format!("FX {n}")).find(|n| !taken(n)).unwrap_or_default();
+}
+
+/// One bus in the strip.
+#[allow(clippy::too_many_arguments)]
+fn bus_key(
+    ui: &mut Ui,
+    slot: &SlotState,
+    holds: &[&LoadedPlugin],
+    on: bool,
+    level: Levels,
+    palette: &[Color32],
+    s: &GearSkin,
+    motion: &mut Motion,
+) -> egui::Response {
+    let name = slot.label.as_deref().unwrap_or(&slot.name);
+    let about = match holds {
+        [] => "Empty".to_string(),
+        [one] => one.info.name.clone(),
+        many => format!("{} effects", many.len()),
+    };
+    let title = paint::font(ui.ctx(), "label-bold", 13.0);
+    let small = paint::font(ui.ctx(), "label", 10.5);
+    let width = |text: &str, f: &egui::FontId| ui.painter().layout_no_wrap(text.to_string(), f.clone(), s.ink).size().x;
+    let w = (width(name, &title).max(width(&about, &small)) + 40.0).clamp(96.0, 190.0);
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 38.0), Sense::click());
+    let what = format!("Bus {name}");
+    resp.widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, true, on, &what));
+    // The key stands proud; the selected one is pressed in and lit.
+    let p = ui.painter();
+    let round = CornerRadius::same(7);
+    let hover = if resp.hovered() { 0.10 } else { 0.0 };
+    paint::rounded_shade(p, r, 7.0, |q, _, _| {
+        let k = ((q.y - r.top()) / r.height()).clamp(0.0, 1.0);
+        let (a, b) = if on { (s.p3, s.p2) } else { (s.p1, s.p3) };
+        paint::mix(paint::mix(a, b, k), Color32::WHITE, hover)
+    });
+    let edge =
+        if on { faces::on_ground(s.accent, s) } else { Color32::from_black_alpha(if s.light() { 60 } else { 130 }) };
+    p.rect_stroke(r, round, Stroke::new(if on { 1.6 } else { 1.0 }, edge), StrokeKind::Inside);
+    let heard = level.input > faces::glass::PRESENT_DB || level.output > faces::glass::PRESENT_DB;
+    let glow = motion.phosphor(Id::new(("rack-bus-lamp", slot.id)), if heard { 1.0 } else { 0.0 }, 0.25);
+    let fault = holds.iter().any(|u| u.status != confluence_api::PluginStatus::Running);
+    let lamp = Pos2::new(r.left() + 15.0, r.center().y);
+    let (colour, glow) = if fault { (RED, 1.0) } else { (GREEN, glow) };
+    paint::led_glow(p, lamp, s, colour, glow);
+    let x = r.left() + 29.0;
+    let room = r.right() - x - 8.0;
+    paint::truncated(p, Pos2::new(x, r.top() + 12.5), Align2::LEFT_CENTER, name, title, s.ink, room);
+    paint::truncated(p, Pos2::new(x, r.top() + 27.0), Align2::LEFT_CENTER, &about, small, s.text(s.ink, 0.62), room);
+    // Its colour, the same one it has on every other screen.
+    let own = slot
+        .color
+        .map(|[a, b, c]| Color32::from_rgb(a, b, c))
+        .unwrap_or_else(|| skins::palette_color(palette, slot.id));
+    let mark = Rect::from_min_size(r.min + Vec2::new(1.5, 9.0), Vec2::new(3.0, r.height() - 18.0));
+    p.rect_filled(mark, CornerRadius::same(1), own);
+    resp
+}
+
+/// Naming a new bus.
+fn bus_tray(ui: &mut Ui, s: &GearSkin, st: &mut RackState, actions: &mut Vec<RackAction>) {
+    let field = desk::field(ui, &mut st.name, "Bus name", 160.0);
+    let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    ui.add(egui::DragValue::new(&mut st.channels).range(1..=64).suffix(" ch"));
+    let name = st.name.trim().to_string();
+    if st.waiting {
+        ui.add(egui::Spinner::new());
+        return;
+    }
+    let ok = !name.is_empty();
+    let add = ui.add_enabled_ui(ok, |ui| paint::pill_labeled(ui, "Add", "Add insert bus", s)).inner.clicked();
+    if ok && (add || entered) {
+        st.waiting = true;
+        actions.push(RackAction::Edit(Edit::AddBus { name, channels: st.channels }));
+    }
+    if paint::pill_labeled(ui, "Cancel", "Cancel the new bus", s).clicked() {
+        st.adding = false;
+    }
+}
+
+impl RackState {
+    /// The engine has answered the new bus: `id` when it was made.
+    pub fn bus_added(&mut self, id: Option<u32>) {
+        self.waiting = false;
+        if id.is_some() {
+            self.bus = id;
+            self.adding = false;
+        }
+    }
+}
+
+/// The browser: search, shelves, and a row for every effect.
+fn browse(
+    ui: &mut Ui,
+    r: Rect,
+    views: &Views,
+    target: Option<&SlotState>,
+    s: &GearSkin,
+    st: &mut RackState,
+    actions: &mut Vec<RackAction>,
+) {
+    let inner = Rect::from_min_max(r.min + Vec2::new(MARGIN, 12.0), r.max - Vec2::new(6.0, 0.0));
+    let mut ui =
+        ui.new_child(UiBuilder::new().id_salt("rack-browser").max_rect(inner).layout(Layout::top_down(Align::Min)));
+    ui.spacing_mut().item_spacing = Vec2::new(5.0, 6.0);
+    let w = inner.width() - 8.0;
+    desk::field(&mut ui, &mut st.filter, "Search effects", w);
+    ui.allocate_ui(Vec2::new(w, 0.0), |ui| {
+        paint::compact_pills(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                let mut all = vec![(Shelf::All, "All")];
+                if views.builtins {
+                    all.extend(Category::ALL.map(|c| (Shelf::Built(c), c.title())));
+                }
+                all.push((Shelf::Plugins, "Plugins"));
+                for (shelf, name) in all {
+                    if paint::pill_lit(ui, name, &format!("Show {name}"), st.shelf == shelf, s).clicked() {
+                        st.shelf = shelf;
+                    }
+                }
+            });
+        });
+    });
+    ui.add_space(2.0);
+    let found = shelves(views.state, views.builtins, st.shelf, &st.filter);
+    ScrollArea::vertical().id_salt("rack-browser-list").auto_shrink([false, false]).show(&mut ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.set_width(w);
+        if found.is_empty() {
+            let text = match (st.shelf, st.filter.trim().is_empty()) {
+                (Shelf::Plugins, true) => "No CLAP or VST3 plugins were found on this machine.",
+                _ => "Nothing here by that name.",
+            };
+            ui.add_space(10.0);
+            ui.label(egui::RichText::new(text).color(s.text(s.ground_ink, 0.7)));
+        }
+        for (title, entries) in found {
+            let (head, _) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::hover());
+            paint::etched_text(
+                ui.painter(),
+                head.left_center() + Vec2::new(0.0, 3.0),
+                Align2::LEFT_CENTER,
+                &title.to_uppercase(),
+                s,
+                s.ground_ink,
+                10.0,
+                true,
+                0.12,
+                0.6,
+            );
+            for e in &entries {
+                if row(ui, e, w, target, s) {
+                    if let Some(bus) = target {
+                        actions.push(RackAction::Edit(e.pick.load(bus.id)));
+                        st.browsing = false;
+                    }
+                }
+            }
+        }
+        ui.add_space(12.0);
+    });
+}
+
+/// One effect in the browser; true when it was asked to load.
+fn row(ui: &mut Ui, e: &Entry, w: f32, target: Option<&SlotState>, s: &GearSkin) -> bool {
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, ROW_H), Sense::click_and_drag());
+    let what = format!("Load {}", e.name);
+    let enabled = ui.is_enabled() && target.is_some();
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, &what));
+    if resp.drag_started() || resp.dragged() {
+        resp.dnd_set_drag_payload(e.pick.clone());
+        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+        ui.ctx().data_mut(|d| d.insert_temp(Id::new("rack-carried"), (e.name.to_string(), e.accent)));
+    }
+    if !ui.is_rect_visible(r) {
+        return false;
+    }
+    let hot = resp.hovered() || resp.dragged() || resp.has_focus();
+    let p = ui.painter();
+    if hot {
+        p.rect_filled(r, CornerRadius::same(6), paint::alpha(s.ground_ink, 0.10));
+    }
+    let mark = Rect::from_min_size(r.min + Vec2::new(5.0, 9.0), Vec2::new(4.0, r.height() - 18.0));
+    p.rect_filled(mark, CornerRadius::same(2), faces::on_ground(e.accent, s));
+    let x = r.left() + 17.0;
+    let room = r.right() - x - 6.0;
+    let name = paint::font(ui.ctx(), "label-bold", 13.0);
+    let about = paint::font(ui.ctx(), "label", 11.0);
+    paint::truncated(p, Pos2::new(x, r.top() + 14.0), Align2::LEFT_CENTER, e.name, name, s.ground_ink, room);
+    paint::truncated(
+        p,
+        Pos2::new(x, r.top() + 29.0),
+        Align2::LEFT_CENTER,
+        e.about,
+        about,
+        s.text(s.ground_ink, 0.66),
+        room,
+    );
+    // A press that no pointer made: Enter or Space, or a screen reader.
+    let pressed = resp.clicked() && !resp.clicked_by(egui::PointerButton::Primary);
+    let hint = match target {
+        Some(b) => format!(
+            "{}\n\nDouble-click to load it into {}, or drag it onto a rack.",
+            e.about,
+            b.label.as_deref().unwrap_or(&b.name)
+        ),
+        None => format!("{}\n\nAdd a bus first: effects are loaded into one.", e.about),
+    };
+    let resp = resp.on_hover_text(hint);
+    resp.double_clicked() || pressed
+}
+
+/// The effect being dragged, under the pointer.
+fn carried(ui: &Ui, s: &GearSkin) {
+    if !DragAndDrop::has_payload_of_type::<Pick>(ui.ctx()) {
+        return;
+    }
+    let held = ui.ctx().data(|d| d.get_temp::<(String, Color32)>(Id::new("rack-carried")));
+    let (Some((name, accent)), Some(at)) = (held, ui.ctx().pointer_interact_pos()) else { return };
+    let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, Id::new("rack-carried-layer")));
+    let f = paint::font(ui.ctx(), "label-bold", 13.0);
+    let w = p.layout_no_wrap(name.clone(), f.clone(), s.ink).size().x + 34.0;
+    let r = Rect::from_min_size(at + Vec2::new(12.0, 6.0), Vec2::new(w, 30.0));
+    paint::floating(&p, r, s, 7);
+    p.rect_filled(
+        Rect::from_min_size(r.min + Vec2::new(8.0, 8.0), Vec2::new(4.0, 14.0)),
+        CornerRadius::same(2),
+        accent,
+    );
+    p.text(Pos2::new(r.left() + 20.0, r.center().y), Align2::LEFT_CENTER, name, f, s.ink);
+}
+
+/// The selected bus's rack: its units one under the other between two rails.
+#[allow(clippy::too_many_arguments)]
+fn rack_column(
+    ui: &mut Ui,
+    r: Rect,
+    views: &Views,
+    buses: &[&SlotState],
+    bus: Option<u32>,
+    s: &GearSkin,
+    st: &mut RackState,
+    motion: &mut Motion,
+    actions: &mut Vec<RackAction>,
+) {
+    let bay = r.shrink2(Vec2::new(MARGIN, 10.0));
+    let Some(slot) = buses.iter().find(|b| Some(b.id) == bus) else {
+        no_bus(ui, bay, views, s, st, actions);
+        return;
+    };
+    let mut ui = ui.new_child(UiBuilder::new().id_salt(("rack-bay", slot.id)).max_rect(bay));
+    let w = (bay.width() - 2.0 * 6.0).min(UNIT_MAX);
+    let left = bay.center().x - w / 2.0;
+    let cabinet = Rect::from_min_max(Pos2::new(left - 6.0, bay.top()), Pos2::new(left + w + 6.0, bay.bottom()));
+    paint::recess(ui.painter(), cabinet, s, 8);
+    rails(ui.painter(), cabinet, s);
+    let dragged = DragAndDrop::has_payload_of_type::<Pick>(ui.ctx());
+    let holds = units(views.state, slot.id);
+    let level = levels(views.meters, slot);
+    let loading = views.loading == Some(slot.id);
+    let inside = cabinet.shrink2(Vec2::new(6.0, 6.0));
+    let mut list = ui.new_child(UiBuilder::new().max_rect(inside));
+    list.set_clip_rect(cabinet.shrink(1.0).intersect(ui.clip_rect()));
+    ScrollArea::vertical()
+        .id_salt("rack-units")
+        .auto_shrink([false, false])
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+        .show(&mut list, |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            for u in &holds {
+                let effect = builtin_of(&u.info);
+                let unit = Unit {
+                    key: u.bus,
+                    name: &u.info.name,
+                    vendor: &u.info.vendor,
+                    effect,
+                    params: with_pending(u, effect, views.pending),
+                    status: &u.status,
+                    latency: u.latency,
+                    has_editor: u.has_editor,
+                    editor_open: u.editor_open,
+                };
+                let mut bench = Bench { skin: s, motion, sample_rate: views.state.status.sample_rate as f32 };
+                let memory = st.memories.entry(unit.key).or_default();
+                for change in faces::show(ui, w, &unit, level, memory, &mut bench) {
+                    actions.push(RackAction::Edit(edit(u.bus, change)));
+                }
+            }
+            if loading {
+                blank(ui, w, 86.0, "Loading\u{2026}", "", s, false);
+            } else if holds.is_empty() {
+                let what =
+                    "Double-click an effect in the browser, or drag it here. Until then audio passes straight through.";
+                blank(ui, w, 150.0, "This rack is empty", what, s, dragged);
+            }
+        });
+    // The whole cabinet takes a drop. A bus holds one effect today, so what
+    // is dropped takes the place of what is there.
+    let over = ui.interact(cabinet, Id::new(("rack-drop", slot.id)), Sense::hover());
+    if dragged && over.contains_pointer() {
+        let lit = faces::on_ground(s.accent, s);
+        ui.painter().rect_stroke(cabinet, CornerRadius::same(8), Stroke::new(2.0, lit), StrokeKind::Inside);
+        if !holds.is_empty() {
+            let note =
+                Rect::from_center_size(Pos2::new(cabinet.center().x, cabinet.bottom() - 24.0), Vec2::new(250.0, 28.0));
+            paint::floating(ui.painter(), note, s, 8);
+            let f = paint::font(ui.ctx(), "label-bold", 12.0);
+            ui.painter().text(note.center(), Align2::CENTER_CENTER, "Drop to replace what is loaded", f, s.ink);
+        }
+    }
+    if let Some(pick) = over.dnd_release_payload::<Pick>() {
+        actions.push(RackAction::Edit(pick.load(slot.id)));
+    }
+}
+
+/// What a change on a unit's faceplate asks of the engine.
+fn edit(bus: u32, change: Change) -> Edit {
+    match change {
+        Change::Set { param, value } => Edit::SetParam { bus, param, value },
+        Change::ShowEditor => Edit::ShowEditor { bus },
+        Change::HideEditor => Edit::HideEditor { bus },
+        Change::Unload => Edit::UnloadPlugin { bus },
+    }
+}
+
+/// The cabinet's two rails, with a square hole every rack step.
+fn rails(p: &egui::Painter, cabinet: Rect, s: &GearSkin) {
+    let metal = paint::mix(s.bed, if s.light() { Color32::WHITE } else { Color32::from_gray(0x80) }, 0.16);
+    for x in [cabinet.left() + 6.0, cabinet.right() - 6.0 - faces::EAR] {
+        let rail =
+            Rect::from_min_max(Pos2::new(x, cabinet.top() + 1.0), Pos2::new(x + faces::EAR, cabinet.bottom() - 1.0));
+        p.rect_filled(rail, CornerRadius::ZERO, metal);
+        p.line_segment([rail.left_top(), rail.left_bottom()], Stroke::new(1.0, Color32::from_white_alpha(22)));
+        p.line_segment([rail.right_top(), rail.right_bottom()], Stroke::new(1.0, Color32::from_black_alpha(90)));
+        let mut y = rail.top() + 16.0;
+        while y < rail.bottom() - 10.0 {
+            let hole = Rect::from_center_size(Pos2::new(rail.center().x, y), Vec2::splat(7.0));
+            p.rect_filled(hole, CornerRadius::same(1), Color32::from_black_alpha(if s.light() { 110 } else { 190 }));
+            y += 22.0;
+        }
+    }
+}
+
+/// An empty bay: what to do with it.
+fn blank(ui: &mut Ui, w: f32, h: f32, title: &str, about: &str, s: &GearSkin, wanted: bool) {
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, title));
+    let r = r.shrink2(Vec2::new(faces::EAR + 14.0, 12.0));
+    let p = ui.painter();
+    let ink = if wanted { faces::on_ground(s.accent, s) } else { s.text(s.ground_ink, 0.45) };
+    let corners = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
+    p.extend(egui::Shape::dashed_line(&corners, Stroke::new(1.2, ink), 6.0, 5.0));
+    let f = paint::font(ui.ctx(), "label-bold", 15.0);
+    let up = if about.is_empty() { 0.0 } else { 18.0 };
+    p.text(r.center() - Vec2::new(0.0, up), Align2::CENTER_CENTER, title, f, s.text(s.ground_ink, 0.95));
+    if !about.is_empty() {
+        wrapped(ui, r.center() + Vec2::new(0.0, 14.0), r.width() - 30.0, about, s);
+    }
+}
+
+/// Centred text over as many lines as it needs, its middle at `at`.
+fn wrapped(ui: &Ui, at: Pos2, width: f32, text: &str, s: &GearSkin) {
+    let ink = s.text(s.ground_ink, 0.72);
+    let mut job =
+        egui::text::LayoutJob::simple(text.to_string(), paint::font(ui.ctx(), "label", 12.5), ink, width.min(440.0));
+    job.halign = Align::Center;
+    let g = ui.painter().layout_job(job);
+    ui.painter().galley(at - Vec2::new(0.0, g.size().y / 2.0), g, ink);
+}
+
+/// No bus at all: what one is, and a way to make it.
+fn no_bus(ui: &mut Ui, r: Rect, views: &Views, s: &GearSkin, st: &mut RackState, actions: &mut Vec<RackAction>) {
+    paint::recess(ui.painter(), r, s, 8);
+    rails(ui.painter(), r, s);
+    let c = r.center();
+    let f = paint::font(ui.ctx(), "label-bold", 17.0);
+    ui.painter().text(c - Vec2::new(0.0, 52.0), Align2::CENTER_CENTER, "No rack yet", f, s.text(s.ground_ink, 0.95));
+    let what = "A bus holds effects. Route something into it on the matrix, and its output out to where you listen.";
+    wrapped(ui, c - Vec2::new(0.0, 16.0), r.width() - 2.0 * faces::EAR - 50.0, what, s);
+    let row = Rect::from_center_size(c + Vec2::new(0.0, 30.0), Vec2::new(150.0, 28.0));
+    let mut ui = ui
+        .new_child(UiBuilder::new().max_rect(row).layout(Layout::centered_and_justified(egui::Direction::LeftToRight)));
+    let make = ui
+        .add_enabled_ui(views.editable && !st.waiting, |ui| {
+            paint::pill_labeled(ui, "Add an FX bus", "Add the first bus", s)
+        })
+        .inner;
+    if make.clicked() && views.editable && !st.waiting {
+        st.waiting = true;
+        actions.push(RackAction::Edit(Edit::AddBus { name: "FX 1".into(), channels: 2 }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use confluence_api::{ClockRole, EngineStatus, PluginStatus};
+    use egui_kittest::kittest::Queryable;
+    use egui_kittest::Harness;
+
+    use crate::gear::skins::Finish;
+
+    fn slot(id: u32, name: &str, bus: bool) -> SlotState {
+        SlotState {
+            input_names: Vec::new(),
+            output_names: Vec::new(),
+            label: None,
+            input_labels: Vec::new(),
+            output_labels: Vec::new(),
+            id,
+            name: name.into(),
+            device: if bus { confluence_api::BUS_DEVICE } else { "asio" }.into(),
+            role: ClockRole::Soft,
+            online: true,
+            first_input: id * 2,
+            inputs: 2,
+            first_output: id * 2,
+            outputs: 2,
+            color: None,
+        }
+    }
+
+    fn state(buses: &[&str]) -> State {
+        State {
+            version: 0,
+            status: EngineStatus {
+                master: "internal".into(),
+                sample_rate: 48_000.0,
+                block: 256,
+                blocks: 0,
+                dsp_load: 0.0,
+                xruns: 0,
+            },
+            slots: std::iter::once(slot(0, "Card", false))
+                .chain(buses.iter().enumerate().map(|(i, n)| slot(i as u32 + 1, n, true)))
+                .collect(),
+            points: Vec::new(),
+            devices: Vec::new(),
+            notices: Vec::new(),
+            plugins: Vec::new(),
+            bad_plugins: Vec::new(),
+            bus_plugins: Vec::new(),
+            scenes: Vec::new(),
+            current_scene: None,
+            morphing: false,
+            midi_inputs: Vec::new(),
+            midi_bindings: Vec::new(),
+            midi_learning: None,
+            scripts: Vec::new(),
+            peers: Vec::new(),
+            positions: Vec::new(),
+            midi_curves: Vec::new(),
+            widget_groups: Vec::new(),
+            action_lists: Vec::new(),
+            setlist: Default::default(),
+            midi_monitor: Vec::new(),
+            rigs: Vec::new(),
+            current_rig: None,
+            scriptlets: Vec::new(),
+            scriptlet_chain: Vec::new(),
+            tail: Default::default(),
+            soundboard: Default::default(),
+        }
+    }
+
+    fn loaded(bus: u32, name: &str) -> LoadedPlugin {
+        let e = confluence_builtin::effect(name).unwrap();
+        LoadedPlugin {
+            bus,
+            info: e.info(),
+            status: PluginStatus::Running,
+            params: e.params.iter().map(|s| s.state(s.default)).collect(),
+            latency: 0,
+            has_editor: false,
+            editor_open: false,
+        }
+    }
+
+    struct Bay {
+        state: State,
+        rack: RackState,
+        motion: Motion,
+        pending: HashMap<(u32, u32), f64>,
+        done: Vec<RackAction>,
+    }
+
+    fn harness(state: State, size: Vec2) -> Harness<'static, Bay> {
+        let bay =
+            Bay { state, rack: RackState::default(), motion: Motion::default(), pending: HashMap::new(), done: vec![] };
+        let mut ready = false;
+        let mut h = Harness::builder().with_size(size).with_step_dt(1.0 / 60.0).build_ui_state(
+            move |ui, b: &mut Bay| {
+                if !std::mem::replace(&mut ready, true) {
+                    crate::gear::install_fonts(ui.ctx());
+                    ui.ctx().request_repaint();
+                    return;
+                }
+                b.motion.begin_frame(ui.ctx());
+                let views = Views {
+                    state: &b.state,
+                    meters: None,
+                    pending: &b.pending,
+                    loading: None,
+                    palette: &[Color32::RED, Color32::GREEN],
+                    builtins: true,
+                    editable: true,
+                };
+                let mut whole = ui.new_child(UiBuilder::new().max_rect(ui.ctx().content_rect()));
+                b.done.extend(show(
+                    &mut whole,
+                    &views,
+                    &GearSkin::preset(Finish::Graphite),
+                    &mut b.rack,
+                    &mut b.motion,
+                ));
+                b.motion.end_frame(ui.ctx());
+            },
+            bay,
+        );
+        h.run_steps(4);
+        h
+    }
+
+    #[test]
+    fn the_browser_and_the_rack_share_the_width_or_take_turns() {
+        for w in (300..2_600).step_by(7).map(|w| w as f32) {
+            match split(w) {
+                Some((browser, rack)) => {
+                    assert!((browser + rack - w).abs() < 0.01);
+                    assert!(rack >= RACK_MIN && (BROWSER_W.0..=BROWSER_W.1).contains(&browser), "{w}");
+                }
+                None => assert!(w < BROWSER_W.1 + RACK_MIN, "{w} has room for both"),
+            }
+        }
+        assert!(split(720.0).is_some(), "the smallest window with the inspector shut shows both");
+    }
+
+    #[test]
+    fn the_rack_falls_back_to_the_first_bus() {
+        let s = state(&["A", "B"]);
+        let all = buses(&s);
+        assert_eq!(all.len(), 2, "a sound card is no rack");
+        assert_eq!(
+            (shown_bus(Some(2), &all), shown_bus(Some(9), &all), shown_bus(None, &all)),
+            (Some(2), Some(1), Some(1))
+        );
+        assert_eq!(shown_bus(Some(1), &[]), None);
+    }
+
+    #[test]
+    fn every_built_in_effect_stands_on_one_shelf() {
+        let s = state(&[]);
+        let all: Vec<String> = shelves(&s, true, Shelf::All, "")
+            .into_iter()
+            .flat_map(|(_, e)| e.into_iter().map(|e| e.name.to_string()))
+            .collect();
+        assert_eq!(all.len(), confluence_builtin::effects().len());
+        for e in confluence_builtin::effects() {
+            assert_eq!(all.iter().filter(|n| *n == e.display).count(), 1, "{}", e.name);
+        }
+        let by_shelf: usize =
+            Category::ALL.iter().flat_map(|c| shelves(&s, true, Shelf::Built(*c), "")).map(|(_, e)| e.len()).sum();
+        assert_eq!(by_shelf, all.len());
+        assert!(shelves(&s, false, Shelf::All, "").is_empty(), "an engine without them offers none");
+        assert!(shelves(&s, true, Shelf::All, "no such thing").is_empty());
+    }
+
+    #[test]
+    fn a_built_in_is_told_from_a_plugin_of_the_same_name() {
+        let mut info = confluence_builtin::effect("tuner").unwrap().info();
+        assert_eq!(builtin_of(&info).map(|e| e.name), Some("tuner"));
+        info.path = "C:/plugins/tuner.clap".into();
+        assert!(builtin_of(&info).is_none());
+    }
+
+    #[test]
+    fn a_knob_stays_where_it_was_put_until_the_engine_answers() {
+        let p = loaded(1, "compressor");
+        let e = builtin_of(&p.info);
+        assert!(matches!(with_pending(&p, e, &HashMap::from([((2, 0), -40.0)])), Cow::Borrowed(_)), "another bus");
+        let params = with_pending(&p, e, &HashMap::from([((1, 0), -40.0)]));
+        assert_eq!((params[0].value, params[0].text.as_str()), (-40.0, "-40.0 dB"));
+        assert_eq!(params[1], p.params[1]);
+    }
+
+    #[test]
+    fn a_double_click_loads_into_the_shown_bus() {
+        let mut h = harness(state(&["A", "B"]), Vec2::new(1_100.0, 700.0));
+        h.get_by_label("Bus B").click();
+        h.run_steps(3);
+        assert_eq!(h.state().rack.bus, Some(2));
+        h.get_by(|n| n.placeholder() == Some("Search effects")).click();
+        h.run_steps(2);
+        h.get_by(|n| n.placeholder() == Some("Search effects")).type_text("tuner");
+        h.run_steps(3);
+        assert!(h.query_by_label("Load Compressor").is_none(), "the search hides the others");
+        // Let the click on "Bus B" grow old, or the next would be the third.
+        h.run_steps(40);
+        h.get_by_label("Load Tuner").click();
+        h.get_by_label("Load Tuner").click();
+        h.run_steps(3);
+        let load = RackAction::Edit(Edit::LoadBuiltin { bus: 2, name: "tuner".into() });
+        assert_eq!(h.state().done, [RackAction::Select(2), load]);
+    }
+
+    #[test]
+    fn an_effect_is_dragged_into_the_rack() {
+        let mut h = harness(state(&["A"]), Vec2::new(1_100.0, 700.0));
+        let from = h.get_by_label("Load Noise Gate").rect().center();
+        let to = h.get_by_label("This rack is empty").rect().center();
+        h.drag_at(from);
+        h.run_steps(2);
+        for i in 1..=6 {
+            h.hover_at(from + (to - from) * (i as f32 / 6.0));
+            h.run_steps(1);
+        }
+        assert!(h.state().done.is_empty(), "nothing loads before it is let go");
+        h.drop_at(to);
+        h.run_steps(3);
+        assert_eq!(h.state().done, [RackAction::Edit(Edit::LoadBuiltin { bus: 1, name: "noise-gate".into() })]);
+    }
+
+    #[test]
+    fn without_a_bus_the_screen_offers_to_make_one() {
+        let mut h = harness(state(&[]), Vec2::new(1_100.0, 700.0));
+        h.get_by_label("Add the first bus").click();
+        h.run_steps(3);
+        assert_eq!(h.state().done, [RackAction::Edit(Edit::AddBus { name: "FX 1".into(), channels: 2 })]);
+        assert!(h.state().rack.waiting);
+        h.state_mut().rack.bus_added(None);
+        assert!(!h.state().rack.waiting, "a refusal lets one try again");
+    }
+
+    #[test]
+    fn a_new_bus_gets_the_first_free_name() {
+        let mut h = harness(state(&["FX 1", "FX 3"]), Vec2::new(1_100.0, 700.0));
+        h.get_by_label("Add a bus").click();
+        h.run_steps(3);
+        h.get_by_label("Add insert bus").click();
+        h.run_steps(3);
+        assert_eq!(h.state().done, [RackAction::Edit(Edit::AddBus { name: "FX 2".into(), channels: 2 })]);
+        h.state_mut().rack.bus_added(Some(2));
+        h.run_steps(3);
+        assert!(h.query_by_label("Add insert bus").is_none(), "the tray shuts");
+        assert_eq!(h.state().rack.bus, Some(2));
+    }
+
+    #[test]
+    fn a_narrow_window_turns_between_the_browser_and_the_rack() {
+        let mut h = harness(state(&["A"]), Vec2::new(480.0, 420.0));
+        assert!(h.query_by_label("This rack is empty").is_some() && h.query_by_label("Load Tuner").is_none());
+        h.get_by_label("Browse effects").click();
+        h.run_steps(3);
+        assert!(h.query_by_label("This rack is empty").is_none());
+        h.get_by_label("Back to the rack").click();
+        h.run_steps(3);
+        assert!(h.query_by_label("This rack is empty").is_some());
+    }
+
+    #[test]
+    fn a_units_controls_stay_inside_the_window_at_every_width() {
+        for w in [720.0, 900.0, 1_280.0, 2_000.0] {
+            let mut s = state(&["A"]);
+            s.bus_plugins.push(loaded(1, "equalizer"));
+            let h = harness(s, Vec2::new(w, 1_400.0));
+            let browser = split(w).unwrap().0;
+            let head = h.get_by_label("Parametric EQ faceplate").rect();
+            assert!(head.left() > browser, "{w}: under the browser");
+            for name in ["Unload Parametric EQ", "Low Cut", "Output"] {
+                let r = h.get_by_label(name).rect();
+                assert!(r.left() > browser && r.right() < w, "{w}: {name} at {r:?}");
+            }
+        }
+    }
+}

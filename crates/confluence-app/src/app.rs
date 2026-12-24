@@ -206,10 +206,11 @@ pub fn rack_panel_width(window_w: f32) -> f32 {
     (window_w * 0.22).clamp(220.0, 320.0)
 }
 
-/// The two screens the central panel switches between.
+/// The screens the central panel switches between.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Screen {
     Matrix,
+    Rack,
     Devices,
     Flow,
     Pairing,
@@ -252,6 +253,7 @@ pub struct ConfluenceApp {
     screen: Screen,
     screen_state: crate::devices_screen::ScreenState,
     flow_state: crate::flow::ScreenState,
+    rack_state: crate::rack_screen::RackState,
     pairing_state: crate::pairing_screen::ScreenState,
     /// The engine's start-up settings, for the Settings screen.
     engine_settings: crate::settings::EngineView,
@@ -297,6 +299,13 @@ fn allow_engine_to_the_front() {
         // SAFETY: no pointers; failure only means the editor may open behind.
         let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
     }
+}
+
+/// A screen that has nothing to draw yet: the engine is connected, its state
+/// still on its way.
+fn waiting(ui: &egui::Ui, skin: &GearSkin) {
+    let (at, text) = (ui.max_rect().center(), "Waiting for the engine\u{2026}");
+    paint::etched_text(ui.painter(), at, Align2::CENTER_CENTER, text, skin, skin.ground_ink, 13.0, false, 0.0, 0.7);
 }
 
 impl ConfluenceApp {
@@ -355,6 +364,7 @@ impl ConfluenceApp {
             screen: Screen::Matrix,
             screen_state: crate::devices_screen::ScreenState::default(),
             flow_state: crate::flow::ScreenState::default(),
+            rack_state: crate::rack_screen::RackState::default(),
             pairing_state: crate::pairing_screen::ScreenState::default(),
             engine_settings: crate::settings::EngineView::default(),
             picker: None,
@@ -457,6 +467,7 @@ impl ConfluenceApp {
         if let Edit::AddBus { name, .. } = edit {
             self.screen_state.adding_bus = false;
             self.screen_state.bus_name.clear();
+            self.rack_state.bus_added(ids.first().copied());
             self.notes.info(format!("Added insert bus {name}"), now);
             if let Some(id) = ids.first() {
                 self.selection = Selection::Slot(*id);
@@ -497,6 +508,7 @@ impl ConfluenceApp {
         self.param_answered(edit);
         if let Edit::AddBus { .. } = edit {
             self.screen_state.adding_bus = false;
+            self.rack_state.bus_added(None);
         }
         if let Edit::FillPosition { pos, .. } = edit {
             self.screen_state.filling.remove(pos);
@@ -584,10 +596,11 @@ impl ConfluenceApp {
 
         let graphs = self.inspector_open && matches!(self.selection, Selection::Slot(_));
         self.graphs_live.store(graphs, Ordering::Relaxed);
-        // Meters are on screen on the Devices and Flow screens and in the
-        // popped-out bridge.
+        // Meters are on screen everywhere but on Pairing and Settings, and in
+        // the popped-out bridge.
         self.meters_live.store(
-            matches!(self.screen, Screen::Devices | Screen::Matrix | Screen::Flow) || self.prefs.bridge.popped,
+            matches!(self.screen, Screen::Devices | Screen::Matrix | Screen::Rack | Screen::Flow)
+                || self.prefs.bridge.popped,
             Ordering::Relaxed,
         );
         shell::edge_resize(&ctx);
@@ -620,6 +633,7 @@ impl ConfluenceApp {
                 Screen::Devices => {
                     self.devices_screen(ui, &view);
                 }
+                Screen::Rack => self.rack_screen(ui, &view),
                 Screen::Flow => self.flow_screen(ui, &view),
                 Screen::Pairing => self.pairing_screen(ui, &view),
                 Screen::Settings => {}
@@ -643,29 +657,20 @@ impl ConfluenceApp {
         self.motion.end_frame(&ctx);
     }
 
-    /// Ctrl+1 to Ctrl+5 switch screens in the order of their tabs; Ctrl+0 fits
+    /// Ctrl+1 to Ctrl+6 switch screens in the order of their tabs; Ctrl+0 fits
     /// the matrix.
     fn shortcuts(&mut self, ui: &egui::Ui) {
         if ui.ctx().memory(|m| m.focused().is_some()) {
             return;
         }
-        let (one, two, three, four, five, zero) = ui.input(|i| {
-            let c = i.modifiers.command;
-            (
-                c && i.key_pressed(Key::Num1),
-                c && i.key_pressed(Key::Num2),
-                c && i.key_pressed(Key::Num3),
-                c && i.key_pressed(Key::Num4),
-                c && i.key_pressed(Key::Num5),
-                c && i.key_pressed(Key::Num0),
-            )
-        });
-        for (pressed, (screen, _)) in [one, two, three, four, five].into_iter().zip(shell::TABS) {
-            if pressed {
+        const KEYS: [Key; shell::TABS.len()] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6];
+        let pressed = |key: Key| ui.input(|i| i.modifiers.command && i.key_pressed(key));
+        for (key, (screen, _)) in KEYS.into_iter().zip(shell::TABS) {
+            if pressed(key) {
                 self.screen = screen;
             }
         }
-        if zero {
+        if pressed(Key::Num0) {
             if let Some(state) = &self.view.state {
                 let l = GridLayout::arranged(&state.slots, &state.positions, self.cell, &self.prefs.layout);
                 self.cell =
@@ -811,12 +816,12 @@ impl ConfluenceApp {
                     shell::wordmark(&mut row, &skin);
                 }
                 let tabs_from = row.cursor().min.x;
-                shell::segmented(&mut row, &skin, screen);
+                shell::segmented(&mut row, &skin, screen, fit.tight);
                 let tabs = Rect::from_min_max(
                     Pos2::new(tabs_from, inner.top()),
                     Pos2::new(row.cursor().min.x, inner.bottom()),
                 );
-                row.add_space(14.0);
+                row.add_space(if fit.tight { 6.0 } else { 14.0 });
                 shell::engine_cluster(&mut row, &skin, motion, &text, status.as_ref(), flashing, dsp_warn, fit);
                 ctx.data_mut(|d| d.insert_temp(egui::Id::new("title-blocked"), vec![tabs, right]));
             },
@@ -1032,6 +1037,45 @@ impl ConfluenceApp {
         }
     }
 
+    /// The Rack screen: the buses' effects on their faceplates.
+    fn rack_screen(&mut self, ui: &mut egui::Ui, view: &StoreView) {
+        let skin = self.skin();
+        // The rack shows the bus that is selected anywhere; selecting
+        // something else leaves the rack where it is.
+        if let (Selection::Slot(id), Some(state)) = (self.selection, &view.state) {
+            if state.slots.iter().any(|s| s.id == id && s.is_bus()) {
+                self.rack_state.bus = Some(id);
+            }
+        }
+        let actions = egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| {
+                paint::ground(ui.painter(), ui.max_rect(), &skin);
+                let Some(state) = &view.state else {
+                    waiting(ui, &skin);
+                    return Vec::new();
+                };
+                let views = crate::rack_screen::Views {
+                    state,
+                    meters: view.meters.as_ref(),
+                    pending: &self.param_pending,
+                    loading: self.plugin_loading,
+                    palette: &self.look.skin.slot_colors,
+                    builtins: view.capabilities.contains(&Capability::BuiltinEffects),
+                    editable: matches!(self.view.conn, ConnState::Live),
+                };
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect()));
+                crate::rack_screen::show(&mut child, &views, &skin, &mut self.rack_state, &mut self.motion)
+            })
+            .inner;
+        for a in actions {
+            match a {
+                crate::rack_screen::RackAction::Edit(e) => self.send(e),
+                crate::rack_screen::RackAction::Select(id) => self.selection = Selection::Slot(id),
+            }
+        }
+    }
+
     /// The Flow screen: the signal path as a graph, the issues the state shows,
     /// and the outputs ranked by health.
     fn flow_screen(&mut self, ui: &mut egui::Ui, view: &StoreView) {
@@ -1044,18 +1088,7 @@ impl ConfluenceApp {
             .show(ui, |ui| {
                 paint::ground(ui.painter(), ui.max_rect(), &skin);
                 let Some(state) = &view.state else {
-                    paint::etched_text(
-                        ui.painter(),
-                        ui.max_rect().center(),
-                        Align2::CENTER_CENTER,
-                        "Waiting for the engine\u{2026}",
-                        &skin,
-                        skin.ground_ink,
-                        13.0,
-                        false,
-                        0.0,
-                        0.7,
-                    );
+                    waiting(ui, &skin);
                     return Vec::new();
                 };
                 let views = crate::flow::Views {
@@ -1186,6 +1219,10 @@ impl ConfluenceApp {
                 crate::inspector::Action::Unfold { input, key } => {
                     let l = &mut self.prefs.layout;
                     if input { &mut l.folded_inputs } else { &mut l.folded_outputs }.remove(&key);
+                }
+                crate::inspector::Action::OpenInRack(bus) => {
+                    self.rack_state.bus = Some(bus);
+                    self.screen = Screen::Rack;
                 }
                 crate::inspector::Action::PickPlugin(bus) => {
                     self.picker = Some(crate::plugins::Picker { bus, filter: String::new() })

@@ -391,6 +391,15 @@ thread, so the window never waits on the engine
 - **Matrix** - the routing grid (`matrix.rs` geometry and rules, `grid_view.rs`
   drawing): rows are input channels, columns output channels, both grouped into
   slot bands; click to route, drag for gain, right-click for mute/invert/remove.
+- **Rack** - each insert bus as a rack of effects (`rack_screen.rs`): the buses
+  along the top, a browser of built-in effects and installed plugins on the
+  left, the selected bus's units in the middle. A unit is drawn by `faces/`,
+  which needs no engine: it is given the effect's name, parameters, levels and
+  time, and returns the changes to make. `faces/plan.rs` says which controls a
+  built-in has and how they are grouped, `layout.rs` places them, `controls.rs`
+  draws and works them, and `everyday.rs` / `experimental.rs` draw the live
+  screens from the effects' own maths (`confluence_builtin::curves`). Plugins
+  get a general plate (`hosted.rs`).
 - **Devices** - the fixed positions as hardware-like cards or as a rack
   (`devices_screen.rs`, `rack_view.rs`), grouped into bays (`bays.rs`):
   Hardware, Windows, Virtual, VAIO, Network, Apps. The picker grows out of an
@@ -403,7 +412,7 @@ thread, so the window never waits on the engine
 - **Settings** - appearance, meters, names, motion, devices, advanced
   (`settings.rs`), stored in eframe storage.
 
-Around the screens sit the rail (`shell.rs`: wordmark, Matrix | Devices toggle,
+Around the screens sit the rail (`shell.rs`: wordmark, screen tabs,
 engine readout, connection LED), the scene rail, the inspector/rack panel
 (`inspector.rs`, `rack_view.rs`), the meter bridge (`bridge.rs`), toasts
 (`notify.rs`) and the windows for scenes, plugins, scripts, scriptlets and the

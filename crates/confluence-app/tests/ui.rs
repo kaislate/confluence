@@ -968,13 +968,13 @@ fn a_sixteen_channel_vasio_gets_a_double_card() {
 }
 
 #[test]
-fn ctrl_5_opens_settings_and_advanced_options_start_off() {
+fn ctrl_6_opens_settings_and_advanced_options_start_off() {
     let d = EngineDir::new("settings-screen");
     let _engine = Engine::spawn(&d);
     let mut h = harness_sized(app_for(&d), 1400.0, 900.0);
     pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
     assert!(h.query_by_label("Settings…").is_none(), "no Settings window button any more");
-    h.key_press_modifiers(eframe::egui::Modifiers::COMMAND, eframe::egui::Key::Num5);
+    h.key_press_modifiers(eframe::egui::Modifiers::COMMAND, eframe::egui::Key::Num6);
     pump_until(&mut h, "the Settings screen", LONG, |h| h.query_by_label("Enable advanced options").is_some());
     assert_eq!(h.state().screen(), confluence_app::app::Screen::Settings);
     assert!(!h.state().prefs().advanced);
@@ -1950,4 +1950,85 @@ fn engine_settings_are_kept_and_offer_the_restart_that_applies_them() {
         let Ok(mut c) = confluence_client::Client::connect(&d.pipe, Duration::from_millis(200)) else { return false };
         matches!(c.call(Command::Status), Ok(Response::Status(s)) if s.block == 128)
     });
+}
+
+/// The value of parameter `id` of the effect on `bus`, as the engine has it.
+fn engine_param(d: &EngineDir, bus: u32, id: u32) -> Option<f64> {
+    let (state, _sub) = confluence_client::Subscription::connect(&d.pipe, Duration::from_secs(5)).unwrap();
+    let p = state.bus_plugins.iter().find(|p| p.bus == bus)?;
+    p.params.iter().find(|q| q.id == id).map(|q| q.value)
+}
+
+#[test]
+fn an_effect_is_loaded_from_the_rack_and_its_knob_turns_the_engine() {
+    let d = EngineDir::new("rack-load");
+    let _engine = Engine::spawn(&d);
+    let mut app = app_for(&d);
+    app.inspector_open = false;
+    let mut h = harness_fast(app);
+    pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+    h.get_by_label("Rack").click();
+    pump_until(&mut h, "the empty screen", LONG, |h| h.query_by_label("Add the first bus").is_some());
+    click_when_still(&mut h, "Add the first bus");
+    pump_until(&mut h, "the empty rack", LONG, |h| h.query_by_label("This rack is empty").is_some());
+    let bus = {
+        let (state, _sub) = confluence_client::Subscription::connect(&d.pipe, Duration::from_secs(5)).unwrap();
+        state.slots.iter().find(|s| s.is_bus()).unwrap().id
+    };
+    // The search brings its row to the top of the browser.
+    h.get_by(|n| n.placeholder() == Some("Search effects")).click();
+    h.step();
+    h.get_by(|n| n.placeholder() == Some("Search effects")).type_text("compressor");
+    settle(&mut h);
+    double_click(&mut h, "Load Compressor");
+    pump_until(&mut h, "the faceplate", LONG, |h| h.query_by_label("Compressor faceplate").is_some());
+    settle(&mut h);
+    let before = engine_param(&d, bus, 0).unwrap();
+    let knob = h.get_by_label("Threshold").rect().center();
+    drag(&mut h, knob, knob - eframe::egui::Vec2::new(0.0, 40.0));
+    pump_until(&mut h, "the engine's new threshold", LONG, |_| engine_param(&d, bus, 0).unwrap() > before + 1.0);
+    // And it comes off again.
+    h.get_by_label("Unload Compressor").click();
+    pump_until(&mut h, "the rack empty again", LONG, |h| h.query_by_label("This rack is empty").is_some());
+    client(&d).call(Command::Shutdown).unwrap();
+}
+
+#[test]
+fn the_inspector_opens_a_bus_in_the_rack() {
+    let d = EngineDir::new("rack-open");
+    let _engine = Engine::spawn(&d);
+    let mut c = client(&d);
+    for name in ["Verb", "Echo"] {
+        let add = Command::AddBus { name: name.into(), channels: 2, first_input: None, first_output: None };
+        assert!(matches!(c.call(add).unwrap(), Response::Added { .. }));
+    }
+    let mut h = harness(app_for(&d));
+    pump_until(&mut h, "the bus header", LONG, |h| h.query_by_label("Echo outputs").is_some());
+    h.get_by_label("Echo outputs").click();
+    pump_until(&mut h, "the bus panel", LONG, |h| h.query_by_label("Open in Rack").is_some());
+    click_when_still(&mut h, "Open in Rack");
+    pump_until(&mut h, "the rack", LONG, |h| h.query_by_label("Bus Echo").is_some());
+    assert_eq!(h.state().screen(), confluence_app::app::Screen::Rack);
+    let on = |h: &egui_kittest::Harness<'static, confluence_app::app::ConfluenceApp>, l: &str| {
+        h.get_by_label(l).accesskit_node().toggled() == Some(eframe::egui::accesskit::Toggled::True)
+    };
+    assert!(on(&h, "Bus Echo") && !on(&h, "Bus Verb"), "the inspector's bus is the one shown");
+    c.call(Command::Shutdown).unwrap();
+}
+
+#[test]
+fn ctrl_and_a_number_open_the_screens_in_the_order_of_their_tabs() {
+    use eframe::egui::{Key, Modifiers};
+    let d = EngineDir::new("tab-keys");
+    let _engine = Engine::spawn(&d);
+    let mut h = harness_fast(app_for(&d));
+    pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+    let keys = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6];
+    for (key, (screen, name)) in keys.into_iter().zip(confluence_app::shell::TABS).rev() {
+        h.key_press_modifiers(Modifiers::COMMAND, key);
+        h.step();
+        h.step();
+        assert_eq!(h.state().screen(), screen, "{name}");
+    }
+    client(&d).call(Command::Shutdown).unwrap();
 }

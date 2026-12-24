@@ -49,6 +49,8 @@ pub enum Action {
     RemoveSlot(u32),
     /// Open the plugin picker for this bus.
     PickPlugin(u32),
+    /// Show this bus on the Rack screen.
+    OpenInRack(u32),
     /// Unfold a matrix band (inputs or outputs) by its layout key.
     Unfold {
         input: bool,
@@ -676,6 +678,13 @@ fn colour_row(ui: &mut egui::Ui, look: &Look, slot: &SlotState, actions: &mut Ve
     });
 }
 
+/// The way from a bus to its rack, where its effect has a faceplate.
+fn open_in_rack(ui: &mut egui::Ui, bus: u32, actions: &mut Vec<Action>) {
+    if ui.button("Open in Rack").clicked() {
+        actions.push(Action::OpenInRack(bus));
+    }
+}
+
 /// An insert bus: its channels, its plugin and the plugin's parameters.
 fn bus_panel(
     ui: &mut egui::Ui,
@@ -708,9 +717,12 @@ fn bus_panel(
         None => {
             ui.label("Plugin: none");
             ui.label(RichText::new("Passes audio through").weak());
-            if ui.button("Load plugin…").clicked() {
-                actions.push(Action::PickPlugin(bus));
-            }
+            ui.horizontal(|ui| {
+                if ui.button("Load plugin…").clicked() {
+                    actions.push(Action::PickPlugin(bus));
+                }
+                open_in_rack(ui, bus, actions);
+            });
         }
         Some(p) => {
             ui.label(RichText::new(&p.info.name).strong());
@@ -754,6 +766,7 @@ fn bus_panel(
                 if ui.button("Unload").clicked() {
                     actions.push(Action::Edit(Edit::UnloadPlugin { bus }));
                 }
+                open_in_rack(ui, bus, actions);
             });
             ui.add_space(4.0);
             egui::ScrollArea::vertical().id_salt("plugin-params").show(ui, |ui| {
@@ -1020,6 +1033,14 @@ mod display_tests {
             h.run();
         }
         out
+    }
+
+    #[test]
+    fn a_bus_opens_in_the_rack_with_or_without_an_effect() {
+        for plugin in [None, Some(gain_plugin(confluence_api::PluginStatus::Running))] {
+            let actions = bus_panel_actions(&bus_view(plugin), |h| h.get_by_label("Open in Rack").click());
+            assert!(matches!(actions[..], [Action::OpenInRack(2)]));
+        }
     }
 
     #[test]

@@ -30,7 +30,7 @@ Status: Milestone 0 in progress. Done so far:
 - right-click a cell for mute, invert and remove.
 - with a cell selected: arrows move, `+`/`-` change gain by 1 dB (hold Alt for 0.1 dB), `M` mutes, `I` inverts, Delete removes.
 
-Click a slot's header to see its clock health. The **Devices** screen fills and switches devices, **Flow** draws the whole signal path and lists problems, and **Tools** opens the soundboard, actions and scripts. Ctrl+1 to Ctrl+5 switch screens. **Settings > Engine** sets the internal clock's sample rate and buffer; they apply when the engine restarts. If no engine is running, **Start engine** starts the one next to the window's executable. Closing the window never stops the audio.
+Click a slot's header to see its clock health. The **Rack** screen holds the effects of each insert bus: add a bus, drag an effect into it from the list on the left, and turn its knobs (hold Shift for fine steps, double-click for the default, click a value to type one). The **Devices** screen fills and switches devices, **Flow** draws the whole signal path and lists problems, and **Tools** opens the soundboard, actions and scripts. Ctrl+1 to Ctrl+6 switch screens. **Settings > Engine** sets the internal clock's sample rate and buffer; they apply when the engine restarts. If no engine is running, **Start engine** starts the one next to the window's executable. Closing the window never stops the audio.
 
 `--skin <folder>` loads a skin: a `skin.toml` (colours, slot colours, sizes) plus PNG images for the background, panels, cells and slot bands. Anything a skin leaves out uses the built-in look, and problems show as warnings rather than errors.
 

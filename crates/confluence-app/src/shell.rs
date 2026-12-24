@@ -231,8 +231,9 @@ pub fn may_drag_window(press: Pos2, blocked: &[Rect], at_edge: bool) -> bool {
 pub const RESIZE_BAND: f32 = 6.0;
 
 /// The screens' tabs, in order (Ctrl+1 opens the first).
-pub const TABS: [(Screen, &str); 5] = [
+pub const TABS: [(Screen, &str); 6] = [
     (Screen::Matrix, "Matrix"),
+    (Screen::Rack, "Rack"),
     (Screen::Devices, "Devices"),
     (Screen::Flow, "Flow"),
     (Screen::Pairing, "Pairing"),
@@ -246,9 +247,17 @@ fn tab_widths(ui: &egui::Ui, s: &GearSkin) -> Vec<f32> {
     TABS.iter().map(|(_, l)| width(l)).collect()
 }
 
-/// How wide [`segmented`] is.
+/// The gap around each tab, and what is left of it in the smallest window.
+const TAB_GAP: f32 = 6.0;
+const TAB_GAP_TIGHT: f32 = 2.0;
+
+/// How wide [`segmented`] is with room to spare.
 pub fn tabs_width(ui: &egui::Ui, s: &GearSkin) -> f32 {
-    tab_widths(ui, s).iter().sum::<f32>() + 6.0 * (TABS.len() as f32 + 1.0)
+    tabs_width_with(ui, s, TAB_GAP)
+}
+
+fn tabs_width_with(ui: &egui::Ui, s: &GearSkin, gap: f32) -> f32 {
+    tab_widths(ui, s).iter().sum::<f32>() + gap * (TABS.len() as f32 + 1.0)
 }
 
 /// The engine readout's width, and with the rate and block alone.
@@ -265,6 +274,8 @@ pub struct RailFit {
     pub meters: bool,
     /// The status word beside its LED.
     pub word: bool,
+    /// The tabs stand close together: not even the LED fits otherwise.
+    pub tight: bool,
 }
 
 /// Fits the rail's left end into `room`, given the tabs' width: the tabs and
@@ -277,11 +288,11 @@ pub fn rail_fit(room: f32, tabs: f32) -> RailFit {
     const METERS: f32 = 8.0 + 72.0 + 8.0 + 56.0;
     let readout = |w: f32| if w > 0.0 { 12.0 + w } else { 0.0 };
     let order = [
-        RailFit { wordmark: true, readout: READOUT_W, meters: true, word: true },
-        RailFit { wordmark: false, readout: READOUT_W, meters: true, word: true },
-        RailFit { wordmark: false, readout: READOUT_SHORT_W, meters: true, word: true },
-        RailFit { wordmark: false, readout: READOUT_SHORT_W, meters: true, word: false },
-        RailFit { wordmark: false, readout: 0.0, meters: true, word: false },
+        RailFit { wordmark: true, readout: READOUT_W, meters: true, word: true, tight: false },
+        RailFit { wordmark: false, readout: READOUT_W, meters: true, word: true, tight: false },
+        RailFit { wordmark: false, readout: READOUT_SHORT_W, meters: true, word: true, tight: false },
+        RailFit { wordmark: false, readout: READOUT_SHORT_W, meters: true, word: false, tight: false },
+        RailFit { wordmark: false, readout: 0.0, meters: true, word: false, tight: false },
     ];
     let width = |f: &RailFit| {
         tabs + LED
@@ -290,7 +301,8 @@ pub fn rail_fit(room: f32, tabs: f32) -> RailFit {
             + if f.meters { METERS } else { 0.0 }
             + if f.word { WORD } else { 0.0 }
     };
-    let least = RailFit { wordmark: false, readout: 0.0, meters: false, word: false };
+    let tight = tabs + LED > room;
+    let least = RailFit { wordmark: false, readout: 0.0, meters: false, word: false, tight };
     order.into_iter().find(|f| width(f) <= room).unwrap_or(least)
 }
 
@@ -309,19 +321,20 @@ pub fn tools_menu(ui: &mut egui::Ui, s: &GearSkin, tools: Vec<(&mut bool, &str)>
     });
 }
 
-/// The Matrix | Devices | Settings toggle: pills in one recessed housing.
-pub fn segmented(ui: &mut egui::Ui, s: &GearSkin, screen: &mut Screen) {
+/// The screens' tabs: pills in one recessed housing.
+pub fn segmented(ui: &mut egui::Ui, s: &GearSkin, screen: &mut Screen, tight: bool) {
+    let gap = if tight { TAB_GAP_TIGHT } else { TAB_GAP };
     let (housing, _) = ui.allocate_exact_size(Vec2::new(4.0, paint::PILL_H + 8.0), Sense::hover());
-    let total = tabs_width(ui, s);
+    let total = tabs_width_with(ui, s, gap);
     let r = Rect::from_min_size(housing.min, Vec2::new(total, housing.height()));
     ui.allocate_rect(r, Sense::hover());
     paint::recess(ui.painter(), r, s, 16);
     let mut inner = ui.new_child(
         egui::UiBuilder::new()
-            .max_rect(r.shrink2(Vec2::new(6.0, 4.0)))
+            .max_rect(r.shrink2(Vec2::new(gap, 4.0)))
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
-    inner.spacing_mut().item_spacing.x = 6.0;
+    inner.spacing_mut().item_spacing.x = gap;
     for (which, label) in TABS {
         let lit = *screen == which;
         let resp = paint::pill_lit(&mut inner, label, label, lit, s);

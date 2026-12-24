@@ -29,6 +29,7 @@ pub mod pending;
 pub mod plugins;
 pub mod prefs;
 pub mod rack;
+pub mod rack_screen;
 pub mod rack_view;
 pub mod running_apps;
 pub mod scenes;
