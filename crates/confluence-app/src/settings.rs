@@ -473,7 +473,7 @@ fn engine_pane(
         sw,
         &mut next.lan,
         "Reach other computers",
-        "Pairing and network audio on your LAN. Audio is encrypted only between paired engines.",
+        "Finds engines on your LAN, and carries audio. Only audio between paired engines is encrypted.",
         skin,
     );
     if next != saved {

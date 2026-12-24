@@ -549,6 +549,10 @@ fn slot_panel(
         return;
     }
     note(ui, &format!("Device: {}", if slot.device.is_empty() { "—" } else { slot.device.as_str() }));
+    let vban = slot.device.starts_with("vban-");
+    if vban {
+        ui.label(RichText::new("Not encrypted: anyone on the network can listen in or send in its place").color(warn));
+    }
     note(ui, &format!("Role: {:?}", slot.role));
     if slot.online {
         note(ui, "Online");
@@ -577,10 +581,8 @@ fn slot_panel(
                 ui.label(format!("{} unreadable packets dropped", n.malformed));
             }
             if n.mismatched > 0 {
-                let s = format!(
-                    "{} packets at another sample rate or block size dropped: remove the stream and add it again",
-                    n.mismatched
-                );
+                let then = if vban { "the stream follows by itself" } else { "remove the stream and add it again" };
+                let s = format!("{} packets at another sample rate or block size dropped: {then}", n.mismatched);
                 ui.label(RichText::new(s).color(warn));
             }
             if n.silent_ms > 1000 {

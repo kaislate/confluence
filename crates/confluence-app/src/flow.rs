@@ -544,7 +544,9 @@ pub fn issues(v: &Views) -> Vec<Issue> {
             ));
         }
         if let Some(net) = &h.net {
-            if net.mismatched > 0 {
+            // A VBAN stream follows its sender's rate by itself.
+            let follows = state.slots.iter().any(|s| s.id == h.id && s.device.starts_with("vban-"));
+            if net.mismatched > 0 && !follows {
                 out.push(issue(
                     format!("net:{}", h.id),
                     Severity::Warning,

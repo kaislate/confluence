@@ -14,6 +14,8 @@ pub fn kind_title(kind: DeviceKind) -> &'static str {
         DeviceKind::NetSend => "Network send",
         DeviceKind::NetReceive => "Network receive",
         DeviceKind::WasapiLoopback => "Windows loopback",
+        DeviceKind::VbanReceive => "VBAN receive",
+        DeviceKind::VbanSend => "VBAN send",
     }
 }
 
