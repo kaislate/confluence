@@ -104,19 +104,19 @@ fn fold(x: f32) -> f32 {
 
 /// The fold chain at a (possibly fractional) stage count: `n` whole stages,
 /// crossfaded with one more, so a stage change is a glide rather than a step.
-fn fold_mix(x: f32, pos: f32, s: &Settings) -> f32 {
+pub(crate) fn fold_mix(x: f32, pos: f32, gain: f32, bias: f32) -> f32 {
     let n = (pos.floor() as usize).clamp(1, MAX_STAGES);
     let f = (pos - n as f32).clamp(0.0, 1.0);
     let mut y = x;
     for stage in 0..n {
         // The bias alternates sign, so the fold is asymmetric without walking
         // the whole waveform off to one side.
-        let bias = if stage.is_multiple_of(2) { s.bias } else { -s.bias };
-        y = fold(y * s.fold + bias);
+        let bias = if stage.is_multiple_of(2) { bias } else { -bias };
+        y = fold(y * gain + bias);
     }
     if f > 0.0 && n < MAX_STAGES {
-        let bias = if n.is_multiple_of(2) { s.bias } else { -s.bias };
-        let next = fold(y * s.fold + bias);
+        let bias = if n.is_multiple_of(2) { bias } else { -bias };
+        let next = fold(y * gain + bias);
         y += (next - y) * f;
     }
     y
@@ -280,7 +280,7 @@ impl Channel {
                 pos = target;
             }
             pos = pos.clamp(1.0, MAX_STAGES as f32);
-            *v = fold_mix(*v, pos, s);
+            *v = fold_mix(*v, pos, s.fold, s.bias);
         }
         self.stage_pos = pos;
         self.oversampler.downsample(&self.up[..2 * n], &mut self.folded[..n]);

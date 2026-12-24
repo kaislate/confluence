@@ -146,7 +146,7 @@ const STEEP_Q: [f64; 2] = [0.541, 1.307];
 /// The coupling capacitor between the gain stages.
 const COUPLING_HZ: f32 = 30.0;
 /// The power stage's ceiling, and the gain into it at full `Master`.
-const POWER_LEVEL: f32 = 0.7;
+pub(crate) const POWER_LEVEL: f32 = 0.7;
 const POWER_DRIVE: f32 = 4.0;
 
 fn latency(_rate: f64) -> u32 {
@@ -182,9 +182,9 @@ const BASS: usize = 6;
 const MIDDLE: usize = 7;
 const TREBLE: usize = 8;
 const PRESENCE: usize = 9;
-const LEVEL: usize = 10;
+pub(crate) const LEVEL: usize = 10;
 
-fn amp_target(values: &ParamValues) -> [f64; 11] {
+pub(crate) fn amp_target(values: &ParamValues) -> [f64; 11] {
     let v = &VOICINGS[(values.get(P_VOICING) as usize).min(VOICINGS.len() - 1)];
     let knob = |id: u32, db: f64| (values.get(id) / 50.0 - 1.0) * db;
     [
@@ -204,7 +204,7 @@ fn amp_target(values: &ParamValues) -> [f64; 11] {
 
 /// The cabinet's eight filter settings, and how much of it is heard. Switched
 /// off it keeps the last cabinet (`now`), and only fades out.
-fn cabinet_target(values: &ParamValues, now: &[f64; 9]) -> [f64; 9] {
+pub(crate) fn cabinet_target(values: &ParamValues, now: &[f64; 9]) -> [f64; 9] {
     let choice = values.get(P_CABINET) as usize;
     let Some(c) = choice.checked_sub(1).and_then(|i| CABINETS.get(i)) else {
         let mut off = *now;
@@ -225,21 +225,21 @@ fn cabinet_target(values: &ParamValues, now: &[f64; 9]) -> [f64; 9] {
 }
 
 /// Everything the channels share, worked out from the glides.
-struct Settings {
-    tight: Coeffs,
-    bright: Coeffs,
-    presence: Coeffs,
+pub(crate) struct Settings {
+    pub(crate) tight: Coeffs,
+    pub(crate) bright: Coeffs,
+    pub(crate) presence: Coeffs,
     /// The tone stack, at the oversampled rate.
-    stack: [Coeffs; 3],
-    first: f32,
-    second: f32,
-    bias: f32,
-    smooth: f32,
-    level: f32,
+    pub(crate) stack: [Coeffs; 3],
+    pub(crate) first: f32,
+    pub(crate) second: f32,
+    pub(crate) bias: f32,
+    pub(crate) smooth: f32,
+    pub(crate) level: f32,
 }
 
 impl Settings {
-    fn new(g: &[f64; 11], rate: f32) -> Self {
+    pub(crate) fn new(g: &[f64; 11], rate: f32) -> Self {
         let over = rate * FACTOR as f32;
         let gain = |i: usize| db_to_gain(g[i] as f32);
         Settings {
@@ -260,7 +260,7 @@ impl Settings {
     }
 }
 
-fn cabinet_coeffs(g: &[f64; 9], rate: f32) -> [Coeffs; 6] {
+pub(crate) fn cabinet_coeffs(g: &[f64; 9], rate: f32) -> [Coeffs; 6] {
     [
         Coeffs::high_pass(g[0].exp2(), 0.9, rate),
         Coeffs::bell(g[1].exp2(), g[2], 1.4, rate),
@@ -333,7 +333,7 @@ impl Amp {
 }
 
 /// `Master` as a gain into the power stage: a knob that starts at silence.
-fn master_gain(values: &ParamValues) -> f32 {
+pub(crate) fn master_gain(values: &ParamValues) -> f32 {
     (values.get_f32(P_MASTER) / 100.0).powi(2) * POWER_DRIVE
 }
 

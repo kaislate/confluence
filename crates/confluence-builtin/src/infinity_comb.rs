@@ -68,15 +68,15 @@ pub(crate) const PARAMS: &[ParamSpec] = &[
 ];
 
 /// The most the sweep reaches either side of the centre, in seconds.
-const MAX_DEPTH_S: f32 = 0.005;
+pub(crate) const MAX_DEPTH_S: f32 = 0.005;
 /// The longest delay the flanger reads, in seconds (manual 10 ms + depth).
 const MAX_DELAY_S: f32 = 0.02;
 /// The comb loop's gain: just under one, so a string rings for about a second.
-const COMB_LOOP: f32 = 0.999_95;
+pub(crate) const COMB_LOOP: f32 = 0.999_95;
 /// How many combs the bank holds.
-const MAX_COMBS: usize = 8;
+pub(crate) const MAX_COMBS: usize = 8;
 /// How loud the comb bank is at 100%.
-const COMB_GAIN: f32 = 2.0;
+pub(crate) const COMB_GAIN: f32 = 2.0;
 /// How long a comb takes to fade in or out when Comb Count changes, in seconds.
 const COMB_FADE_S: f32 = 0.005;
 

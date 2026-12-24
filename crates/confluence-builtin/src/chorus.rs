@@ -33,7 +33,7 @@ const P_MIX: u32 = 6;
 
 /// The most voices, and where on the LFO each one rides: any first few of them
 /// are spread as far apart as they go.
-const PHASES: [f32; 4] = [0.0, 0.5, 0.25, 0.75];
+pub(crate) const PHASES: [f32; 4] = [0.0, 0.5, 0.25, 0.75];
 const MAX_DELAY_MS: f64 = 30.0;
 
 pub(crate) const PARAMS: &[ParamSpec] = &[
@@ -50,8 +50,8 @@ pub(crate) const PARAMS: &[ParamSpec] = &[
 ];
 
 /// The widest swing either way; a short delay swings by most of itself.
-const MAX_SWING_MS: f32 = 5.0;
-const SWING_OF_DELAY: f32 = 0.8;
+pub(crate) const MAX_SWING_MS: f32 = 5.0;
+pub(crate) const SWING_OF_DELAY: f32 = 0.8;
 /// Where the feedback rounds off: well above any normal level.
 const FEEDBACK_LIMIT: f32 = 4.0;
 

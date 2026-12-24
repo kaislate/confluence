@@ -59,7 +59,7 @@ pub(crate) const PARAMS: &[ParamSpec] = &[
 const TAPS: usize = 4;
 
 /// Tap positions (multiples of Time) and gains per pattern.
-const PATTERNS: &[&[(f32, f32)]] = &[
+pub(crate) const PATTERNS: &[&[(f32, f32)]] = &[
     // Dotted eighth feel: 1, 1.5, 2.25, 3.375.
     &[(1.0, 1.0), (1.5, 0.6), (2.25, 0.35), (3.375, 0.2)],
     // Triplet feel.
@@ -102,7 +102,7 @@ fn make(rate: f64, block: usize, channels: usize) -> (Instance, Box<dyn Processo
 
 /// A tap's pitch ratio: the first tap is untouched, later taps spread up or
 /// down by `Tap Pitch` in total.
-fn tap_ratio(pitch: f32, tap: usize) -> f32 {
+pub(crate) fn tap_ratio(pitch: f32, tap: usize) -> f32 {
     let step = tap as f32 / (TAPS - 1).max(1) as f32;
     2f32.powf(pitch * step / 12.0)
 }

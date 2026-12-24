@@ -229,7 +229,7 @@ fn tpt(state: &mut f32, x: f32, big_g: f32) -> f32 {
 }
 
 /// Blends the four modes with a smoothstep at positions 0, 1/3, 2/3 and 1.
-fn morph(lp: f32, bp: f32, hp: f32, notch: f32, amount: f32) -> f32 {
+pub(crate) fn morph(lp: f32, bp: f32, hp: f32, notch: f32, amount: f32) -> f32 {
     let m = amount.clamp(0.0, 1.0) * 3.0;
     let i = (m.floor() as usize).min(2);
     let t = m - i as f32;

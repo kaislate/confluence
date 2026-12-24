@@ -30,7 +30,7 @@ const DESCRIPTION: &str =
     "A 4×4 crosspoint feedback matrix: patch four short delay lines into each other to build routing networks per bus";
 
 /// The lanes the matrix routes between.
-const LANES: usize = 4;
+pub(crate) const LANES: usize = 4;
 const CELLS: usize = LANES * LANES;
 
 // Parameter ids, in the order PARAMS lists them: the sixteen crosspoints,

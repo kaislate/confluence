@@ -68,7 +68,7 @@ const TAIL_FADE_S: f32 = 0.005;
 /// How much input history grains read from, in seconds.
 const HISTORY_S: f32 = 2.0;
 /// The golden-ratio step that walks a grain along its pattern.
-const GOLDEN: f32 = 0.618_034;
+pub(crate) const GOLDEN: f32 = 0.618_034;
 /// The shortest grain, in samples.
 const MIN_GRAIN: usize = 16;
 /// The tilt filter's pivot: what a grain leans dark or bright around.
@@ -97,7 +97,7 @@ fn make(rate: f64, block: usize, channels: usize) -> (Instance, Box<dyn Processo
 
 /// Where a grain sits in stereo and spectral space for pattern position
 /// `p` in 0..1: `(pan, spectral lean)`, each in -1..1.
-fn pattern_pos(pattern: usize, p: f32) -> (f32, f32) {
+pub(crate) fn pattern_pos(pattern: usize, p: f32) -> (f32, f32) {
     match pattern {
         // A circle: pan swings across the field while the tilt turns with it.
         0 => ((2.0 * PI * p).sin(), (2.0 * PI * p).cos()),

@@ -5,6 +5,8 @@
 
 use std::f64::consts::PI;
 
+use confluence_core::dsp::Complex;
+
 /// The Q of a maximally flat two-pole.
 pub(crate) const FLAT_Q: f64 = std::f64::consts::FRAC_1_SQRT_2;
 
@@ -58,6 +60,17 @@ impl Coeffs {
         let a = 10f64.powf(db / 40.0);
         let k = 1.0 / FLAT_Q;
         Coeffs::new(warp(hz, rate) * a.sqrt(), k, [a * a, k * (1.0 - a) * a, 1.0 - a * a])
+    }
+
+    /// The filter's answer to a steady tone at `hz`: how much louder and how far
+    /// turned it comes out.
+    pub(crate) fn response(&self, hz: f64, rate: f32) -> Complex<f64> {
+        // The circuit's own g and k, back out of the solved coefficients.
+        let g = self.a2 / self.a1;
+        let k = (1.0 / self.a1 - 1.0) / g - g;
+        let s = Complex::new(0.0, warp(hz, rate));
+        let below = s * s + s * (g * k) + g * g;
+        s * (self.mix[1] * g) / below + self.mix[0] + self.mix[2] * g * g / below
     }
 }
 
@@ -130,6 +143,23 @@ mod tests {
         ] {
             let got = gain(c, hz);
             assert!((got - want).abs() < 0.05, "{what}: {got:.3} dB, want {want}");
+        }
+    }
+
+    /// The drawn response is the filter's own, measured.
+    #[test]
+    fn the_response_matches_the_impulse_response() {
+        for c in [
+            Coeffs::bell(1_000.0, 9.0, 3.0, 48_000.0),
+            Coeffs::low_shelf(300.0, -7.0, 48_000.0),
+            Coeffs::high_shelf(6_000.0, 12.0, 48_000.0),
+            Coeffs::low_pass(9_000.0, FLAT_Q, 48_000.0),
+            Coeffs::high_pass(80.0, 2.0, 48_000.0),
+        ] {
+            for hz in [40.0, 300.0, 1_100.0, 7_000.0, 15_000.0] {
+                let drawn = 20.0 * c.response(hz, 48_000.0).norm().log10();
+                assert!((drawn - gain(c, hz)).abs() < 0.05, "{hz} Hz: {drawn:.2} dB, measured {:.2}", gain(c, hz));
+            }
         }
     }
 

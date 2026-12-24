@@ -7,6 +7,7 @@ mod amp;
 mod choir_of_one;
 mod chorus;
 mod compressor;
+pub mod curves;
 mod drive;
 mod equalizer;
 mod filter;

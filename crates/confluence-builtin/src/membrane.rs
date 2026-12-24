@@ -58,7 +58,7 @@ pub(crate) const PARAMS: &[ParamSpec] = &[
     ParamSpec::new(P_OUTPUT, "Output", -24.0, 12.0, 0.0).unit("dB"),
 ];
 
-const LINES: usize = 8;
+pub(crate) const LINES: usize = 8;
 type Matrix = [[f32; LINES]; LINES];
 
 /// A blend of orthogonal matrices is a contraction: its norm is at most one.
@@ -78,7 +78,7 @@ const ROOM_MS: [f32; LINES] = [13.7, 17.3, 19.9, 23.1, 26.3, 29.7, 33.1, 37.3];
 const HALL_MS: [f32; LINES] = [31.1, 37.3, 41.9, 47.9, 53.3, 59.9, 67.1, 71.9];
 const CATHEDRAL_MS: [f32; LINES] = [67.1, 79.7, 89.3, 101.3, 113.9, 127.7, 139.9, 151.1];
 const PLATE_MS: [f32; LINES] = [23.9, 29.3, 34.7, 39.1, 43.3, 47.9, 53.9, 59.3];
-const ARCHETYPE_MS: [&[f32; LINES]; 4] = [&ROOM_MS, &HALL_MS, &CATHEDRAL_MS, &PLATE_MS];
+pub(crate) const ARCHETYPE_MS: [&[f32; LINES]; 4] = [&ROOM_MS, &HALL_MS, &CATHEDRAL_MS, &PLATE_MS];
 
 /// Input and output sign patterns: they excite and read every mode.
 const INJECT: [f32; LINES] = [1.0, -1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0];
@@ -173,6 +173,15 @@ fn orthogonalized(m: &Matrix) -> Matrix {
         }
     }
     u
+}
+
+/// How much of the sound one pass round the loop keeps, for a Decay of 0..1.
+pub(crate) fn loop_gain(decay: f32, frozen: bool) -> f32 {
+    if frozen {
+        1.0
+    } else {
+        0.55 + 0.4495 * decay.sqrt()
+    }
 }
 
 /// The effect itself.
@@ -309,7 +318,7 @@ impl MembraneReverb {
         // Frozen, the loop is lossless: unity gain on an orthogonal matrix
         // holds the tail instead of letting it decay.
         self.freeze = self.values.get(P_FREEZE) >= 0.5;
-        self.loop_gain = if self.freeze { 1.0 } else { 0.55 + 0.4495 * decay.sqrt() };
+        self.loop_gain = loop_gain(decay, self.freeze);
         if self.freeze {
             // The blend is only a contraction; the polar factor is exactly
             // orthogonal, so a frozen loop neither decays nor grows.
