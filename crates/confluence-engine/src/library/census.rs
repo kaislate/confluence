@@ -139,9 +139,8 @@ pub fn clean_maker(name: &str) -> String {
     if name.to_ascii_lowercase().contains("todo:") {
         return String::new();
     }
-    const TAILS: [&str; 14] = [
-        "inc", "llc", "ltd", "limited", "gmbh", "corp", "corporation", "co", "bv", "b.v", "ab", "oy", "s.r.l", "srl",
-    ];
+    const TAILS: [&str; 14] =
+        ["inc", "llc", "ltd", "limited", "gmbh", "corp", "corporation", "co", "bv", "b.v", "ab", "oy", "s.r.l", "srl"];
     while let Some((head, tail)) = name.rsplit_once([' ', ',']) {
         let tail = tail.trim_matches(['.', ',']).to_ascii_lowercase();
         let head = head.trim_end_matches([' ', ',']);

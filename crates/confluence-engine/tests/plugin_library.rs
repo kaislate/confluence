@@ -252,8 +252,9 @@ fn hundreds_of_files_are_counted_fast() {
         d.install(&format!("Maker {}/Plugin {i}.clap", i % 40));
     }
     // All at rest, or the script would be run a thousand times.
-    let choices: String =
-        (0..1000).map(|i| format!("{:?}:{{\"keep\":\"Resting\"}},", d.path(&format!("Maker {}\\Plugin {i}.clap", i % 40)))).collect();
+    let choices: String = (0..1000)
+        .map(|i| format!("{:?}:{{\"keep\":\"Resting\"}},", d.path(&format!("Maker {}\\Plugin {i}.clap", i % 40))))
+        .collect();
     let text = format!("{{\"format\":1,\"chosen\":true,\"files\":{{{}}}}}", choices.trim_end_matches(','));
     std::fs::write(d.at("store").join(FILE), text).unwrap();
     let started = Instant::now();

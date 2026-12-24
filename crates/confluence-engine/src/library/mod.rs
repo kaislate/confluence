@@ -423,7 +423,11 @@ impl Scanner {
         self.choose(|s| {
             let before = s.choices.shelves.len();
             s.choices.shelves.retain(|(n, _)| n.to_lowercase() != name);
-            if s.choices.shelves.len() == before { Err("there is no such shelf".into()) } else { Ok(()) }
+            if s.choices.shelves.len() == before {
+                Err("there is no such shelf".into())
+            } else {
+                Ok(())
+            }
         })
     }
 
@@ -488,8 +492,7 @@ impl Scanner {
                 let mut s = lock(&shared.inner);
                 s.learning = None;
                 let Some(l) = learnt else { return };
-                s.choices.learned =
-                    ProjectsLearned { folders, at: now(), files: l.files, unreadable: l.unreadable };
+                s.choices.learned = ProjectsLearned { folders, at: now(), files: l.files, unreadable: l.unreadable };
                 s.choices.uses = keys.into_iter().zip(l.uses).filter(|(_, u)| u.0 > 0).collect();
                 s.revision += 1;
             }
@@ -619,10 +622,8 @@ impl Inner {
     /// The next kept file to scan, marked as being worked on.
     fn next(&mut self) -> Option<(String, PathBuf, Stamp)> {
         let choices = &self.choices;
-        let (key, e) = self
-            .files
-            .iter_mut()
-            .find(|(k, e)| !e.busy && e.known.scan.is_none() && choices.keep(k) == Keep::Kept)?;
+        let (key, e) =
+            self.files.iter_mut().find(|(k, e)| !e.busy && e.known.scan.is_none() && choices.keep(k) == Keep::Kept)?;
         e.busy = true;
         Some((key.clone(), e.path.clone(), e.known.stamp))
     }

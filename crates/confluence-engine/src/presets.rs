@@ -232,9 +232,9 @@ impl Presets {
     pub fn plugin_files(&self) -> Vec<(String, String)> {
         let effects = self.effect_files().into_iter().map(|(_, f)| (f.name, vec![f.effect]));
         let chains = self.chain_files().into_iter().map(|(_, f)| (f.name, f.effects));
-        let each = effects.chain(chains).flat_map(|(name, effects)| {
-            effects.into_iter().filter_map(move |e| Some((e.path?, name.clone())))
-        });
+        let each = effects
+            .chain(chains)
+            .flat_map(|(name, effects)| effects.into_iter().filter_map(move |e| Some((e.path?, name.clone()))));
         each.collect()
     }
 

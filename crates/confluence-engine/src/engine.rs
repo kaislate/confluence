@@ -1711,9 +1711,7 @@ impl Engine {
             | Command::DeleteShelf { .. }
             | Command::RescanPlugins { .. }
             | Command::LearnFromProjects { .. }
-            | Command::StopLearning => {
-                Response::Error("the plugin library is kept by the engine process".into())
-            }
+            | Command::StopLearning => Response::Error("the plugin library is kept by the engine process".into()),
             Command::Undo | Command::Redo | Command::Batch { .. } => {
                 Response::Error("undo and batches are handled by the engine process".into())
             }

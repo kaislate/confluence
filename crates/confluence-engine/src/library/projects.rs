@@ -18,8 +18,30 @@ use flate2::read::{DeflateDecoder, MultiGzDecoder};
 
 /// Files with these extensions are looked into.
 const PROJECTS: [&str; 24] = [
-    "als", "alc", "adg", "adv", "rpp", "rfxchain", "rtracktemplate", "song", "project", "dawproject", "flp", "cpr",
-    "npr", "bwproject", "ptx", "ptf", "cwp", "reason", "ardour", "tracktionedit", "mmp", "mmpz", "trackpreset", "xrns",
+    "als",
+    "alc",
+    "adg",
+    "adv",
+    "rpp",
+    "rfxchain",
+    "rtracktemplate",
+    "song",
+    "project",
+    "dawproject",
+    "flp",
+    "cpr",
+    "npr",
+    "bwproject",
+    "ptx",
+    "ptf",
+    "cwp",
+    "reason",
+    "ardour",
+    "tracktionedit",
+    "mmp",
+    "mmpz",
+    "trackpreset",
+    "xrns",
 ];
 const MAX_DEPTH: usize = 16;
 const MAX_ENTRIES: usize = 500_000;
@@ -36,10 +58,46 @@ const CHUNK: usize = 1 << 20;
 /// Names that are ordinary words in a project: they count only where the file
 /// says it is a plugin.
 const ORDINARY: [&str; 40] = [
-    "arp", "bass", "bitcrusher", "bus", "chorus", "clip", "clipper", "comp", "compressor", "delay", "distortion", "drive",
-    "drums", "echo", "eq", "expander", "filter", "flanger", "gain", "gate", "guitar", "keys", "kick", "limiter", "master",
-    "maximizer", "meter", "mixer", "organ", "pan", "phaser", "piano", "reverb", "room", "sampler", "saturator", "strings",
-    "synth", "tremolo", "vocal",
+    "arp",
+    "bass",
+    "bitcrusher",
+    "bus",
+    "chorus",
+    "clip",
+    "clipper",
+    "comp",
+    "compressor",
+    "delay",
+    "distortion",
+    "drive",
+    "drums",
+    "echo",
+    "eq",
+    "expander",
+    "filter",
+    "flanger",
+    "gain",
+    "gate",
+    "guitar",
+    "keys",
+    "kick",
+    "limiter",
+    "master",
+    "maximizer",
+    "meter",
+    "mixer",
+    "organ",
+    "pan",
+    "phaser",
+    "piano",
+    "reverb",
+    "room",
+    "sampler",
+    "saturator",
+    "strings",
+    "synth",
+    "tremolo",
+    "vocal",
 ];
 
 /// One installed plugin file, as projects may name it.
@@ -400,7 +458,9 @@ impl XmlState {
         let sure = low.contains("plugin");
         let all: Vec<(&str, String)> = attributes(rest).collect();
         let hint = format_in(name).or_else(|| {
-            all.iter().filter(|(k, _)| matches!(k.to_ascii_lowercase().as_str(), "type" | "format")).find_map(|(_, v)| format_in(v))
+            all.iter()
+                .filter(|(k, _)| matches!(k.to_ascii_lowercase().as_str(), "type" | "format"))
+                .find_map(|(_, v)| format_in(v))
         });
         for (k, v) in &all {
             let k = k.to_ascii_lowercase();
@@ -644,7 +704,8 @@ mod tests {
 
     #[test]
     fn a_text_project_names_plugins_by_title_and_file() {
-        let text = "<REAPER_PROJECT 0.1\r\n  NAME Pro-Q\r\n    <VST \"VST3: Pro-Q 3 (Maker) (4ch)\" \"moved.vst3\" 0 \"\"\r\n\
+        let text =
+            "<REAPER_PROJECT 0.1\r\n  NAME Pro-Q\r\n    <VST \"VST3: Pro-Q 3 (Maker) (4ch)\" \"moved.vst3\" 0 \"\"\r\n\
                     <CLAP \"CLAP: Surge XT (Team)\" org.surge \"\"\r\n  <VST \"VSTi: Mine\" \"Delay.vst3\" 0\r\n>";
         assert_eq!(uses("a.rpp", text.as_bytes()).unwrap(), [Q3, DELAY, SURGE_CLAP]);
     }
@@ -653,7 +714,8 @@ mod tests {
     fn a_zip_project_is_read_entry_by_entry() {
         let one = br#"<Project><Track name="Pro-Q"><Vst3Plugin deviceName="Pro-Q 3" name="x"/><Device name="Delay"/></Track></Project>"#;
         let two = br#"<Song><Insert name="Surge XT" type="CLAP"/></Song>"#;
-        let zip = zipped(&[("project.xml", one, 8), ("notes.txt", b"name=\"Pro-Q\"", 0), ("Devices/mixer.xml", two, 0)]);
+        let zip =
+            zipped(&[("project.xml", one, 8), ("notes.txt", b"name=\"Pro-Q\"", 0), ("Devices/mixer.xml", two, 0)]);
         assert_eq!(uses("a.dawproject", &zip).unwrap(), [Q3, SURGE_CLAP]);
     }
 
@@ -686,7 +748,15 @@ mod tests {
         let mut raw = DeflateEncoder::new(Vec::new(), Compression::fast());
         raw.write_all(&vec![b'<'; 4 << 20]).unwrap();
         let _ = raw.finish().unwrap();
-        for bytes in [&b""[..], b"PK\x03\x04", b"\x1f\x8b", b"\x1f\x8bnonsense", b"<?xml", b"<?xml <<<<\"\"''=", b"<REAPER\n<VST \""] {
+        for bytes in [
+            &b""[..],
+            b"PK\x03\x04",
+            b"\x1f\x8b",
+            b"\x1f\x8bnonsense",
+            b"<?xml",
+            b"<?xml <<<<\"\"''=",
+            b"<REAPER\n<VST \"",
+        ] {
             for name in ["x.als", "x.rpp", "x.song", "x.flp"] {
                 let _ = uses(name, bytes);
             }
