@@ -17,6 +17,7 @@ use egui::{
 };
 
 use super::knob_maps::{self, KnobMaps, CAP_FRACTION};
+use super::lit::{self, Batch, Material};
 use super::skins::GearSkin;
 
 /// Corner radius of raised panels (cards).
@@ -234,8 +235,13 @@ pub fn panel(p: &Painter, r: Rect, s: &GearSkin, tint: Option<Color32>) {
 /// A raised panel lifted by `lift` (0 resting, 1 hovered: the shadow grows
 /// and moves) with corner `radius`.
 pub fn panel_lifted(p: &Painter, r: Rect, s: &GearSkin, tint: Option<Color32>, lift: f32, radius: u8) {
-    let cr = CornerRadius::same(radius);
     let lift = lift.clamp(0.0, 1.0);
+    if lit::on(p.ctx()) {
+        let mut b = Batch::new();
+        lit_panel(&mut b, r, s, tint, lift, radius as f32);
+        return b.paint(p);
+    }
+    let cr = CornerRadius::same(radius);
     let hl = Shadow { offset: [-5, -5], blur: 14, spread: 0, color: Color32::from_white_alpha((s.hl * 120.0) as u8) };
     let sh = Shadow {
         offset: [8 + (2.0 * lift) as i8, 10 + (2.0 * lift) as i8],
@@ -262,8 +268,25 @@ pub fn panel_lifted(p: &Painter, r: Rect, s: &GearSkin, tint: Option<Color32>, l
     }
 }
 
+/// A raised panel as lit shapes: what [`panel_lifted`] draws, for a screen
+/// that gathers many in one batch.
+pub fn lit_panel(b: &mut Batch, r: Rect, s: &GearSkin, tint: Option<Color32>, lift: f32, radius: f32) {
+    let k = if s.light() { 0.45 } else { 0.85 };
+    b.shadow(r, radius, 22.0 + 10.0 * lift, Vec2::new(7.0 + 4.0 * lift, 11.0 + 6.0 * lift), 0.75 * k);
+    b.shadow(r, radius, 4.0, Vec2::new(1.5, 2.5), 0.8 * k);
+    let color = tint.map_or(s.p2, |c| mix(s.p2, c, if s.light() { 0.14 } else { 0.10 }));
+    let m = Material { rough: if s.light() { 0.62 } else { 0.46 }, ..Material::coat(color) };
+    b.slab(r, radius, 5.0, 4.0, m);
+}
+
 /// A floating panel (pickers, toasts): a deeper cast shadow and an edge light.
 pub fn floating(p: &Painter, r: Rect, s: &GearSkin, radius: u8) {
+    if lit::on(p.ctx()) {
+        let mut b = Batch::new();
+        b.shadow(r, radius as f32, 44.0, Vec2::new(14.0, 24.0), 0.8);
+        lit_panel(&mut b, r, s, None, 1.0, radius as f32);
+        return b.paint(p);
+    }
     let cr = CornerRadius::same(radius);
     let sh = Shadow {
         offset: [12, 16],
@@ -306,6 +329,13 @@ fn grain_texture(ctx: &egui::Context, light: bool) -> TextureHandle {
 /// The ground: the finish's flat colour with a faint grain and an 8 %
 /// vignette toward the corners. Screens, rails and the rack panel sit on it.
 pub fn ground(p: &Painter, r: Rect, s: &GearSkin) {
+    if lit::on(p.ctx()) {
+        let m = Material { metal: 0.55, rough: 0.55, grain: 0.55, ..Material::brushed(s.ground) };
+        let mut b = Batch::new();
+        b.slab(r, 0.0, 0.01, 0.0, m);
+        b.paint(p);
+        return vignette(p, r, if s.light() { 0.10 } else { 0.30 });
+    }
     p.rect_filled(r, CornerRadius::ZERO, s.ground);
     grain(p, r, s, s.grain);
     vignette(p, r, 0.08);
@@ -380,12 +410,22 @@ fn inset(p: &Painter, r: Rect, radius: f32, depth: f32, dark: f32, light: f32) {
 
 /// A recessed tray inside a panel (meters sit in one).
 pub fn tray(p: &Painter, r: Rect, s: &GearSkin) {
+    if lit::on(p.ctx()) {
+        let mut b = Batch::new();
+        b.recess(r, 6.0, 5.0, Material { rough: 0.6, grain: 0.6, ..Material::coat(s.well) });
+        return b.paint(p);
+    }
     p.rect_filled(r, CornerRadius::same(6), s.well);
     inset(p, r, 6.0, 10.0, 0.22, 0.35 * s.hl.max(0.15));
 }
 
 /// A recess cut into the ground (an empty position, the matrix bed).
 pub fn recess(p: &Painter, r: Rect, s: &GearSkin, radius: u8) {
+    if lit::on(p.ctx()) {
+        let mut b = Batch::new();
+        b.recess(r, radius as f32, 8.0, Material { rough: 0.62, ..Material::coat(s.bed) });
+        return b.paint(p);
+    }
     p.rect_filled(r, CornerRadius::same(radius), s.bed);
     grain_rounded(p, r, radius as f32, s, s.grain * 0.6);
     inset(p, r, radius as f32, 12.0, if s.light() { 0.14 } else { 0.35 }, 0.25 * s.etch);
@@ -399,6 +439,16 @@ pub fn recess(p: &Painter, r: Rect, s: &GearSkin, radius: u8) {
 
 /// The well an OLED sits in, without its text.
 pub fn oled_well(p: &Painter, r: Rect, s: &GearSkin) {
+    if lit::on(p.ctx()) {
+        let mut b = Batch::new();
+        // A machined bezel let into the panel, the glass sunk in it.
+        b.recess(r.expand(4.0), 11.0, 2.5, Material { rough: 0.4, ..Material::brushed(shift_dark(s.p3)) });
+        b.slab(r.expand(2.6), 10.0, 1.6, 1.6, Material::chrome(mix(s.p3, Color32::from_gray(90), 0.35)));
+        b.recess(r, 8.0, 5.0, Material { rough: 0.25, ..Material::plastic(Color32::from_rgb(5, 6, 9)) });
+        b.glass(r, 8.0, 1.0);
+        b.paint(p);
+        return scanlines(p, r);
+    }
     let radius = CornerRadius::same(8);
     p.rect_filled(r.expand(3.0), CornerRadius::same(10), alpha(Color32::BLACK, 0.35));
     p.rect_filled(r, radius, Color32::from_rgb(6, 6, 8));
@@ -426,7 +476,14 @@ pub fn oled_well(p: &Painter, r: Rect, s: &GearSkin) {
             StrokeKind::Inside,
         );
     }
-    // Scanlines.
+    scanlines(p, r);
+}
+
+fn shift_dark(c: Color32) -> Color32 {
+    super::skins::shift(c, -0.35)
+}
+
+fn scanlines(p: &Painter, r: Rect) {
     let mut y = r.top() + 2.0;
     while y < r.bottom() - 1.0 {
         let x = 2.0 + corner_inset(8.0, (y - r.top()).min(r.bottom() - y));
@@ -472,8 +529,36 @@ pub fn oled_line(p: &Painter, r: Rect, s: &GearSkin, text: &str, size: f32, colo
     oled_text(&p, Pos2::new(r.left() + 8.0, r.center().y), text, size, color);
 }
 
+/// A key standing in a well cut round it, dished under the finger and down
+/// by `pressed`; lit from within in `glow`.
+pub fn lit_key(b: &mut Batch, r: Rect, radius: f32, s: &GearSkin, pressed: f32, glow: Option<Color32>) {
+    let up = 1.0 - 0.75 * pressed;
+    b.recess(r.expand(2.0), radius + 2.0, 3.0, Material::coat(super::skins::shift(s.ground, -0.45)));
+    b.shadow(r, radius, 5.0 * up, Vec2::new(1.5, 3.0) * up, 0.7);
+    let r = r.shrink(0.5);
+    match glow {
+        Some(c) => {
+            let m = Material::plastic(mix(c, Color32::BLACK, 0.12));
+            b.lamp(r, radius, 4.0, 3.2 * up, m, c, 0.28, 1.0);
+        }
+        None => {
+            let m = Material { metal: 0.3, rough: 0.34, ..Material::coat(mix(s.p1, s.p2, 0.5 + 0.5 * pressed)) };
+            b.key(r, radius, 4.0, 3.2 * up, m, 0.12);
+        }
+    }
+}
+
 /// The body of a glass pill over `r`: `lit` fills it with the accent.
 fn pill_body(p: &Painter, r: Rect, s: &GearSkin, pressed: f32, lit: bool) {
+    if lit::on(p.ctx()) {
+        let mut b = Batch::new();
+        lit_key(&mut b, r, r.height() / 2.0, s, pressed, lit.then_some(s.accent));
+        b.paint(p);
+        if lit {
+            lit::light(p.ctx(), r.center(), 26.0, s.accent, 0.5, r.width().max(70.0) * 1.3);
+        }
+        return;
+    }
     let radius = CornerRadius::same((r.height() / 2.0) as u8);
     let light = s.light();
     if lit {
@@ -703,10 +788,27 @@ pub fn led(p: &Painter, center: Pos2, s: &GearSkin, color: Color32, lit: bool) {
     led_glow(p, center, s, color, if lit { 1.0 } else { 0.0 });
 }
 
+/// A lamp of radius `r` in its chrome collar. Its light on the panel is the
+/// caller's to add (see [`lit::light`]).
+pub fn lit_led(b: &mut Batch, c: Pos2, r: f32, color: Color32, glow: f32) {
+    let ring = Rect::from_center_size(c, Vec2::splat((r + 2.2) * 2.0));
+    b.shadow(ring, r + 2.2, 3.0, Vec2::new(0.8, 1.2), 0.6);
+    b.slab(ring, r + 2.2, 1.8, 1.8, Material::chrome(Color32::from_rgb(0x70, 0x73, 0x7c)));
+    let body = mix(Color32::from_rgb(color.r() / 6, color.g() / 6, color.b() / 6), color, 0.35 * glow.min(1.0));
+    b.dome(c, r, Material { rough: 0.1, ..Material::plastic(body) }, color, 1.25 * glow.min(1.5));
+    b.glow(Rect::from_center_size(c, Vec2::splat(r)), r, r * 4.5, color, 0.45 * glow.min(1.6));
+}
+
 /// An LED whose light is at `glow` (0 dark, 1 lit, above 1 blooming).
 pub fn led_glow(p: &Painter, center: Pos2, s: &GearSkin, color: Color32, glow: f32) {
     let r = 6.0;
     let glow = glow.max(0.0);
+    if lit::on(p.ctx()) {
+        let mut b = Batch::new();
+        lit_led(&mut b, center, 5.0, color, glow);
+        b.paint(p);
+        return lit::light(p.ctx(), center, 14.0, color, 0.55 * glow.min(1.6), 80.0);
+    }
     if glow > 0.02 {
         for (k, a) in [(2.6f32, 0.08f32), (1.9, 0.14), (1.4, 0.22)] {
             p.circle_filled(center, r * k * (0.8 + 0.2 * glow.min(2.0)), alpha(color, a * glow.min(1.0)));
@@ -925,6 +1027,11 @@ pub struct KnobLook {
 /// its cap's radius. It takes no input: [`knob`] and the rack's faceplates do.
 pub fn knob_face(p: &Painter, r: Rect, k: &KnobLook, s: &GearSkin) -> f32 {
     let (c, size, cap) = (r.center(), r.width(), k.cap);
+    let cap_r = size * CAP_FRACTION / 2.0;
+    if lit::on(p.ctx()) {
+        lit_knob(p, c, cap_r, k, s);
+        return cap_r;
+    }
     let ppp = p.ctx().pixels_per_point();
     let px = ((size * ppp * 2.0).round() as usize).clamp(32, 768);
     let [shade, light, cap_tex] = knob_textures(p.ctx(), px, k.panel, s);
@@ -932,7 +1039,6 @@ pub fn knob_face(p: &Painter, r: Rect, k: &KnobLook, s: &GearSkin) -> f32 {
     p.image(shade.id(), r, uv, Color32::WHITE);
     p.image(light.id(), r, uv, Color32::WHITE);
     p.image(cap_tex.id(), r, uv, cap);
-    let cap_r = size * CAP_FRACTION / 2.0;
     if s.band {
         p.circle_stroke(c, cap_r - 1.5, Stroke::new(1.0, alpha(Color32::WHITE, 0.10)));
     }
@@ -962,6 +1068,40 @@ pub fn knob_face(p: &Painter, r: Rect, k: &KnobLook, s: &GearSkin) -> f32 {
         Stroke::new(2.0, if cap_dark { Color32::from_white_alpha(140) } else { Color32::from_black_alpha(140) }),
     );
     cap_r
+}
+
+/// The knob as lit shapes: a machined cap in its well, a ring of light round
+/// it for the value, and its pointer lit.
+fn lit_knob(p: &Painter, c: Pos2, cap_r: f32, k: &KnobLook, s: &GearSkin) {
+    let disc = |r: f32| Rect::from_center_size(c, Vec2::splat(r * 2.0));
+    let arc_r = cap_r * 1.42;
+    let groove = (cap_r * 0.30).clamp(3.0, 8.0);
+    let mut b = Batch::new();
+    // The groove the light runs in, and the collar inside it.
+    b.recess(disc(arc_r + groove * 0.75), arc_r + groove, 3.0, Material::coat(super::skins::shift(k.panel, -0.55)));
+    b.slab(disc(arc_r - groove * 0.62), arc_r, 2.0, 1.6, Material::coat(super::skins::shift(k.panel, -0.12)));
+    b.shadow(disc(cap_r), cap_r, cap_r * 0.40, Vec2::new(cap_r * 0.30, cap_r * 0.52), 0.85);
+    b.shadow(disc(cap_r), cap_r, 3.0, Vec2::new(1.0, 2.0), 0.7);
+    let metal = if super::skins::luminance(k.cap) < 0.4 { mix(k.cap, Color32::from_gray(120), 0.22) } else { k.cap };
+    let turn = (135.0 + 270.0 * k.at).to_radians();
+    let m = Material { metal: 0.85, rough: 0.30, ..Material::chrome(metal) };
+    b.knob(c, cap_r, turn, m, k.arc, if k.grabbed { 1.9 } else { 1.25 }, 1.0);
+    b.paint(p);
+    let w = (groove * 0.52).clamp(1.8, 4.2);
+    let (from, to) = (k.from.min(k.at), k.from.max(k.at));
+    arc(p, c, arc_r, 0.0, 1.0, Stroke::new(w, alpha(k.arc, 0.10)));
+    arc(p, c, arc_r, from, to, Stroke::new(w * if k.grabbed { 3.6 } else { 2.8 }, alpha(k.arc, 0.16)));
+    arc(p, c, arc_r, from, to, Stroke::new(w, k.arc));
+    arc(p, c, arc_r, from, to, Stroke::new(w * 0.35, mix(k.arc, Color32::WHITE, 0.65)));
+    if k.notches > 1 {
+        for i in 0..k.notches {
+            let v = i as f32 / (k.notches - 1) as f32;
+            let tick = [arc_point(c, arc_r + groove, v), arc_point(c, arc_r + groove + 2.5, v)];
+            p.line_segment(tick, Stroke::new(1.2, alpha(s.ink, 0.45)));
+        }
+    }
+    let way = (to - from).max(0.0);
+    lit::light(p.ctx(), arc_point(c, arc_r, k.at), 16.0, k.arc, 0.20 + 0.30 * way, cap_r * 4.0);
 }
 
 const METER_GREEN: Color32 = Color32::from_rgb(0x4c, 0xd9, 0x64);
@@ -1043,6 +1183,12 @@ pub fn pin(p: &Painter, center: Pos2, ink: Color32, k: f32) {
 
 /// A routed crosspoint: a raised square in `color`, lit from the top-left.
 pub fn raised(p: &Painter, r: Rect, color: Color32, radius: f32) {
+    if lit::on(p.ctx()) {
+        let mut b = Batch::new();
+        b.shadow(r, radius, 6.0, Vec2::new(2.0, 3.5), 0.7);
+        b.lamp(r, radius, 4.0, 3.5, Material::plastic(color), color, 0.10, 1.0);
+        return b.paint(p);
+    }
     let cr = CornerRadius::same(radius as u8);
     p.rect_filled(r.translate(Vec2::new(1.0, 1.5)), cr, Color32::from_black_alpha(90));
     p.rect_filled(r, cr, color);

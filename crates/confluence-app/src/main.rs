@@ -32,6 +32,9 @@ fn main() -> eframe::Result {
         "Confluence",
         options,
         Box::new(move |cc| {
+            if let Some(gpu) = &cc.wgpu_render_state {
+                confluence_app::gear::lit::enable(&cc.egui_ctx, gpu.target_format, 1);
+            }
             let mut app = ConfluenceApp::new(config);
             if let Some(v) = cc.storage.and_then(|s| s.get_string(INSPECTOR_KEY)) {
                 app.inspector_open = v != "false";

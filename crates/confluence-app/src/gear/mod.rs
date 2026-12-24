@@ -4,6 +4,7 @@
 
 pub mod desk;
 pub mod knob_maps;
+pub mod lit;
 pub mod motion;
 pub mod oled_meter;
 pub mod paint;

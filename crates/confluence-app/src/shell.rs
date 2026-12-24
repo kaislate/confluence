@@ -10,8 +10,8 @@ use eframe::egui::{self, Align2, Color32, Id, Pos2, Rect, Sense, Vec2, WidgetInf
 
 use crate::app::Screen;
 use crate::gear::motion::{Curve, Motion, ENTER, PHOSPHOR_TAU};
-use crate::gear::paint;
 use crate::gear::skins::{GearSkin, AMBER, GREEN, RED};
+use crate::gear::{lit, paint};
 use crate::notify::{Note, INFO_FOR};
 
 /// Heights of the rail and the scene rail.
@@ -64,6 +64,13 @@ pub fn readout(s: &EngineStatus) -> String {
 /// Paints the rail's face over `r`: the ground with a brushed strip and a
 /// seam along its bottom.
 pub fn rail_face(p: &egui::Painter, r: Rect, s: &GearSkin) {
+    if lit::on(p.ctx()) {
+        let mut b = lit::Batch::new();
+        b.shadow(r, 0.0, 14.0, Vec2::new(0.0, 7.0), 0.7);
+        let m = lit::Material { metal: 0.7, rough: 0.42, ..lit::Material::brushed(paint::mix(s.ground, s.p2, 0.45)) };
+        b.slab(r.expand2(Vec2::new(6.0, 0.0)), 2.0, 3.0, 2.5, m);
+        return b.paint(&p.with_clip_rect(p.clip_rect().expand2(Vec2::new(0.0, 14.0))));
+    }
     p.rect_filled(r, egui::CornerRadius::ZERO, s.ground);
     paint::grain(p, r, s, s.grain * 1.4);
     // A brushed strip: faint horizontal streaks.

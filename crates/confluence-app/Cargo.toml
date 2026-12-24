@@ -14,6 +14,7 @@ path = "src/main.rs"
 confluence-api = { path = "../confluence-api" }
 confluence-builtin = { path = "../confluence-builtin" }
 confluence-client = { path = "../confluence-client" }
+bytemuck = { version = "1", features = ["derive"] }
 eframe = { version = "0.36", features = ["persistence"] }
 serde.workspace = true
 serde_json.workspace = true
