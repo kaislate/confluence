@@ -14,7 +14,7 @@ mod support;
 
 use confluence_api::{BusRef, Command, DeviceKind, Response};
 use confluence_app::gear::skins::Finish;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use support::*;
 
 const LONG: std::time::Duration = std::time::Duration::from_secs(15);
@@ -224,7 +224,7 @@ fn the_flow_in_pictures() {
         }
     };
     bus(&mut c, "Voice", &["noise-gate", "equalizer", "compressor"]);
-    bus(&mut c, "Echoes", &["delay", "membrane-reverb"]);
+    bus(&mut c, "Echoes", &["tesseract-delay", "membrane-reverb"]);
     let all = slots(&mut c);
     let named = |n: &str| all.iter().find(|x| x.name == n).unwrap_or_else(|| panic!("{n}")).clone();
     let (a, b, voice, echoes) = (named("VASIO A"), named("VASIO B"), named("Voice"), named("Echoes"));

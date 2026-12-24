@@ -369,7 +369,7 @@ fn reduced_motion_shows_the_level_without_travel() {
     let s = two_devices(vec![point(0, 0)]);
     let mut d = Desk::new();
     d.motion.reduce = true;
-    d.frames(&views(&s, &[], Some(&levels(&[-6.0, -6.0]))), 3);
+    d.frames(&views(&s, &[], Some(&levels(&[-6.0, -6.0]))), 200);
     assert!(!d.motion.active() && !d.st.flowing(), "nothing travels, no frames are asked for");
 }
 
