@@ -136,11 +136,11 @@ back into the mix Confluence is capturing.
 
 ### VAIO goes both ways, but is not usable yet
 
-`drivers/vaio` adds a **playback** device, whose audio the engine receives as two
-inputs, and a **recording** device, which delivers two engine outputs. An app that
-can pick an output device can hand its audio to Confluence through the first, and
-one that can pick a microphone can take a Confluence mix from the second. Neither
-has been tried with Wave Link.
+`drivers/vaio` adds a **playback** device, whose audio the engine receives as
+inputs, and a **recording** device, which delivers engine outputs (two of each
+by default). An app that can pick an output device can hand its audio to
+Confluence through the first, and one that can pick a microphone can take a
+Confluence mix from the second. Neither has been tried with Wave Link.
 
 It is not usable on a normal PC today. The driver is test-signed only, so
 it loads only with test signing enabled; the project says to build and test it

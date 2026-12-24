@@ -16,6 +16,9 @@ Abstract:
 
 #include "savedata.h"
 
+// Confluence VAIO: the most events one stream signals.
+#define VAIO_MAX_NOTIFICATION_EVENTS 16
+
 //
 // Structure to store notifications events in a protected list
 //
@@ -173,6 +176,7 @@ private:
 
     // Confluence VAIO
     VOID VaioSetRunning(_In_ BOOLEAN On);
+    BYTE* VaioSetBuffer(_In_opt_ BYTE* Buffer, _In_ ULONG Size, _In_ ULONG Notifications);
     
 };
 typedef CMiniportWaveRTStream *PCMiniportWaveRTStream;

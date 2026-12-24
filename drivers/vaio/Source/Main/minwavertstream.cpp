@@ -51,6 +51,14 @@ Return Value:
     //
     KeFlushQueuedDpcs();
 
+    // Confluence VAIO: nobody unregisters the events of a client that just
+    // closes the pin, or crashes. (No list yet if Init failed early.)
+    while (m_NotificationList.Flink != NULL && !IsListEmpty(&m_NotificationList))
+    {
+        PLIST_ENTRY le = RemoveHeadList(&m_NotificationList);
+        ExFreePoolWithTag( CONTAINING_RECORD(le, NotificationListEntry, ListEntry), MINWAVERTSTREAM_POOLTAG );
+    }
+
     if (NULL != m_pMiniport)
     {
     
@@ -422,9 +430,7 @@ NTSTATUS CMiniportWaveRTStream::AllocateBufferWithNotification
     //
     //  A WaveRT miniport driver should not require software access to the audio buffer itself."
     //   
-    m_pDmaBuffer = (BYTE*)m_pPortStream->MapAllocatedPages(pBufferMdl, MmCached);
-    m_ulNotificationsPerBuffer = NotificationCount_;
-    m_ulDmaBufferSize = RequestedSize_;
+    VaioSetBuffer((BYTE*)m_pPortStream->MapAllocatedPages(pBufferMdl, MmCached), RequestedSize_, NotificationCount_);
     ulBufferDurationMs = (ULONG)(((ULONGLONG)RequestedSize_ * 1000) / m_ulDmaMovementRate);
     m_ulNotificationIntervalMs = ulBufferDurationMs / NotificationCount_;
 
@@ -448,21 +454,37 @@ VOID CMiniportWaveRTStream::FreeBufferWithNotification
 
     PAGED_CODE();
 
+    // Confluence VAIO: out of the timer's reach before it is unmapped.
+    BYTE* buffer = VaioSetBuffer(NULL, 0, 0);
+
     if (Mdl_ != NULL)
     {
-        if (m_pDmaBuffer != NULL)
+        if (buffer != NULL)
         {
-            m_pPortStream->UnmapAllocatedPages(m_pDmaBuffer, Mdl_);
-            m_pDmaBuffer = NULL;
+            m_pPortStream->UnmapAllocatedPages(buffer, Mdl_);
         }
         
         m_pPortStream->FreePagesFromMdl(Mdl_);
     }
-    
-    m_ulDmaBufferSize = 0;
-    m_ulNotificationsPerBuffer = 0;
 
     return;
+}
+
+//=============================================================================
+// Confluence VAIO: the timer uses these three at DISPATCH_LEVEL, so they change
+// together, under the position lock (and this code is not paged). Returns the
+// buffer that was there.
+#pragma code_seg()
+BYTE* CMiniportWaveRTStream::VaioSetBuffer(_In_opt_ BYTE* Buffer, _In_ ULONG Size, _In_ ULONG Notifications)
+{
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&m_PositionSpinLock, &oldIrql);
+    BYTE* old = m_pDmaBuffer;
+    m_pDmaBuffer = Buffer;
+    m_ulDmaBufferSize = Size;
+    m_ulNotificationsPerBuffer = Notifications;
+    KeReleaseSpinLock(&m_PositionSpinLock, oldIrql);
+    return old;
 }
 
 //=============================================================================
@@ -486,12 +508,15 @@ NTSTATUS CMiniportWaveRTStream::RegisterNotificationEvent
     nleNew->NotificationEvent = NotificationEvent_;
 
     BOOLEAN found = FALSE;
+    ULONG count = 0;
     KIRQL oldIrql;
     KeAcquireSpinLock(&m_PositionSpinLock, &oldIrql);
-    // Fail if the notification event already exists in our list.
+    // Fail if the notification event already exists in our list, or if the list
+    // is full: the timer signals all of them in one DPC. Windows registers one.
     for (PLIST_ENTRY le = m_NotificationList.Flink; le != &m_NotificationList; le = le->Flink)
     {
-        if (CONTAINING_RECORD(le, NotificationListEntry, ListEntry)->NotificationEvent == NotificationEvent_)
+        if (CONTAINING_RECORD(le, NotificationListEntry, ListEntry)->NotificationEvent == NotificationEvent_
+            || ++count >= VAIO_MAX_NOTIFICATION_EVENTS)
         {
             found = TRUE;
             break;
@@ -597,19 +622,18 @@ _In_        ULONG       Size_
 
     PAGED_CODE();
 
+    // Confluence VAIO: out of the timer's reach before it is unmapped.
+    BYTE* buffer = VaioSetBuffer(NULL, 0, 0);
+
     if (Mdl_ != NULL)
     {
-        if (m_pDmaBuffer != NULL)
+        if (buffer != NULL)
         {
-            m_pPortStream->UnmapAllocatedPages(m_pDmaBuffer, Mdl_);
-            m_pDmaBuffer = NULL;
+            m_pPortStream->UnmapAllocatedPages(buffer, Mdl_);
         }
 
         m_pPortStream->FreePagesFromMdl(Mdl_);
     }
-
-    m_ulDmaBufferSize = 0;
-    m_ulNotificationsPerBuffer = 0;
 }
 
 //=============================================================================
@@ -658,10 +682,7 @@ _Out_   MEMORY_CACHING_TYPE    *CacheType_
     //
     //  A WaveRT miniport driver should not require software access to the audio buffer itself."
     //   
-    m_pDmaBuffer = (BYTE*)m_pPortStream->MapAllocatedPages(pBufferMdl, MmCached);
-
-    m_ulDmaBufferSize = RequestedSize_;
-    m_ulNotificationsPerBuffer = 0;
+    VaioSetBuffer((BYTE*)m_pPortStream->MapAllocatedPages(pBufferMdl, MmCached), RequestedSize_, 0);
 
     *AudioBufferMdl_ = pBufferMdl;
     *ActualSize_ = RequestedSize_;
@@ -751,8 +772,15 @@ NTSTATUS CMiniportWaveRTStream::GetReadPacket
     ULONGLONG ullLinearPosition = m_ullLinearPosition;
     ULONGLONG hnsElapsedTimeCarryForward = m_hnsElapsedTimeCarryForward;
     ULONGLONG ullDmaTimeStamp = m_ullDmaTimeStamp;
+    const ULONG bufferSize = m_ulDmaBufferSize;
+    const ULONG notifications = m_ulNotificationsPerBuffer;
 
     KeReleaseSpinLock(&m_PositionSpinLock, oldIrql);
+
+    if (notifications == 0)
+    {
+        return STATUS_NOT_SUPPORTED;
+    }
 
     // The 0-based number of the last completed packet
     // FUTURE-2014/10/27 Update to allow different numbers of packets per WaveRT buffer
@@ -780,7 +808,7 @@ NTSTATUS CMiniportWaveRTStream::GetReadPacket
     // driver, it is extrapolated from the sample driver's internal simulated position correlation
     // [m_ullLinearPosition @ m_ullDmaTimeStamp] and the sample's internal 64-bit packet counter, subtracting
     // 1 from the packet counter to compute the time at the start of that last completed packet.
-    ULONGLONG linearPositionOfAvailablePacket = packetCounter * (m_ulDmaBufferSize / m_ulNotificationsPerBuffer);
+    ULONGLONG linearPositionOfAvailablePacket = packetCounter * (bufferSize / notifications);
     // Need to divide by (1000 * 10000 because m_ulDmaMovementRate is average bytes per sec
     ULONGLONG carryForwardBytes = (hnsElapsedTimeCarryForward * m_ulDmaMovementRate) / 10000000;
     ULONGLONG deltaLinearPosition = ullLinearPosition + carryForwardBytes - linearPositionOfAvailablePacket;
@@ -836,7 +864,14 @@ NTSTATUS CMiniportWaveRTStream::SetWritePacket
     KeAcquireSpinLock(&m_PositionSpinLock, &oldIrql);
     // 1-based count of completed packets, 0-based packet number of current packet
     LONGLONG currentPacket = m_llPacketCounter;
+    const ULONG bufferSize = m_ulDmaBufferSize;
+    const ULONG notifications = m_ulNotificationsPerBuffer;
     KeReleaseSpinLock(&m_PositionSpinLock, oldIrql);
+
+    if (notifications == 0)
+    {
+        return STATUS_NOT_SUPPORTED;
+    }
 
     // If not running, the current packet hasn't actually started transfering so OS should be writing
     // to the current packet. If running, then the current packing is already transfering to hardware
@@ -858,8 +893,8 @@ NTSTATUS CMiniportWaveRTStream::SetWritePacket
         return STATUS_DATA_OVERRUN;
     }
 
-    ULONG packetSize = (m_ulDmaBufferSize / m_ulNotificationsPerBuffer);
-    ULONG packetIndex = PacketNumber % m_ulNotificationsPerBuffer;
+    ULONG packetSize = (bufferSize / notifications);
+    ULONG packetIndex = PacketNumber % notifications;
     ULONG ulCurrentWritePosition = packetIndex * packetSize;
 
     // Check if EOS flag was passed

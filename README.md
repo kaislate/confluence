@@ -144,7 +144,9 @@ VASIO runs on the engine's clock at the engine's sample rate and block size (the
 
     cargo run -p confluence-cli -- add-device vaio 1
 
-gives the engine two inputs, what apps play to VAIO, and two outputs, what apps record from it (pick the microphone in a call or a recorder). Both run on the engine's clock, with no resampling, and the engine must run at 48 kHz. Without an engine, apps play into silence and record silence, and never stall. An engine and a driver of different ages work together with playback only, or the engine says the driver refused it.
+gives the engine two inputs, what apps play to VAIO, and two outputs, what apps record from it (pick the microphone in a call or a recorder). Both run on the engine's clock, with no resampling, and the engine must run at 48 kHz. `1:PxR` gives other channel counts, P for playback and R for recording, each 2, 4, 6 or 8: `add-device vaio 1:8x2`. Windows mixes ordinary apps in stereo on both devices; apps that open them in exclusive mode can use 4, 6 or 8 channels. Channels that only one side has are dropped, or silent.
+
+Without an engine, apps play into silence and record silence, and never stall. An engine and a driver of different ages work together with playback only, or the engine says the driver refused it.
 
 Any interactive user of the PC (including over Remote Desktop) can open the driver's control device and receive what is played to Confluence VAIO, and, just as well, decide what its microphone delivers to the apps that record from it. One program at a time can do so: while an engine is attached, no other can. On a shared PC treat it like an open audio cable, in both directions.
 
