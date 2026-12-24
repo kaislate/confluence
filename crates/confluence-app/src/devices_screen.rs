@@ -29,7 +29,7 @@ pub enum ScreenAction {
     Select(u32),
 }
 
-/// An in-place confirmation on a card: clear it (true) or turn it off.
+/// An in-place confirmation on a card: remove its device (true) or turn it off.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Confirm {
     pub pos: PosId,
@@ -41,7 +41,7 @@ pub struct Confirm {
 pub const DOUBLE_CLICK_SECS: f64 = 0.45;
 
 /// The confirmation strip gives up after this long.
-pub const CONFIRM_SECS: f64 = 5.0;
+pub const CONFIRM_SECS: f64 = 8.0;
 
 /// A VBAN stream being described in the picker.
 pub struct VbanForm {
@@ -146,8 +146,20 @@ pub struct ScreenState {
     pub channel_drafts: HashMap<(bool, u32), (String, bool)>,
     /// Each card's LED colour and when it last changed (for the bloom).
     pub led_seen: HashMap<PosId, (Option<Color32>, f64)>,
-    /// The tray being carried (spec: round 8 §4).
+    /// The tray being carried (spec: round 8 §4), and whether it is over the bin.
     pub tray_drag: Option<crate::rack_view::TrayDrag>,
+    pub over_bin: bool,
+    /// How many routes each position's device has.
+    pub routes: HashMap<PosId, usize>,
+    /// The slot shown in the inspector: its card wears a ring, and Delete
+    /// removes it.
+    pub selected: Option<u32>,
+    /// What to say of a device once the engine has taken it out ("": nothing).
+    pub removed: HashMap<PosId, String>,
+    /// This engine's Undo brings a removed device back.
+    pub undoes: bool,
+    /// The section whose offline devices are being asked about, by title.
+    pub offline_asked: Option<String>,
     pub adding_bus: bool,
     pub bus_name: String,
     pub bus_channels: u32,
@@ -180,6 +192,12 @@ impl Default for ScreenState {
             channel_drafts: HashMap::new(),
             led_seen: HashMap::new(),
             tray_drag: None,
+            over_bin: false,
+            routes: HashMap::new(),
+            selected: None,
+            removed: HashMap::new(),
+            undoes: false,
+            offline_asked: None,
             adding_bus: false,
             bus_name: String::new(),
             bus_channels: 2,
@@ -461,6 +479,29 @@ const BUS_TRAY_W: f32 = 220.0;
 /// Between the bus tray's halves.
 const GAP: f32 = 12.0;
 
+/// The Delete key takes out the device of the card that has the focus, else of
+/// the one selected. It is left alone while a field or a button has the keys.
+fn delete_key(
+    ui: &egui::Ui,
+    positions: &[PositionState],
+    st: &mut ScreenState,
+    actions: &mut Vec<ScreenAction>,
+    now: f64,
+) {
+    let busy = st.picker.is_some() || st.channels_of.is_some() || st.renaming.is_some() || st.tray_drag.is_some();
+    if busy || !ui.input(|i| i.key_pressed(Key::Delete)) {
+        return;
+    }
+    let of = |p: &&PositionState| Id::new(("position-card", p.pos.to_string()));
+    let p = match ui.ctx().memory(|m| m.focused()) {
+        Some(f) => positions.iter().find(|p| of(p) == f),
+        None => positions.iter().find(|p| st.selected.is_some_and(|s| p.slots.contains(&s))),
+    };
+    if let Some(p) = p {
+        crate::removal::ask(p, st, actions, now);
+    }
+}
+
 /// Shows the screen; `palette` is the colours offered for a device.
 #[allow(clippy::too_many_arguments)]
 pub fn show(
@@ -497,6 +538,20 @@ pub fn show(
         meters: view.meters.as_ref(),
         sample_rate: view.status.as_ref().map(|s| s.sample_rate),
     };
+    st.routes = state
+        .positions
+        .iter()
+        .filter(|p| !p.slots.is_empty())
+        .map(|p| (p.pos, crate::removal::routes_of(p, &state.slots, &state.points)))
+        .collect();
+    if editable {
+        delete_key(ui, &state.positions, st, &mut actions, motion.now());
+    }
+    let area = ui.max_rect();
+    st.over_bin = false;
+    if let Some(p) = st.tray_drag.as_ref().and_then(|d| state.positions.iter().find(|p| p.pos == d.pos)) {
+        st.over_bin = crate::removal::bin(ui, area, p, skin);
+    }
     if let Some(c) = st.confirm {
         if motion.now() - c.at > CONFIRM_SECS {
             st.confirm = None;

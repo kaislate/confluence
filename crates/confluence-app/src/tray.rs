@@ -673,13 +673,14 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(items.len(), 5);
+        assert_eq!(items.len(), 6);
         assert_eq!(chosen(&w, items[0].0), Some(Event::Show));
         assert!(items[1].2 && !items[2].2, "the current scene is ticked");
         assert_eq!(items[2].1, "Q&&A late");
         assert_eq!(chosen(&w, items[2].0), Some(Event::Do(Action::Scene("Q&A\tlate".into()))), "its real name");
-        assert_eq!(chosen(&w, items[3].0), Some(Event::Quit));
-        assert_eq!(chosen(&w, items[4].0), Some(Event::StopAndQuit));
+        assert_eq!(chosen(&w, items[3].0), Some(Event::Do(Action::Panic)));
+        assert_eq!(chosen(&w, items[4].0), Some(Event::Quit));
+        assert_eq!(chosen(&w, items[5].0), Some(Event::StopAndQuit));
         assert_eq!(chosen(&w, 0), None, "nothing chosen");
         assert_eq!(chosen(&w, 5000), None);
     }

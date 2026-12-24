@@ -775,14 +775,16 @@ mod tests {
             "it makes no route"
         );
         assert!(Action::NextPart.edit(&s, &mut None, Instant::now()).is_err());
+        let panic = Edit::Fx(confluence_api::Command::Panic);
+        assert_eq!(Action::Panic.edit(&s, &mut None, Instant::now()), Ok(panic));
     }
 
     #[test]
     fn the_menu_offers_what_there_is() {
         let s = state();
         let on = choices(Some(&s), Selection::Cell { input: 0, output: 1 });
-        assert_eq!(on.len(), 4, "{on:?}");
-        assert_eq!(choices(Some(&s), Selection::Cell { input: 3, output: 3 }).len(), 3, "no route there");
+        assert_eq!(on.len(), 5, "{on:?}");
+        assert_eq!(choices(Some(&s), Selection::Cell { input: 3, output: 3 }).len(), 4, "no route there");
         assert_eq!(choices(None, Selection::None), [Action::ToggleWindow], "without an engine");
     }
 

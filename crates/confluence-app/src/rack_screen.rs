@@ -1983,19 +1983,19 @@ mod tests {
         let bypass = Command::SetEffectBypass { bus: BusRef::IdFx(1, 10), bypass: true };
         assert_eq!(h.state().done, [fx(bypass)]);
         h.state_mut().done.clear();
-        // Let go on another bus: it goes there.
-        let bus = h.get_by_label("Bus B").rect().center();
-        drag_to(&mut h, tuner, bus);
-        let effect = BusRef::IdFx(1, 0);
-        let there = Command::MoveEffectTo { effect, to: BusRef::Id(2), position: 0 };
-        assert_eq!(h.state().done, [fx(there), RackAction::Select(2)]);
-        h.state_mut().done.clear();
         // On the key that adds a bus: one of its own.
+        let effect = BusRef::IdFx(1, 0);
         let add = h.get_by_label("Add a bus").rect().center();
         drag_to(&mut h, tuner, add);
         let (routes, from, to) = (vec![], vec![], vec![]);
         let own = Command::ExtractEffect { effect, routes, from, to, name: "Tuner".into() };
         assert_eq!(h.state().done, [fx(own)]);
+        h.state_mut().done.clear();
+        // Let go on another bus: it goes there.
+        let bus = h.get_by_label("Bus B").rect().center();
+        drag_to(&mut h, tuner, bus);
+        let there = Command::MoveEffectTo { effect, to: BusRef::Id(2), position: 0 };
+        assert_eq!(h.state().done, [fx(there), RackAction::Select(2)]);
     }
 
     #[test]

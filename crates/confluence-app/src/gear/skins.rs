@@ -1,7 +1,7 @@
 //! The gear finishes: graphite (the default), silver, candy (each device
-//! moulded in its own colour) and broadcast (warm ivory panels, oxblood
+//! moulded in its own colour), broadcast (warm ivory panels, oxblood
 //! legends, amber phosphor - the look of pin-matrix and broadcast gear, not a
-//! dark-neon app). Panel values from the design study's mockup; the ground,
+//! dark-neon app) and slate (matte smoked charcoal that hardly glows). Panel values from the design study's mockup; the ground,
 //! bed and accent tokens from the design review.
 
 use eframe::egui::Color32;
@@ -14,11 +14,12 @@ pub enum Finish {
     Silver,
     Candy,
     Broadcast,
+    Slate,
 }
 
 impl Finish {
-    pub fn all() -> [Finish; 4] {
-        [Finish::Graphite, Finish::Silver, Finish::Candy, Finish::Broadcast]
+    pub fn all() -> [Finish; 5] {
+        [Finish::Graphite, Finish::Silver, Finish::Candy, Finish::Broadcast, Finish::Slate]
     }
 
     pub fn name(self) -> &'static str {
@@ -27,6 +28,7 @@ impl Finish {
             Finish::Silver => "Silver",
             Finish::Candy => "Candy",
             Finish::Broadcast => "Broadcast",
+            Finish::Slate => "Slate",
         }
     }
 
@@ -78,6 +80,12 @@ pub struct GearSkin {
     pub etch: f32,
     /// The glass reflection on pills.
     pub glass: f32,
+    /// How strongly anything glows: 1 is the full light of the desk.
+    pub glow: f32,
+    /// The most saturation a colour keeps (1: every colour as it is).
+    pub chroma: f32,
+    /// How strongly surfaces reflect (a light finish wants less).
+    pub gloss: f32,
 }
 
 /// The colour candy panels take when no device colour is given (the first
@@ -134,6 +142,34 @@ pub fn desaturate(c: Color32, amount: f32) -> Color32 {
     let grey = 0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32;
     let f = |v: u8| (v as f32 + (grey - v as f32) * amount.clamp(0.0, 1.0)).round().clamp(0.0, 255.0) as u8;
     Color32::from_rgb(f(c.r()), f(c.g()), f(c.b()))
+}
+
+/// How bright a muted colour may be: a deep tone, never a pastel.
+const DEEP: f32 = 0.80;
+
+/// `c` (0..1 a channel) with no more than `limit` (0..1) of saturation, and
+/// the deeper the more it has. What is above that is brought down, greys and
+/// quiet colours stay as they are, so it may be asked for twice.
+pub fn limit_chroma(c: [f32; 3], limit: f32) -> [f32; 3] {
+    // A step of slack, so rounding does not pull it further each time.
+    const STEP: f32 = 1.0 / 255.0;
+    let extent = |c: &[f32; 3]| {
+        let most = c[0].max(c[1]).max(c[2]);
+        (most, most - c[0].min(c[1]).min(c[2]))
+    };
+    let mut c = c;
+    let (most, spread) = extent(&c);
+    if spread > limit * most + STEP {
+        let grey = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+        let t = (spread - limit * most) / (spread + limit * (grey - most));
+        c = c.map(|v| v + (grey - v) * t);
+    }
+    let (most, spread) = extent(&c);
+    let deep = 1.0 - (1.0 - DEEP) * (spread / (limit * most).max(1e-3)).min(1.0);
+    if most > deep + STEP {
+        c = c.map(|v| v * deep / most);
+    }
+    c
 }
 
 /// Relative luminance (0..1) of an opaque colour.
@@ -224,6 +260,9 @@ impl GearSkin {
                 grain_light: true,
                 etch: 0.16,
                 glass: 0.14,
+                glow: 1.0,
+                chroma: 1.0,
+                gloss: 1.0,
             },
             Finish::Silver => GearSkin {
                 finish,
@@ -248,6 +287,9 @@ impl GearSkin {
                 grain_light: false,
                 etch: 0.55,
                 glass: 0.08,
+                glow: 1.0,
+                chroma: 1.0,
+                gloss: 0.55,
             },
             Finish::Candy => GearSkin::moulded(CANDY_DEFAULT),
             // Warm ivory silk-screen, oxblood legends, amber phosphor: the
@@ -279,6 +321,37 @@ impl GearSkin {
                 grain_light: false,
                 etch: 0.5,
                 glass: 0.16,
+                glow: 1.0,
+                chroma: 1.0,
+                gloss: 0.55,
+            },
+            // Matte smoked charcoal: the depth and the glass of graphite with
+            // the light turned down, one brass accent and muted colours.
+            Finish::Slate => GearSkin {
+                finish,
+                p1: hex(0x3a3d40),
+                p2: hex(0x2a2d2f),
+                p3: hex(0x1d1f21),
+                ink: hex(0xe0e2e2),
+                oled: hex(0xd8d6cc),
+                light_k: 0.80,
+                shade_k: 0.68,
+                hl: 0.07,
+                sh: 0.38,
+                band: true,
+                mould: false,
+                ground: hex(0x181a1b),
+                ground_ink: hex(0xd4d6d6),
+                bed: hex(0x111314),
+                well: hex(0x141617),
+                accent: hex(0xc9aa78),
+                grain: 0.025,
+                grain_light: true,
+                etch: 0.10,
+                glass: 0.08,
+                glow: 0.26,
+                chroma: 0.50,
+                gloss: 0.36,
             },
         }
     }
@@ -308,6 +381,9 @@ impl GearSkin {
             grain_light: false,
             etch: 0.45,
             glass: 0.10,
+            glow: 1.0,
+            chroma: 1.0,
+            gloss: 0.55,
         }
     }
 
@@ -332,6 +408,23 @@ impl GearSkin {
             hl: self.hl * 0.6,
             ..self
         }
+    }
+
+    /// `color` as this finish shows it: a device's own, a palette's, a lamp's.
+    pub fn muted(&self, color: Color32) -> Color32 {
+        if self.chroma < 1.0 {
+            let [r, g, b, a] = color.to_array();
+            let c = limit_chroma([r, g, b].map(|v| v as f32 / 255.0), self.chroma);
+            let [r, g, b] = c.map(|v| (v * 255.0).round() as u8);
+            Color32::from_rgba_premultiplied(r, g, b, a)
+        } else {
+            color
+        }
+    }
+
+    /// Whether the finish keeps its light down.
+    pub fn calm(&self) -> bool {
+        self.glow < 1.0
     }
 
     /// Whether the finish is light (ink is dark).
@@ -524,6 +617,56 @@ mod tests {
                 path.display()
             );
         }
+    }
+
+    /// Slate turns the light down and mutes colours; the rest keep both.
+    #[test]
+    fn only_slate_is_calm() {
+        for f in Finish::all() {
+            let s = GearSkin::preset(f);
+            assert_eq!(s.calm(), f == Finish::Slate, "{f:?}");
+            for c in DEVICE_PALETTE {
+                assert_eq!(s.muted(c) == c, f != Finish::Slate, "{f:?} {c:?}");
+            }
+        }
+        assert!(!GearSkin::preset(Finish::Slate).light(), "a dark finish");
+    }
+
+    #[test]
+    fn slate_reads_on_everything_it_is_lettered_on() {
+        let s = GearSkin::preset(Finish::Slate);
+        for (ink, on) in [
+            (s.ink, s.p1),
+            (s.ink, s.p2),
+            (s.ground_ink, s.ground),
+            (s.ground_ink, s.bed),
+            (s.oled, s.well),
+            (s.accent, s.ground),
+            (s.on_accent(), s.accent),
+        ] {
+            assert!(contrast(ink, on) >= 4.5, "{ink:?} on {on:?}: {}", contrast(ink, on));
+        }
+        // A device's name, in the ink its strip is lettered with.
+        for c in DEVICE_PALETTE.map(|c| s.muted(c)) {
+            assert!(contrast(ink_on(c), c) >= 4.5, "{c:?}: {}", contrast(ink_on(c), c));
+        }
+    }
+
+    #[test]
+    fn muted_colours_stay_apart_and_muting_twice_changes_nothing() {
+        let s = GearSkin::preset(Finish::Slate);
+        let hues = DEVICE_PALETTE.map(|c| s.muted(c));
+        let far = |a: Color32, b: Color32| {
+            let d = |x: u8, y: u8| (x as f32 - y as f32).powi(2);
+            (d(a.r(), b.r()) + d(a.g(), b.g()) + d(a.b(), b.b())).sqrt()
+        };
+        for (i, a) in hues.iter().enumerate() {
+            assert!(far(s.muted(*a), *a) <= 2.0, "{a:?} once more is {:?}", s.muted(*a));
+            for b in &hues[i + 1..] {
+                assert!(far(*a, *b) > 40.0, "{a:?} and {b:?} are hard to tell apart");
+            }
+        }
+        assert_eq!(s.muted(Color32::from_gray(120)), Color32::from_gray(120));
     }
 
     #[test]

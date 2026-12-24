@@ -312,6 +312,13 @@ fn issue(
     Issue { id: id.into(), severity, title: title.into(), detail: detail.into(), fix, fix_label }
 }
 
+/// How many things are wrong, and whether one of them is a fault.
+pub fn ailing(v: &Views) -> (usize, bool) {
+    let all = issues(v);
+    let wrong = all.iter().filter(|i| i.severity != Severity::Info);
+    (wrong.count(), all.iter().any(|i| i.severity == Severity::Fault))
+}
+
 /// A slot's display name by id.
 pub fn slot_name(state: &State, id: u32) -> String {
     state.slots.iter().find(|s| s.id == id).map(node_name).unwrap_or_else(|| format!("slot {id}"))

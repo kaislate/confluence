@@ -241,6 +241,7 @@ fn open(bay: Bay, w: f32, h: f32) -> Shot {
                     modulated: &[],
                     effect_levels: &effect_levels,
                     chains: true,
+                    taking: true,
                     loading: None,
                     palette: &[
                         Color32::from_rgb(0x4a, 0xb8, 0xff),
@@ -301,7 +302,13 @@ fn the_shelf_beside_a_live_chain() {
 #[test]
 #[ignore = "renders pictures"]
 fn the_shelf_on_every_finish() {
-    for (finish, tag) in [(Finish::Silver, "silver"), (Finish::Broadcast, "broadcast"), (Finish::Candy, "candy")] {
+    let finishes = [
+        (Finish::Silver, "silver"),
+        (Finish::Broadcast, "broadcast"),
+        (Finish::Candy, "candy"),
+        (Finish::Slate, "slate"),
+    ];
+    for (finish, tag) in finishes {
         let mut g = open(bay(CHAINS, finish), 1_200.0, 800.0);
         snap(&mut g, &format!("docked-{tag}"));
         g.key_press(Key::Tab);

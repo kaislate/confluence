@@ -37,6 +37,7 @@ fn icon_of(title: &str) -> Icon {
         "names" => Icon::Tag,
         "motion" => Icon::Motion,
         "devices" => Icon::Devices,
+        "matrix" => Icon::Matrix,
         "hotkeys" | "tray and hotkeys" => Icon::Key,
         "engine" => Icon::Chip,
         _ => Icon::Tools,
@@ -230,13 +231,23 @@ pub fn screen(
                 }
             }
         }
+        // The matrix: buses in series, and what is hidden on the Flow screen.
+        let r = pane(ui, width, 172.0, "MATRIX", "What the matrix leaves out.", skin);
+        let wide = Vec2::new(r.width() - 2.0 * PANE_PAD, 44.0);
+        let sw = Rect::from_min_size(r.min + Vec2::new(PANE_PAD, 58.0), wide);
+        let layout = &mut prefs.layout;
+        let sub = "Insert buses patched one after another show as one band: the first one's sends and the last one's returns.";
+        paint::switch(ui, sw, &mut layout.chain_ends, "Chains by their ends only", sub, skin);
+        let sw = sw.translate(Vec2::new(0.0, 52.0));
+        let sub = "Their routes stay and keep working; the matrix says how many devices with routes it leaves out.";
+        paint::switch(ui, sw, &mut layout.leave_out_hidden, crate::grid_view::LEAVE_OUT, sub, skin);
         // Which plugins are scanned and offered.
         let r = pane(ui, width, 104.0, "PLUGINS", "Choose which plugins are scanned and offered.", skin);
         section(ui, 5, r);
         let at = Rect::from_min_size(r.min + Vec2::new(PANE_PAD, 58.0), Vec2::new(200.0, 30.0));
-        let open =
-            |ui: &mut egui::Ui| paint::pill_labeled(ui, "Plugin library\u{2026}", "Open the plugin library", skin);
-        if ui.scope_builder(egui::UiBuilder::new().max_rect(at), open).inner.clicked() {
+        // A child of its own, so the next pane still starts below this one.
+        let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(at));
+        if paint::pill_labeled(&mut inside, "Plugin library\u{2026}", "Open the plugin library", skin).clicked() {
             crate::library::ask_open(ui.ctx());
         }
         // The tray and the global hotkeys.

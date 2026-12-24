@@ -141,7 +141,7 @@ pub fn show_sections(
             let (band, _) = ui.allocate_exact_size(Vec2::new(full_w, HEAD_H + SECTION_GAP), Sense::hover());
             let plate = Rect::from_min_size(Pos2::new(left, band.top()) + rise, Vec2::new(width, HEAD_H));
             paint::panel_lifted(&ui.painter_at(plate.expand(40.0)), plate, base, None, 0.0, 10);
-            header(ui, plate, sec, size, base, motion, prefs);
+            header(ui, plate, sec, size, base, motion, prefs, st, actions);
             continue;
         };
         let bed_w = width - 2.0 * PAD;
@@ -173,7 +173,7 @@ pub fn show_sections(
             plates(&p, &blanks, base);
         }
         let head = Rect::from_min_size(plate.min, Vec2::new(width, HEAD_H));
-        header(ui, head, sec, size, base, motion, prefs);
+        header(ui, head, sec, size, base, motion, prefs, st, actions);
         let places: Vec<(&PositionState, Rect)> = free.iter().copied().zip(plan.bays.iter().map(to_bed)).collect();
         bays(ui, &places, sec.bay, base, st, motion, actions);
 
@@ -231,9 +231,14 @@ pub fn show_sections(
             let let_go = resp.drag_stopped() || !ui.input(|i| i.pointer.any_down());
             if escape {
                 st.tray_drag = None;
+            } else if let_go && st.over_bin {
+                st.tray_drag = None;
+                crate::removal::ask(p, st, actions, motion.now());
             } else if let_go {
                 prefs.layout.cards.insert(d.group.clone(), d.order.clone());
                 st.tray_drag = None;
+            } else if st.over_bin {
+                ui.ctx().request_repaint();
             } else {
                 // Where it would drop: beside the unit under the pointer, as shown now.
                 let shown = |k: &String| placed.iter().find(|(p, _)| p.pos.to_string() == *k).map(|(_, r)| *r);
@@ -291,7 +296,8 @@ fn corner(k: usize) -> Vec2 {
 }
 
 /// A section's name, what it holds and how much of it is in use; a click
-/// cycles its size, and its menu picks one.
+/// cycles its size, and its menu picks one or removes what is offline.
+#[allow(clippy::too_many_arguments)]
 fn header(
     ui: &mut egui::Ui,
     r: Rect,
@@ -300,6 +306,8 @@ fn header(
     base: &GearSkin,
     motion: &mut Motion,
     prefs: &mut ViewPrefs,
+    st: &mut ScreenState,
+    actions: &mut Vec<ScreenAction>,
 ) {
     let bay = sec.bay;
     let what = format!("{} section: {}", bay.title(), size.word());
@@ -373,6 +381,7 @@ fn header(
     if resp.clicked() {
         prefs.layout.section_sizes.insert(bay.title().to_string(), size.next());
     }
+    let gone = crate::removal::offline(sec.trays());
     egui::Popup::context_menu(&resp).frame(desk::menu_frame()).show(|ui| {
         desk::unfold(ui, |ui| {
             for s in [SectionSize::Full, SectionSize::Compact, SectionSize::Collapsed] {
@@ -383,8 +392,16 @@ fn header(
                     ui.close();
                 }
             }
+            if !gone.is_empty() {
+                ui.separator();
+                if desk::item(ui, Some(Icon::Bin), "Remove all offline devices\u{2026}", false).clicked() {
+                    st.offline_asked = Some(bay.title().to_string());
+                    ui.close();
+                }
+            }
         })
     });
+    crate::removal::offline_question(ui.ctx(), r, bay.title(), &gone, base, st, actions);
 }
 
 /// The free positions: sockets lit from inside, each with its tag and a plus.
@@ -552,7 +569,8 @@ fn unit(
     resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, &label));
     let virt = p.pos.group.is_virtual();
     let compact = size == SectionSize::Compact;
-    let colour = device_color(p, palette);
+    let own_colour = device_color(p, palette);
+    let colour = base.muted(own_colour);
     let now = motion.now();
     let hovered = ui.rect_contains_pointer(r);
     let lift = motion.spring(id.with("lift"), if hovered { 1.0 } else { 0.0 }, SETTLE);
@@ -633,14 +651,30 @@ fn unit(
     };
     let more = format!("Menu of {}", p.pos.label());
     let menu = paint::icon_key(ui, key(0), Icon::Dots, &more, &skin, None).on_hover_text("More for this device");
-    let mut keys_left = key(0).left();
-    if !virt {
+    let keys_left = if !virt {
         let what = format!("Swap {}", p.pos.label());
         if paint::icon_key(ui, key(1), Icon::Swap, &what, &skin, None).on_hover_text("Swap the device").clicked() {
             st.open_picker(p.pos, true, r);
         }
-        keys_left = key(1).left();
-    }
+        let what = format!("Remove {}", p.pos.label());
+        let tip = match st.routes.get(&p.pos).copied().unwrap_or(0) {
+            0 => "Remove the device (Delete)".to_string(),
+            1 => "Remove the device and its route (Delete)".to_string(),
+            n => format!("Remove the device and its {n} routes (Delete)"),
+        };
+        if paint::icon_key(ui, key(2), Icon::Bin, &what, &skin, None).on_hover_text(tip).clicked() {
+            crate::removal::ask(p, st, actions, now);
+        }
+        key(2).left()
+    } else {
+        // Built in: there is no removing it, but it can be switched off.
+        let what = format!("Switch off {}", p.pos.label());
+        let tip = "Built in, so it cannot be removed.\nSwitch it off to free its channels.";
+        if paint::icon_key(ui, key(1), Icon::Power, &what, &skin, None).on_hover_text(tip).clicked() {
+            crate::removal::ask(p, st, actions, now);
+        }
+        key(1).left()
+    };
     let tag_r = paint::tag(&painter, led_at + Vec2::new(17.0, 0.0), Align2::LEFT_CENTER, &f.tag, &skin, 0.82);
     let mut x = tag_r.right() + 8.0;
     if !compact {
@@ -762,7 +796,7 @@ fn unit(
                 let head = Pos2::new(run.left() + run.width() * level, y);
                 lit::light(ui.ctx(), head, 34.0, oled_meter::led_color(level), 0.3 * level, 80.0);
             }
-            glass.add(egui::Shape::mesh(mesh));
+            glass.add(oled_meter::finished(glass.ctx(), mesh));
             ui.interact(well, id.with("meter"), Sense::click())
         } else {
             let ppp = ui.ctx().pixels_per_point();
@@ -782,11 +816,18 @@ fn unit(
             st.channel_drafts.clear();
         }
     }
-    if st.confirm.is_some_and(|c| c.pos == p.pos) {
-        confirm_popup(ui.ctx(), r, &skin, st, actions);
+    if p.slots.iter().any(|s| st.selected == Some(*s)) {
+        let ring = Stroke::new(1.5, paint::alpha(base.accent, 0.9));
+        painter.rect_stroke(m.expand(1.0), 10.0, ring, egui::StrokeKind::Outside);
+    }
+    match st.confirm {
+        Some(c) if c.pos == p.pos && c.clear => crate::removal::line(ui, m, p, base, st, actions, now - c.at),
+        Some(c) if c.pos == p.pos => confirm_popup(ui.ctx(), r, &skin, st, actions),
+        _ => {}
     }
     // The unit's menu opens from its key, and from anywhere on it.
-    let mut items = |ui: &mut egui::Ui| menu_items(ui, p, palette, colour, custom.clone(), off, now, st, actions, r);
+    let mut items =
+        |ui: &mut egui::Ui| menu_items(ui, p, palette, own_colour, base, custom.clone(), off, now, st, actions, r);
     egui::Popup::menu(&menu).frame(desk::menu_frame()).show(|ui| desk::unfold(ui, &mut items));
     for part in std::iter::once(&resp).chain(&parts) {
         egui::Popup::context_menu(part).frame(desk::menu_frame()).show(|ui| desk::unfold(ui, &mut items));
@@ -842,7 +883,7 @@ fn rename_field(
     }
 }
 
-/// "Clear VASIO A? Its routes are removed. [Yes] [No]", floating under the tray.
+/// "Turn off VASIO A? Its routes are removed. [Yes] [No]", floating under the tray.
 fn confirm_popup(
     ctx: &egui::Context,
     anchor: Rect,
@@ -851,7 +892,7 @@ fn confirm_popup(
     actions: &mut Vec<ScreenAction>,
 ) {
     let Some(c) = st.confirm else { return };
-    let verb = if c.clear { "Clear" } else { "Turn off" };
+    let verb = "Turn off";
     let question = format!("{verb} {}? Its routes are removed.", c.pos.label());
     egui::Area::new(Id::new("tray-confirm"))
         .order(egui::Order::Foreground)
@@ -864,11 +905,7 @@ fn confirm_popup(
                     ui.label(&question);
                     if paint::pill_tinted(ui, "Yes", verb, skins::RED, skin).clicked() {
                         st.confirm = None;
-                        actions.push(ScreenAction::Edit(if c.clear {
-                            Edit::ClearPosition { pos: c.pos }
-                        } else {
-                            Edit::SetVirtual { pos: c.pos, on: false, shape: None }
-                        }));
+                        actions.push(ScreenAction::Edit(Edit::SetVirtual { pos: c.pos, on: false, shape: None }));
                     }
                     if paint::pill_labeled(ui, "No", "Cancel", skin).clicked() {
                         st.confirm = None;
@@ -879,13 +916,14 @@ fn confirm_popup(
 }
 
 /// The unit's menu: rename it or its channels, colour, VASIO size, master,
-/// on/off, swap and clear.
+/// on/off, swap and remove.
 #[allow(clippy::too_many_arguments)]
 fn menu_items(
     ui: &mut egui::Ui,
     p: &PositionState,
     palette: &[Color32],
     current: Color32,
+    skin: &GearSkin,
     custom: Option<String>,
     off: bool,
     now: f64,
@@ -908,7 +946,7 @@ fn menu_items(
             ui.horizontal_wrapped(|ui| {
                 for c in palette {
                     let (r, cell) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
-                    ui.painter().circle_filled(r.center(), 8.0, *c);
+                    ui.painter().circle_filled(r.center(), 8.0, skin.muted(*c));
                     if current == *c {
                         ui.painter().circle_stroke(r.center(), 9.5, Stroke::new(2.0, ui.visuals().text_color()));
                     }
@@ -1030,8 +1068,8 @@ fn menu_items(
             st.open_picker(p.pos, true, anchor);
             ui.close();
         }
-        if desk::item(ui, Some(Icon::Close), "Clear\u{2026}", false).clicked() {
-            st.confirm = Some(Confirm { pos: p.pos, clear: true, at: now });
+        if desk::item(ui, Some(Icon::Bin), "Remove", false).clicked() {
+            crate::removal::ask(p, st, actions, now);
             ui.close();
         }
     }

@@ -995,7 +995,7 @@ pub fn power_up(ctx: &egui::Context, r: Rect, s: &GearSkin, t: f32) {
             for (h, k) in [(30.0, 0.16), (9.0, 0.35), (2.0, 1.0)] {
                 // A lozenge of light: full at the middle, nothing at its edges.
                 let mut m = egui::epaint::Mesh::default();
-                m.colored_vertex(Pos2::new(c.x, y), paint::alpha(glow, k * fade));
+                m.colored_vertex(Pos2::new(c.x, y), paint::alpha(glow, k * fade * s.glow));
                 for q in [Vec2::new(-w, 0.0), Vec2::new(0.0, -h), Vec2::new(w, 0.0), Vec2::new(0.0, h)] {
                     m.colored_vertex(Pos2::new(c.x, y) + q, Color32::TRANSPARENT);
                 }
@@ -1011,7 +1011,7 @@ pub fn power_up(ctx: &egui::Context, r: Rect, s: &GearSkin, t: f32) {
         let mut p = p.clone();
         p.set_opacity(there);
         let size = (r.height() * 0.13).clamp(34.0, 90.0) * (1.0 + 0.25 * part(0.0, 0.46));
-        emblem(&p, c, size, s, 0.4 + 1.6 * part(0.0, 0.24));
+        emblem(&p, c, size, s, 0.4 + 1.6 * s.glow * part(0.0, 0.24));
     }
     // It floods what comes into view.
     let flood = open * (1.0 - part(0.80, 1.0));

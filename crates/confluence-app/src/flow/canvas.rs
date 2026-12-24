@@ -133,6 +133,11 @@ pub struct ScreenState {
 }
 
 impl ScreenState {
+    /// Opens the list of what is wrong.
+    pub fn show_health(&mut self) {
+        (self.health, self.tray) = (true, false);
+    }
+
     /// True while light travels on the screen (for tests).
     pub fn flowing(&self) -> bool {
         !self.current.phases.is_empty()

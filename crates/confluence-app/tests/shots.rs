@@ -38,8 +38,12 @@ fn the_desk_in_pictures() {
     let safe = confluence_api::RecallSafe { inputs: vec![1], outputs: vec![1] };
     let _ = c.call(Command::SetRecallSafe { safe });
 
-    for (finish, tag) in [(Finish::Graphite, "graphite"), (Finish::Silver, "silver"), (Finish::Broadcast, "broadcast")]
-    {
+    for (finish, tag) in [
+        (Finish::Graphite, "graphite"),
+        (Finish::Silver, "silver"),
+        (Finish::Broadcast, "broadcast"),
+        (Finish::Slate, "slate"),
+    ] {
         let mut app = app_for(&d);
         app.set_finish(finish);
         let mut h = harness(app);
@@ -154,6 +158,7 @@ fn the_desk_in_pictures() {
         (Finish::Silver, "silver"),
         (Finish::Candy, "candy"),
         (Finish::Broadcast, "broadcast"),
+        (Finish::Slate, "slate"),
     ] {
         let mut app = app_for(&d);
         app.set_finish(finish);
@@ -263,6 +268,7 @@ fn the_flow_in_pictures() {
         (Finish::Silver, "silver"),
         (Finish::Candy, "candy"),
         (Finish::Broadcast, "broadcast"),
+        (Finish::Slate, "slate"),
     ] {
         if wanted(tag) {
             let mut h = open(finish, 1500.0, 900.0);
@@ -470,6 +476,7 @@ fn the_matrix_in_pictures() {
         (Finish::Silver, "silver", (1600.0, 960.0)),
         (Finish::Candy, "candy", (1280.0, 800.0)),
         (Finish::Broadcast, "broadcast", (1100.0, 700.0)),
+        (Finish::Slate, "slate", (1600.0, 960.0)),
         (Finish::Graphite, "smallest", (720.0, 420.0)),
     ] {
         let mut app = app_for(&d);
@@ -622,7 +629,7 @@ fn the_rack_in_pictures() {
     }
     let add = Command::AddBus { name: "Spare".into(), channels: 2, first_input: None, first_output: None };
     let _ = c.call(add);
-    for (finish, tag) in [(Finish::Graphite, "graphite"), (Finish::Silver, "silver")] {
+    for (finish, tag) in [(Finish::Graphite, "graphite"), (Finish::Silver, "silver"), (Finish::Slate, "slate")] {
         let mut app = app_for(&d);
         app.set_finish(finish);
         app.inspector_open = false;
@@ -711,6 +718,7 @@ fn the_stage_in_pictures() {
         ("stage-silver", Finish::Silver, small),
         ("stage-candy", Finish::Candy, small),
         ("stage-broadcast", Finish::Broadcast, small),
+        ("stage-slate", Finish::Slate, small),
         ("stage-smallest", Finish::Graphite, (720.0, 420.0)),
         ("stage-full", Finish::Graphite, (1920.0, 1080.0)),
     ] {
@@ -747,11 +755,12 @@ fn wanted(name: &str) -> bool {
 fn the_shell_in_pictures() {
     use confluence_api::{Action, ActionList, Setlist, Song, SoundPad, Trigger};
     use confluence_app::app::Screen;
-    const EVERY: [(Finish, &str); 4] = [
+    const EVERY: [(Finish, &str); 5] = [
         (Finish::Graphite, "graphite"),
         (Finish::Silver, "silver"),
         (Finish::Broadcast, "broadcast"),
         (Finish::Candy, "candy"),
+        (Finish::Slate, "slate"),
     ];
     let shot = |h: &mut egui_kittest::Harness<'static, confluence_app::app::ConfluenceApp>, name: &str| {
         h.snapshot(name);

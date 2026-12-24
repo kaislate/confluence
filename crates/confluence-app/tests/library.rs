@@ -467,6 +467,7 @@ fn the_library_in_pictures() {
         (Finish::Silver, "silver"),
         (Finish::Candy, "candy"),
         (Finish::Broadcast, "broadcast"),
+        (Finish::Slate, "slate"),
     ] {
         let mut b = bench(collection(1), finish, 1200.0, 800.0);
         hover(&mut b, Pos2::new(420.0, 380.0));

@@ -949,7 +949,7 @@ impl Stage<'_> {
             } else {
                 ui.separator();
                 item(ui, true, "Hide from the bench    Del", Touch::Hide(m.key));
-                item(ui, editable && placed, "Remove the device", Touch::TakeAway(m.key));
+                item(ui, editable && placed, "Remove the device (its routes too)", Touch::TakeAway(m.key));
             }
         });
     }
@@ -969,7 +969,7 @@ impl Stage<'_> {
                 out.push(Touch::Edit(Edit::Fx(Command::SetEffectBypass { bus, bypass: !bypassed })));
                 ui.close();
             }
-            if ui.add_enabled(editable, egui::Button::new("Replace\u{2026}")).clicked() {
+            if ui.add_enabled(editable, egui::Button::new("Replace the effect\u{2026}")).clicked() {
                 out.push(Touch::Replace { bus, key });
                 ui.close();
             }

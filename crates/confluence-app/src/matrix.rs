@@ -48,9 +48,38 @@ pub struct Band {
     pub palette: u32,
     /// The colour chosen for its device, if any.
     pub color: Option<confluence_api::Rgb>,
+    /// The buses in series it is one of, or stands for.
+    pub run: Option<RunOf>,
+}
+
+/// The buses in series a band belongs to, while the matrix shows only the
+/// ends of such runs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RunOf {
+    /// Their slots and band keys, in the order the sound takes.
+    pub slots: Vec<u32>,
+    pub keys: Vec<String>,
+    /// The key of the one at this axis's end of the run.
+    pub end: String,
+    /// `Gate › Verb › Echo`.
+    pub name: String,
+    /// Shown in full: the band is one of them. Closed, it stands for them all.
+    pub open: bool,
+    /// What the routes between them do beside pass everything on.
+    pub inside: Vec<String>,
 }
 
 impl Band {
+    /// It stands for several buses in series.
+    pub fn merged(&self) -> bool {
+        self.run.as_ref().is_some_and(|r| !r.open)
+    }
+
+    /// Whether `slot` is shown by this band.
+    pub fn holds(&self, slot: u32) -> bool {
+        self.slot == slot || (self.merged() && self.run.iter().any(|r| r.slots.contains(&slot)))
+    }
+
     /// The lines it takes on its axis: one per channel, or one when folded.
     pub fn lines(&self) -> u32 {
         if self.folded {
@@ -88,6 +117,8 @@ pub struct Axis {
     pub len: usize,
     /// The cell size the offsets below are in.
     pub cell: f32,
+    /// Every band's key in order, those that are not shown among them.
+    pub order: Vec<String>,
 }
 
 impl Axis {
@@ -138,16 +169,70 @@ impl Axis {
                 first_channel,
                 channels,
                 start: 0,
+                run: None,
             });
         }
         let default: Vec<String> = axis.bands.iter().map(|b| b.key.clone()).collect();
         let order = crate::arrange::ordered(&default, a.order);
         axis.bands.sort_by_key(|b| order.iter().position(|k| *k == b.key));
-        for b in &mut axis.bands {
-            b.start = axis.len;
-            axis.len += b.lines() as usize;
-        }
+        axis.order = order;
+        axis.place();
         axis
+    }
+
+    /// Lays its bands out one after the other.
+    fn place(&mut self) {
+        self.len = 0;
+        for b in &mut self.bands {
+            b.start = self.len;
+            self.len += b.lines() as usize;
+        }
+    }
+
+    /// Shows `run` where its end on this axis stands (`last`: the returns of
+    /// its last bus, else the sends of its first): as one band, or opened,
+    /// its buses one after the other.
+    fn gather(&mut self, run: &RunOf, last: bool) {
+        let end = if last { run.slots.last() } else { run.slots.first() };
+        let Some(at) = self.bands.iter().position(|b| Some(b.slot) == end.copied()) else { return };
+        let before = self.bands[..at].iter().filter(|b| !run.slots.contains(&b.slot)).count();
+        let (mut own, mut rest): (Vec<Band>, Vec<Band>) =
+            self.bands.drain(..).partition(|b| run.slots.contains(&b.slot));
+        own.sort_by_key(|b| run.slots.iter().position(|s| *s == b.slot));
+        if !run.open {
+            // The whole run wears its first bus's colour, on both axes.
+            let look = own.first().map(|b| (b.color, b.palette));
+            own.retain(|b| Some(b.slot) == end.copied());
+            for b in &mut own {
+                b.name = run.name.clone();
+                (b.color, b.palette) = look.unwrap_or((b.color, b.palette));
+            }
+        }
+        let end = own.iter().find(|b| Some(b.slot) == end.copied()).map(|b| b.key.clone()).unwrap_or_default();
+        own.iter_mut().for_each(|b| b.run = Some(RunOf { end: end.clone(), ..run.clone() }));
+        rest.splice(before..before, own);
+        self.bands = rest;
+    }
+
+    /// The order to save once the band `key` is let go at insertion point `to`
+    /// among the bands shown. Buses shown as a run move together. What is not
+    /// shown, and what is only `saved` (its device is away), stays behind the
+    /// band it is behind now.
+    pub fn moved(&self, saved: &[String], key: &str, to: usize) -> Vec<String> {
+        let mut all = self.order.clone();
+        for (i, k) in saved.iter().enumerate().filter(|(_, k)| !self.order.contains(k)) {
+            let after = saved[..i].iter().rev().find_map(|p| all.iter().position(|a| a == p));
+            all.insert(after.map_or(0, |p| p + 1), k.clone());
+        }
+        let Some(band) = self.bands.iter().find(|b| b.key == key) else { return all };
+        let own = |k: &String| k == key || band.run.iter().any(|r| r.keys.contains(k));
+        // The band it lands before. A run is not split: it stands where its end does.
+        let next = self.bands.iter().skip(to).find(|b| !own(&b.key));
+        let place = next.map(|b| b.run.as_ref().map_or(&b.key, |r| &r.end));
+        let (moving, mut rest): (Vec<String>, Vec<String>) = all.into_iter().partition(own);
+        let at = place.and_then(|k| rest.iter().position(|r| r == k)).unwrap_or(rest.len());
+        rest.splice(at..at, moving);
+        rest
     }
 
     /// The band at `index` and the 0-based channel within it.
@@ -256,6 +341,19 @@ pub struct GridLayout {
     pub rows: Axis,
     pub cols: Axis,
     pub cell: f32,
+    /// How it was asked to be shown, for the menus that change it.
+    pub view: View,
+}
+
+/// What the matrix leaves out.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct View {
+    /// Buses in series show only their two ends.
+    pub chain_ends: bool,
+    /// Devices taken off the Flow screen are left out.
+    pub leave_out_hidden: bool,
+    /// Those left out that have routes, by name.
+    pub hidden: Vec<String>,
 }
 
 impl GridLayout {
@@ -277,7 +375,79 @@ impl GridLayout {
         let outs = Arrangement { keys: &keys, order: &layout.matrix_outputs, folded: &layout.folded_outputs };
         let (mut rows, mut cols) = (Axis::inputs(slots, &ins), Axis::outputs(slots, &outs));
         (rows.cell, cols.cell) = (cell, cell);
-        GridLayout { rows, cols, cell }
+        GridLayout { rows, cols, cell, view: View::default() }
+    }
+
+    /// The layout as the matrix shows it: [`arranged`](Self::arranged), less
+    /// what the user has it leave out.
+    pub fn shown(
+        slots: &[SlotState],
+        positions: &[PositionState],
+        points: &[PointState],
+        cell: f32,
+        layout: &crate::prefs::LayoutPrefs,
+    ) -> Self {
+        let mut l = Self::arranged(slots, positions, cell, layout);
+        l.view = View { chain_ends: layout.chain_ends, leave_out_hidden: layout.leave_out_hidden, hidden: Vec::new() };
+        if layout.chain_ends {
+            let keys = band_keys(slots, positions);
+            for run in crate::chains::runs(slots, points) {
+                let of = |id: &u32| slots.iter().find(|s| s.id == *id);
+                let names: Vec<&str> = run.slots.iter().filter_map(of).map(crate::chains::name).collect();
+                let keys: Vec<String> = run.slots.iter().filter_map(|s| keys.get(s).cloned()).collect();
+                let run = RunOf {
+                    open: keys.iter().any(|k| layout.open_chains.contains(k)),
+                    name: names.join(" › "),
+                    end: String::new(),
+                    slots: run.slots,
+                    inside: run.inside,
+                    keys,
+                };
+                l.rows.gather(&run, true);
+                l.cols.gather(&run, false);
+            }
+        }
+        if layout.leave_out_hidden && !layout.hidden.is_empty() {
+            l.leave_out(&layout.hidden, slots, points);
+        }
+        l.rows.place();
+        l.cols.place();
+        l
+    }
+
+    /// Takes out the bands of `hidden` devices. A run goes when all of it is hidden.
+    fn leave_out(&mut self, hidden: &BTreeSet<String>, slots: &[SlotState], points: &[PointState]) {
+        // A repeated key (`pos:asio:1#2`) is hidden with its device.
+        let is = |k: &str| hidden.contains(k) || k.split_once('#').is_some_and(|(base, _)| hidden.contains(base));
+        let mut gone: Vec<(String, u32, String)> = Vec::new();
+        for axis in [&mut self.rows, &mut self.cols] {
+            axis.bands.retain(|b| {
+                let out = match &b.run {
+                    Some(r) if !r.open => r.keys.iter().all(|k| is(k)),
+                    _ => is(&b.key),
+                };
+                if out {
+                    let base = b.key.split('#').next().unwrap_or_default();
+                    gone.push((base.to_string(), b.slot, b.name.clone()));
+                }
+                !out
+            });
+        }
+        let routed = |slot: u32| {
+            let Some(s) = slots.iter().find(|s| s.id == slot) else { return false };
+            points.iter().any(|p| {
+                (s.first_input..s.first_input + s.inputs).contains(&p.input)
+                    || (s.first_output..s.first_output + s.outputs).contains(&p.output)
+            })
+        };
+        // One name a device, whichever of its slots and sides are out.
+        let mut told: BTreeSet<String> = BTreeSet::new();
+        for (key, slot, name) in gone {
+            if !told.contains(&key) && routed(slot) {
+                told.insert(key);
+                self.view.hidden.push(name);
+            }
+        }
     }
 
     /// The (inputs, outputs) global channels behind a cell: one each for a
@@ -435,6 +605,26 @@ pub fn selection_cell(l: &GridLayout, s: &Selection) -> Option<(usize, usize)> {
         Selection::Block { inputs, outputs } => Some((l.rows.index_of(inputs.0)?, l.cols.index_of(outputs.0)?)),
         Selection::None | Selection::Slot(_) => None,
     }
+}
+
+/// Where the arrow keys start from: the selection's cell or, when that is
+/// inside buses in series shown by their ends, the cell of those ends.
+pub fn keys_from(l: &GridLayout, slots: &[SlotState], s: &Selection) -> Option<(usize, usize)> {
+    let line = |axis: &Axis, ch: u32, input: bool| {
+        axis.index_of(ch).or_else(|| {
+            let range = |s: &SlotState| {
+                let (first, n) = if input { (s.first_input, s.inputs) } else { (s.first_output, s.outputs) };
+                first..first + n
+            };
+            let slot = slots.iter().find(|s| range(s).contains(&ch))?;
+            let b = axis.bands.iter().find(|b| b.holds(slot.id))?;
+            Some(b.start + (ch - range(slot).start).min(b.lines().saturating_sub(1)) as usize)
+        })
+    };
+    selection_cell(l, s).or_else(|| match *s {
+        Selection::Cell { input, output } => Some((line(&l.rows, input, true)?, line(&l.cols, output, false)?)),
+        _ => None,
+    })
 }
 
 /// What selecting (row, column) selects: the route's cell, or a folded cell's block.
@@ -653,6 +843,126 @@ mod tests {
         assert_eq!(l.point(0, 0), Some((4, 2)), "C in 1 → B out 1");
         assert_eq!(l.cell_of(0, 0), Some((2, 2)));
         assert_eq!(l.rows.bands[0].key, "pos:vasio:C");
+    }
+
+    /// A device D (slot 1), buses Gate, Verb, Echo (2, 3, 4) and a device S
+    /// (5), of 2 channels each way: D into Gate, Gate to Verb to Echo, Echo to S.
+    fn chained() -> (Vec<SlotState>, Vec<PointState>) {
+        let bus = |id: u32, name: &str| SlotState {
+            device: confluence_api::BUS_DEVICE.into(),
+            ..slot(id, name, id * 2, 2, id * 2, 2)
+        };
+        let pair = |a: u32, b: u32| (0..2).map(move |k| pt(a * 2 + k, b * 2 + k, 0.0));
+        (
+            vec![slot(1, "D", 2, 2, 2, 2), bus(2, "Gate"), bus(3, "Verb"), bus(4, "Echo"), slot(5, "S", 10, 2, 10, 2)],
+            pair(1, 2).chain(pair(2, 3)).chain(pair(3, 4)).chain(pair(4, 5)).collect(),
+        )
+    }
+
+    fn names(a: &Axis) -> Vec<&str> {
+        a.bands.iter().map(|b| b.name.as_str()).collect()
+    }
+
+    fn shown(s: &(Vec<SlotState>, Vec<PointState>), lp: &crate::prefs::LayoutPrefs) -> GridLayout {
+        GridLayout::shown(&s.0, &[], &s.1, 20.0, lp)
+    }
+
+    fn ends_only() -> crate::prefs::LayoutPrefs {
+        crate::prefs::LayoutPrefs { chain_ends: true, ..Default::default() }
+    }
+
+    #[test]
+    fn buses_in_series_show_the_first_ones_sends_and_the_last_ones_returns() {
+        let s = chained();
+        let full = shown(&s, &Default::default());
+        assert_eq!(names(&full.rows), ["D", "Gate", "Verb", "Echo", "S"], "in full unless asked");
+        let l = shown(&s, &ends_only());
+        let run = "Gate \u{203a} Verb \u{203a} Echo";
+        assert_eq!(names(&l.rows), ["D", run, "S"]);
+        assert_eq!(names(&l.cols), ["D", run, "S"]);
+        // A cell shown is the true channels' own.
+        assert_eq!(l.point(0, 2), Some((2, 4)), "D into Gate's first send");
+        assert_eq!(l.point(2, 4), Some((8, 10)), "Echo's first return to S");
+        assert_eq!((l.rows.len, l.cols.len), (6, 6));
+        assert!(l.rows.bands[1].holds(3) && !l.rows.bands[0].holds(3));
+        // What is between them is on no cell.
+        assert_eq!(l.cell_of(4, 6), None);
+        // Another route to one inside shows them all again.
+        let mut branched = s.clone();
+        branched.1.push(pt(2, 7, 0.0));
+        let l = shown(&branched, &ends_only());
+        assert_eq!(names(&l.rows), ["D", "Gate", "Verb \u{203a} Echo", "S"]);
+    }
+
+    #[test]
+    fn a_run_opened_shows_its_buses_side_by_side() {
+        let s = chained();
+        let mut lp = ends_only();
+        lp.matrix_inputs = ["bus:8", "slot:D", "bus:6", "slot:S", "bus:4"].map(String::from).to_vec();
+        let l = shown(&s, &lp);
+        assert_eq!(names(&l.rows)[1..], ["D", "S"], "it stands where its last bus does");
+        lp.open_chains.insert("bus:6".into());
+        let l = shown(&s, &lp);
+        assert_eq!(names(&l.rows), ["Gate", "Verb", "Echo", "D", "S"], "in the order the sound takes");
+        assert!(l.rows.bands[..3].iter().all(|b| b.run.as_ref().is_some_and(|r| r.open)));
+        assert_eq!(l.cell_of(4, 6).map(|(r, _)| r), Some(0), "what is between them is there again");
+    }
+
+    #[test]
+    fn a_run_moves_as_one_and_what_is_not_shown_keeps_its_place() {
+        let s = chained();
+        let keys = |v: Vec<String>| v.join(" ");
+        let l = shown(&s, &ends_only());
+        assert_eq!(keys(l.rows.moved(&[], "bus:8", 0)), "bus:4 bus:6 bus:8 slot:D slot:S", "to the top");
+        assert_eq!(keys(l.rows.moved(&[], "bus:8", usize::MAX)), "slot:D slot:S bus:4 bus:6 bus:8", "to the end");
+        assert_eq!(keys(l.rows.moved(&[], "slot:S", 1)), "slot:D bus:4 bus:6 slot:S bus:8", "before the run's end");
+        let mut lp = ends_only();
+        (lp.matrix_inputs, lp.matrix_outputs) = (l.rows.moved(&[], "slot:S", 1), Vec::new());
+        assert_eq!(names(&shown(&s, &lp).rows)[..2], ["D", "S"], "and it shows there");
+        // Opened, any of its buses takes the others along.
+        lp = ends_only();
+        lp.open_chains.insert("bus:4".into());
+        let l = shown(&s, &lp);
+        assert_eq!(keys(l.rows.moved(&[], "bus:6", 0)), "bus:4 bus:6 bus:8 slot:D slot:S");
+        assert_eq!(keys(l.rows.moved(&[], "bus:6", 2)), "slot:D bus:4 bus:6 bus:8 slot:S", "inside itself: nowhere");
+        // A device that is away stays behind the one it was behind.
+        let saved = ["slot:D", "away", "bus:4", "bus:6", "bus:8", "slot:S"].map(String::from);
+        let l = shown(&s, &crate::prefs::LayoutPrefs { matrix_inputs: saved.to_vec(), ..Default::default() });
+        assert_eq!(keys(l.rows.moved(&saved, "slot:S", 0)), "slot:S slot:D away bus:4 bus:6 bus:8");
+    }
+
+    #[test]
+    fn devices_hidden_on_flow_are_left_out_only_when_asked_and_are_counted() {
+        let mut s = chained();
+        s.0.push(slot(6, "Quiet", 12, 2, 12, 2));
+        let mut lp = crate::prefs::LayoutPrefs {
+            hidden: ["slot:S", "slot:Quiet", "bus:6"].map(String::from).into(),
+            ..Default::default()
+        };
+        assert_eq!(shown(&s, &lp).rows.bands.len(), 6, "off by default");
+        lp.leave_out_hidden = true;
+        let l = shown(&s, &lp);
+        assert_eq!(names(&l.rows), ["D", "Gate", "Echo"]);
+        assert_eq!(l.view.hidden, ["Verb", "S"], "Quiet has no routes to be silent about");
+        // Inside a run shown by its ends, one hidden bus takes nothing away.
+        lp.chain_ends = true;
+        let l = shown(&s, &lp);
+        assert_eq!(l.rows.bands.len(), 2);
+        assert_eq!(l.view.hidden, ["S"]);
+        lp.hidden.extend(["bus:4".to_string(), "bus:8".to_string()]);
+        assert_eq!(names(&shown(&s, &lp).rows), ["D"], "the whole run hidden");
+    }
+
+    #[test]
+    fn the_arrows_lead_out_of_a_route_inside_a_run() {
+        let s = chained();
+        let inside = Selection::Cell { input: 5, output: 7 };
+        let l = shown(&s, &ends_only());
+        assert_eq!(selection_cell(&l, &inside), None);
+        assert_eq!(keys_from(&l, &s.0, &inside), Some((3, 3)), "its run's second channels");
+        let seen = Selection::Cell { input: 3, output: 5 };
+        assert_eq!(keys_from(&l, &s.0, &seen), selection_cell(&l, &seen));
+        assert_eq!(keys_from(&l, &s.0, &Selection::Slot(3)), None);
     }
 
     #[test]
