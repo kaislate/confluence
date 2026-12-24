@@ -25,8 +25,8 @@ Its pieces are separate programs, not one:
 - **the CLI** (`confluence-cli`) - the same Control API from a terminal;
 - **VASIO** (`confluence_vasio.dll`, from `confluence-vasio`) - a virtual ASIO
   driver that DAWs load to exchange audio with the engine through shared memory;
-- **VAIO** - a virtual Windows playback device: a kernel driver in `drivers/vaio`
-  plus its engine-side reader in `confluence-provider-vaio`.
+- **VAIO** - a virtual Windows playback and recording device: a kernel driver in
+  `drivers/vaio` plus its engine side in `confluence-provider-vaio`.
 
 ## The process model
 
@@ -77,7 +77,8 @@ client of it (or, for VASIO, a peer inside the DAW).
   is `confluence-provider-vasio`. They meet through a shared-memory stream
   (`confluence-shm`).
 - **VAIO's kernel driver is a separate program** with its own licence
-  (`drivers/vaio/README.md`); the engine only reads what apps played to it.
+  (`drivers/vaio/README.md`); the engine only reads what apps played to it
+  and writes what they record from it, through a shared region.
 
 ## The real-time audio path
 
@@ -126,7 +127,7 @@ block:
 6. **Soft output bridges**: each `OutputEngineSide::write` resamples the output
    channels to the device.
 7. **Strict send**: each `StrictSide` hands its output channels on (VASIO wakes
-   the DAW, VAIO has no output).
+   the DAW, VAIO fills the ring that apps record from).
 8. **Meters** (`MeterBank`) and **taps** (`TapSide`), then the block counter and
    the DSP load meter (a one-second smoothing of busy time over block period).
 
@@ -421,7 +422,7 @@ engine without taking on its licence (`README.md`).
 | `confluence-provider-asio` | ASIO host: several drivers in one process, one STA control thread each, callback trampolines. | the engine |
 | `confluence-provider-wasapi` | WASAPI shared-mode render/capture, endpoint loopback and per-app capture on MTA threads. | the engine |
 | `confluence-provider-vasio` | Engine side of VASIO: one strict slot per instance over `confluence-shm`. | the engine, the VASIO driver |
-| `confluence-provider-vaio` | Engine side of the VAIO endpoint: reads the kernel driver's ring as a strict input. | the engine |
+| `confluence-provider-vaio` | Engine side of the VAIO endpoint: reads the kernel driver's playback ring and writes its recording ring, as one strict slot. | the engine |
 | `confluence-vasio` | `confluence_vasio.dll`: the virtual ASIO COM server DAWs load; never lets a DAW hang on the engine. | the DAW, the engine's tests |
 | `confluence-backup` | Backup and restore of a whole setup as one versioned JSON bundle, with dry-run diff. | the CLI |
 | `confluence-app` | The egui desktop app: matrix, devices, flow, pairing, settings, skins, gear widgets. Ships `confluence.exe`. | the user |
