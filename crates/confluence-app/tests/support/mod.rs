@@ -195,18 +195,22 @@ pub fn harness(app: ConfluenceApp) -> Harness<'static, ConfluenceApp> {
     harness_sized(app, 1200.0, 800.0)
 }
 
+/// One frame as eframe runs it: `logic`, then `ui`.
+fn frame(ui: &mut eframe::egui::Ui, app: &mut ConfluenceApp) {
+    let ctx = ui.ctx().clone();
+    app.tick(&ctx);
+    app.draw(ui);
+}
+
 /// A harness with a small window, so the grid scrolls.
 pub fn harness_sized(app: ConfluenceApp, w: f32, h: f32) -> Harness<'static, ConfluenceApp> {
-    Harness::builder().with_size([w, h]).build_ui_state(|ui, app: &mut ConfluenceApp| app.draw(ui), app)
+    Harness::builder().with_size([w, h]).build_ui_state(frame, app)
 }
 
 /// A harness whose frames are 1/60 s apart (the default is 1/4 s, so the
 /// clicks of a double-click, a frame per event, would be too far apart).
 pub fn harness_fast(app: ConfluenceApp) -> Harness<'static, ConfluenceApp> {
-    Harness::builder()
-        .with_size([1200.0, 800.0])
-        .with_step_dt(1.0 / 60.0)
-        .build_ui_state(|ui, app: &mut ConfluenceApp| app.draw(ui), app)
+    Harness::builder().with_size([1200.0, 800.0]).with_step_dt(1.0 / 60.0).build_ui_state(frame, app)
 }
 
 /// Runs frames until `cond` holds, failing after `timeout`.

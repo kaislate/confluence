@@ -26,6 +26,11 @@ pub struct ViewPrefs {
     pub short_bay_titles: bool,
     /// How the devices are arranged on the matrix and the Devices screen.
     pub layout: LayoutPrefs,
+    /// Closing the window hides it; its tray icon brings it back.
+    pub close_to_tray: bool,
+    /// Global hotkeys, each chord once.
+    #[serde(deserialize_with = "crate::hotkeys::lenient")]
+    pub hotkeys: Vec<crate::hotkeys::Binding>,
 }
 
 impl Default for ViewPrefs {
@@ -37,6 +42,8 @@ impl Default for ViewPrefs {
             advanced: false,
             short_bay_titles: false,
             layout: LayoutPrefs::default(),
+            close_to_tray: false,
+            hotkeys: Vec::new(),
         }
     }
 }
@@ -139,6 +146,20 @@ mod tests {
         let partial = ViewPrefs::from_storage(Some(r#"{"only_custom_names":true}"#));
         assert!(partial.only_custom_names);
         assert!(partial.bridge.shown);
+    }
+
+    #[test]
+    fn hotkeys_are_saved_and_a_bad_one_costs_nothing_else() {
+        use crate::hotkeys::{Action, Binding, Chord};
+        let hotkey = Binding { chord: Chord::parse("Ctrl+Alt+F1").unwrap(), action: Action::Scene("Verse".into()) };
+        let p = ViewPrefs { close_to_tray: true, hotkeys: vec![hotkey.clone()], ..ViewPrefs::default() };
+        assert_eq!(ViewPrefs::from_storage(Some(&p.to_storage())), p);
+        let old = ViewPrefs::from_storage(Some(r#"{"advanced":true}"#));
+        assert!(old.advanced && !old.close_to_tray && old.hotkeys.is_empty(), "older saves close as before");
+        let odd = p.to_storage().replace("[{\"chord\"", "[{\"chord\":\"Hyper+Q\",\"action\":\"dance\"},{\"chord\"");
+        let read = ViewPrefs::from_storage(Some(&odd));
+        assert!(read.close_to_tray, "the rest still reads");
+        assert_eq!(read.hotkeys, [hotkey]);
     }
 
     #[test]

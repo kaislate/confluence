@@ -2303,3 +2303,111 @@ fn the_stage_plays_a_setlist_from_keys_and_clicks() {
     assert_eq!(at(&h), is("Low Tide", "Outro"));
     c.call(Command::Shutdown).unwrap();
 }
+
+#[test]
+fn a_hotkey_is_bound_in_settings_and_recalls_its_scene() {
+    use confluence_app::hotkeys::{Action, Bound, Chord};
+    use confluence_app::tray::{Event, Link};
+    use eframe::egui::{Key, Modifiers};
+    let d = EngineDir::new("hotkeys");
+    let _engine = Engine::spawn(&d);
+    let mut c = client(&d);
+    let (i, o) = add_vasio(&mut c, 1);
+    c.call(Command::SetPoint { input: i, output: o, gain_db: 0.0, mute: false, invert: false }).unwrap();
+    let bare = confluence_api::Scene { name: "Bare".into(), morph_ms: 0, points: vec![], params: vec![] };
+    c.call(Command::PutFullScene { scene: bare }).unwrap();
+    let mut app = app_for(&d);
+    let (link, windows) = Link::detached();
+    app.set_tray(link);
+    let mut h = harness_sized(app, 1600.0, 1000.0);
+    pump_until(&mut h, "the scene in the tray's menu", LONG, |h| {
+        h.state().tray_wanted().is_some_and(|w| w.live && w.scenes == [("Bare".to_string(), false)])
+    });
+    h.get_by_label("Settings").click();
+    pump_until(&mut h, "the hotkeys", LONG, |h| h.query_by_label("Add a hotkey").is_some());
+    h.get_by_label("Add a hotkey").scroll_to_me();
+    settle(&mut h);
+    h.get_by_label("Add a hotkey").click();
+    pump_until(&mut h, "the choices", LONG, |h| h.query_by_label("Recall Bare").is_some());
+    settle(&mut h);
+    h.get_by_label("Recall Bare").click();
+    pump_until(&mut h, "it to listen", LONG, |h| h.query_by_label("Keys for Recall Bare").is_some());
+    // A key alone is needed for typing; the undo of the window itself is a fine hotkey, and undoes nothing here.
+    h.key_press(Key::Z);
+    pump_until(&mut h, "the reason", LONG, |h| h.query_by_label_contains("Add Ctrl or Alt").is_some());
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    let chord = Chord::parse("Ctrl+Z").unwrap();
+    pump_until(&mut h, "the binding", LONG, |h| {
+        h.state().tray_wanted().is_some_and(|w| w.bindings.iter().any(|b| b.chord == chord))
+    });
+    assert_eq!(h.state().prefs().hotkeys.len(), 1);
+    assert!(engine_points(&mut c).contains(&(i, o)), "the keys went to the pane");
+    // Windows says another program has it.
+    windows.send(Event::Bound([(chord, Bound::Taken)].into())).unwrap();
+    pump_until(&mut h, "the clash", LONG, |h| h.query_by_label_contains("Another program has these keys").is_some());
+    // Pressed, it recalls; while its keys are changed, none are held.
+    windows.send(Event::Do(Action::Scene("Bare".into()))).unwrap();
+    pump_until(&mut h, "the recall", LONG, |_| !engine_points(&mut c).contains(&(i, o)));
+    h.get_by_label("Keys for Recall Bare").click();
+    pump_until(&mut h, "nothing held", LONG, |h| h.state().tray_wanted().is_some_and(|w| w.bindings.is_empty()));
+    h.key_press(Key::Escape);
+    pump_until(&mut h, "it held again", LONG, |h| h.state().tray_wanted().is_some_and(|w| w.bindings.len() == 1));
+    h.get_by_label("Remove hotkey Ctrl+Z").click();
+    pump_until(&mut h, "it gone", LONG, |h| h.state().tray_wanted().is_some_and(|w| w.bindings.is_empty()));
+}
+
+#[test]
+fn closing_hides_to_the_tray_only_when_asked_and_only_with_an_icon() {
+    use confluence_app::hotkeys::Action;
+    use confluence_app::tray::{Event, Link};
+    use eframe::egui::{ViewportEvent, ViewportId};
+    type Window = egui_kittest::Harness<'static, confluence_app::app::ConfluenceApp>;
+    fn close(h: &mut Window) {
+        h.input_mut().viewports.entry(ViewportId::ROOT).or_default().events.push(ViewportEvent::Close);
+        h.step();
+        h.input_mut().viewports.entry(ViewportId::ROOT).or_default().events.clear();
+        settle(h);
+    }
+    let d = EngineDir::new("tray");
+    let mut app = app_for(&d);
+    let (link, windows) = Link::detached();
+    app.set_tray(link);
+    let mut h = harness_sized(app, 1600.0, 1000.0);
+    windows.send(Event::Icon(true)).unwrap();
+    settle(&mut h);
+    close(&mut h);
+    assert!(!h.state().hidden(), "closing closes unless Settings says otherwise");
+    h.get_by_label("Settings").click();
+    pump_until(&mut h, "the switch", LONG, |h| h.query_by_label("Close to the tray").is_some());
+    h.get_by_label("Close to the tray").scroll_to_me();
+    settle(&mut h);
+    h.get_by_label("Close to the tray").click();
+    settle(&mut h);
+    assert!(h.state().prefs().close_to_tray);
+    close(&mut h);
+    assert!(h.state().hidden());
+    assert!(h.query_by_label("Settings").is_none(), "nothing is drawn in the tray");
+    windows.send(Event::Show).unwrap();
+    settle(&mut h);
+    assert!(!h.state().hidden() && h.query_by_label("Settings").is_some());
+    // The hotkey hides and shows.
+    for hidden in [true, false] {
+        windows.send(Event::Do(Action::ToggleWindow)).unwrap();
+        settle(&mut h);
+        assert_eq!(h.state().hidden(), hidden);
+    }
+    // An icon lost while hidden brings the window back; without one, closing closes.
+    close(&mut h);
+    assert!(h.state().hidden());
+    windows.send(Event::Icon(false)).unwrap();
+    settle(&mut h);
+    assert!(!h.state().hidden());
+    close(&mut h);
+    assert!(!h.state().hidden());
+    // Quit closes even so.
+    windows.send(Event::Icon(true)).unwrap();
+    windows.send(Event::Quit).unwrap();
+    settle(&mut h);
+    close(&mut h);
+    assert!(!h.state().hidden());
+}
