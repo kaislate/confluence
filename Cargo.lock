@@ -1217,6 +1217,7 @@ dependencies = [
 name = "confluence-engine"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "assert_no_alloc",
  "clap",
  "confluence-api",
@@ -1233,6 +1234,7 @@ dependencies = [
  "confluence-script",
  "confluence-shm",
  "confluence-vasio",
+ "flate2",
  "serde",
  "serde_json",
  "symphonia",
@@ -1276,6 +1278,7 @@ dependencies = [
  "confluence-core",
  "confluence-test-plugin",
  "libloading",
+ "serde",
  "vst3",
  "windows",
 ]

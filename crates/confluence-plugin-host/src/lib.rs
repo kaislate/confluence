@@ -27,8 +27,17 @@ pub(crate) fn is_vst3(path: &Path) -> bool {
     path.extension().is_some_and(|x| x.eq_ignore_ascii_case("vst3"))
 }
 
+/// A plugin in a file, and what it says it is (`Fx`, `Reverb`; `instrument`).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Described {
+    #[serde(flatten)]
+    pub info: PluginInfo,
+    #[serde(default)]
+    pub kinds: Vec<String>,
+}
+
 /// Lists the plugins in a CLAP or VST3 file.
-pub fn describe(path: &Path) -> Result<Vec<PluginInfo>, String> {
+pub fn describe(path: &Path) -> Result<Vec<Described>, String> {
     if is_vst3(path) {
         return vst3::describe(path);
     }
@@ -40,12 +49,15 @@ pub fn describe(path: &Path) -> Result<Vec<PluginInfo>, String> {
     Ok(factory
         .plugin_descriptors()
         .filter_map(|d| {
-            Some(PluginInfo {
-                path: path.display().to_string(),
-                id: d.id()?.to_string_lossy().into_owned(),
-                name: text(d.name()),
-                vendor: text(d.vendor()),
-                version: text(d.version()),
+            Some(Described {
+                info: PluginInfo {
+                    path: path.display().to_string(),
+                    id: d.id()?.to_string_lossy().into_owned(),
+                    name: text(d.name()),
+                    vendor: text(d.vendor()),
+                    version: text(d.version()),
+                },
+                kinds: d.features().map(|f| f.to_string_lossy().into_owned()).collect(),
             })
         })
         .collect())

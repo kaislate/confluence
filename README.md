@@ -113,6 +113,25 @@ The shelf beside the rack shows one kind of effect at a time as cards with pictu
 
 On the rack itself, Up and Down select a unit; then B or 0 bypasses it, Alt+Up and Alt+Down move it, Enter folds it to a strip, R replaces it, Delete removes it, Ctrl+D duplicates it, and Ctrl+C and Ctrl+V copy it, also to another bus. Ctrl+Left and Ctrl+Right change the bus, Shift+F folds the whole chain, and **?** lists the keys.
 
+### The plugin library
+
+**Plugin library...** (in Settings, in the command palette and in the rack's gallery) shows every CLAP and VST3 file in your plugin folders as a wall of tiles, by maker, kind, use or folder. Confluence reads their names, makers and sizes without running any of their code, and scans and offers only the ones you keep. Until you choose something, everything is kept.
+
+- **Paint the choice.** Drag with the left button to light tiles (kept), with the right button or Alt to put them out (resting). Click a nameplate for all of a maker. The wheel moves the wall, Ctrl+wheel zooms, F shows all of it.
+- **Search and decide.** `/` or Ctrl+F searches names, makers and kinds, and `-word` leaves out: `reverb -mono`. Enter keeps everything found, Shift+Enter rests it. Ctrl+Z and Ctrl+Y go back and forth.
+- **Keys.** Arrows move, Space flips a tile, M its maker, S stars it, 1 to 4 change the grouping, Ctrl+A keeps all that is found, D opens the deck.
+- **The deck** shows undecided plugins one card at a time: Right or K keeps, Left or R rests, Up skips, Down or M decides for the whole maker.
+- **Learn from my projects** (in Options) counts which plugins your own music uses and offers to keep just those. It only reads the project files, on this PC, and remembers the counts and the folders.
+- **Shelves** are named selections, such as "Vocals".
+
+A resting plugin is never opened by the library, but one that a chain uses keeps loading; the library says where it is in use. Plugins installed later wait under **New**, unscanned, until you decide; Options can keep them on its own instead. Scans are remembered, so a start scans only files that changed. The choices are in `library.json`, next to the setup (a backup does not include them).
+
+    cargo run -p confluence-cli -- library                            # every file, and what you chose
+    cargo run -p confluence-cli -- rest-plugin "C:\path\Verb.vst3"
+    cargo run -p confluence-cli -- keep-plugin "C:\path\Verb.vst3"
+    cargo run -p confluence-cli -- rescan-plugins                     # look for new ones; with a path: scan it again
+    cargo run -p confluence-cli -- learn-projects "D:\Songs"
+
 ### Macros, modulators and MIDI
 
 Every insert bus has eight macros and up to four modulators, on the plate over its rack (the **Macros** button shows and hides it). Right-click any knob on an effect to:

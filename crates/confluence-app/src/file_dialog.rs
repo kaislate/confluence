@@ -13,6 +13,7 @@ pub enum Ask {
     Clips,
     /// One picture.
     Image,
+    Folder,
 }
 
 /// At most one dialog at a time.
@@ -48,6 +49,7 @@ impl FileDialog {
                     .pick_file()
                     .into_iter()
                     .collect(),
+                Ask::Folder => dialog.set_title("Folders of music projects").pick_folders().unwrap_or_default(),
             };
             let _ = tx.send(files);
             ctx.request_repaint();

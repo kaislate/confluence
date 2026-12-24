@@ -25,6 +25,7 @@ pub enum Tool {
     Actions,
     Scripts,
     Scriptlets,
+    PluginLibrary,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -328,6 +329,7 @@ fn commands(state: Option<&State>, tools: &[Tool], history: bool, rack: Option<u
             Tool::Actions => "Actions",
             Tool::Scripts => "Scripts",
             Tool::Scriptlets => "Scriptlets",
+            Tool::PluginLibrary => "Plugin library",
         };
         all.push(item(name, "Open", Act::Open(*t)));
     }

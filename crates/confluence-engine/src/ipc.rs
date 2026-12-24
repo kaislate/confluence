@@ -447,6 +447,7 @@ mod tests {
             bus_controls: Vec::new(),
             control_bindings: Vec::new(),
             control_learning: None,
+            library: Default::default(),
         }
     }
 

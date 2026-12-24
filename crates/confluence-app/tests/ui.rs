@@ -2019,8 +2019,8 @@ fn engine_settings_are_kept_and_offer_the_restart_that_applies_them() {
     pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
     h.get_by_label("Settings").click();
     pump_until(&mut h, "the buffer choices", LONG, |h| h.query_by_label("Buffer 128").is_some());
-    settle(&mut h);
-    h.get_by_label("Buffer 128").click();
+    h.get_by_label("Buffer 128").scroll_to_me();
+    click_when_still(&mut h, "Buffer 128");
     pump_until(&mut h, "the restart", LONG, |h| h.query_by_label("Restart the engine to apply").is_some());
     let saved = std::fs::read_to_string(d.dir.path().join("engine.json")).unwrap();
     assert!(saved.contains("128"), "{saved}");

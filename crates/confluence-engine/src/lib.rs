@@ -13,6 +13,8 @@ pub mod handshake;
 #[cfg(windows)]
 pub mod ipc;
 pub mod journal;
+#[cfg(windows)]
+pub mod library;
 pub mod midi;
 #[cfg(windows)]
 pub mod migrate;

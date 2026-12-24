@@ -21,6 +21,7 @@ pub mod graph;
 pub mod grid_view;
 pub mod hotkeys;
 pub mod inspector;
+pub mod library;
 pub mod macro_plate;
 pub mod matrix;
 pub mod midi_monitor;

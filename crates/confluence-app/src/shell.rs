@@ -349,6 +349,7 @@ pub fn tab_icon(screen: Screen) -> Icon {
         Screen::Rack => Icon::Rack,
         Screen::Devices => Icon::Devices,
         Screen::Flow => Icon::Flow,
+        Screen::Library => Icon::Rack,
         Screen::Stage => Icon::Stage,
         Screen::Pairing => Icon::Pairing,
         Screen::Settings => Icon::Settings,
