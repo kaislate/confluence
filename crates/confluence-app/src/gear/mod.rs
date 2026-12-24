@@ -3,6 +3,7 @@
 //! (spec: slot model §5), and the motion that makes them respond.
 
 pub mod desk;
+pub mod icons;
 pub mod knob_maps;
 pub mod lit;
 pub mod motion;
@@ -48,18 +49,28 @@ pub fn install_fonts(ctx: &egui::Context) {
     }
 }
 
+fn skin_id() -> egui::Id {
+    egui::Id::new("gear-skin")
+}
+
+/// The finish [`apply_visuals`] last put on this window.
+pub fn skin(ctx: &egui::Context) -> GearSkin {
+    ctx.data(|d| d.get_temp(skin_id())).unwrap_or_else(|| GearSkin::preset(skins::Finish::Graphite))
+}
+
 /// The visuals of egui's own widgets in the finish `s`.
 pub fn visuals(s: &GearSkin) -> egui::Visuals {
     let light = s.light();
     let mut v = if light { egui::Visuals::light() } else { egui::Visuals::dark() };
     v.override_text_color = Some(s.ground_ink);
     v.panel_fill = s.ground;
-    v.window_fill = s.ground;
+    // What floats is smoked glass with a lit rim.
+    v.window_fill = if light { skins::shift(s.p2, 0.10) } else { paint::mix(s.p3, s.accent, 0.03) };
     v.extreme_bg_color = s.bed;
     v.faint_bg_color = if light { Color32::from_black_alpha(10) } else { Color32::from_white_alpha(8) };
     v.window_stroke =
-        Stroke::new(1.0, if light { Color32::from_black_alpha(60) } else { Color32::from_white_alpha(30) });
-    v.window_corner_radius = CornerRadius::same(10);
+        Stroke::new(1.0, if light { Color32::from_black_alpha(60) } else { paint::alpha(s.accent, 0.45) });
+    v.window_corner_radius = CornerRadius::same(12);
     v.menu_corner_radius = CornerRadius::same(10);
     v.selection.bg_fill = s.accent;
     v.selection.stroke = Stroke::new(1.0, s.on_accent());
@@ -75,10 +86,11 @@ pub fn visuals(s: &GearSkin) -> egui::Visuals {
     let (body, hover, active) = if light {
         (Color32::from_black_alpha(18), Color32::from_black_alpha(30), Color32::from_black_alpha(45))
     } else {
-        (Color32::from_white_alpha(14), Color32::from_white_alpha(26), Color32::from_white_alpha(40))
+        (Color32::from_white_alpha(12), paint::alpha(s.accent, 0.20), paint::alpha(s.accent, 0.34))
     };
     let outline = if light { Color32::from_black_alpha(50) } else { Color32::from_white_alpha(28) };
-    // Buttons and fields are pills, as on the gear.
+    // Buttons and fields are pills, as on the gear. What the pointer is on
+    // takes an edge in the accent.
     let r = CornerRadius::same(STOCK_RADIUS);
     for (w, fill) in [
         (&mut v.widgets.noninteractive, Color32::TRANSPARENT),
@@ -94,6 +106,9 @@ pub fn visuals(s: &GearSkin) -> egui::Visuals {
         w.fg_stroke = Stroke::new(1.0, s.ground_ink);
     }
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, outline);
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0, paint::alpha(s.accent, 0.7));
+    v.widgets.active.bg_stroke = Stroke::new(1.0, s.accent);
+    v.widgets.open.bg_stroke = Stroke::new(1.0, paint::alpha(s.accent, 0.7));
     v.widgets.hovered.fg_stroke = Stroke::new(1.5, s.ground_ink);
     v.widgets.active.fg_stroke = Stroke::new(2.0, s.ground_ink);
     v.window_shadow = egui::epaint::Shadow {

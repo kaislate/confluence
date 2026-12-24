@@ -514,15 +514,18 @@ pub fn pane(
         child.label(egui::RichText::new(text).color(ink));
     } else {
         let menu = egui::ComboBox::from_id_salt("hotkey-add").selected_text("Add a hotkey\u{2026}").width(200.0);
-        let shown = menu.show_ui(&mut child, |ui| {
-            for a in choices(state, around.selection) {
-                let title = a.title(state);
-                if ui.selectable_label(false, &title).clicked() {
-                    change = Some(Some((a, None)));
+        let shown = crate::gear::desk::combo(&mut child, |ui| {
+            menu.show_ui(ui, |ui| {
+                for a in choices(state, around.selection) {
+                    let title = a.title(state);
+                    if ui.selectable_label(false, &title).clicked() {
+                        change = Some(Some((a, None)));
+                    }
                 }
-            }
+            })
+            .response
         });
-        shown.response.widget_info(|| WidgetInfo::labeled(WidgetType::ComboBox, true, "Add a hotkey"));
+        shown.widget_info(|| WidgetInfo::labeled(WidgetType::ComboBox, true, "Add a hotkey"));
         child.add_space(8.0);
         let hint = "Select a route on the matrix to bind its mute.";
         child.label(egui::RichText::new(hint).color(skin.text(skin.ground_ink, 0.6)));

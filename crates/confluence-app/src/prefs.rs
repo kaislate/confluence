@@ -33,6 +33,10 @@ pub struct ViewPrefs {
     pub hotkeys: Vec<crate::hotkeys::Binding>,
     /// The rack gallery's favourites and what was used.
     pub rack: crate::rack_screen::stock::LocalLibrary,
+    /// Surfaces are lit on the GPU ("Full"), or plain ("Simple").
+    pub lighting: bool,
+    /// Sections of the inspector folded or unfolded by hand, by title.
+    pub sections: BTreeMap<String, bool>,
 }
 
 impl Default for ViewPrefs {
@@ -47,6 +51,8 @@ impl Default for ViewPrefs {
             close_to_tray: false,
             hotkeys: Vec::new(),
             rack: Default::default(),
+            lighting: true,
+            sections: BTreeMap::new(),
         }
     }
 }

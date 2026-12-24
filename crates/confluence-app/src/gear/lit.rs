@@ -270,7 +270,9 @@ impl Batch {
         let was = self.opacity;
         self.opacity = was * density;
         let bevel = (r.size().min_elem() * 0.16).clamp(1.5, 5.0);
-        self.push(r, [radius, bevel, bevel, 8.0], &Material::matte(tint), Some((edge, k)), [1.0, gleam, 0.0, 0.0]);
+        // On a large pane the reflections would read as haze: they thin out.
+        let shine = 1.0 - 0.75 * ((r.size().min_elem() - 60.0) / 180.0).clamp(0.0, 1.0);
+        self.push(r, [radius, bevel, bevel, 8.0], &Material::matte(tint), Some((edge, k)), [shine, gleam, 0.0, 0.0]);
         self.opacity = was;
         self
     }
@@ -372,11 +374,23 @@ impl Batch {
 
     /// Draws it, clipped as `p` is.
     pub fn paint(self, p: &Painter) {
-        let clip = p.clip_rect();
-        if self.is_empty() || !clip.intersects(self.bounds) {
+        if self.is_empty() || !p.clip_rect().intersects(self.bounds) {
             return;
         }
-        let Some(frame) = frame(p.ctx()) else { return self.flat(p) };
+        if frame(p.ctx()).is_none() {
+            return self.flat(p);
+        }
+        if let Some(shape) = self.shape(p) {
+            p.add(shape);
+        }
+    }
+
+    /// It as one shape, to put under something already drawn (`Painter::set`).
+    /// None where there is nothing to see, or no GPU renderer.
+    pub fn shape(self, p: &Painter) -> Option<egui::Shape> {
+        let clip = p.clip_rect();
+        let frame = frame(p.ctx())?;
+        let self_empty = self.is_empty();
         let mut batch = self;
         let fade = p.opacity();
         if fade < 1.0 {
@@ -385,12 +399,12 @@ impl Batch {
         }
         // egui only wants a rectangle that is on the screen.
         let on_screen = batch.bounds.intersect(clip).intersect(p.ctx().content_rect());
-        if !on_screen.is_positive() {
-            return;
+        if self_empty || !on_screen.is_positive() {
+            return None;
         }
         let draw =
             Draw { shapes: batch.shapes, cables: batch.cables, frame, first: [AtomicU32::new(0), AtomicU32::new(0)] };
-        p.add(egui_wgpu::Callback::new_paint_callback(on_screen, draw));
+        Some(egui::Shape::Callback(egui_wgpu::Callback::new_paint_callback(on_screen, draw)))
     }
 }
 
@@ -527,12 +541,32 @@ pub fn disable(ctx: &egui::Context) {
 
 /// Whether surfaces are lit in this window.
 pub fn on(ctx: &egui::Context) -> bool {
+    available(ctx) && !ctx.data(|d| d.get_temp::<bool>(simple_id())).unwrap_or(false)
+}
+
+/// Whether there is a renderer to light surfaces with.
+pub fn available(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<Enabled>(enabled_id())).is_some()
+}
+
+fn simple_id() -> Id {
+    Id::new("lit-simple")
+}
+
+/// The user's choice: lit surfaces where there is a renderer for them, or
+/// plain shapes. What [`enable`] was told is kept, so it can go back.
+pub fn set_full(ctx: &egui::Context, full: bool) {
+    ctx.data_mut(|d| d.insert_temp(simple_id(), !full));
 }
 
 /// Starts a window's frame: the lights are out again but the pointer's own.
 /// `sheen` is how strong reflections are (a light finish wants fewer).
 pub fn begin(ctx: &egui::Context, sheen: f32) {
+    if !on(ctx) {
+        // Last frame's would still answer to `frame`.
+        let id = frame_id(ctx);
+        return ctx.data_mut(|d| d.remove::<Arc<Frame>>(id));
+    }
     let Some(e) = ctx.data(|d| d.get_temp::<Enabled>(enabled_id())) else { return };
     let (time, pointer) = ctx.input(|i| (i.time, i.pointer.hover_pos()));
     let f = Frame {

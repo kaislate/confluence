@@ -253,7 +253,7 @@ fn the_wheel_on_a_route_changes_gain_without_scrolling() {
     let mut c = client(&d);
     let (i, o) = add_big_vasio(&mut c);
     c.call(Command::SetPoint { input: i, output: o, gain_db: -6.0, mute: false, invert: false }).unwrap();
-    let mut h = harness_sized(app_for(&d), 520.0, 300.0);
+    let mut h = harness_sized(app_for(&d), 520.0, 314.0);
     let cell = "VASIO A in 1 → VASIO A out 1";
     pump_until(&mut h, "the routed cell", LONG, |h| {
         h.state().point(i, o).is_some() && h.query_by_role_and_label(Role::Button, cell).is_some()
@@ -909,9 +909,11 @@ fn the_meter_style_is_chosen_in_settings() {
     pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
     h.get_by_label("Settings").click();
     pump_until(&mut h, "the meter choices", LONG, |h| h.query_by_label("Dot-matrix").is_some());
-    h.get_by_label("Dot-matrix").click();
-    h.get_by_label("Double line").click();
-    h.get_by_label("Show only custom names").click();
+    click_when_still(&mut h, "Dot-matrix");
+    for label in ["Double line", "Show only custom names"] {
+        h.get_by_label(label).scroll_to_me();
+        click_when_still(&mut h, label);
+    }
     settle(&mut h);
     let p = h.state().prefs();
     assert_eq!(p.meter.style, confluence_app::gear::oled_meter::MeterStyle::DotMatrix);
@@ -971,7 +973,7 @@ fn a_channel_is_renamed_from_the_cards_meter() {
     pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
     h.get_by_label("Devices").click();
     pump_until(&mut h, "VASIO A's meter", LONG, |h| h.query_by_label("Channels of VASIO A").is_some());
-    h.get_by_label("Channels of VASIO A").click();
+    click_when_still(&mut h, "Channels of VASIO A");
     pump_until(&mut h, "the channel list", LONG, |h| h.query_by(|n| n.placeholder() == Some("DAW out 1")).is_some());
     h.get_by(|n| n.placeholder() == Some("DAW out 1")).click();
     h.get_by(|n| n.placeholder() == Some("DAW out 1")).type_text("Kick");
@@ -2025,7 +2027,8 @@ fn engine_settings_are_kept_and_offer_the_restart_that_applies_them() {
     settle(&mut h);
     // This engine was not started by the window: it is brought back all the same.
     let _stop = ShutdownOnDrop(d.pipe.clone());
-    h.get_by_label("Restart the engine to apply").click();
+    h.get_by_label("Restart the engine to apply").scroll_to_me();
+    click_when_still(&mut h, "Restart the engine to apply");
     pump_until(&mut h, "the engine back at 128", Duration::from_secs(30), |_| {
         let Ok(mut c) = confluence_client::Client::connect(&d.pipe, Duration::from_millis(200)) else { return false };
         matches!(c.call(Command::Status), Ok(Response::Status(s)) if s.block == 128)
@@ -2040,8 +2043,8 @@ fn stopping_the_engine_takes_two_presses() {
     pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
     h.get_by_label("Settings").click();
     pump_until(&mut h, "the button", LONG, |h| h.query_by_label("Stop the engine").is_some());
-    settle(&mut h);
-    h.get_by_label("Stop the engine").click();
+    h.get_by_label("Stop the engine").scroll_to_me();
+    click_when_still(&mut h, "Stop the engine");
     pump_until(&mut h, "the question", LONG, |h| h.query_by_label("Press again to stop the engine").is_some());
     let mut c = confluence_client::Client::connect(&d.pipe, Duration::from_secs(2)).unwrap();
     assert!(matches!(c.call(Command::Status), Ok(Response::Status(_))), "one press changes nothing");
@@ -2405,6 +2408,9 @@ fn the_stage_plays_a_setlist_from_keys_and_clicks() {
     assert_eq!(at(&h), is("", ""), "a space typed in a field moved the show");
     h.key_press(Key::Escape); // out of the field
     settle(&mut h);
+    // Out of the way of the parts it stands over.
+    click_when_still(&mut h, "Close Actions");
+    pump_until(&mut h, "the window gone", LONG, |h| h.query_by_label("Add song").is_none());
 
     h.key_press(Key::Space);
     pump_until(&mut h, "the first part", LONG, |h| at(h) == is("Glass Harbour", "Verse"));
@@ -2568,4 +2574,64 @@ fn closing_hides_to_the_tray_only_when_asked_and_only_with_an_icon() {
     settle(&mut h);
     close(&mut h);
     assert!(!h.state().hidden());
+}
+
+/// Lighting is chosen in Settings, and simple drawing shows and does the same.
+#[test]
+fn the_lighting_is_chosen_in_settings_and_kept() {
+    use eframe::egui::accesskit::Toggled;
+    let d = EngineDir::new("lighting");
+    let _engine = Engine::spawn(&d);
+    let mut h = harness_sized(app_for(&d), 1400.0, 900.0);
+    pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+    h.get_by_label("Settings").click();
+    pump_until(&mut h, "the choice", LONG, |h| h.query_by_label("Simple").is_some());
+    assert!(h.state().prefs().lighting, "full by default");
+    h.get_by_label("Simple").scroll_to_me();
+    click_when_still(&mut h, "Simple");
+    settle(&mut h);
+    assert!(!h.state().prefs().lighting);
+    assert_eq!(h.get_by_label("Simple").accesskit_node().toggled(), Some(Toggled::True));
+    h.get_by_label("Full").click();
+    settle(&mut h);
+    assert!(h.state().prefs().lighting);
+    client(&d).call(Command::Shutdown).unwrap();
+}
+
+/// The MIDI monitor stays out of the way until it is asked for, and stands as
+/// it was left.
+#[test]
+fn the_midi_monitor_is_folded_until_opened_and_remembers_it() {
+    let d = EngineDir::new("folded");
+    let _engine = Engine::spawn(&d);
+    let mut h = harness(app_for(&d));
+    pump_until(&mut h, "the section", LONG, |h| h.query_by_label("MIDI monitor").is_some());
+    settle(&mut h);
+    assert!(h.query_by_label("Pause the MIDI monitor").is_none(), "folded by default");
+    click_when_still(&mut h, "MIDI monitor");
+    pump_until(&mut h, "the monitor", LONG, |h| h.query_by_label("Pause the MIDI monitor").is_some());
+    settle(&mut h);
+    assert_eq!(h.state().prefs().sections.get("MIDI monitor"), Some(&true), "saved with the preferences");
+    client(&d).call(Command::Shutdown).unwrap();
+}
+
+/// Movement means signal: a screen that has come in, with the pointer resting
+/// on a control, asks for no frames of its own.
+#[test]
+fn a_screen_at_rest_asks_for_no_frames() {
+    let d = EngineDir::new("at-rest");
+    let _engine = Engine::spawn(&d);
+    let mut c = client(&d);
+    add_vasio(&mut c, 1);
+    let mut h = harness_sized(app_for(&d), 1400.0, 900.0);
+    pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+    for screen in ["Devices", "Pairing", "Settings"] {
+        click_when_still(&mut h, screen);
+        settle(&mut h);
+        // Telemetry goes on waking the window (and the DSP figure rolls to what
+        // it says): once a frame asks for nothing of its own, nothing on the
+        // screen is moving by itself.
+        pump_until(&mut h, screen, LONG, |h| h.ctx.repaint_causes().iter().all(|c| !c.file.contains("gear")));
+    }
+    c.call(Command::Shutdown).unwrap();
 }
