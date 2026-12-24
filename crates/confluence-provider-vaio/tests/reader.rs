@@ -33,14 +33,14 @@ fn setup(block: usize) -> (Arc<Region>, Reader, Arc<VaioStats>) {
 fn a_block_comes_out_in_order_and_deinterleaved() {
     let (region, mut reader, _) = setup(256);
     region.header().streaming.store(1, Ordering::Release);
-    driver_writes(&region, 300);
+    driver_writes(&region, 448);
     let mut got = vec![(0usize, 0usize, 0f32); 0];
     assert!(reader.read(256, |ch, f, s| got.push((ch, f, s))));
     assert_eq!(got.len(), 512);
     // 32-bit PCM becomes float: 255 << 16 is 255 / 32768 of full scale.
     assert!(got.contains(&(0, 0, 0.0)) && got.contains(&(1, 255, -255.0 / 32768.0)), "{:?}", &got[..4]);
     assert_eq!(region.header().read_frames.load(Ordering::Acquire), 256);
-    assert!(!reader.read(256, |_, _, _| {}), "only 44 left");
+    assert!(!reader.read(256, |_, _, _| {}), "only 192 left");
 }
 
 #[test]
@@ -63,13 +63,42 @@ fn nothing_playing_is_silence_not_underruns() {
     region.header().streaming.store(1, Ordering::Release);
     assert!(!reader.read(256, |_, _, _| {}));
     assert_eq!(stats.underruns.load(Ordering::Relaxed), 0);
-    driver_writes(&region, 256);
+    driver_writes(&region, 448);
     assert!(reader.read(256, |_, _, _| {}));
     // Now a dry ring is an underrun, counted once per dry spell.
     assert!(!reader.read(256, |_, _, _| {}));
     assert!(!reader.read(256, |_, _, _| {}));
     assert_eq!(stats.underruns.load(Ordering::Relaxed), 1);
     assert!(stats.streaming.load(Ordering::Relaxed));
+}
+
+/// The driver fills the ring only a little faster than real time: reading from
+/// the first block on would leave no margin for a late timer, and the start of
+/// every sound would have a gap in it.
+#[test]
+fn a_sound_starts_when_the_ring_has_its_margin() {
+    let (region, mut reader, stats) = setup(64); // a target of 256 frames
+    region.header().streaming.store(1, Ordering::Release);
+    for _ in 0..3 {
+        driver_writes(&region, 64);
+        assert!(!reader.read(64, |_, _, _| {}));
+    }
+    driver_writes(&region, 64);
+    let mut first = None;
+    for _ in 0..4 {
+        assert!(reader.read(64, |_, _, s| {
+            first.get_or_insert(s);
+        }));
+    }
+    assert_eq!((first, stats.underruns.load(Ordering::Relaxed)), (Some(0.0), 0), "nothing is lost, nor late");
+    // A sound shorter than that is heard all the same.
+    region.header().streaming.store(0, Ordering::Release);
+    assert!(!reader.read(64, |_, _, _| {}));
+    region.header().streaming.store(1, Ordering::Release);
+    driver_writes(&region, 128);
+    assert!(!reader.read(64, |_, _, _| {}));
+    region.header().streaming.store(0, Ordering::Release);
+    assert!(reader.read(64, |_, _, _| {}) && reader.read(64, |_, _, _| {}));
 }
 
 #[test]
@@ -79,7 +108,7 @@ fn a_nonsense_write_counter_is_skipped_not_trusted() {
     region.header().write_frames.store(1 << 40, Ordering::Release); // far more than a ring
     assert!(!reader.read(256, |_, _, _| {}));
     assert_eq!(region.header().read_frames.load(Ordering::Acquire), 1 << 40, "resynced to the writer");
-    driver_writes(&region, 256);
+    driver_writes(&region, 448);
     assert!(reader.read(256, |_, _, _| {}));
 }
 
