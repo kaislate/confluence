@@ -221,6 +221,8 @@ pub enum Screen {
     Stage,
     Pairing,
     Settings,
+    /// The plugin library. It has no tab: it is opened from other screens.
+    Library,
 }
 
 /// What the strip under the rail offers, if anything.
@@ -228,6 +230,8 @@ pub enum Screen {
 enum BannerAction {
     Start,
     Restart,
+    /// Deal the plugins that wait for a choice.
+    Decide,
 }
 
 pub struct ConfluenceApp {
@@ -279,6 +283,11 @@ pub struct ConfluenceApp {
     /// A bus whose plugin is being loaded.
     plugin_loading: Option<u32>,
     scene_bar: crate::scenes::SceneBar,
+    library: crate::library::LibraryUi,
+    /// The screen the library was opened from.
+    library_from: Screen,
+    /// How many undecided plugins the user was last told of.
+    library_told: u32,
     /// The actions window and the action lists setlist shown in it.
     actions_open: bool,
     actions: crate::actions::ActionsUi,
@@ -431,6 +440,9 @@ impl ConfluenceApp {
             wires_pending: Default::default(),
             plugin_loading: None,
             scene_bar: crate::scenes::SceneBar::default(),
+            library: Default::default(),
+            library_from: Screen::Matrix,
+            library_told: 0,
             actions_open: false,
             actions: crate::actions::ActionsUi::default(),
             monitor: crate::midi_monitor::MonitorUi::default(),
@@ -566,6 +578,9 @@ impl ConfluenceApp {
         if has(Capability::Scriptlets) {
             tools.push(Tool::Scriptlets);
         }
+        if has(Capability::PluginLibrary) {
+            tools.push(Tool::PluginLibrary);
+        }
         let live = matches!(view.conn, ConnState::Live);
         // Without the engine only the window's own things can be done.
         let state = view.state.as_ref().filter(|_| live);
@@ -586,6 +601,7 @@ impl ConfluenceApp {
                 Tool::Actions => self.actions_open = true,
                 Tool::Scripts => self.scripts_open = true,
                 Tool::Scriptlets => self.scriptlets_open = true,
+                Tool::PluginLibrary => self.open_library(false),
             },
             Some(Act::Inspector) => self.inspector_open = !self.inspector_open,
             Some(Act::Fit) => {
@@ -625,6 +641,9 @@ impl ConfluenceApp {
             }
             Outcome::Failed { edit, reason } => {
                 self.pending.failed(&edit);
+                if let Edit::Library(c) = &edit {
+                    self.library.answered(c, false);
+                }
                 self.on_failed(&edit, now);
                 if matches!(&edit, Edit::Pairing(_)) {
                     // On the screen, not a toast: the screen would repeat it.
@@ -637,6 +656,7 @@ impl ConfluenceApp {
             Outcome::Reply { edit, response } => match edit {
                 Edit::Pairing(_) => self.pairing_state.reply(*response),
                 Edit::EngineSettings(_) => self.engine_settings.reply(*response),
+                Edit::Library(_) => self.library.reply(*response, now, &self.motion),
                 Edit::Fx(_) => match *response {
                     confluence_api::Response::EffectPresets(all) => self.rack_state.effect_presets = all,
                     confluence_api::Response::ChainPresets(all) => self.rack_state.chain_presets = all,
@@ -672,6 +692,9 @@ impl ConfluenceApp {
 
     fn on_done(&mut self, edit: &Edit, ids: &[u32], now: Instant) {
         self.param_answered(edit);
+        if let Edit::Library(c) = edit {
+            self.library.answered(c, true);
+        }
         if let Edit::AddBus { name, .. } = edit {
             self.screen_state.adding_bus = false;
             self.screen_state.bus_name.clear();
@@ -918,7 +941,9 @@ impl ConfluenceApp {
             // Another engine, or the same one restarted: ask it again.
             self.engine_settings = crate::settings::EngineView::default();
             self.rack_state.presets_known = false;
+            self.library.forget_answers();
         }
+        self.follow_library(ctx, &view, now);
         if let Some(state) = &view.state {
             self.pending.reconcile(state);
             self.stage.follow(&state.setlist, now);
@@ -961,13 +986,17 @@ impl ConfluenceApp {
         let view = self.view.clone();
         self.notes.prune(now);
         self.shortcuts(ui);
+        if crate::library::asked_open(&ctx) {
+            self.open_library(false);
+        }
 
         // The show has the whole window: the inspector is not on it, and in
         // full screen neither are the rails.
         let on_stage = self.screen == Screen::Stage;
         let bare = on_stage && full_screen(&ctx);
         let minimized = ctx.input(|i| i.viewport().minimized == Some(true));
-        let graphs = self.inspector_open && !on_stage && matches!(self.selection, Selection::Slot(_));
+        let in_library = self.screen == Screen::Library;
+        let graphs = self.inspector_open && !on_stage && !in_library && matches!(self.selection, Selection::Slot(_));
         self.graphs_live.store(graphs, Ordering::Relaxed);
         // Meters are on screen everywhere but on Pairing and Settings, and in
         // the popped-out bridge.
@@ -984,11 +1013,11 @@ impl ConfluenceApp {
             self.rail(ui, &view, now);
         }
         self.banner(ui, &view, now);
-        if !bare {
+        if !bare && !in_library {
             self.scene_rail(ui, &view);
         }
         // The rail may just have changed the screen.
-        if self.screen != Screen::Stage {
+        if !matches!(self.screen, Screen::Stage | Screen::Library) {
             self.side_panels(ui, &view, now);
         }
         if self.screen != Screen::Devices {
@@ -1028,6 +1057,7 @@ impl ConfluenceApp {
                     self.stage_screen(ui, &view, bare);
                 }
                 Screen::Pairing => self.pairing_screen(ui, &view),
+                Screen::Library => self.library_screen(ui, &view),
                 Screen::Settings => {}
             }
         }
@@ -1082,6 +1112,9 @@ impl ConfluenceApp {
             if ctrl(key) {
                 self.screen = screen;
             }
+        }
+        if self.screen == Screen::Library {
+            return; // its undo is its own
         }
         // Ctrl+Z, and Ctrl+Y or Ctrl+Shift+Z.
         let (undo, redo) = ui.input(|i| {
@@ -1237,7 +1270,7 @@ impl ConfluenceApp {
                     // Latching toggles, not tabs: the lit accent stays with the
                     // current screen, the one primary thing on the rail.
                     // The Stage screen has no room for the inspector.
-                    let there = *screen != Screen::Stage;
+                    let there = !matches!(*screen, Screen::Stage | Screen::Library);
                     let pill = ui.add_enabled_ui(there, |ui| {
                         paint::pill_latched(ui, "Inspector", "Inspector", *inspector && there, &skin)
                     });
@@ -1306,13 +1339,15 @@ impl ConfluenceApp {
                 } else if master_requests > 0 {
                     // Its callback drives the engine: it cannot be reopened in place.
                     ("Master clock driver asked to reset", Some(BannerAction::Restart))
+                } else if self.waiting_plugins(view) > self.library_told && self.screen != Screen::Library {
+                    ("New plugins are waiting", Some(BannerAction::Decide))
                 } else {
                     return;
                 }
             }
         };
         let ready = self.launcher.ready(now);
-        let mut clicked = None;
+        let (mut clicked, mut later) = (None, false);
         egui::Panel::top("banner").frame(egui::Frame::NONE).exact_size(30.0).show_separator_line(false).show(
             ui,
             |ui| {
@@ -1340,12 +1375,16 @@ impl ConfluenceApp {
                     let label = match action {
                         BannerAction::Start => "Start engine",
                         BannerAction::Restart => "Restart engine",
+                        BannerAction::Decide => "Decide now",
                     };
                     let pressed =
-                        row.add_enabled_ui(ready, |ui| paint::pill_labeled(ui, label, label, &skin)).inner.clicked()
-                            && ready;
+                        row.add_enabled_ui(ready || action == BannerAction::Decide, |ui| paint::pill_labeled(ui, label, label, &skin)).inner.clicked()
+                            && (ready || action == BannerAction::Decide);
                     if pressed {
                         clicked = Some(action);
+                    }
+                    if action == BannerAction::Decide && paint::pill_labeled(&mut row, "Later", "Decide later", &skin).clicked() {
+                        later = true;
                     }
                 }
             },
@@ -1357,7 +1396,11 @@ impl ConfluenceApp {
                 }
             }
             Some(BannerAction::Restart) => self.send(Edit::RestartEngine),
+            Some(BannerAction::Decide) => self.open_library(true),
             None => {}
+        }
+        if later {
+            self.library_told = self.waiting_plugins(view);
         }
     }
 
@@ -1516,6 +1559,62 @@ impl ConfluenceApp {
             match a {
                 crate::devices_screen::ScreenAction::Edit(e) => self.send(e),
                 crate::devices_screen::ScreenAction::Select(id) => self.selection = Selection::Slot(id),
+            }
+        }
+    }
+
+    /// Shows the plugin library; `deal` opens its deck.
+    pub fn open_library(&mut self, deal: bool) {
+        if self.screen != Screen::Library {
+            self.library_from = self.screen;
+        }
+        self.screen = Screen::Library;
+        self.library.deal(deal);
+    }
+
+    /// The plugin library (for tests and pictures).
+    pub fn library_mut(&mut self) -> &mut crate::library::LibraryUi {
+        &mut self.library
+    }
+
+    fn waiting_plugins(&self, view: &StoreView) -> u32 {
+        view.state.as_ref().map_or(0, |s| s.library.undecided)
+    }
+
+    /// Asks for the library while a screen shows it and it changed.
+    fn follow_library(&mut self, ctx: &egui::Context, view: &StoreView, now: Instant) {
+        let known = view.capabilities.contains(&Capability::PluginLibrary) && self.live();
+        let Some(state) = view.state.as_ref().filter(|_| known) else { return };
+        // Fewer wait than were told of: the next one is news again.
+        self.library_told = self.library_told.min(state.library.undecided);
+        if self.screen != Screen::Library {
+            return;
+        }
+        self.library_told = state.library.undecided;
+        match self.library.wants(state.library.revision, now) {
+            Ok(()) => self.worker.send(Edit::Library(Command::GetLibrary)),
+            Err(Some(wait)) => ctx.request_repaint_after(wait),
+            Err(None) => {}
+        }
+    }
+
+    /// The plugin library: which plugins are scanned and offered.
+    fn library_screen(&mut self, ui: &mut egui::Ui, view: &StoreView) {
+        let skin = self.skin();
+        let live = self.live();
+        let status = view.state.as_ref().map(|s| s.library.clone()).unwrap_or_default();
+        let known = view.capabilities.contains(&Capability::PluginLibrary);
+        let keys = self.palette.is_none() && ui.ctx().memory(|m| m.top_modal_layer().is_none());
+        let (library, motion) = (&mut self.library, &mut self.motion);
+        let actions = egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| library.show(ui, &status, live && known, keys, &skin, motion))
+            .inner;
+        for a in actions {
+            match a {
+                crate::library::Action::Send(e) => self.send(e),
+                crate::library::Action::Close => self.screen = self.library_from,
+                crate::library::Action::Say(text) => self.notes.info(text, Instant::now()),
             }
         }
     }

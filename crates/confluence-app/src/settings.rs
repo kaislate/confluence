@@ -21,7 +21,8 @@ pub const FINISH_KEY: &str = "skin_finish";
 pub const REDUCE_MOTION_KEY: &str = "reduce_motion";
 
 /// The screen's sections, in order.
-const SECTIONS: [&str; 8] = ["Appearance", "Meters", "Names", "Motion", "Devices", "Hotkeys", "Engine", "Advanced"];
+const SECTIONS: [&str; 9] =
+    ["Appearance", "Meters", "Names", "Motion", "Devices", "Plugins", "Hotkeys", "Engine", "Advanced"];
 /// The section list's width.
 const NAV_W: f32 = 180.0;
 /// Panes sit side by side from this content width.
@@ -184,18 +185,26 @@ pub fn screen(
                 }
             }
         }
+        // Which plugins are scanned and offered.
+        let r = pane(ui, width, 104.0, "PLUGINS", "Choose which plugins are scanned and offered.", skin);
+        section(ui, 5, r);
+        let at = Rect::from_min_size(r.min + Vec2::new(PANE_PAD, 58.0), Vec2::new(200.0, 30.0));
+        let open = |ui: &mut egui::Ui| paint::pill_labeled(ui, "Plugin library\u{2026}", "Open the plugin library", skin);
+        if ui.scope_builder(egui::UiBuilder::new().max_rect(at), open).inner.clicked() {
+            crate::library::ask_open(ui.ctx());
+        }
         // The tray and the global hotkeys.
         let h = hotkeys::pane_height(&prefs.hotkeys, hotkeys);
         let r = pane(ui, width, h, "TRAY AND HOTKEYS", "Reach Confluence from any program.", skin);
-        section(ui, 5, r);
+        section(ui, 6, r);
         hotkeys::pane(ui, r, &mut prefs.close_to_tray, &mut prefs.hotkeys, hotkeys, around, skin);
         // Engine: what it starts with.
         let r = pane(ui, width, 236.0, "ENGINE", "Applied when the engine restarts.", skin);
-        section(ui, 6, r);
+        section(ui, 7, r);
         engine_pane(ui, r, engine, master, skin, &mut edits);
         // Advanced.
         let r = pane(ui, width, 200.0, "ADVANCED", "Options most people never need.", skin);
-        section(ui, 7, r);
+        section(ui, 8, r);
         let sw = Rect::from_min_size(r.min + Vec2::new(PANE_PAD, 58.0), Vec2::new(r.width() - 2.0 * PANE_PAD, 44.0));
         paint::switch(
             ui,
