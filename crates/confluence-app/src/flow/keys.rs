@@ -32,6 +32,8 @@ pub enum Cmd {
     Help,
     Zoom(f32),
     Health,
+    /// The list of things to add, beside the bench.
+    List,
 }
 
 /// What `key` does. `cable`: a cable is selected; `over`: the pointer is over
@@ -70,6 +72,7 @@ pub fn command(key: Key, m: Modifiers, cable: bool, over: bool) -> Option<Cmd> {
         Key::F => Cmd::Fit,
         Key::L => Cmd::Tidy,
         Key::H => Cmd::Health,
+        Key::P => Cmd::List,
         Key::F1 | Key::Questionmark => Cmd::Help,
         Key::Slash if m.shift => Cmd::Help,
         _ => return None,
@@ -108,7 +111,7 @@ const SHEET: [(&str, &[Line]); 6] = [
     (
         "IN BETWEEN",
         &[
-            (&["Enter"], "put an effect into the cable"),
+            (&["A"], "or Enter: put an effect into the cable"),
             (&["+"], "on a cable: the same with the mouse"),
             (&["Shift", "Drag"], "a bus onto a cable: insert it"),
             (&["Del"], "a bus: removed, its path closed"),
@@ -132,12 +135,14 @@ const SHEET: [(&str, &[Line]); 6] = [
             (&["M"], "mute"),
             (&["B"], "bypass the effects"),
             (&["Ctrl", "D"], "duplicate a bus"),
+            (&["Del"], "remove a bus, hide a device"),
         ],
     ),
     (
         "ADD AND SELECT",
         &[
             (&["A"], "or Tab, or double-click: add"),
+            (&["P"], "keep the list of plugins open"),
             (&["Ctrl", "A"], "select everything"),
             (&["Drag"], "on the bench: select a box"),
             (&["Shift", "Click"], "add to the selection"),

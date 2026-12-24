@@ -75,6 +75,16 @@ pub enum RackAction {
     Select(u32),
 }
 
+/// What an effect costs, in words: its share of the time there is for a block.
+pub fn load_text(l: &confluence_api::EffectLoad) -> String {
+    match (l.resting, l.permille) {
+        (true, _) => "resting".into(),
+        (_, 0) => "0 %".into(),
+        (_, n) if n < 100 => format!("{}.{} %", n / 10, n % 10),
+        (_, n) => format!("{} %", n / 10),
+    }
+}
+
 /// Something the gallery can put into a rack.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Pick {

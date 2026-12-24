@@ -110,6 +110,10 @@ pub struct LayoutPrefs {
     pub hidden_sections: BTreeSet<String>,
     /// Where the Flow screen's modules stand (by band key and side: `win-in:3/in`).
     pub flow: BTreeMap<String, [f32; 2]>,
+    /// The Flow screen's list of things to add stays open beside the bench.
+    pub flow_shelf: bool,
+    /// Devices taken off the Flow screen, by band key.
+    pub hidden: BTreeSet<String>,
 }
 
 impl ViewPrefs {

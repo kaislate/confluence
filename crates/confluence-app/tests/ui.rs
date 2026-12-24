@@ -2051,7 +2051,10 @@ fn an_effect_is_added_with_the_keyboard_and_typing_does_nothing_to_the_bench() {
     assert!(p.iter().all(|p| !p.mute && !p.invert), "{p:?}");
     h.key_press(Key::Enter);
     pump_until(&mut h, "the bus", LONG, |h| h.query_by_label("Flow bus Limiter").is_some());
-    points_are(&mut h, &mut c, "unconnected", vec![(i, o), (i + 1, o + 1)]);
+    let bus = named(&mut c, "Limiter").unwrap();
+    let (send, back) = (bus.first_output, bus.first_input);
+    let through = vec![(i, send), (i + 1, send + 1), (back, o), (back + 1, o + 1)];
+    points_are(&mut h, &mut c, "in the selected cable", through);
     // It is selected; Escape lets go of it, F1 shows the keys.
     assert_eq!(h.state().selection(), confluence_app::matrix::Selection::Slot(named(&mut c, "Limiter").unwrap().id));
     h.key_press(Key::Escape);
@@ -2059,6 +2062,133 @@ fn an_effect_is_added_with_the_keyboard_and_typing_does_nothing_to_the_bench() {
     assert_eq!(h.state().selection(), confluence_app::matrix::Selection::None);
     h.key_press(Key::F1);
     pump_until(&mut h, "the keys", LONG, |h| h.query_by_label("Close shortcuts").is_some());
+    c.call(Command::Shutdown).unwrap();
+}
+
+/// The names of the effects on a bus, first to last.
+fn chain_of(c: &mut confluence_client::Client, bus: u32) -> Vec<String> {
+    let Response::Snapshot(s) = c.call(Command::GetState).unwrap() else { panic!() };
+    let chain = s.bus_chains.iter().find(|x| x.bus == bus);
+    chain.map(|x| x.effects.iter().map(|e| e.plugin.info.name.clone()).collect()).unwrap_or_default()
+}
+
+#[test]
+fn what_is_dragged_out_of_the_list_lands_where_it_is_let_go() {
+    use eframe::egui::{Key, Pos2};
+    let d = EngineDir::new("flow-drag-out");
+    let _engine = Engine::spawn(&d);
+    let mut c = client(&d);
+    add_vasio(&mut c, 1);
+    let mut h = flow_desk(&d);
+    let find = |h: &mut Desk, what: &str| {
+        pump_until(h, "the list", LONG, |h| h.query_by_label("Search to add").is_some());
+        settle(h);
+        h.get_by_label("Search to add").type_text(what);
+        settle(h);
+    };
+    // Onto the empty bench: a bus of its own.
+    h.key_press(Key::A);
+    find(&mut h, "compressor");
+    let from = flow_at(&h, "Add Compressor");
+    drag(&mut h, from, Pos2::new(640.0, 600.0));
+    pump_until(&mut h, "its bus", LONG, |h| h.query_by_label("Flow bus Compressor").is_some());
+    flow_rest(&mut h);
+    let bus = named(&mut c, "Compressor").expect("a bus").id;
+    // Onto that bus: behind what is there.
+    h.key_press(Key::Escape);
+    settle(&mut h);
+    h.key_press(Key::A);
+    find(&mut h, "limiter");
+    let (from, to) = (flow_at(&h, "Add Limiter"), flow_at(&h, "Add an effect to Compressor"));
+    drag(&mut h, from, to);
+    pump_until(&mut h, "in the chain", LONG, |_| chain_of(&mut c, bus) == ["Compressor", "Limiter"]);
+    // What is no effect can be dragged as well.
+    flow_rest(&mut h);
+    h.key_press(Key::A);
+    find(&mut h, "new bus");
+    let from = flow_at(&h, "Add New bus");
+    drag(&mut h, from, Pos2::new(640.0, 640.0));
+    pump_until(&mut h, "the empty bus", LONG, |h| h.query_by_label("Flow bus Bus 2").is_some());
+    c.call(Command::Shutdown).unwrap();
+}
+
+#[test]
+fn a_device_is_hidden_and_shown_again_and_its_routes_stay() {
+    use eframe::egui::Key;
+    let d = EngineDir::new("flow-hide");
+    let _engine = Engine::spawn(&d);
+    let mut c = client(&d);
+    let (i, _) = add_vasio(&mut c, 1);
+    let (_, o) = add_vasio(&mut c, 2);
+    route(&mut c, i, o);
+    let mut h = flow_desk(&d);
+    pump_until(&mut h, "both", LONG, |h| h.query_by_label("Flow output VASIO B").is_some());
+    flow_rest(&mut h);
+    h.get_by_label("Flow output VASIO B").click();
+    settle(&mut h);
+    h.key_press(Key::Delete);
+    pump_until(&mut h, "gone", LONG, |h| h.query_by_label("Flow output VASIO B").is_none());
+    assert!(h.query_by_label("Flow input VASIO B").is_none(), "the device is one");
+    assert!(h.query_by_label("Flow output VASIO A").is_some());
+    assert_eq!(engine_points(&mut c), [(i, o)], "it goes on working");
+    assert!(named(&mut c, "VASIO B").is_some());
+    // Its cable is a stub that names it, and brings it back.
+    flow_rest(&mut h);
+    h.get_by_label("Cable to hidden VASIO B").click();
+    pump_until(&mut h, "back", LONG, |h| h.query_by_label("Flow output VASIO B").is_some());
+    assert!(h.state().prefs().layout.hidden.is_empty());
+    // From its menu, and back from the tray.
+    flow_rest(&mut h);
+    h.get_by_label("Flow input VASIO B").click_secondary();
+    settle(&mut h);
+    h.get_by_label_contains("Hide from the bench").click();
+    pump_until(&mut h, "gone again", LONG, |h| h.query_by_label("Flow input VASIO B").is_none());
+    h.get_by_label("Hidden devices").click();
+    flow_rest(&mut h);
+    h.get_by_label("Show VASIO B on the bench").click();
+    pump_until(&mut h, "back again", LONG, |h| h.query_by_label("Flow input VASIO B").is_some());
+    c.call(Command::Shutdown).unwrap();
+}
+
+#[test]
+fn the_list_stays_open_beside_the_bench_and_an_effect_is_replaced() {
+    let d = EngineDir::new("flow-shelf");
+    let _engine = Engine::spawn(&d);
+    let mut c = client(&d);
+    let (i, o) = add_vasio(&mut c, 1);
+    route(&mut c, i, o);
+    route(&mut c, i + 1, o + 1);
+    let mut h = flow_desk(&d);
+    h.get_by_label("List of things to add").click();
+    pump_until(&mut h, "the list", LONG, |h| h.query_by_label("Put the list away").is_some());
+    assert!(h.state().prefs().layout.flow_shelf);
+    flow_rest(&mut h);
+    // Dragged into the cable.
+    h.get_by_label("Search to add").click();
+    settle(&mut h);
+    h.get_by_label("Search to add").type_text("compressor");
+    settle(&mut h);
+    let (from, to) = (flow_at(&h, "Add Compressor"), the_cable(&h));
+    drag(&mut h, from, to);
+    pump_until(&mut h, "its bus", LONG, |h| h.query_by_label("Flow bus Compressor").is_some());
+    let bus = named(&mut c, "Compressor").unwrap();
+    let (send, back) = (bus.first_output, bus.first_input);
+    let through = vec![(i, send), (i + 1, send + 1), (back, o), (back + 1, o + 1)];
+    points_are(&mut h, &mut c, "through it", through);
+    assert!(h.query_by_label("Put the list away").is_some(), "still open");
+    // Something else in its place.
+    flow_rest(&mut h);
+    h.get_by_label("Flow effect Compressor on Compressor").click_secondary();
+    settle(&mut h);
+    h.get_by_label_contains("Replace").click();
+    settle(&mut h);
+    let label = |h: &Desk| h.query_all_by_label("Search to add").count();
+    pump_until(&mut h, "the picker", LONG, |h| label(h) == 2);
+    settle(&mut h);
+    h.event(eframe::egui::Event::Text("limiter".into()));
+    settle(&mut h);
+    h.key_press(eframe::egui::Key::Enter);
+    pump_until(&mut h, "replaced", LONG, |_| chain_of(&mut c, bus.id) == ["Limiter"]);
     c.call(Command::Shutdown).unwrap();
 }
 

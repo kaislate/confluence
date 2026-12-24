@@ -1757,20 +1757,27 @@ impl ConfluenceApp {
                 let pads = if self.soundboard_open { &state.soundboard.pads[..] } else { &[] };
                 let of = |p: &confluence_api::SoundPad| p.shortcut.as_deref().and_then(crate::soundboard::shortcut_key);
                 let taken: Vec<Key> = pads.iter().filter_map(of).collect();
+                let known = view.capabilities.contains(&Capability::PluginLibrary);
+                let stock = crate::rack_screen::stock::Stock::new(&mut self.prefs.rack, self.library.library(), known);
                 let views = crate::flow::Views {
                     state,
                     points: &shown,
                     health: &view.health,
                     meters: view.meters.as_ref().filter(|_| heard),
                     effect_levels: if heard { &view.effect_levels } else { &[] },
+                    loads: if heard { &view.effect_loads } else { &[] },
                     pending: &self.param_pending,
                     fx_pending: &self.fx_pending,
                     palette: &palette,
                     selection,
                     editable,
                     patching: view.capabilities.contains(&Capability::Patching),
+                    taking: false,
                     builtins: view.capabilities.contains(&Capability::BuiltinEffects),
                     places: &self.prefs.layout.flow,
+                    hidden: &self.prefs.layout.hidden,
+                    shelf: self.prefs.layout.flow_shelf,
+                    library: &stock,
                     taken: &taken,
                     silent: self.palette.is_some(),
                 };
@@ -1790,6 +1797,13 @@ impl ConfluenceApp {
                 }
                 crate::flow::FlowAction::Devices => self.screen = Screen::Devices,
                 crate::flow::FlowAction::Places(p) => self.prefs.layout.flow = p,
+                crate::flow::FlowAction::Hidden(h) => self.prefs.layout.hidden = h,
+                crate::flow::FlowAction::TakeAway(pos) => self.send(Edit::ClearPosition { pos }),
+                crate::flow::FlowAction::Shelf(on) => self.prefs.layout.flow_shelf = on,
+                crate::flow::FlowAction::Used(key) => {
+                    use crate::rack_screen::stock::Library;
+                    self.prefs.rack.used(&key);
+                }
             }
         }
     }

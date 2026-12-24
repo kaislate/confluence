@@ -18,9 +18,9 @@ use super::model::{self, issues, Issue, IssueFix, Severity};
 use super::panel::{self, Key, Panel, SideKey};
 use super::patch::{self, Cable, CableId, Deed, Jack, Link};
 use super::pen::{self, Mood, Pen};
-use super::picker::{self, Choice, For, Picker};
+use super::picker::{self, Choice, For, Held, Picker};
 use super::tag::{self, Tag};
-use super::{art, bench, drawer, FlowAction, Views};
+use super::{art, bench, drawer, hidden, stubs, FlowAction, Views};
 use crate::commands::Edit;
 use crate::faces::{Carried, Grip};
 use crate::gear::lit::{self, Batch};
@@ -28,7 +28,8 @@ use crate::gear::motion::{Curve, Motion, ENTER, SETTLE};
 use crate::gear::paint;
 use crate::gear::skins::{self, GearSkin, AMBER, GREEN, RED};
 use crate::matrix::Selection;
-use crate::rack_screen::Pick;
+use crate::rack_screen::stock::source_key;
+use crate::rack_screen::{units, Pick};
 
 /// Something that can be selected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -70,6 +71,15 @@ struct Follow {
     until: f64,
 }
 
+/// An effect that goes once the one for its place has come.
+struct Swap {
+    bus: u32,
+    old: u32,
+    /// The effects there were.
+    had: Vec<Option<u32>>,
+    until: f64,
+}
+
 /// What the screen remembers between frames.
 #[derive(Default)]
 pub struct ScreenState {
@@ -79,8 +89,13 @@ pub struct ScreenState {
     arranged: bool,
     /// The modules there last frame, and how big they were.
     seen: Sizes,
-    /// Where the next new bus goes.
+    /// Where the next new bus goes; a device too, when it was one that was
+    /// put there.
     spawn: Option<(Pos2, f64)>,
+    spawn_device: bool,
+    /// The device that is brought into view as soon as it is there.
+    reveal: Option<(u32, f64)>,
+    swap: Option<Swap>,
     follow: Option<Follow>,
     opened: BTreeSet<Key>,
     /// Where the view is going, and where it is.
@@ -102,6 +117,10 @@ pub struct ScreenState {
     kept: Kept,
     tag: Option<Tag>,
     picker: Option<Picker>,
+    /// The list that stays open beside the bench.
+    shelf: Option<Picker>,
+    /// The tray of hidden devices is open.
+    tray: bool,
     health: bool,
     sheet: bool,
     /// The parts of the screen its bars covered last frame.
@@ -174,7 +193,8 @@ impl ScreenState {
         let mut places: Places = sizes.keys().filter_map(|k| Some((*k, at(self, k)?))).collect();
         let fresh: Vec<Key> = sizes.keys().copied().filter(|k| !self.seen.contains_key(k)).collect();
         for k in fresh {
-            let spawn = self.spawn.filter(|_| k.side == SideKey::Bus || self.follow.is_some()).filter(|_| !first);
+            let may = k.side == SideKey::Bus || self.follow.is_some() || self.spawn_device;
+            let spawn = self.spawn.filter(|_| may && !first);
             if let Some((mid, _)) = spawn {
                 self.spawn = None;
                 places.insert(k, layout::snap(mid - sizes[&k] / 2.0));
@@ -209,6 +229,12 @@ impl ScreenState {
             self.places.insert(names[k].clone(), [p.x, p.y]);
         }
         self.arranged = true;
+    }
+
+    /// Puts the next new bus, or `device`, at `place`.
+    fn put_next(&mut self, place: Option<Pos2>, device: bool, now: f64) {
+        self.spawn = place.map(|p| (p, now + 30.0));
+        self.spawn_device = device;
     }
 
     fn say(&mut self, text: impl Into<String>, now: f64) {
@@ -284,7 +310,11 @@ impl Scene<'_> {
 
 /// Shows the Flow screen and returns what it asked for.
 pub fn show(ui: &mut Ui, v: &Views, skin: &GearSkin, st: &mut ScreenState, motion: &mut Motion) -> Vec<FlowAction> {
-    let view = ui.max_rect();
+    let whole = ui.max_rect();
+    // The list of things to add has its own place beside the bench.
+    let docked = v.shelf && whole.width() > picker::SHELF + 420.0;
+    let (side, view) = whole.split_left_right_at_x(whole.left() + if docked { picker::SHELF } else { 0.0 });
+    let mut side = docked.then(|| ui.new_child(UiBuilder::new().max_rect(side).id_salt("flow-side")));
     let ui = &mut ui.new_child(UiBuilder::new().max_rect(view).id_salt("flow"));
     ui.set_clip_rect(view.intersect(ui.clip_rect()));
     let mut actions = Vec::new();
@@ -295,7 +325,13 @@ pub fn show(ui: &mut Ui, v: &Views, skin: &GearSkin, st: &mut ScreenState, motio
     ui.set_opacity(reveal);
 
     // What there is.
-    let graph = model::flow(v.state);
+    let mut graph = model::flow(v.state);
+    let away = hidden::slots(v.state, v.hidden);
+    if let Some(kept) = hidden::pruned(v.state, v.hidden) {
+        actions.push(FlowAction::Hidden(kept));
+    }
+    graph.inputs.retain(|n| !away.contains(&n.slot));
+    graph.outputs.retain(|n| !away.contains(&n.slot));
     let cables = patch::cables(&v.state.slots, v.points);
     let used: HashSet<(bool, u32)> =
         cables.iter().flat_map(|c| [c.from, c.to]).flat_map(|j| j.channels().map(move |c| (j.source, c))).collect();
@@ -311,12 +347,17 @@ pub fn show(ui: &mut Ui, v: &Views, skin: &GearSkin, st: &mut ScreenState, motio
         };
         Some(Key { slot, side })
     };
-    let links: Vec<(Key, Key)> = cables.iter().filter_map(|c| Some((module_of(c.from)?, module_of(c.to)?))).collect();
+    // Cables with an end at a hidden device are not on the bench: a stub at
+    // the other end stands for them.
+    let ends = |c: &Cable| Some((module_of(c.from)?, module_of(c.to)?));
+    let whole = |c: &Cable| ends(c).filter(|(a, b)| !away.contains(&a.slot) && !away.contains(&b.slot));
+    let links: Vec<(Key, Key)> = cables.iter().filter_map(whole).collect();
+    let on_bench: Vec<&Cable> = cables.iter().filter(|c| whole(c).is_some()).collect();
     let (mut places, moved) = st.arrange(v, &panels, &links, now);
     if moved {
         actions.push(FlowAction::Places(st.places.clone()));
     }
-    sync(v, st, &cables, &panels);
+    sync(v, st, &on_bench, &panels);
 
     // The view.
     let sizes = st.seen.clone();
@@ -490,14 +531,17 @@ pub fn show(ui: &mut Ui, v: &Views, skin: &GearSkin, st: &mut ScreenState, motio
         looms.iter().find(near)
     });
     // A bus held with Shift, or an effect out of the picker, over a cable.
-    let effect = DragAndDrop::payload::<Pick>(ui.ctx());
+    let effect = DragAndDrop::has_payload_of_type::<Pick>(ui.ctx())
+        || (v.taking && DragAndDrop::has_payload_of_type::<Grip>(ui.ctx()));
     let falls = pointer.filter(|p| view.contains(*p)).and_then(|p| {
         let bus = match &st.grab {
             Grab::Modules(h, _) if carried && shift && h.len() == 1 => {
                 h.first().filter(|h| h.0.side == SideKey::Bus)?.0
             }
             _ => {
-                effect.as_ref()?;
+                if !effect {
+                    return None;
+                }
                 let on = scene.rects.values().any(|r| r.contains(p));
                 return (!on).then(|| cables::hit(&strands, p, z.max(1.0))).flatten();
             }
@@ -523,6 +567,11 @@ pub fn show(ui: &mut Ui, v: &Views, skin: &GearSkin, st: &mut ScreenState, motio
         }
     }
 
+    let ghosts = stubs::gather(v.state, &cables, &scene.jacks, &st.current, &away);
+    if let Some(slots) = stubs::show(ui, &ghosts, &|s| slot_color(v, s), z, skin, busy) {
+        bring_back(v, st, &slots, now, &mut actions);
+    }
+
     // What a cable in the hand would do here.
     let aim = match (&st.grab, pointer) {
         (Grab::Wire(w), Some(p)) => Some(aim(v, &scene, w, p, z, shift)),
@@ -538,7 +587,7 @@ pub fn show(ui: &mut Ui, v: &Views, skin: &GearSkin, st: &mut ScreenState, motio
     }
     let wrong = issues(v);
     let badge = badges(v, &wrong);
-    let dragged_effect = effect.is_some() || DragAndDrop::has_payload_of_type::<Grip>(ui.ctx());
+    let dragged_effect = effect || DragAndDrop::has_payload_of_type::<Grip>(ui.ctx());
     let mut drop_at: Option<(u32, usize)> = None;
     let order = st.order.clone();
     let picked_fx = st.picked.iter().find_map(|i| match i {
@@ -757,6 +806,9 @@ pub fn show(ui: &mut Ui, v: &Views, skin: &GearSkin, st: &mut ScreenState, motio
         &mut actions,
     );
     st.covered = covered;
+    if let Some(side) = &mut side {
+        shelf(side, v, st, &scene, &cam, view, skin, now, &mut actions);
+    }
     keys_pressed(ui, v, st, &scene, &cam, view, hover, now, &panels, &links, &mut actions);
 
     carried_chip(ui, skin);
@@ -770,6 +822,8 @@ pub fn show(ui: &mut Ui, v: &Views, skin: &GearSkin, st: &mut ScreenState, motio
         actions.push(FlowAction::Select(sel));
     }
     follow(v, st, &scene, now, &mut actions);
+    swap(v, st, now, &mut actions);
+    into_view(st, &scene, &cam, view, now);
     if !v.editable {
         let still = |a: &FlowAction| !matches!(a, FlowAction::Edit(_) | FlowAction::Together { .. });
         actions.retain(still);
@@ -788,7 +842,7 @@ fn joins(ui: &Ui) -> bool {
 
 /// Takes the window's selection over when something else changed it, and
 /// forgets what is gone.
-fn sync(v: &Views, st: &mut ScreenState, cables: &[Cable], panels: &[Panel]) {
+fn sync(v: &Views, st: &mut ScreenState, cables: &[&Cable], panels: &[Panel]) {
     if st.told != Some(v.selection) {
         st.told = Some(v.selection);
         st.picked.clear();
@@ -801,7 +855,7 @@ fn sync(v: &Views, st: &mut ScreenState, cables: &[Cable], panels: &[Panel]) {
                 st.picked.extend(on.map(|c| Item::Cable(c.id())));
             }
             _ => {
-                let on = |c: &&Cable| c.ends().iter().any(|(i, o)| model::edge_on_path(v.state, &v.selection, *i, *o));
+                let on = |c: &&&Cable| c.ends().iter().any(|(i, o)| model::edge_on_path(v.state, &v.selection, *i, *o));
                 st.picked.extend(cables.iter().filter(on).map(|c| Item::Cable(c.id())));
             }
         }
@@ -809,7 +863,7 @@ fn sync(v: &Views, st: &mut ScreenState, cables: &[Cable], panels: &[Panel]) {
     if st.picked.is_empty() {
         return;
     }
-    let ids: HashSet<CableId> = cables.iter().map(Cable::id).collect();
+    let ids: HashSet<CableId> = cables.iter().map(|c| c.id()).collect();
     // The two halves of a pair become one cable, and the other way round.
     let gone: Vec<CableId> = st
         .picked
@@ -1265,7 +1319,11 @@ fn chip(ui: &Ui, at: Pos2, text: &str, mark: Color32, s: &GearSkin, view: Rect) 
 
 /// What is carried out of the picker or a chain, under the pointer.
 fn carried_chip(ui: &Ui, s: &GearSkin) {
-    if !(DragAndDrop::has_payload_of_type::<Pick>(ui.ctx()) || DragAndDrop::has_payload_of_type::<Grip>(ui.ctx())) {
+    let ctx = ui.ctx();
+    let carries = DragAndDrop::has_payload_of_type::<Pick>(ctx)
+        || DragAndDrop::has_payload_of_type::<Grip>(ctx)
+        || DragAndDrop::has_payload_of_type::<Held>(ctx);
+    if !carries {
         return;
     }
     if let (Some(held), Some(at)) = (Carried::get(ui.ctx()), ui.ctx().pointer_interact_pos()) {
@@ -1392,12 +1450,17 @@ fn drops(
         }
         return;
     }
+    if let Some(held) = DragAndDrop::payload::<Held>(ui.ctx()) {
+        DragAndDrop::clear_payload(ui.ctx());
+        let what = For::Bench(cam.to_bench(view, p));
+        return chosen(v, st, scene, what, held.0.clone(), now, actions);
+    }
     let Some(pick) = DragAndDrop::payload::<Pick>(ui.ctx()) else { return };
     let name = Carried::get(ui.ctx()).map_or("Effect".into(), |c| c.name);
     DragAndDrop::clear_payload(ui.ctx());
     if let Some((bus, at)) = chain {
-        actions.push(FlowAction::Edit(pick.insert(bus, at)));
-        return;
+        let what = For::Chain { bus, at };
+        return chosen(v, st, scene, what, Choice::Effect((*pick).clone(), name), now, actions);
     }
     let what = match cable.and_then(|id| scene.cable(id)) {
         Some(c) => For::Cable(c.ends(), cam.to_bench(view, p)),
@@ -1418,9 +1481,12 @@ fn chosen(
 ) {
     let place = match &what {
         For::Bench(p) | For::Jack(_, p) | For::Cable(_, p) => Some(*p),
-        For::Chain { .. } => None,
+        For::Chain { .. } | For::Replace { .. } => None,
     };
-    let known = || v.state.slots.iter().map(|s| s.id).collect();
+    let known = || v.state.slots.iter().map(|s| s.id).collect::<BTreeSet<u32>>();
+    if let Choice::Effect(pick, _) = &choice {
+        actions.push(FlowAction::Used(source_key(&pick.source())));
+    }
     let jack = match &what {
         For::Jack(j, _) => Some(*j),
         _ => None,
@@ -1429,20 +1495,25 @@ fn chosen(
         (Choice::Effect(pick, _), For::Chain { bus, at }) => {
             actions.push(FlowAction::Edit(pick.insert(*bus, *at)));
         }
+        (Choice::Effect(pick, _), For::Replace { bus, key, at }) => {
+            let had = units(v.state, *bus).iter().map(|h| h.key).collect();
+            st.swap = Some(Swap { bus: *bus, old: *key, had, until: now + 20.0 });
+            actions.push(FlowAction::Edit(pick.insert(*bus, *at)));
+        }
         (Choice::Effect(pick, name), _) if v.patching => {
             let routes = if let For::Cable(r, _) = &what { r.clone() } else { Vec::new() };
             let ends =
                 |source: bool| jack.filter(|j| j.source == source).map(|j| j.channels().collect()).unwrap_or_default();
             let c = Command::SpliceEffect { routes, from: ends(true), to: ends(false), source: pick.source(), name };
             actions.push(FlowAction::Edit(Edit::Fx(c)));
-            st.spawn = place.map(|p| (p, now + 30.0));
+            st.put_next(place, false, now);
         }
         (Choice::Effect(..), _) => st.say("This engine is too old for that: make a bus first", now),
         (Choice::NewBus, _) => {
             let n = v.state.slots.iter().filter(|s| s.is_bus()).count() + 1;
             let channels = jack.map_or(2, |j| j.wide);
             actions.push(FlowAction::Edit(Edit::AddBus { name: format!("Bus {n}"), channels }));
-            st.spawn = place.map(|p| (p, now + 30.0));
+            st.put_next(place, false, now);
             st.follow = jack.map(|jack| Follow { jack, known: known(), until: now + 30.0 });
         }
         (Choice::Slot(id), For::Cable(routes, _)) => {
@@ -1458,12 +1529,123 @@ fn chosen(
                 connect_to(v, st, scene, j, id, now, actions);
             }
         }
+        (Choice::Hidden(id), _) => {
+            bring_back(v, st, &[id], now, actions);
+            st.put_next(place, true, now);
+            let mut known = known();
+            known.remove(&id);
+            st.follow = jack.map(|jack| Follow { jack, known, until: now + 30.0 });
+        }
         (Choice::Device { pos, kind, name }, _) => {
             actions.push(FlowAction::Edit(Edit::FillPosition { pos, kind, name }));
-            st.spawn = place.filter(|_| jack.is_some()).map(|p| (p, now + 30.0));
+            st.put_next(place, true, now);
             st.follow = jack.map(|jack| Follow { jack, known: known(), until: now + 30.0 });
         }
     }
+}
+
+/// Puts hidden devices back on the bench, and the first of them into view.
+fn bring_back(v: &Views, st: &mut ScreenState, slots: &[u32], now: f64, actions: &mut Vec<FlowAction>) {
+    actions.push(FlowAction::Hidden(hidden::with(v.state, v.hidden, slots, false)));
+    st.reveal = slots.first().filter(|_| slots.len() == 1).map(|s| (*s, now + 2.0));
+}
+
+/// Takes devices off the bench. They go on working.
+fn put_away(v: &Views, st: &mut ScreenState, slots: &[u32], now: f64, actions: &mut Vec<FlowAction>) {
+    let Some(first) = slots.first() else { return };
+    actions.push(FlowAction::Hidden(hidden::with(v.state, v.hidden, slots, true)));
+    st.say(
+        match slots.len() {
+            1 => format!("{} is hidden and goes on working: it is under Hidden", model::slot_name(v.state, *first)),
+            n => format!("{n} devices are hidden and go on working: they are under Hidden"),
+        },
+        now,
+    );
+}
+
+/// What came back is selected, and in view.
+fn into_view(st: &mut ScreenState, scene: &Scene, cam: &Camera, view: Rect, now: f64) {
+    let Some((slot, until)) = st.reveal else { return };
+    let on = scene.rects.iter().filter(|(k, _)| k.slot == slot).min_by_key(|(k, _)| **k);
+    let Some((k, r)) = on else {
+        st.reveal = st.reveal.filter(|_| now < until);
+        return;
+    };
+    st.reveal = None;
+    st.pick(Item::Module(*k), false);
+    if !view.shrink(20.0).contains_rect(*r) && st.looked {
+        st.cam.at = cam.to_bench(view, r.center());
+    }
+}
+
+/// Takes the old effect out once the one that replaces it runs.
+fn swap(v: &Views, st: &mut ScreenState, now: f64, actions: &mut Vec<FlowAction>) {
+    let Some(s) = &st.swap else { return };
+    let held = units(v.state, s.bus);
+    let gone = !held.iter().any(|h| h.key == Some(s.old));
+    if held.iter().any(|h| !s.had.contains(&h.key)) && !gone {
+        actions.push(FlowAction::Edit(Edit::Fx(Command::UnloadPlugin { bus: BusRef::IdFx(s.bus, s.old) })));
+        st.swap = None;
+    } else if gone || now > s.until {
+        st.swap = None;
+    }
+}
+
+/// Where a click in the docked list puts something: into the cable or the
+/// chain that is selected, else on the bench. And that in words.
+fn target(v: &Views, st: &ScreenState, scene: &Scene, cam: &Camera, view: Rect) -> (For, String) {
+    let bench = || (For::Bench(cam.to_bench(view, view.center())), "Click: onto the bench. Or drag it out.".into());
+    let end = |bus: u32| units(v.state, bus).len();
+    let into = |bus: u32, at: usize| {
+        (For::Chain { bus, at }, format!("Click: onto {}. Or drag it out.", model::slot_name(v.state, bus)))
+    };
+    match st.picked.iter().collect::<Vec<_>>()[..] {
+        [Item::Cable(id)] if v.patching => match scene.cable(*id).and_then(|c| Some((c, scene.middle(c)?))) {
+            Some((c, mid)) => {
+                let to = For::Cable(c.ends(), cam.to_bench(view, mid));
+                (to, "Click: into the selected cable. Or drag it out.".into())
+            }
+            None => bench(),
+        },
+        [Item::Module(k)] if k.side == SideKey::Bus => into(k.slot, end(k.slot)),
+        [Item::Effect(bus, key)] => {
+            let at = units(v.state, *bus).iter().position(|h| h.key == Some(*key));
+            into(*bus, at.map_or(end(*bus), |i| i + 1))
+        }
+        _ => bench(),
+    }
+}
+
+/// The list of things to add, beside the bench.
+#[allow(clippy::too_many_arguments)]
+fn shelf(
+    ui: &mut Ui,
+    v: &Views,
+    st: &mut ScreenState,
+    scene: &Scene,
+    cam: &Camera,
+    view: Rect,
+    skin: &GearSkin,
+    now: f64,
+    actions: &mut Vec<FlowAction>,
+) {
+    let (what, words) = target(v, st, scene, cam, view);
+    let mut pk = st.shelf.take().unwrap_or_else(|| Picker::new(what.clone(), view.center()));
+    pk.what = what;
+    let area = ui.max_rect();
+    match picker::shelf(ui, area, v, skin, &mut pk, &words) {
+        picker::Outcome::Dock(on) => actions.push(FlowAction::Shelf(on)),
+        picker::Outcome::Chosen(c) if v.editable => {
+            // What is no effect goes on the bench, whatever is selected.
+            let what = match (&c, &pk.what) {
+                (Choice::Effect(..), what) => what.clone(),
+                _ => For::Bench(cam.to_bench(view, view.center())),
+            };
+            chosen(v, st, scene, what, c, now, actions);
+        }
+        _ => {}
+    }
+    st.shelf = Some(pk);
 }
 
 /// Connects a jack to the first sensible one of a slot.
@@ -1617,6 +1799,19 @@ fn touched(
         Touch::Mute(k) => actions.extend(mute(scene.own(k).collect())),
         Touch::Bypass(k) => bypass(v.state, k.slot, actions),
         Touch::Remove(k) => remove_bus(v, k.slot, actions),
+        Touch::Hide(k) => put_away(v, st, &[k.slot], now, actions),
+        Touch::TakeAway(k) => {
+            actions.extend(model::position_of(v.state, k.slot).map(|p| FlowAction::TakeAway(p.pos)));
+        }
+        Touch::Replace { bus, key } => {
+            let at = units(v.state, bus).iter().position(|h| h.key == Some(key));
+            let k = Key { slot: bus, side: SideKey::Bus };
+            let p = ui.input(|i| i.pointer.interact_pos());
+            let p = p.or_else(|| scene.rects.get(&k).map(|r| r.center())).unwrap_or(view.center());
+            if let Some(at) = at.filter(|_| v.editable) {
+                st.picker = Some(Picker::new(For::Replace { bus, key, at }, p));
+            }
+        }
         Touch::Duplicate(k) => duplicate(v, st, scene, k, cam, view, now, actions),
         Touch::Extract { bus, key } => {
             actions.push(FlowAction::Edit(Edit::Fx(Command::UnloadPlugin { bus: BusRef::IdFx(bus, key) })));
@@ -1639,7 +1834,7 @@ fn mute(cables: Vec<&Cable>) -> Option<FlowAction> {
 }
 
 fn bypass(state: &State, bus: u32, actions: &mut Vec<FlowAction>) {
-    let held = crate::rack_screen::units(state, bus);
+    let held = units(state, bus);
     let on = !held.iter().all(|h| h.bypassed);
     let each = held.iter().filter(|h| h.bypassed != on).filter_map(|h| h.key);
     let edits = each.map(|k| Edit::Fx(Command::SetEffectBypass { bus: BusRef::IdFx(bus, k), bypass: on }));
@@ -1838,6 +2033,9 @@ fn overlays(
             cmds.push(Cmd::Add);
         }
     });
+    if paint::pill_latched(&mut row, "List", "List of things to add", v.shelf, skin).clicked() {
+        actions.push(FlowAction::Shelf(!v.shelf));
+    }
     if paint::pill_labeled(&mut row, "Tidy", "Tidy up", skin).clicked() {
         cmds.push(Cmd::Tidy);
     }
@@ -1854,6 +2052,12 @@ fn overlays(
     row.painter().text(z.center(), Align2::CENTER_CENTER, zoom, f, skin.ink);
     if paint::pill_labeled(&mut row, "+", "Zoom in", skin).clicked() {
         cmds.push(Cmd::Zoom(1.25));
+    }
+    let gone = hidden::list(v).len();
+    let label = if gone == 0 { "Hidden".to_string() } else { format!("Hidden  {gone}") };
+    if paint::pill_latched(&mut row, &label, "Hidden devices", st.tray, skin).clicked() {
+        st.tray = !st.tray;
+        st.health = false;
     }
     let open = st.health;
     let says = format!("Health \u{b7} {count} issue{}", if count == 1 { "" } else { "s" });
@@ -1910,11 +2114,26 @@ fn overlays(
             st.health = false;
         }
     }
+    let slide = motion.tween(Id::new("flow-tray-slide"), if st.tray { 1.0 } else { 0.0 }, Curve::Enter, ENTER);
+    if slide > 0.0 {
+        let w = hidden::W.min(view.width() - 40.0);
+        let tall = hidden::height(v).min(view.height() - 76.0);
+        let at = Pos2::new(view.right() - (w + 14.0) * slide, view.top() + 62.0);
+        let r = Rect::from_min_size(at, Vec2::new(w, tall));
+        covered.push(r);
+        match hidden::show(ui, r, v, &|s| slot_color(v, s), skin) {
+            Some(hidden::Asked::Show(ids)) => bring_back(v, st, &ids, now, actions),
+            Some(hidden::Asked::HideIdle) => put_away(v, st, &hidden::idle(v), now, actions),
+            Some(hidden::Asked::Close) => st.tray = false,
+            None => {}
+        }
+    }
     if let Some(mut pk) = st.picker.take() {
-        match picker::show(ui, view, v.state, v.builtins, v.palette, skin, &mut pk) {
+        match picker::show(ui, view, v, skin, &mut pk) {
             picker::Outcome::Open => st.picker = Some(pk),
             picker::Outcome::Closed | picker::Outcome::Dragged => {}
             picker::Outcome::Chosen(c) => chosen(v, st, scene, pk.what, c, now, actions),
+            picker::Outcome::Dock(on) => actions.push(FlowAction::Shelf(on)),
         }
     }
     let k = motion.tween(Id::new("flow-sheet-k"), if st.sheet { 1.0 } else { 0.0 }, Curve::Enter, 0.16);
@@ -1942,10 +2161,10 @@ fn hints(ui: &Ui, st: &ScreenState, view: Rect, skin: &GearSkin, now: f64, motio
             ("\u{2191} \u{2193}", "gain"),
             ("M", "mute"),
             ("I", "invert"),
-            ("Enter", "effect in between"),
+            ("A", "effect in between"),
             ("Del", "delete"),
         ],
-        _ if module => &[("Enter", "open"), ("M", "mute"), ("B", "bypass"), ("Del", "remove a bus")],
+        _ if module => &[("Enter", "open"), ("M", "mute"), ("B", "bypass"), ("Del", "remove a bus, hide a device")],
         _ => &[("Drag", "jack to jack"), ("Shift", "stereo pair"), ("A", "add"), ("F", "fit"), ("?", "all shortcuts")],
     };
     let mut x = view.left() + 16.0;
@@ -2097,6 +2316,8 @@ fn command(
                 st.grab = Grab::Nothing;
             } else if st.health {
                 st.health = false;
+            } else if st.tray {
+                st.tray = false;
             } else {
                 st.picked.clear();
                 st.tag = None;
@@ -2109,13 +2330,12 @@ fn command(
                 let bus = BusRef::IdFx(bus, key);
                 actions.push(FlowAction::Edit(Edit::Fx(Command::UnloadPlugin { bus })));
             }
-            for k in &modules {
-                if k.side == SideKey::Bus {
-                    remove_bus(v, k.slot, actions);
-                } else {
-                    st.say("Devices are taken away on the Devices screen", now);
-                }
+            for k in modules.iter().filter(|k| k.side == SideKey::Bus) {
+                remove_bus(v, k.slot, actions);
             }
+            // A device only leaves the bench.
+            let devices: Vec<u32> = modules.iter().filter(|k| k.side != SideKey::Bus).map(|k| k.slot).collect();
+            put_away(v, st, &devices, now, actions);
         }
         Cmd::Mute => {
             let mut all = cables;
@@ -2131,7 +2351,7 @@ fn command(
         Cmd::Bypass => {
             let mut edits = Vec::new();
             for (bus, key) in effects {
-                let held = crate::rack_screen::units(v.state, bus);
+                let held = units(v.state, bus);
                 if let Some(h) = held.iter().find(|h| h.key == Some(key)) {
                     let bus = BusRef::IdFx(bus, key);
                     edits.push(Edit::Fx(Command::SetEffectBypass { bus, bypass: !h.bypassed }));
@@ -2170,12 +2390,16 @@ fn command(
         }
         Cmd::All => {
             st.picked = scene.rects.keys().map(|k| Item::Module(*k)).collect();
-            st.picked.extend(scene.cables.iter().map(|c| Item::Cable(c.id())));
+            let whole = scene.cables.iter().filter(|c| scene.middle(c).is_some());
+            st.picked.extend(whole.map(|c| Item::Cable(c.id())));
         }
         Cmd::Duplicate => {
             for k in modules {
                 duplicate(v, st, scene, k, cam, view, now, actions);
             }
+        }
+        Cmd::Add if v.editable && v.patching && cables.len() == 1 && modules.is_empty() => {
+            between(ui, st, scene, cables[0].id());
         }
         Cmd::Add if v.editable => {
             let at = hover.unwrap_or(view.center());
@@ -2198,7 +2422,11 @@ fn command(
             actions.push(FlowAction::Places(st.places.clone()));
         }
         Cmd::Help => st.sheet = true,
-        Cmd::Health => st.health = !st.health,
+        Cmd::Health => {
+            st.health = !st.health;
+            st.tray = false;
+        }
+        Cmd::List => actions.push(FlowAction::Shelf(!v.shelf)),
         Cmd::Zoom(by) => {
             st.cam = st.cam.zoomed(view, hover.unwrap_or(view.center()), by);
             st.looked = true;

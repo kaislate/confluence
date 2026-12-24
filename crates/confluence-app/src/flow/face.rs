@@ -52,7 +52,16 @@ pub enum Touch {
     Mute(Key),
     Bypass(Key),
     Remove(Key),
+    /// Off the bench, but working.
+    Hide(Key),
+    /// Take the device away altogether.
+    TakeAway(Key),
     Duplicate(Key),
+    /// The picker, for something instead of this effect.
+    Replace {
+        bus: u32,
+        key: u32,
+    },
     Extract {
         bus: u32,
         key: u32,
@@ -755,7 +764,16 @@ impl Stage<'_> {
         let ink = pen.s.ink;
         let at = |x: f32, y: f32| t.min + Vec2::new(x, y) * z;
         let w = t.width() / z;
-        pen.text(at(16.0, 13.5), Align2::LEFT_CENTER, &info.name, 12.5, true, ink, w - 80.0);
+        // What it costs, beside its name: nothing while it rests.
+        let load = self.v.loads.iter().find(|l| l.bus == bus && Some(l.key) == h.key);
+        let load = load.filter(|_| !h.bypassed).map(crate::rack_screen::load_text);
+        let mut name_room = w - 60.0;
+        if let Some(text) = load.filter(|_| z > 0.42) {
+            let dim = pen.s.text(ink, 0.62);
+            let took = pen.text(at(w - 38.0, 13.5), Align2::RIGHT_CENTER, &text, 10.0, false, dim, 70.0);
+            name_room -= took.width() / z + 8.0;
+        }
+        pen.text(at(16.0, 13.5), Align2::LEFT_CENTER, &info.name, 12.5, true, ink, name_room);
         // Its own keys: on or bypassed.
         let b_r = Rect::from_min_size(at(w - 30.0, 4.0), Vec2::new(23.0, 18.0) * z);
         if h.key.is_some() {
@@ -897,6 +915,7 @@ impl Stage<'_> {
 
     fn menu(&mut self, resp: &Response, m: &Panel, look: &Look) {
         let (editable, patching) = (self.v.editable, self.v.patching);
+        let placed = position_of(self.v.state, m.key.slot).is_some();
         let out = &mut self.out;
         resp.context_menu(|ui| {
             let mut item = |ui: &mut Ui, on: bool, text: &str, t: Touch| {
@@ -917,6 +936,10 @@ impl Stage<'_> {
                 item(ui, editable && patching, "Duplicate    Ctrl+D", Touch::Duplicate(m.key));
                 ui.separator();
                 item(ui, editable, "Remove and close the gap    Del", Touch::Remove(m.key));
+            } else {
+                ui.separator();
+                item(ui, true, "Hide from the bench    Del", Touch::Hide(m.key));
+                item(ui, editable && placed, "Remove the device", Touch::TakeAway(m.key));
             }
         });
     }
@@ -934,6 +957,10 @@ impl Stage<'_> {
             if ui.add_enabled(editable, egui::Button::new(what)).clicked() {
                 let bus = BusRef::IdFx(bus, key);
                 out.push(Touch::Edit(Edit::Fx(Command::SetEffectBypass { bus, bypass: !bypassed })));
+                ui.close();
+            }
+            if ui.add_enabled(editable, egui::Button::new("Replace\u{2026}")).clicked() {
+                out.push(Touch::Replace { bus, key });
                 ui.close();
             }
             ui.separator();
