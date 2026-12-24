@@ -873,6 +873,7 @@ mod tests {
             recall_safe: Default::default(),
             undo: Default::default(),
             redo: Default::default(),
+            bus_chains: Vec::new(),
         };
         assert_eq!(routes_of(&state, &a), 2, "0→2 (its input) and 1→1 (both)");
         assert_eq!(routes_of(&state, &b), 2, "0→2 (its output) and 3→3");
@@ -947,6 +948,7 @@ mod display_tests {
                 recall_safe: Default::default(),
                 undo: Default::default(),
                 redo: Default::default(),
+                bus_chains: Vec::new(),
             }),
             conn: ConnState::Live,
             status: None,

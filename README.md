@@ -10,7 +10,7 @@ Status: Milestone 0 in progress. Done so far:
 - VASIO, a virtual ASIO driver that connects DAWs to the engine;
 - VAIO, a virtual Windows playback device whose audio goes to the engine (test-signed for now);
 - a desktop window (matrix, devices, signal flow, pairing, settings), with four finishes;
-- insert buses that host CLAP and VST3 plugins and built-in effects, with delay compensation;
+- insert buses that run chains of up to eight CLAP and VST3 plugins and built-in effects, with bypass, presets and delay compensation;
 - scenes, MIDI control, Luau scripts, a soundboard, and encrypted network audio between paired engines.
 
 ## Build and test
@@ -73,6 +73,30 @@ A restore refuses while the engine runs, keeps the replaced files as `.previous`
     cargo run -p confluence-cli -- status    # master clock, rate, block, DSP load, xruns
 
 Front ends subscribe to the engine: they get a snapshot, then versioned change events and 10 Hz telemetry. `confluence-client`'s `StateStore` keeps a live local copy and reconnects by itself.
+
+### Effect chains and presets
+
+An insert bus runs up to eight effects in order, built-in ones and plugins in any mix. Each has a key that stays with it when it moves:
+
+    cargo run -p confluence-cli -- add-bus Voice 2                    # prints the bus's slot id, here 4
+    cargo run -p confluence-cli -- insert-effect 4 equalizer
+    cargo run -p confluence-cli -- insert-plugin 4 "C:\path\Verb.clap" com.example.verb --at 1
+    cargo run -p confluence-cli -- chain 4                            # the effects in order, with their keys
+    cargo run -p confluence-cli -- move-effect 4 1 2                  # the effect with key 1 to second place
+    cargo run -p confluence-cli -- bypass 4 1                         # and back with --off
+    cargo run -p confluence-cli -- set-param 4 0 80 --fx 0            # without --fx: the first effect
+    cargo run -p confluence-cli -- copy-effect 4 0 5                  # with its settings, to bus 5
+
+Presets are for one type of effect or for a whole chain. Some come with Confluence; yours are JSON files in `%LOCALAPPDATA%\Confluence\presets` (a backup does not include them):
+
+    cargo run -p confluence-cli -- presets equalizer
+    cargo run -p confluence-cli -- load-preset 4 "Voice Clarity" --fx 0
+    cargo run -p confluence-cli -- save-preset 4 "My voice" --fx 0
+    cargo run -p confluence-cli -- chain-presets
+    cargo run -p confluence-cli -- load-chain 4 "Voice Broadcast"
+    cargo run -p confluence-cli -- save-chain 4 "My chain"
+
+Bypassing, moving, adding and removing effects does not click, and a bypassed effect keeps its delay so the sound never shifts in time. An effect that crashes or cannot be loaded silences its bus until it is bypassed, removed or loaded again.
 
 ### Scriptlets
 

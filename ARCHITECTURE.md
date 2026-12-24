@@ -107,7 +107,7 @@ the engine (`crates/confluence-engine/src/audio.rs`).
 `AudioEngine::run` (`crates/confluence-engine/src/audio.rs`) does this for every
 block:
 
-1. **Apply mailbox messages** (`apply_messages`): slots, processors, taps,
+1. **Apply mailbox messages** (`apply_messages`): slots, effects, taps,
    delays and soundboard clips are added or removed. Removed objects are sent
    back to the control side, never freed here.
 2. **Strict receive**: each `StrictSide` writes its input channels into the
@@ -119,8 +119,8 @@ block:
 5. **The matrix and the plan**: `MatrixRouter::begin_block` adopts the newest
    routing snapshot and `PlanRunner::begin_block` the newest plan, then the plan's
    steps run in order. `Step::Mix(range)` zeroes and mixes those output columns;
-   `Step::Bus(id)` runs that insert bus (sends in the output buffer, returns in
-   the input buffer). Plugin delay compensation (`DelayBank::apply`) happens after
+   `Step::Bus(id)` runs that insert bus's chain (sends in the output buffer,
+   returns in the input buffer). Plugin delay compensation (`DelayBank::apply`) happens after
    every bus has run and before the dry mix, so sends are tapped undelayed and
    dry paths wait for the longest chain.
 6. **Soft output bridges**: each `OutputEngineSide::write` resamples the output
@@ -149,8 +149,9 @@ channels.
 
 | Name | What it is | Where |
 | --- | --- | --- |
-| `Processor` | the real-time half of a bus: `process(BusIo)`, plus `midi` and `stop`; runs once per block on the audio thread | `crates/confluence-core/src/processor.rs` |
+| `Processor` | the real-time half of an effect: `process(BusIo)`, plus `midi` and `stop`; runs once per block on the audio thread | `crates/confluence-core/src/processor.rs` |
 | `BusIo` | one bus's send channels (read) and return channels (written), with `split` for read-and-write of one channel | `crates/confluence-core/src/processor.rs` |
+| `Chain` / `ChainOp` | the audio-thread effects of one bus, in order, with their bypass crossfades; a `ChainOp` is one change of it | `crates/confluence-engine/src/chain.rs` |
 | `PlanarBuffer` | preallocated planar `f32` audio, `channels x capacity`, shared by both sides of the engine | `crates/confluence-core/src/buffer.rs` |
 | mailbox (`Sender`/`Receiver`) | bounded SPSC queue that moves owned values between the control and audio threads; never allocates, locks or frees | `crates/confluence-core/src/mailbox.rs` |
 | `MatrixRouter` | the audio-thread matrix: mixes input rows into output columns with ramped gains | `crates/confluence-core/src/matrix.rs` |
@@ -198,9 +199,47 @@ never a hang (`crates/confluence-engine/src/engine.rs`).
 The audio thread never allocates, locks or frees. Everything it needs is
 preallocated when the engine starts; anything replaced is handed back through the
 return mailbox and dropped on the control side (`Returned` in `audio.rs`). A
-processor that panics or returns an error is caught (`catch_unwind`), its bus goes
-silent and the processor is not called again until replaced. The same applies to
-MIDI. `assert_no_alloc` is a dev-dependency of the engine so tests can prove it.
+processor that panics or returns an error is caught (`catch_unwind`), passes
+silence and is not called again until replaced. The same applies to MIDI.
+`assert_no_alloc` is a dev-dependency of the engine so tests can prove it.
+
+### Effect chains
+
+An insert bus runs its sends through up to eight effects (`MAX_CHAIN`), built-in,
+CLAP and VST3 in any mix. Without any it is a plain sum. The control half is
+`crates/confluence-engine/src/engine/chains.rs`, the audio half `chain.rs`.
+
+- **Keys.** Every effect has a small key that stays with it wherever it moves;
+  parameter edits, scenes and journal records name effects by it
+  (`BusRef::IdFx`, `BusRef::AtFx`). The first effect on an empty bus gets 0, and
+  a key is not given out again while the chain has effects or a scene holds
+  values for it. An effect loaded in another's place keeps the key. A `BusRef`
+  without a key means the first effect *in order*; `SceneParam` and
+  `Action::SetParam`, which are saved without one, mean the effect with key 0.
+- **Bypass** crossfades over 10 ms to the dry signal, delayed by the effect's
+  latency, so nothing shifts in time. A bypassed effect keeps running.
+- **Moving, adding and removing** fade the bus out over 10 ms, change the chain
+  in silence, wait until what was inside the effects has passed (their latency,
+  at most 0.5 s), and fade back in. A chain preset is one such fade. Loading,
+  replacing or unloading the *only* effect of a bus with the commands from before
+  chains switches at once, as it always has.
+- **Latency** of a bus is the sum over its chain, bypassed effects included, and
+  that is what delay compensation uses. An effect that failed to load counts 0.
+- **An effect that crashed or could not be loaded** passes silence, never the
+  signal it should have treated, so the bus is silent unless a later effect makes
+  sound of its own. Bypassing it lets the rest of the chain play. One that could
+  not be loaded keeps its place, state and values for when it can be.
+
+### Presets
+
+`crates/confluence-engine/src/presets.rs` keeps effect presets (one type of
+effect each) and chain presets (every effect with its settings and bypass) as JSON
+files, one each, in `presets/effects` and `presets/chains` next to the journal. A
+built-in's preset is its parameter values by id, a plugin's also its state chunk.
+File names are made safe and unique from the preset's name, which is in the file.
+The factory's presets are compiled in (`presets/factory.rs`) and read-only. The
+journal records what a loaded preset came to, not its name, so a preset can be
+changed or deleted without changing a saved setup.
 
 ## The control plane
 
@@ -208,10 +247,12 @@ MIDI. `assert_no_alloc` is a dev-dependency of the engine so tests can prove it.
 
 Every message is an `Envelope { version, id, body }` written as a little-endian
 `u32` length followed by postcard bytes (`confluence-api/src/lib.rs`,
-`write_frame`/`read_frame`). The frame limit is 1 MiB. `API_VERSION` is 30 and
+`write_frame`/`read_frame`). The frame limit is 4 MiB (journal
+records stay within 1 MiB). `API_VERSION` is 31 and
 `MIN_API_VERSION` is 13: the pipe serves any client in that window, replying at
 the client's own version, and `shape()` trims a reply to what that version can
-decode (capabilities in `Welcome`, `Change` variants in events).
+decode (capabilities in `Welcome`, `Change` variants in events, chains in the
+first snapshot).
 
 The version discipline is append-only. `Command`, `Response` and `Change`
 variants are only ever added at the end, because postcard encodes the variant
@@ -352,6 +393,7 @@ engine blocks by default, at most 2 s of audio. They are never journaled.
 | `peers.json` | paired peers (static key, address) | `DeviceManager` |
 | `identity.key` | the engine's X25519 identity | `Identity::load_or_create` |
 | `scriptlets/` | the scriptlet library (Luau files) | the user / `ScriptletHost` |
+| `presets/` | the user's effect and chain presets (JSON files) | `Presets` |
 
 A backup bundle holds `devices.json` and `journal.bin` in one versioned JSON
 file; restoring is refused while an engine holds the journal
@@ -465,7 +507,9 @@ There are two independent layers, and they do different jobs:
    `Control::handle` in `main.rs` for process-level things (devices, pairing,
    plugin loading, subscriptions).
 3. Saving: mutations are appended to the journal in `main.rs`; if the journaled
-   form differs from the request, add it to `journal_form` there.
+   form differs from the request, add it to `journal_form` there. Effects are
+   named by send column and key before a command runs (`app/effects.rs`,
+   `by_key`): afterwards the same `BusRef` can mean another effect.
 4. Clients: `confluence-app/src/commands.rs` (`Edit` + worker) and the screen
    that sends it; `confluence-cli/src/main.rs` for the CLI.
 5. Tests: the postcard round-trip and append-only index test in
@@ -474,16 +518,17 @@ There are two independent layers, and they do different jobs:
 
 ### Adding a bus effect
 
-An insert bus (`Command::AddBus`, `Engine::add_bus_with`) runs a `Processor`
-between its sends and returns (`BusEntry` in `audio.rs`). Two ways in:
+An insert bus (`Command::AddBus`, `Engine::add_bus_with`) runs a chain of
+`Processor`s between its sends and returns (`BusEntry` in `audio.rs`).
+`Command::InsertEffect` adds one to it. Two ways in:
 
 - **Built-in**: a new module in `crates/confluence-builtin/src/`, registered in
   `EFFECTS` in its `lib.rs`, with its parameters from the shared model in
   `params.rs` and a `Processor` implementation (`process`, `midi`, `stop`). The
-  engine loads it with `Command::LoadBuiltin`; it needs no file and no editor.
+  engine loads it by name; it needs no file and no editor. A preset or two for it
+  go in the engine's `presets/factory.rs`.
 - **Hosted plugin**: nothing in the engine changes - `confluence-plugin-host`
-  turns a CLAP or VST3 plugin into a `Processor` plus a `PluginControl`, and
-  `Command::LoadPlugin` installs it.
+  turns a CLAP or VST3 plugin into a `Processor` plus a `PluginControl`.
 
 Either way the plugin's reported latency feeds the `DelayBank` (PDC), and the
 inspector draws its parameters from `LoadedPlugin`.

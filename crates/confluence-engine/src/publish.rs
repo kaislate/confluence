@@ -131,6 +131,7 @@ pub fn published_state(
         recall_safe: Default::default(),
         undo: Default::default(),
         redo: Default::default(),
+        bus_chains: Vec::new(),
     }
 }
 
@@ -188,6 +189,7 @@ mod tests {
             recall_safe: Default::default(),
             undo: Default::default(),
             redo: Default::default(),
+            bus_chains: Vec::new(),
         }
     }
 

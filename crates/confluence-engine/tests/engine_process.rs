@@ -1257,3 +1257,191 @@ fn custom_names_survive_an_engine_that_is_killed_and_a_compaction() {
     assert_eq!(names(&mut c), (Some("Ableton".into()), Some("Kick".into())));
     c.call(Command::Shutdown).unwrap();
 }
+
+fn bus_chain(pipe: &str) -> Vec<confluence_api::ChainEffect> {
+    let (state, _sub) = confluence_client::Subscription::connect(pipe, Duration::from_secs(10)).unwrap();
+    state.bus_chains.into_iter().next().map(|c| c.effects).unwrap_or_default()
+}
+
+/// What a chain is, without what differs between runs (slot ids, texts).
+fn outline(chain: &[confluence_api::ChainEffect]) -> Vec<(u32, String, bool, Vec<f64>)> {
+    let values = |e: &confluence_api::ChainEffect| e.plugin.params.iter().map(|p| p.value).collect();
+    chain.iter().map(|e| (e.key, e.plugin.info.name.clone(), e.bypassed, values(e))).collect()
+}
+
+fn must(c: &mut Client, cmd: Command) -> Response {
+    let r = c.call(cmd.clone()).unwrap();
+    assert!(!matches!(r, Response::Error(_)), "{cmd:?}: {r:?}");
+    r
+}
+
+/// A chain of plugins and built-ins, changed in every way over the pipe,
+/// comes back the same: from the journal's own records (the engine is killed)
+/// and from its compacted form (it is killed again).
+#[test]
+fn a_mixed_chain_survives_an_engine_killed_twice() {
+    use confluence_api::{BusRef, EffectSource};
+    let dir = tempfile::tempdir().unwrap();
+    let journal = dir.path().join("journal.bin");
+    let clap_dir = dir.path().join("clap");
+    std::fs::create_dir(&clap_dir).unwrap();
+    let file = clap_dir.join("Test.clap");
+    std::fs::copy(test_plugin_dll(), &file).unwrap();
+    let path = file.display().to_string();
+    let pipe = format!("confluence-chain-killed-{}", std::process::id());
+
+    let mut child = spawn_with_plugins(&pipe, &journal, &clap_dir);
+    let mut c = Client::connect(&pipe, Duration::from_secs(10)).unwrap();
+    let add = Command::AddBus { name: "FX".into(), channels: 2, first_input: None, first_output: None };
+    let Response::Added { ids, .. } = c.call(add).unwrap() else { panic!() };
+    let (bus, fx) = (BusRef::Id(ids[0]), |key| BusRef::IdFx(ids[0], key));
+    let gain = "dev.confluence.test.gain".to_string();
+    let insert = |position, source| Command::InsertEffect { bus, position, source, key: None };
+    let builtin = |name: &str| EffectSource::Builtin { name: name.into() };
+    let plugin = EffectSource::Plugin { path: path.clone(), plugin_id: gain.clone() };
+    must(&mut c, insert(0, builtin("limiter")));
+    let r = must(&mut c, insert(0, plugin));
+    assert!(matches!(r, Response::EffectAdded { key: 1, .. }), "{r:?}");
+    must(&mut c, insert(9, builtin("equalizer")));
+    must(&mut c, Command::SetParam { bus: fx(1), param: 1, value: -6.0 });
+    must(&mut c, Command::SetParam { bus: fx(0), param: 0, value: 3.0 });
+    must(&mut c, Command::SaveScene { name: "Quiet".into(), morph_ms: 0 });
+    let r = must(&mut c, Command::CopyEffect { from: fx(1), to: bus, position: 1 });
+    assert!(matches!(r, Response::EffectAdded { key: 3, .. }), "{r:?}");
+    must(&mut c, Command::SetEffectBypass { bus: fx(3), bypass: true });
+    must(&mut c, Command::MoveEffect { bus: fx(1), position: 3 });
+    must(&mut c, Command::SetParam { bus: fx(1), param: 1, value: -20.0 });
+    must(&mut c, Command::LoadPlugin { bus: fx(0), path, plugin_id: gain });
+    must(&mut c, Command::UnloadPlugin { bus: fx(2) });
+    // Unloading the first effect by its plain name must not be replayed as
+    // unloading whichever is first by then.
+    must(&mut c, insert(0, builtin("drive")));
+    must(&mut c, Command::UnloadPlugin { bus });
+    let want = outline(&bus_chain(&pipe));
+    let shown: Vec<_> = want.iter().map(|(key, name, off, _)| (*key, name.as_str(), *off)).collect();
+    let name = "Confluence Test Gain";
+    assert_eq!(shown, [(3, name, true), (0, name, false), (1, name, false)]);
+    assert_eq!(bus_plugins(&pipe).len(), 1, "older clients see one effect per bus");
+    // The whole chain goes and comes back, plugins from files included.
+    must(&mut c, Command::ClearChain { bus });
+    assert!(bus_chain(&pipe).is_empty());
+    must(&mut c, Command::Undo);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while outline(&bus_chain(&pipe)) != want {
+        assert!(std::time::Instant::now() < deadline, "undone to {:?}", outline(&bus_chain(&pipe)));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    child.kill();
+
+    for run in ["from its records", "compacted"] {
+        let mut child = spawn_with_plugins(&pipe, &journal, &clap_dir);
+        let mut c = Client::connect(&pipe, Duration::from_secs(10)).unwrap();
+        assert_eq!(outline(&bus_chain(&pipe)), want, "{run}");
+        if run == "compacted" {
+            must(&mut c, Command::RecallScene { name: "Quiet".into() });
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while bus_chain(&pipe)[2].plugin.params[0].value != -6.0 {
+                assert!(std::time::Instant::now() < deadline, "the scene never reached the second effect");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        child.kill();
+    }
+
+    // The plugin's file goes: its effects keep their places and settings.
+    std::fs::rename(&file, clap_dir.join("away.bin")).unwrap();
+    let mut child = spawn_with_plugins(&pipe, &journal, &clap_dir);
+    let _c = Client::connect(&pipe, Duration::from_secs(10)).unwrap();
+    let missing = bus_chain(&pipe);
+    assert_eq!(missing.iter().map(|e| e.key).collect::<Vec<_>>(), [3, 0, 1]);
+    assert!(missing.iter().all(|e| matches!(e.plugin.status, confluence_api::PluginStatus::Failed(_))));
+    child.kill();
+    std::fs::rename(clap_dir.join("away.bin"), &file).unwrap();
+    let child = spawn_with_plugins(&pipe, &journal, &clap_dir);
+    let mut c = Client::connect(&pipe, Duration::from_secs(10)).unwrap();
+    assert_eq!(bus_chain(&pipe).iter().map(|e| e.key).collect::<Vec<_>>(), [3, 0, 1]);
+    assert_eq!(bus_chain(&pipe)[2].plugin.params[0].value, -6.0);
+    shutdown(child, &mut c);
+}
+
+#[test]
+fn presets_are_saved_loaded_and_deleted_over_the_pipe() {
+    use confluence_api::{BusRef, EffectSource};
+    let dir = tempfile::tempdir().unwrap();
+    let journal = dir.path().join("journal.bin");
+    let clap_dir = dir.path().join("clap");
+    std::fs::create_dir(&clap_dir).unwrap();
+    let file = clap_dir.join("Test.clap");
+    std::fs::copy(test_plugin_dll(), &file).unwrap();
+    let pipe = format!("confluence-presets-{}", std::process::id());
+
+    let mut child = spawn_with_plugins(&pipe, &journal, &clap_dir);
+    let mut c = Client::connect(&pipe, Duration::from_secs(10)).unwrap();
+    let add = Command::AddBus { name: "FX".into(), channels: 2, first_input: None, first_output: None };
+    let Response::Added { ids, .. } = c.call(add).unwrap() else { panic!() };
+    let (bus, fx) = (BusRef::Id(ids[0]), |key| BusRef::IdFx(ids[0], key));
+
+    // A factory chain, then one of its effects changed, saved and brought back.
+    must(&mut c, Command::LoadChainPreset { bus, name: "Voice Broadcast".into() });
+    let voice = outline(&bus_chain(&pipe));
+    assert_eq!(voice.len(), 4);
+    let set = |value| Command::SetParam { bus: fx(3), param: 0, value };
+    must(&mut c, set(11.0));
+    must(&mut c, Command::SaveEffectPreset { bus: fx(3), name: "Hot".into() });
+    must(&mut c, set(0.0));
+    must(&mut c, Command::LoadEffectPreset { bus: fx(3), name: "hot".into() });
+    assert_eq!(bus_chain(&pipe)[3].plugin.params[0].value, 11.0);
+    let r = c.call(Command::LoadEffectPreset { bus: fx(0), name: "Hot".into() }).unwrap();
+    assert_eq!(r, Response::Error("no preset named Hot".into()), "it is for the limiter only");
+    let r = c.call(Command::DeleteChainPreset { name: "Voice Broadcast".into() }).unwrap();
+    assert!(matches!(r, Response::Error(_)), "{r:?}");
+
+    // A chain with a plugin, its state included.
+    let plugin =
+        EffectSource::Plugin { path: file.display().to_string(), plugin_id: "dev.confluence.test.gain".into() };
+    let r = must(&mut c, Command::InsertEffect { bus, position: 0, source: plugin, key: None });
+    let Response::EffectAdded { key, .. } = r else { panic!() };
+    must(&mut c, Command::SetParam { bus: fx(key), param: 1, value: -9.0 });
+    must(&mut c, Command::SetEffectBypass { bus: fx(1), bypass: true });
+    must(&mut c, Command::SaveChainPreset { bus, name: "Mine".into() });
+    let without_keys = |chain: &[confluence_api::ChainEffect]| -> Vec<_> {
+        outline(chain).into_iter().map(|(_, name, off, values)| (name, off, values)).collect()
+    };
+    let want = without_keys(&bus_chain(&pipe));
+    must(&mut c, Command::ClearChain { bus });
+    assert!(bus_chain(&pipe).is_empty() && bus_plugins(&pipe).is_empty());
+    must(&mut c, Command::LoadChainPreset { bus, name: "Mine".into() });
+    assert_eq!(without_keys(&bus_chain(&pipe)), want);
+    child.kill();
+
+    // Both the chain and the presets are still there.
+    let child = spawn_with_plugins(&pipe, &journal, &clap_dir);
+    let mut c = Client::connect(&pipe, Duration::from_secs(10)).unwrap();
+    assert_eq!(without_keys(&bus_chain(&pipe)), want);
+    let own = |c: &mut Client| {
+        let Response::ChainPresets(p) = c.call(Command::ListChainPresets).unwrap() else { panic!() };
+        p.into_iter().filter(|p| !p.factory).map(|p| p.name).collect::<Vec<_>>()
+    };
+    assert_eq!(own(&mut c), ["Mine"]);
+    must(&mut c, Command::DeleteChainPreset { name: "Mine".into() });
+    assert!(own(&mut c).is_empty());
+    let list = Command::ListEffectPresets { effect: Some("limiter".into()) };
+    let Response::EffectPresets(p) = c.call(list).unwrap() else { panic!() };
+    assert!(p.iter().any(|p| p.name == "Hot" && !p.factory) && p.iter().any(|p| p.factory));
+
+    // A chain preset whose plugin is gone changes nothing. (The bus has
+    // another id since the restart.)
+    let (state, _) = confluence_client::Subscription::connect(&pipe, Duration::from_secs(10)).unwrap();
+    let bus = BusRef::Id(state.bus_chains[0].bus);
+    must(&mut c, Command::SaveChainPreset { bus, name: "Gone".into() });
+    must(&mut c, Command::LoadChainPreset { bus, name: "Stream Master".into() });
+    let before = outline(&bus_chain(&pipe));
+    let presets = dir.path().join("presets").join("chains");
+    let saved = std::fs::read_dir(&presets).unwrap().next().unwrap().unwrap().path();
+    let text = std::fs::read_to_string(&saved).unwrap().replace("dev.confluence.test.gain", "dev.example.gone");
+    std::fs::write(&saved, text).unwrap();
+    let r = c.call(Command::LoadChainPreset { bus, name: "Gone".into() }).unwrap();
+    assert!(matches!(r, Response::Error(_)), "{r:?}");
+    assert_eq!(outline(&bus_chain(&pipe)), before);
+    shutdown(child, &mut c);
+}

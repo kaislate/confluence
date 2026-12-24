@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use confluence_api::{BusRef, Command};
+use confluence_api::{BusRef, Command, EffectSource};
 
 use crate::engine::Engine;
 
@@ -19,14 +19,20 @@ pub const MAX_STEPS: usize = 200;
 const RUN: Duration = Duration::from_millis(900);
 
 /// One thing on the desk. The order is the order things are put back in: a bus
-/// before its plugin, the plugin before its parameters, and what is recalled by
+/// before its effects, the effects before their parameters, and what is recalled by
 /// name before what refers to it.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Item {
     /// An insert bus, by its first send column.
     Bus(u32),
-    Plugin(u32),
-    Param(u32, u32),
+    /// Its whole chain of effects, with their insides.
+    Chain(u32),
+    /// The order of the effects in its chain.
+    Order(u32),
+    /// An effect's bypass, by its bus and key.
+    Bypass(u32, u32),
+    /// A parameter, by bus, effect key and id.
+    Param(u32, u32, u32),
     Color(String),
     Label(String),
     Point(u32, u32),
@@ -54,7 +60,7 @@ pub type Desk = BTreeMap<Item, Vec<Command>>;
 pub enum Reach {
     /// Everything but the insides of plugins.
     Desk,
-    /// One bus and its plugin, by first send column.
+    /// One bus and its effects, by first send column.
     Bus(u32),
 }
 
@@ -89,7 +95,12 @@ pub fn reach(engine: &Engine, cmd: &Command) -> Reach {
         Command::LoadPlugin { bus, .. }
         | Command::LoadBuiltin { bus, .. }
         | Command::UnloadPlugin { bus }
-        | Command::SetPluginState { bus, .. } => *bus,
+        | Command::SetPluginState { bus, .. }
+        | Command::InsertEffect { bus, .. }
+        | Command::CopyEffect { to: bus, .. }
+        | Command::ClearChain { bus }
+        | Command::LoadEffectPreset { bus, .. }
+        | Command::LoadChainPreset { bus, .. } => *bus,
         Command::RemoveSlot { id } => BusRef::Id(*id),
         _ => return Reach::Desk,
     };
@@ -118,17 +129,21 @@ pub fn capture(engine: &mut Engine, reach: Reach) -> Desk {
         );
     }
     match reach {
-        // The plugin's own record holds its parameters.
+        // The effects' own records hold their parameters.
         Reach::Bus(at) => {
             for c in engine.plugin_commands_of(Some(at)) {
-                put(Item::Plugin(at), c);
+                put(Item::Chain(at), c);
             }
         }
         Reach::Desk => {
-            for c in engine.param_commands() {
-                if let Command::SetParam { bus: BusRef::At(at), param, .. } = c {
-                    put(Item::Param(at, param), c);
-                }
+            for c in engine.quick_effect_commands() {
+                let item = match c {
+                    Command::SetParam { bus: BusRef::AtFx(at, key), param, .. } => Item::Param(at, key, param),
+                    Command::SetEffectBypass { bus: BusRef::AtFx(at, key), .. } => Item::Bypass(at, key),
+                    Command::MoveEffect { bus: BusRef::AtFx(at, _), .. } => Item::Order(at),
+                    _ => continue,
+                };
+                put(item, c);
             }
         }
     }
@@ -157,6 +172,7 @@ pub fn capture(engine: &mut Engine, reach: Reach) -> Desk {
 fn item_of(c: &Command) -> Option<Item> {
     Some(match c {
         Command::PutScene { scene } | Command::PutFullScene { scene } => Item::Scene(scene.name.clone()),
+        Command::PutSceneEffects { name, .. } => Item::Scene(name.clone()),
         Command::SetRecallSafe { .. } => Item::RecallSafe,
         Command::SetMidiBinding { binding: b } => Item::Binding(b.device.clone(), b.channel, b.cc),
         Command::SetMidiCurve { device, channel, cc, .. } => Item::Curve(device.clone(), *channel, *cc),
@@ -180,9 +196,9 @@ fn removal(item: &Item) -> Option<Command> {
     Some(match item.clone() {
         // Bus ids change: the engine process turns this into its id.
         Item::Bus(_) => return None,
-        Item::Plugin(at) => Command::UnloadPlugin { bus: BusRef::At(at) },
-        // It went with its plugin.
-        Item::Param(..) => return None,
+        Item::Chain(at) => Command::ClearChain { bus: BusRef::At(at) },
+        // They went with their effect.
+        Item::Order(_) | Item::Bypass(..) | Item::Param(..) => return None,
         Item::Color(key) => Command::SetColor { key, color: None },
         Item::Label(key) => Command::SetLabel { key, name: None },
         Item::Point(input, output) => Command::RemovePoint { input, output },
@@ -200,6 +216,88 @@ fn removal(item: &Item) -> Option<Command> {
         Item::Pad(id) => Command::RemoveSoundClip { id },
         Item::Ducking => Command::SetDucking { ducking: Default::default() },
     })
+}
+
+/// One effect as its records describe it.
+struct Fx {
+    key: u32,
+    source: EffectSource,
+    state: Option<Vec<u8>>,
+    values: Vec<(u32, f64)>,
+    bypass: bool,
+}
+
+/// The effects of a chain, in order, from the records that make it.
+fn effects_in(records: &[Command]) -> Vec<Fx> {
+    let mut out: Vec<Fx> = Vec::new();
+    let new = |key, source| Fx { key, source, state: None, values: Vec::new(), bypass: false };
+    for c in records {
+        match c {
+            Command::LoadBuiltin { name, .. } => out.push(new(0, EffectSource::Builtin { name: name.clone() })),
+            Command::LoadPlugin { path, plugin_id, .. } => {
+                out.push(new(0, EffectSource::Plugin { path: path.clone(), plugin_id: plugin_id.clone() }));
+            }
+            Command::InsertEffect { source, key: Some(key), .. } => out.push(new(*key, source.clone())),
+            // What follows an effect's load is about that effect.
+            Command::SetPluginState { state, .. } => {
+                if let Some(e) = out.last_mut() {
+                    e.state = Some(state.clone());
+                }
+            }
+            Command::SetParam { param, value, .. } => {
+                if let Some(e) = out.last_mut() {
+                    e.values.push((*param, *value));
+                }
+            }
+            Command::SetEffectBypass { bypass, .. } => {
+                if let Some(e) = out.last_mut() {
+                    e.bypass = *bypass;
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// What turns the chain on the bus at `at` from one set of records into
+/// another: only the effects that differ are touched.
+fn chain_changes(at: u32, from: &[Command], to: &[Command]) -> Vec<Command> {
+    let (from, to) = (effects_in(from), effects_in(to));
+    let kept = |e: &Fx, list: &[Fx]| list.iter().any(|x| x.key == e.key && x.source == e.source);
+    let mut out: Vec<Command> =
+        from.iter().filter(|e| !kept(e, &to)).map(|e| Command::UnloadPlugin { bus: BusRef::AtFx(at, e.key) }).collect();
+    let mut order: Vec<u32> = from.iter().filter(|e| kept(e, &to)).map(|e| e.key).collect();
+    for (i, e) in to.iter().enumerate() {
+        let (bus, position) = (BusRef::AtFx(at, e.key), i as u32);
+        match order.iter().position(|k| *k == e.key) {
+            None => {
+                let (bus, source, key) = (BusRef::At(at), e.source.clone(), Some(e.key));
+                out.push(Command::InsertEffect { bus, position, source, key });
+                order.insert(i.min(order.len()), e.key);
+            }
+            Some(was) if was != i => {
+                out.push(Command::MoveEffect { bus, position });
+                let key = order.remove(was);
+                order.insert(i, key);
+            }
+            Some(_) => {}
+        }
+        let old = from.iter().find(|x| x.key == e.key && x.source == e.source);
+        // A state brings its own values along: then all of them are set.
+        let state = e.state.clone().filter(|s| old.is_none_or(|o| o.state.as_ref() != Some(s)));
+        let all = old.is_none() || state.is_some();
+        out.extend(state.map(|state| Command::SetPluginState { bus, state }));
+        for (param, value) in &e.values {
+            if all || old.is_some_and(|o| !o.values.contains(&(*param, *value))) {
+                out.push(Command::SetParam { bus, param: *param, value: *value });
+            }
+        }
+        if e.bypass != old.is_some_and(|o| o.bypass) {
+            out.push(Command::SetEffectBypass { bus, bypass: e.bypass });
+        }
+    }
+    out
 }
 
 /// One change to a thing: its records before and after (none: it was not there).
@@ -232,7 +330,7 @@ impl Step {
         if let Reach::Bus(at) = reach {
             let bus_gone = before.contains_key(&Item::Bus(at)) != after.contains_key(&Item::Bus(at));
             let own = |i: &Item| match i {
-                Item::Bus(b) | Item::Plugin(b) => *b == at,
+                Item::Bus(b) | Item::Chain(b) => *b == at,
                 Item::Point(..) | Item::Pad(_) => bus_gone,
                 _ => false,
             };
@@ -258,7 +356,14 @@ impl Step {
             Item::Bus(at) => Some(Put::RemoveBus(*at)),
             item => removal(item).map(Put::Run),
         });
-        let back = self.moves.values().filter_map(side).flatten().map(Put::Run);
+        let back = self.moves.iter().filter_map(|(item, m)| Some((item, m, side(m)?))).flat_map(|(item, m, to)| {
+            // What the chain keeps stays loaded and plays on.
+            match (item, if undo { &m.after } else { &m.before }) {
+                (Item::Chain(at), Some(from)) => chain_changes(*at, from, &to),
+                _ => to,
+            }
+        });
+        let back = back.map(Put::Run);
         gone.chain(back).collect()
     }
 
@@ -348,6 +453,11 @@ pub fn label(cmd: &Command) -> String {
         Command::LoadPlugin { .. } | Command::LoadBuiltin { .. } => "effect load".into(),
         Command::UnloadPlugin { .. } => "effect removal".into(),
         Command::SetParam { .. } => "effect setting".into(),
+        Command::InsertEffect { .. } | Command::CopyEffect { .. } => "new effect".into(),
+        Command::MoveEffect { .. } => "effect move".into(),
+        Command::SetEffectBypass { .. } => "effect bypass".into(),
+        Command::ClearChain { .. } => "removal of all effects".into(),
+        Command::LoadEffectPreset { name, .. } | Command::LoadChainPreset { name, .. } => named("preset", name),
         Command::SetPluginState { .. } => "effect state".into(),
         Command::SaveScene { name, .. } => named("save of scene", name),
         Command::RecallScene { name } => named("recall of scene", name),
@@ -405,7 +515,10 @@ mod tests {
             let reach = reach(&self.engine, &cmd);
             let before = capture(&mut self.engine, reach);
             let r = self.engine.handle(&cmd);
-            assert!(matches!(r, Response::Ok | Response::SlotsAdded(_)), "{cmd:?}: {r:?}");
+            assert!(
+                matches!(r, Response::Ok | Response::SlotsAdded(_) | Response::EffectAdded { .. }),
+                "{cmd:?}: {r:?}"
+            );
             let after = capture(&mut self.engine, reach);
             self.history.record(label(&cmd), before, after, reach, self.now);
         }
@@ -418,16 +531,20 @@ mod tests {
                     Put::RemoveBus(at) => Command::RemoveSlot { id: self.engine.resolve_bus(&BusRef::At(at)).unwrap() },
                 };
                 let r = self.engine.handle(&cmd);
-                assert!(matches!(r, Response::Ok | Response::SlotsAdded(_)), "{cmd:?}: {r:?}");
+                assert!(
+                    matches!(r, Response::Ok | Response::SlotsAdded(_) | Response::EffectAdded { .. }),
+                    "{cmd:?}: {r:?}"
+                );
             }
             true
         }
 
         fn desk(&mut self) -> Desk {
             let mut d = capture(&mut self.engine, Reach::Desk);
-            for c in self.engine.plugin_commands() {
-                if let Command::LoadBuiltin { bus: BusRef::At(at), .. } = c {
-                    d.entry(Item::Plugin(at)).or_default().push(c);
+            for bus in self.engine.slots().into_iter().filter(|s| s.is_bus()) {
+                let at = bus.first_output;
+                for c in self.engine.plugin_commands_of(Some(at)) {
+                    d.entry(Item::Chain(at)).or_default().push(c);
                 }
             }
             d
@@ -479,6 +596,64 @@ mod tests {
             assert_eq!(&b.desk(), want);
         }
         assert!(!b.step(false));
+    }
+
+    #[test]
+    fn every_change_to_a_chain_goes_back_and_forth_exactly() {
+        let mut b = Bench::new();
+        // The keys the engine will give are known: 0, 1, 2 and so on.
+        let (bus, fx) = (BusRef::At(0), |key| BusRef::AtFx(0, key));
+        let builtin = |name: &str| EffectSource::Builtin { name: name.into() };
+        let insert = |position, name| Command::InsertEffect { bus, position, source: builtin(name), key: None };
+        let steps = [
+            Command::AddBus { name: "FX".into(), channels: 2, first_input: Some(0), first_output: Some(0) },
+            insert(0, "orbit-spatial"),
+            insert(9, "equalizer"),
+            insert(0, "compressor"),
+            Command::SetParam { bus: fx(1), param: 0, value: 200.0 },
+            Command::SetEffectBypass { bus: fx(1), bypass: true },
+            Command::SaveScene { name: "Verse".into(), morph_ms: 0 },
+            Command::SetParam { bus: fx(1), param: 0, value: 300.0 },
+            Command::RecallScene { name: "Verse".into() },
+            Command::MoveEffect { bus: fx(2), position: 9 },
+            Command::CopyEffect { from: fx(1), to: bus, position: 1 },
+            // The effect with key 0 is replaced by another kind, in its place.
+            Command::LoadBuiltin { bus: fx(0), name: "prism-shifter".into() },
+            Command::UnloadPlugin { bus: fx(0) },
+            Command::ClearChain { bus },
+            insert(0, "equalizer"),
+        ];
+        let mut desks = vec![b.desk()];
+        for c in steps {
+            b.run(c.clone());
+            desks.push(b.desk());
+            assert_ne!(desks[desks.len() - 1], desks[desks.len() - 2], "{c:?} did something");
+        }
+        for _ in 0..2 {
+            for want in desks.iter().rev().skip(1) {
+                assert!(b.step(true));
+                assert_eq!(&b.desk(), want);
+            }
+            for want in &desks[1..] {
+                assert!(b.step(false));
+                assert_eq!(&b.desk(), want);
+            }
+        }
+    }
+
+    #[test]
+    fn taking_back_one_effect_leaves_the_others_loaded() {
+        let eq = |at: u32, bypass: bool| {
+            let source = EffectSource::Builtin { name: "equalizer".into() };
+            let bus = BusRef::At(0);
+            let mut v = vec![Command::InsertEffect { bus, position: at, source, key: Some(at + 3) }];
+            v.extend(bypass.then_some(Command::SetEffectBypass { bus: bus.effect(at + 3), bypass: true }));
+            v
+        };
+        let (one, two) = (eq(0, false), [eq(0, false), eq(1, true)].concat());
+        assert_eq!(chain_changes(0, &two, &one), [Command::UnloadPlugin { bus: BusRef::AtFx(0, 4) }]);
+        assert_eq!(chain_changes(0, &one, &two).len(), 2, "the second and its bypass");
+        assert!(chain_changes(0, &two, &two).is_empty());
     }
 
     #[test]

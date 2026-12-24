@@ -1424,6 +1424,7 @@ pub(crate) mod tests {
             recall_safe: Default::default(),
             undo: Default::default(),
             redo: Default::default(),
+            bus_chains: Vec::new(),
         }
     }
 

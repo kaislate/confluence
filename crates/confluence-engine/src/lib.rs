@@ -3,6 +3,7 @@
 
 pub mod alloc;
 pub mod audio;
+mod chain;
 #[cfg(windows)]
 pub mod clock;
 #[cfg(windows)]
@@ -18,6 +19,7 @@ pub mod migrate;
 #[cfg(windows)]
 pub mod plugins;
 pub mod positions;
+pub mod presets;
 #[cfg(windows)]
 pub mod publish;
 pub mod settings;
@@ -31,6 +33,6 @@ pub use confluence_rt as rt;
 
 pub use audio::{AudioEngine, StrictSide, MAX_BUSES};
 pub use engine::{
-    BusSpec, Engine, EngineConfig, EngineError, MasterChannels, MasterSlotSpec, OfflineSlotSpec, PluginControl,
-    PluginParts, SoftSlotSpec, StrictSlotSpec, StrictStats,
+    load_builtin, BusSpec, EffectSetup, Engine, EngineConfig, EngineError, MasterChannels, MasterSlotSpec,
+    OfflineSlotSpec, PluginControl, PluginParts, SoftSlotSpec, StrictSlotSpec, StrictStats,
 };
