@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 pub mod chain;
 pub mod library;
 pub mod macros;
+pub mod notes;
 pub mod positions;
 mod state;
 pub mod taper;
@@ -15,11 +16,12 @@ pub mod travel;
 pub use chain::*;
 pub use library::*;
 pub use macros::*;
+pub use notes::*;
 pub use positions::*;
 pub use state::diff;
 
 /// Protocol version. Bump the major part for incompatible changes.
-pub const API_VERSION: u16 = 32;
+pub const API_VERSION: u16 = 33;
 
 /// The oldest protocol this build speaks. The pipe serves any client in
 /// `MIN_API_VERSION..=API_VERSION` (a newer engine for an older client) and
@@ -72,6 +74,9 @@ pub enum Capability {
     /// Effects put into routes and buses taken out of them in one step
     /// (`SpliceEffect`, `HealBus`, `CloneBus`).
     Patching,
+    /// Instrument plugins, note inputs per bus, MIDI triggers, effects taken
+    /// from one bus to another, and panic.
+    Instruments,
 }
 
 impl Capability {
@@ -98,6 +103,7 @@ impl Capability {
             Capability::NetworkReach => 32,
             Capability::PluginLibrary => 32,
             Capability::Patching => 32,
+            Capability::Instruments => 33,
         }
     }
 }
@@ -124,6 +130,7 @@ pub fn shape(resp: Response, version: u16) -> Response {
                 match c {
                     Change::PositionsChanged(p) => known_positions(p, version),
                     Change::DevicesChanged(d) => known_devices(d, version),
+                    Change::ActionsChanged(lists, _) => known_lists(lists, version),
                     _ => {}
                 }
             }
@@ -136,16 +143,20 @@ pub fn shape(resp: Response, version: u16) -> Response {
         // An older client ignores what the state has at its end that it does
         // not know, but it counts towards the frame size it accepts: do not
         // send it.
-        Response::Snapshot(mut st) if version < 32 => {
+        Response::Snapshot(mut st) if version < 33 => {
             known_positions(&mut st.positions, version);
             known_devices(&mut st.devices, version);
+            known_lists(&mut st.action_lists, version);
             if version < Capability::EffectChains.since() {
                 st.bus_chains.clear();
             }
-            st.bus_controls.clear();
-            st.control_bindings.clear();
-            st.control_learning = None;
-            st.library = LibraryStatus::default();
+            if version < 32 {
+                st.bus_controls.clear();
+                st.control_bindings.clear();
+                st.control_learning = None;
+                st.library = LibraryStatus::default();
+            }
+            st.playing = Playing::default();
             Response::Snapshot(st)
         }
         other => other,
@@ -160,6 +171,11 @@ fn known_positions(positions: &mut Vec<PositionState>, version: u16) {
 /// Leaves out devices of a kind a client at `version` cannot decode.
 fn known_devices(devices: &mut Vec<DeviceInfo>, version: u16) {
     devices.retain(|d| d.kind.since() <= version);
+}
+
+/// Leaves out action lists with a trigger a client at `version` cannot decode.
+fn known_lists(lists: &mut Vec<ActionList>, version: u16) {
+    lists.retain(|l| l.trigger.since() <= version);
 }
 
 /// What an engine says about itself when a client introduces itself.
@@ -814,6 +830,46 @@ pub enum Command {
     },
     /// Takes no more photos; those taken stay.
     StopPhotos,
+    /// Which notes the effects of a bus are played with (`None`: as
+    /// [`NoteInput::default`]). Notes held on the bus are let go.
+    SetNoteInput {
+        bus: BusRef,
+        input: Option<NoteInput>,
+    },
+    /// Takes the effect `effect` names out of its chain and puts it on a new
+    /// bus called `name`, connected as [`Command::SpliceEffect`] says (with no
+    /// routes and channels at all: not connected). It is the same effect: it
+    /// goes on running with its settings, its bypass and its editor, and its
+    /// MIDI controls, scene values, macros and modulators go along. A macro or
+    /// modulator that also moves something that stays is there twice then,
+    /// each with its own links. An instrument keeps its keys (the note input
+    /// of the bus it leaves). The bus it leaves stays. One undo step; replies
+    /// [`Response::Added`] with the new bus.
+    ExtractEffect {
+        effect: BusRef,
+        routes: Vec<(u32, u32)>,
+        from: Vec<u32>,
+        to: Vec<u32>,
+        name: String,
+    },
+    /// Moves the effect `effect` names into the chain of the bus `to` so that
+    /// it ends up at `position` (past the end: last), as whole as
+    /// [`Command::ExtractEffect`] does. On its own bus this is
+    /// [`Command::MoveEffect`]. One undo step; replies [`Response::EffectAdded`].
+    MoveEffectTo {
+        effect: BusRef,
+        to: BusRef,
+        position: u32,
+    },
+    /// The next key pressed, controller risen to 64 or program chosen becomes
+    /// the trigger of the action list called `list`; `None` stops waiting. As
+    /// with [`Command::LearnControl`], only one thing waits at a time.
+    LearnTrigger {
+        list: Option<String>,
+    },
+    /// Silences everything that hangs: lets go of every note and pedal on
+    /// every bus and stops the soundboard. The routes stay as they are.
+    Panic,
 }
 
 /// Channels a scene recall leaves alone: their routes keep their values, and
@@ -1181,6 +1237,18 @@ pub enum Trigger {
     SongPart { song: String, part: String },
     /// A named marker was fired.
     Marker(String),
+    /// A pad, a pedal or a program change (since API 33).
+    Midi(MidiTrigger),
+}
+
+impl Trigger {
+    /// The API version that introduced it: an older client cannot decode it.
+    pub fn since(&self) -> u16 {
+        match self {
+            Trigger::Midi(_) => 33,
+            _ => 13,
+        }
+    }
 }
 
 /// One step of an action list. A failing step is reported and the list goes on.
@@ -1343,6 +1411,7 @@ impl Command {
                 | Command::EditMacro { .. }
                 | Command::PutMacro { .. }
                 | Command::PutModulator { .. }
+                | Command::SetNoteInput { .. }
         )
     }
 
@@ -1406,6 +1475,7 @@ impl Command {
                 | Command::PutModulator { .. }
                 | Command::SetControlBinding { .. }
                 | Command::RemoveControlBinding { .. }
+                | Command::SetNoteInput { .. }
         )
     }
 }
@@ -2103,6 +2173,9 @@ pub struct State {
     /// The plugin library in short; `plugins` holds what is kept and scanned.
     #[serde(default)]
     pub library: LibraryStatus,
+    /// Instruments and what plays them.
+    #[serde(default)]
+    pub playing: Playing,
 }
 
 /// One difference between two published states.
@@ -2203,6 +2276,9 @@ pub enum Change {
     ControlBindingsChanged(Vec<ControlBinding>, Option<ControlTarget>),
     /// The library changed, or its work moved on.
     LibraryChanged(LibraryStatus),
+    /// Which effects are instruments, what plays them, or what waits for a
+    /// trigger changed (sent whole: it is small).
+    PlayingChanged(Playing),
 }
 
 impl Change {
@@ -2224,6 +2300,7 @@ impl Change {
             | Change::MacroMoved { .. }
             | Change::ControlBindingsChanged(..)
             | Change::LibraryChanged(..) => 32,
+            Change::PlayingChanged(..) => 33,
             // Every other change is in the oldest supported client's enum.
             _ => 13,
         }
@@ -2274,6 +2351,10 @@ pub enum Event {
     /// Where the modulators have every parameter they move, with every
     /// `Meters` while there are any, then once more with none (since API 32).
     Modulated(Vec<ModulatedParam>),
+    /// The notes of every bus that was given any, to `SubscribeMeters` clients
+    /// only and only when they change: one that has not been told yet starts
+    /// from none (since API 33).
+    Notes(Vec<HeldNotes>),
 }
 
 impl Event {
@@ -2281,6 +2362,7 @@ impl Event {
     pub fn since(&self) -> u16 {
         match self {
             Event::EffectMeters(_) | Event::Modulated(_) => 32,
+            Event::Notes(_) => 33,
             _ => 13,
         }
     }
@@ -2585,7 +2667,7 @@ mod tests {
         assert!(!c.is_mutation(), "positions persist in devices.json");
         let s = PositionStatus::Disabled;
         assert_eq!(postcard::from_bytes::<PositionStatus>(&postcard::to_allocvec(&s).unwrap()).unwrap(), s);
-        assert_eq!(API_VERSION, 32, "bump once per batch of appended API");
+        assert_eq!(API_VERSION, 33, "bump once per batch of appended API");
         assert_eq!(MIN_API_VERSION, 13, "a change filtered by shape() keeps the window open");
     }
 
@@ -3058,6 +3140,7 @@ mod tests {
             control_bindings: Vec::new(),
             control_learning: None,
             library: Default::default(),
+            playing: Default::default(),
         };
         let mut b = a.clone();
         b.rigs = vec![RigInfo { name: "Main".into(), bindings: 2, curves: 1, groups: 0 }];
@@ -3118,6 +3201,7 @@ mod tests {
             control_bindings: Vec::new(),
             control_learning: None,
             library: Default::default(),
+            playing: Default::default(),
         };
         let mut b = a.clone();
         let control = MidiControl { device: "Pad".into(), channel: 1, cc: 7 };
@@ -3591,7 +3675,7 @@ b", "", 0
         assert_eq!(shape(event(changes.to_vec()), 32), event(changes.to_vec()));
         let chains = postcard::to_allocvec(&Capability::EffectChains).unwrap()[0];
         assert_eq!(postcard::to_allocvec(&Capability::Macros).unwrap()[0], chains + 1);
-        assert_eq!((Capability::Macros.since(), API_VERSION), (32, 32), "in the version not released yet");
+        assert_eq!(Capability::Macros.since(), 32);
     }
 
     #[test]
@@ -3622,6 +3706,66 @@ b", "", 0
         let last = first(postcard::to_allocvec(&Capability::PluginLibrary).unwrap());
         assert_eq!(first(postcard::to_allocvec(&Capability::Patching).unwrap()), last + 1);
         assert_eq!(Capability::Patching.since(), 32);
+    }
+
+    #[test]
+    fn instruments_are_appended_and_kept_from_older_clients() {
+        let first = |b: Vec<u8>| b[0];
+        let last = first(postcard::to_allocvec(&Command::StopPhotos).unwrap());
+        let effect = BusRef::AtFx(8, 1);
+        let input = NoteInput { device: Some("Keys".into()), high: 59, transpose: -12, ..Default::default() };
+        let added = [
+            (Command::SetNoteInput { bus: BusRef::At(8), input: Some(input.clone()) }, true),
+            (
+                Command::ExtractEffect {
+                    effect,
+                    routes: vec![(0, 1)],
+                    from: vec![2],
+                    to: vec![3],
+                    name: "Verb".into(),
+                },
+                false,
+            ),
+            (Command::MoveEffectTo { effect, to: BusRef::At(10), position: 2 }, false),
+            (Command::LearnTrigger { list: Some("Verse".into()) }, false),
+            (Command::Panic, false),
+        ];
+        for (i, (c, saved)) in added.into_iter().enumerate() {
+            let b = postcard::to_allocvec(&c).unwrap();
+            assert_eq!(b[0], last + 1 + i as u8);
+            assert_eq!(postcard::from_bytes::<Command>(&b).unwrap(), c);
+            assert_eq!((c.is_mutation(), c.fits_batch()), (saved, saved), "{c:?}");
+        }
+        let last = first(postcard::to_allocvec(&Capability::Patching).unwrap());
+        assert_eq!(first(postcard::to_allocvec(&Capability::Instruments).unwrap()), last + 1);
+        assert_eq!(Capability::Instruments.since(), 33);
+
+        // Journaled inside action lists: what each encodes as is for good.
+        let midi = |on| Trigger::Midi(MidiTrigger { device: None, channel: Some(10), on });
+        let on = [MidiTriggerOn::Note(36), MidiTriggerOn::Control(64), MidiTriggerOn::Program(5)];
+        assert_eq!(
+            on.map(|on| postcard::to_allocvec(&midi(on)).unwrap()),
+            [[3, 0, 1, 10, 0, 36], [3, 0, 1, 10, 1, 64], [3, 0, 1, 10, 2, 5]]
+        );
+
+        let list = |trigger| ActionList { name: "a".into(), trigger, actions: Vec::new() };
+        let lists = vec![list(Trigger::Marker("m".into())), list(midi(MidiTriggerOn::Note(1)))];
+        let playing =
+            Playing { instruments: vec![(7, 0)], inputs: vec![BusNotes { bus: 7, input }], learning: Some("a".into()) };
+        let change = Change::PlayingChanged(playing);
+        let library = Change::LibraryChanged(LibraryStatus::default());
+        assert_eq!(first(postcard::to_allocvec(&change).unwrap()), first(postcard::to_allocvec(&library).unwrap()) + 1);
+        let event = |changes| Response::Event(Event::Changed { version: 7, changes });
+        let actions = |l: &[ActionList]| Change::ActionsChanged(l.to_vec(), SetlistState::default());
+        let all = event(vec![actions(&lists), change]);
+        assert_eq!(shape(all.clone(), 32), event(vec![actions(&lists[..1])]), "one unknown trigger fails the frame");
+        assert_eq!(shape(all.clone(), 33), all);
+
+        let notes = Event::Notes(vec![HeldNotes { bus: 7, held: 1, last: 60, played: 9 }]);
+        let moved = first(postcard::to_allocvec(&Event::Modulated(Vec::new())).unwrap());
+        let b = postcard::to_allocvec(&notes).unwrap();
+        assert_eq!((b[0], notes.since()), (moved + 1, 33));
+        assert_eq!(postcard::from_bytes::<Event>(&b).unwrap(), notes);
     }
 
     #[test]

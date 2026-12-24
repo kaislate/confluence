@@ -1088,6 +1088,7 @@ mod tests {
             control_bindings: Vec::new(),
             control_learning: None,
             library: Default::default(),
+            playing: Default::default(),
         };
         assert_eq!(routes_of(&state, &a), 2, "0→2 (its input) and 1→1 (both)");
         assert_eq!(routes_of(&state, &b), 2, "0→2 (its output) and 3→3");
@@ -1167,6 +1168,7 @@ mod display_tests {
                 control_bindings: Vec::new(),
                 control_learning: None,
                 library: Default::default(),
+                playing: Default::default(),
             }),
             conn: ConnState::Live,
             status: None,
@@ -1176,6 +1178,7 @@ mod display_tests {
             meters: None,
             effect_levels: Vec::new(),
             modulated: Vec::new(),
+            notes: Vec::new(),
             capabilities: Vec::new(),
         }
     }
