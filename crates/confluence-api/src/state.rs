@@ -105,6 +105,12 @@ pub fn diff(old: &State, new: &State) -> Vec<Change> {
     if old.soundboard.ducking != new.soundboard.ducking {
         out.push(Change::DuckingChanged(new.soundboard.ducking));
     }
+    if old.scene_routes != new.scene_routes || old.recall_safe != new.recall_safe {
+        out.push(Change::SceneScopeChanged(new.scene_routes.clone(), new.recall_safe.clone()));
+    }
+    if old.undo != new.undo || old.redo != new.redo {
+        out.push(Change::HistoryChanged(new.undo.clone(), new.redo.clone()));
+    }
     out
 }
 
@@ -236,6 +242,10 @@ impl State {
                 Change::SoundPadsChanged(pads) => self.soundboard.pads = pads.clone(),
                 Change::SoundPlayingChanged(playing) => self.soundboard.playing = playing.clone(),
                 Change::DuckingChanged(ducking) => self.soundboard.ducking = *ducking,
+                Change::SceneScopeChanged(routes, safe) => {
+                    (self.scene_routes, self.recall_safe) = (routes.clone(), safe.clone());
+                }
+                Change::HistoryChanged(undo, redo) => (self.undo, self.redo) = (undo.clone(), redo.clone()),
             }
         }
     }
@@ -315,6 +325,10 @@ mod tests {
             scriptlet_chain: Vec::new(),
             tail: crate::TailState::default(),
             soundboard: crate::SoundboardState::default(),
+            scene_routes: Default::default(),
+            recall_safe: Default::default(),
+            undo: Default::default(),
+            redo: Default::default(),
         }
     }
 
@@ -551,6 +565,14 @@ mod tests {
         b.midi_monitor = vec![monitor_entry(5)];
         b.rigs = vec![crate::RigInfo { name: "Main".into(), bindings: 1, curves: 0, groups: 0 }];
         b.current_rig = Some("Main".into());
+        b.scene_routes = vec!["Verse".into()];
+        b.recall_safe = crate::RecallSafe { inputs: vec![1], outputs: vec![2, 3] };
+        b.undo = Some("route change".into());
+        b.redo = Some("rename".into());
+        let mut followed = a.clone();
+        followed.apply(&diff(&a, &b));
+        assert_eq!((followed.scene_routes, followed.recall_safe), (b.scene_routes.clone(), b.recall_safe.clone()));
+        assert_eq!((followed.undo, followed.redo), (b.undo.clone(), b.redo.clone()));
         let ea = postcard::to_allocvec(&a).unwrap();
         let eb = postcard::to_allocvec(&b).unwrap();
         // The fields added since are exactly the encoding's tail, in order,
@@ -568,6 +590,7 @@ mod tests {
             a.scriptlet_chain.clone(),
             a.tail,
             a.soundboard.clone(),
+            (a.scene_routes.clone(), a.recall_safe.clone(), a.undo.clone(), a.redo.clone()),
         ))
         .unwrap();
         assert!(ea.ends_with(&tail), "the appended fields are the last bytes");

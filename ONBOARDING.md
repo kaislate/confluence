@@ -271,7 +271,7 @@ enter the right COM apartment - all of that lives in `confluence-rt`
 index, and the journal still replays records written by older engines
 (`crates/confluence-api/src/lib.rs:14-22, 149-150`). New commands go at the end of the enum.
 
-`API_VERSION` is 29 and `MIN_API_VERSION` is 13. The pipe serves any client in that window and
+`API_VERSION` is 30 and `MIN_API_VERSION` is 13. The pipe serves any client in that window and
 replies at the client's own version; `shape` trims a reply to what an older client can decode
 (`crates/confluence-api/src/lib.rs:73-95`). A `Capability` is only sent to a client whose version
 introduced it, and `Capability::since` is exhaustive on purpose so a new one must say when it

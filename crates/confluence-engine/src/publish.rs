@@ -127,6 +127,10 @@ pub fn published_state(
         scriptlet_chain: Vec::new(),
         tail: engine.tail(),
         soundboard: engine.soundboard_state(),
+        scene_routes: Default::default(),
+        recall_safe: Default::default(),
+        undo: Default::default(),
+        redo: Default::default(),
     }
 }
 
@@ -180,6 +184,10 @@ mod tests {
             scriptlet_chain: Vec::new(),
             tail: confluence_api::TailState::default(),
             soundboard: confluence_api::SoundboardState::default(),
+            scene_routes: Default::default(),
+            recall_safe: Default::default(),
+            undo: Default::default(),
+            redo: Default::default(),
         }
     }
 

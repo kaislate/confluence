@@ -860,6 +860,10 @@ mod tests {
             scriptlet_chain: Vec::new(),
             tail: Default::default(),
             soundboard: Default::default(),
+            scene_routes: Default::default(),
+            recall_safe: Default::default(),
+            undo: Default::default(),
+            redo: Default::default(),
         };
         assert_eq!(routes_of(&state, &a), 2, "0→2 (its input) and 1→1 (both)");
         assert_eq!(routes_of(&state, &b), 2, "0→2 (its output) and 3→3");
@@ -930,6 +934,10 @@ mod display_tests {
                 scriptlet_chain: Vec::new(),
                 tail: Default::default(),
                 soundboard: Default::default(),
+                scene_routes: Default::default(),
+                recall_safe: Default::default(),
+                undo: Default::default(),
+                redo: Default::default(),
             }),
             conn: ConnState::Live,
             status: None,

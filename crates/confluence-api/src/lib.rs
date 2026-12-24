@@ -12,7 +12,7 @@ pub use positions::*;
 pub use state::diff;
 
 /// Protocol version. Bump the major part for incompatible changes.
-pub const API_VERSION: u16 = 29;
+pub const API_VERSION: u16 = 30;
 
 /// The oldest protocol this build speaks. The pipe serves any client in
 /// `MIN_API_VERSION..=API_VERSION` (a newer engine for an older client) and
@@ -49,6 +49,10 @@ pub enum Capability {
     BuiltinEffects,
     /// Start-up settings (rate, block, network reach) kept by the engine.
     EngineSettings,
+    /// Undo and redo, and several edits as one step (`Batch`).
+    History,
+    /// Scenes that restore which routes exist, and channels safe from recall.
+    SceneRoutes,
 }
 
 impl Capability {
@@ -69,6 +73,7 @@ impl Capability {
             Capability::Soundboard => 27,
             Capability::BuiltinEffects => 28,
             Capability::EngineSettings => 29,
+            Capability::History | Capability::SceneRoutes => 30,
         }
     }
 }
@@ -517,7 +522,60 @@ pub enum Command {
     SetEngineSettings {
         settings: EngineSettings,
     },
+    /// Takes back the last change to the desk (see [`State::undo`]). A run of
+    /// moves of one fader or knob is one step.
+    Undo,
+    /// Makes the change last taken back again.
+    Redo,
+    /// Several edits as one undo step, published together. Only edits that
+    /// take effect at once ([`Command::fits_batch`]); the first that fails is
+    /// reported and the rest still apply. The journal keeps the edits, not the batch.
+    Batch {
+        /// What the step is called in [`State::undo`].
+        label: String,
+        commands: Vec<Command>,
+    },
+    /// Whether recalling scene `name` also makes the routes it holds and
+    /// removes the others (`true`, how scenes are saved now) or only sets the
+    /// routes that exist (`false`, as before API 30).
+    SetSceneRoutes {
+        name: String,
+        restore: bool,
+    },
+    /// Stores a scene that restores its routes, as given (the journal's form
+    /// of `SaveScene` since API 30).
+    PutFullScene {
+        scene: Scene,
+    },
+    /// Which channels no scene recall touches (replacing the last choice).
+    SetRecallSafe {
+        safe: RecallSafe,
+    },
 }
+
+/// Channels a scene recall leaves alone: their routes keep their values, and
+/// so do the parameters of a plugin whose send columns are listed.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecallSafe {
+    /// Input rows, sorted.
+    pub inputs: Vec<u32>,
+    /// Output columns, sorted.
+    pub outputs: Vec<u32>,
+}
+
+impl RecallSafe {
+    /// Whether the route `input` to `output` is left alone.
+    pub fn covers(&self, input: u32, output: u32) -> bool {
+        self.inputs.contains(&input) || self.outputs.contains(&output)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.inputs.is_empty() && self.outputs.is_empty()
+    }
+}
+
+/// Most edits one [`Command::Batch`] holds.
+pub const MAX_BATCH: usize = 16_384;
 
 /// Sample rates the internal clock offers.
 pub const ENGINE_RATES: [u32; 6] = [44_100, 48_000, 88_200, 96_000, 176_400, 192_000];
@@ -975,6 +1033,20 @@ pub enum BusRef {
 }
 
 impl Command {
+    /// True for the edits a [`Command::Batch`] may hold.
+    pub fn fits_batch(&self) -> bool {
+        matches!(
+            self,
+            Command::SetPoint { .. }
+                | Command::RemovePoint { .. }
+                | Command::SetParam { .. }
+                | Command::SetSlotColor { .. }
+                | Command::SetColor { .. }
+                | Command::SetSlotLabel { .. }
+                | Command::SetLabel { .. }
+        )
+    }
+
     /// True for commands that change engine state (and are journaled).
     pub fn is_mutation(&self) -> bool {
         matches!(
@@ -1018,6 +1090,9 @@ impl Command {
                 | Command::RemoveSoundClip { .. }
                 | Command::SetDucking { .. }
                 | Command::LoadBuiltin { .. }
+                | Command::SetSceneRoutes { .. }
+                | Command::PutFullScene { .. }
+                | Command::SetRecallSafe { .. }
         )
     }
 }
@@ -1638,6 +1713,18 @@ pub struct State {
     /// The soundboard's pads, what plays, and its ducking.
     #[serde(default)]
     pub soundboard: SoundboardState,
+    /// The scenes that restore which routes exist, by name.
+    #[serde(default)]
+    pub scene_routes: Vec<String>,
+    /// Channels no scene recall touches.
+    #[serde(default)]
+    pub recall_safe: RecallSafe,
+    /// What [`Command::Undo`] would take back (`None`: nothing).
+    #[serde(default)]
+    pub undo: Option<String>,
+    /// What [`Command::Redo`] would make again.
+    #[serde(default)]
+    pub redo: Option<String>,
 }
 
 /// One difference between two published states.
@@ -1700,6 +1787,10 @@ pub enum Change {
     SoundPlayingChanged(Vec<u32>),
     /// The ducking settings changed.
     DuckingChanged(DuckSettings),
+    /// Which scenes restore routes, and the channels recall leaves alone.
+    SceneScopeChanged(Vec<String>, RecallSafe),
+    /// What undo and redo would do now.
+    HistoryChanged(Option<String>, Option<String>),
 }
 
 impl Change {
@@ -1714,6 +1805,7 @@ impl Change {
             Change::ScriptletsChanged(..) => 25,
             Change::TailChanged(..) => 26,
             Change::SoundPadsChanged(..) | Change::SoundPlayingChanged(..) | Change::DuckingChanged(..) => 27,
+            Change::SceneScopeChanged(..) | Change::HistoryChanged(..) => 30,
             // Every other change is in the oldest supported client's enum.
             _ => 13,
         }
@@ -2050,7 +2142,7 @@ mod tests {
         assert!(!c.is_mutation(), "positions persist in devices.json");
         let s = PositionStatus::Disabled;
         assert_eq!(postcard::from_bytes::<PositionStatus>(&postcard::to_allocvec(&s).unwrap()).unwrap(), s);
-        assert_eq!(API_VERSION, 29, "bump once per batch of appended API");
+        assert_eq!(API_VERSION, 30, "bump once per batch of appended API");
         assert_eq!(MIN_API_VERSION, 13, "a change filtered by shape() keeps the window open");
     }
 
@@ -2501,6 +2593,10 @@ mod tests {
             scriptlet_chain: Vec::new(),
             tail: TailState::default(),
             soundboard: SoundboardState::default(),
+            scene_routes: Default::default(),
+            recall_safe: Default::default(),
+            undo: Default::default(),
+            redo: Default::default(),
         };
         let mut b = a.clone();
         b.rigs = vec![RigInfo { name: "Main".into(), bindings: 2, curves: 1, groups: 0 }];
@@ -2552,6 +2648,10 @@ mod tests {
             scriptlet_chain: Vec::new(),
             tail: TailState::default(),
             soundboard: SoundboardState::default(),
+            scene_routes: Default::default(),
+            recall_safe: Default::default(),
+            undo: Default::default(),
+            redo: Default::default(),
         };
         let mut b = a.clone();
         let control = MidiControl { device: "Pad".into(), channel: 1, cc: 7 };

@@ -1951,3 +1951,44 @@ fn engine_settings_are_kept_and_offer_the_restart_that_applies_them() {
         matches!(c.call(Command::Status), Ok(Response::Status(s)) if s.block == 128)
     });
 }
+
+#[test]
+fn a_route_is_undone_and_redone_and_a_safe_channel_survives_a_scene() {
+    let d = EngineDir::new("undo");
+    let _engine = Engine::spawn(&d);
+    let mut c = client(&d);
+    let (i, o) = add_vasio(&mut c, 1);
+    let mut h = harness_fast(app_for(&d));
+    let cell = "VASIO A in 1 → VASIO A out 2";
+    pump_until(&mut h, "the grid", LONG, |h| h.query_by_role_and_label(Role::Button, cell).is_some());
+    let routed = |c: &mut confluence_client::Client| engine_points(c).contains(&(i, o + 1));
+    h.get_by_role_and_label(Role::Button, cell).click();
+    settle(&mut h);
+    h.key_press(eframe::egui::Key::Space);
+    pump_until(&mut h, "the route", LONG, |_| routed(&mut c));
+    let undone = |h: &egui_kittest::Harness<'static, confluence_app::app::ConfluenceApp>| {
+        let s = h.state().state().unwrap();
+        (s.undo.is_some(), s.redo.is_some())
+    };
+    pump_until(&mut h, "something to undo", LONG, |h| undone(h) == (true, false));
+    h.key_press_modifiers(eframe::egui::Modifiers::COMMAND, eframe::egui::Key::Z);
+    pump_until(&mut h, "the route undone", LONG, |h| !routed(&mut c) && undone(h).1);
+    h.get_by_label("Redo").click();
+    pump_until(&mut h, "the route redone", LONG, |h| routed(&mut c) && undone(h) == (true, false));
+
+    // A scene without the route takes it away, unless its channel is safe.
+    let empty = confluence_api::Scene { name: "Bare".into(), morph_ms: 0, points: vec![], params: vec![] };
+    c.call(Command::PutFullScene { scene: empty }).unwrap();
+    pump_until(&mut h, "the channel", LONG, |h| h.query_by_label("VASIO A out 2").is_some());
+    h.get_by_label("VASIO A out 2").click_secondary();
+    pump_until(&mut h, "its menu", LONG, |h| h.query_by_label("Safe from scenes").is_some());
+    settle(&mut h);
+    h.get_by_label("Safe from scenes").click();
+    pump_until(&mut h, "the safe channel", LONG, |h| h.state().state().unwrap().recall_safe.outputs == [o + 1]);
+    c.call(Command::RecallScene { name: "Bare".into() }).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(routed(&mut c), "safe");
+    c.call(Command::SetRecallSafe { safe: Default::default() }).unwrap();
+    c.call(Command::RecallScene { name: "Bare".into() }).unwrap();
+    pump_until(&mut h, "the route gone", LONG, |_| !routed(&mut c));
+}

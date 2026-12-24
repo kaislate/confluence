@@ -27,7 +27,8 @@ fn ms(seconds: f32) -> u32 {
     ((seconds.clamp(0.0, MAX_MORPH_MS as f32 / 1000.0)) * 1000.0).round() as u32
 }
 
-/// Draws the rail; returns what the user asked for.
+/// Draws the rail; returns what the user asked for. `scoped`: the engine knows
+/// scenes that restore routes.
 pub fn show(
     ui: &mut egui::Ui,
     state: &State,
@@ -35,7 +36,9 @@ pub fn show(
     skin: &GearSkin,
     motion: &mut Motion,
     editable: bool,
+    scoped: bool,
 ) -> Vec<Edit> {
+    let routes = scoped.then_some(&state.scene_routes);
     let mut edits = Vec::new();
     ui.add_enabled_ui(editable, |ui| {
         ui.horizontal(|ui| {
@@ -95,6 +98,16 @@ pub fn show(
                             edits.push(Edit::SetSceneMorph { name: s.name.clone(), morph_ms: ms(secs) });
                         }
                     });
+                    // An engine that cannot say how a scene recalls is not asked.
+                    if let Some(routes) = routes {
+                        let mut restore = routes.contains(&s.name);
+                        let hint = "Recalling it also makes the routes it holds and removes the others. \
+                                    Off: it only sets routes that are there.";
+                        if ui.checkbox(&mut restore, "Restores routes").on_hover_text(hint).changed() {
+                            edits.push(Edit::SetSceneRoutes { name: s.name.clone(), restore });
+                            ui.close();
+                        }
+                    }
                     if ui.button("Delete").clicked() {
                         edits.push(Edit::DeleteScene { name: s.name.clone() });
                         ui.close();
@@ -190,6 +203,10 @@ mod tests {
             scriptlet_chain: Vec::new(),
             tail: Default::default(),
             soundboard: Default::default(),
+            scene_routes: Default::default(),
+            recall_safe: Default::default(),
+            undo: Default::default(),
+            redo: Default::default(),
         }
     }
 
@@ -198,7 +215,7 @@ mod tests {
         Harness::new_ui_state(
             move |ui, (bar, edits, motion): &mut (SceneBar, Vec<Edit>, Motion)| {
                 motion.begin_frame(ui.ctx());
-                edits.extend(show(ui, &st, bar, &skin, motion, true));
+                edits.extend(show(ui, &st, bar, &skin, motion, true, true));
                 motion.end_frame(ui.ctx());
             },
             (SceneBar::default(), Vec::new(), Motion::default()),
@@ -246,6 +263,19 @@ mod tests {
         h.get_by_label("Update with the current mix").click();
         h.run();
         assert_eq!(h.state().1[1], Edit::SaveScene { name: "Chorus".into(), morph_ms: 1500 });
+    }
+
+    #[test]
+    fn a_scenes_menu_says_whether_it_restores_routes() {
+        let mut st = state(None, false);
+        st.scene_routes = vec!["Verse".into()];
+        let mut h = harness(st);
+        h.run();
+        h.get_by_label("Scene Verse").click_secondary();
+        h.run();
+        h.get_by_label("Restores routes").click();
+        h.run();
+        assert_eq!(h.state().1, vec![Edit::SetSceneRoutes { name: "Verse".into(), restore: false }]);
     }
 
     #[test]
