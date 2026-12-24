@@ -30,6 +30,7 @@ pub mod plugins;
 pub mod prefs;
 pub mod rack;
 pub mod rack_view;
+pub mod river;
 pub mod running_apps;
 pub mod scenes;
 pub mod scriptlets;

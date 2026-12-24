@@ -94,6 +94,53 @@ fn the_desk_in_pictures() {
     settle(&mut h);
     h.snapshot("matrix-live");
     let _errors = h.take_snapshot_results().into_inner();
+    // The river: a clip through a bus to two devices, a resting pair, a muted
+    // route, in every finish. Then one end selected, which parts its ribbon.
+    let _ = c.call(Command::AddDevice { kind: DeviceKind::Vasio, name: "2:8x8".into() });
+    let _ = c.call(Command::AddBus { name: "Echoes".into(), channels: 2, first_input: None, first_output: None });
+    let all = slots(&mut c);
+    let named = |n: &str| all.iter().find(|x| x.name == n).unwrap().clone();
+    let (a, b, bus) = (named("VASIO A"), named("VASIO B"), named("Echoes"));
+    let mut route = |input: u32, output: u32, gain_db: f32, mute: bool| {
+        let _ = c.call(Command::SetPoint { input, output, gain_db, mute, invert: false });
+    };
+    for k in 0..2 {
+        route(left + k, bus.first_output + k, -4.0, false);
+        route(bus.first_input + k, b.first_output + k, 0.0, false);
+        route(bus.first_input + k, a.first_output + k, -14.0, false);
+        route(left + k, b.first_output + 4 + k, 3.0, false);
+    }
+    for k in 0..8 {
+        route(b.first_input + k, b.first_output + k, 0.0, false);
+    }
+    route(b.first_input, bus.first_output, 0.0, true);
+    let mut pad = state.soundboard.pads[0].clone();
+    pad.mode = confluence_api::PlayMode::Loop;
+    let _ = c.call(Command::EditSoundPad { pad: Box::new(pad.clone()) });
+    let _ = c.call(Command::PlaySoundClip { id: pad.id });
+    for (finish, tag) in [
+        (Finish::Graphite, "graphite"),
+        (Finish::Silver, "silver"),
+        (Finish::Candy, "candy"),
+        (Finish::Broadcast, "broadcast"),
+    ] {
+        let mut app = app_for(&d);
+        app.set_finish(finish);
+        let mut h = harness_sized(app, 1500.0, 900.0);
+        pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+        h.get_by_label("Flow").click();
+        settle(&mut h);
+        pump_until(&mut h, "signal", LONG, |h| h.state().river_flowing());
+        settle(&mut h);
+        h.snapshot(format!("flow-live-{tag}"));
+        if finish == Finish::Graphite {
+            h.get_by_label("Flow output VASIO B").click();
+            settle(&mut h);
+            settle(&mut h);
+            h.snapshot("flow-selected");
+        }
+        let _errors = h.take_snapshot_results().into_inner();
+    }
     // The palette over the matrix, and a zone selected.
     let mut h = harness_sized(app_for(&d), 1100.0, 700.0);
     pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());

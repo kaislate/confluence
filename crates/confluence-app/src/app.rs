@@ -1139,6 +1139,11 @@ impl ConfluenceApp {
         self.grid_state.offset
     }
 
+    /// Light travels on the Flow screen (for tests).
+    pub fn river_flowing(&self) -> bool {
+        self.flow_state.flowing()
+    }
+
     /// How many times the minimap has built its route dots (for tests).
     pub fn minimap_builds(&self) -> usize {
         self.grid_state.mini_dots.builds
@@ -1213,10 +1218,13 @@ impl ConfluenceApp {
                     );
                     return Vec::new();
                 };
+                // Levels from an engine that has gone quiet are old: nothing
+                // may seem to flow.
+                let heard = editable && view.last_event.is_some_and(|t| t.elapsed() < QUIET);
                 let views = crate::flow::Views {
                     state,
                     health: &view.health,
-                    meters: view.meters.as_ref(),
+                    meters: view.meters.as_ref().filter(|_| heard),
                     palette: &palette,
                     selection,
                 };

@@ -7,15 +7,20 @@
 use std::collections::HashMap;
 
 use confluence_api::{
-    byte_db, ClockRole, MeterFrame, PluginStatus, PosId, PositionState, PositionStatus, SlotHealth, SlotState, State,
+    byte_db, ClockRole, MeterFrame, PluginStatus, PointState, PosId, PositionState, PositionStatus, SlotHealth,
+    SlotState, State,
 };
-use eframe::egui::{self, Align2, Color32, Id, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2, WidgetInfo, WidgetType};
+use eframe::egui::{
+    self, epaint::Mesh, Align2, Color32, Id, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2, WidgetInfo, WidgetType,
+};
 
 use crate::commands::Edit;
 use crate::gear::motion::{Curve, Motion, ENTER};
 use crate::gear::paint;
 use crate::gear::skins::{self, GearSkin, AMBER, GREEN, RED};
+use crate::grid_view;
 use crate::matrix::{point_label, Selection, CELL_DEFAULT};
+use crate::river::{self, Course, Current};
 
 // ---------------------------------------------------------------------------
 // The graph, derived from State
@@ -76,6 +81,18 @@ pub struct Edge {
     pub gain_db: f32,
     pub mute: bool,
     pub invert: bool,
+}
+
+impl Edge {
+    fn point(&self) -> PointState {
+        PointState {
+            input: self.input,
+            output: self.output,
+            gain_db: self.gain_db,
+            mute: self.mute,
+            invert: self.invert,
+        }
+    }
 }
 
 /// The whole picture: three columns and the routes between them.
@@ -263,6 +280,12 @@ pub fn peak_db(meters: Option<&MeterFrame>, input: bool, channel: u32) -> Option
     let (first, list) = if input { (m.first_input, &m.inputs) } else { (m.first_output, &m.outputs) };
     let level = channel.checked_sub(first).and_then(|i| list.get(i as usize))?;
     Some(byte_db(level[0]))
+}
+
+/// An input channel's meter byte, 0 without one.
+fn input_byte(meters: Option<&MeterFrame>, channel: u32) -> u8 {
+    let level = |m: &MeterFrame| Some(m.inputs.get(channel.checked_sub(m.first_input)? as usize)?[0]);
+    meters.and_then(level).unwrap_or(0)
 }
 
 /// Whether a channel's clip indicator is latched.
@@ -686,10 +709,29 @@ pub enum FlowAction {
 pub struct ScreenState {
     /// The channel a drag started on: (input side, channel).
     pub drag: Option<(bool, u32)>,
+    /// The two devices whose ribbon the pointer has opened into its routes.
+    open: Option<(u32, u32)>,
+    /// Each sounding route's shown level (it falls gently).
+    levels: HashMap<(u32, u32), f32>,
+    /// How far the light has come between two devices with signal.
+    phases: HashMap<(u32, u32), f32>,
+    /// When the currents last moved (seconds).
+    moved_at: f64,
+}
+
+impl ScreenState {
+    /// True while light travels on the screen (for tests).
+    pub fn flowing(&self) -> bool {
+        !self.phases.is_empty()
+    }
 }
 
 const NODE_W: f32 = 196.0;
+/// Between two columns: at least, and at most on a wide window.
 const COL_GAP: f32 = 96.0;
+const COL_GAP_MAX: f32 = 240.0;
+/// Where the ports' lines have joined a merged ribbon.
+const DELTA: f32 = 26.0;
 const HEADER_H: f32 = 38.0;
 const PORT_H: f32 = 19.0;
 const PAD: f32 = 6.0;
@@ -717,29 +759,6 @@ struct Anchor {
     y: f32,
     node: Rect,
     slot: u32,
-}
-
-/// Samples a cubic curve between a source and a target point.
-fn curve(from: Pos2, to: Pos2) -> Vec<Pos2> {
-    let dx = (to.x - from.x).abs().max(60.0);
-    let (c1, c2) = if (to.x - from.x).abs() < 1.0 {
-        (from + Vec2::new(80.0, 0.0), to + Vec2::new(80.0, 0.0))
-    } else {
-        let dir = if to.x >= from.x { 1.0 } else { -1.0 };
-        (from + Vec2::new(dir * dx * 0.45, 0.0), to - Vec2::new(dir * dx * 0.45, 0.0))
-    };
-    let a = from.to_vec2();
-    let b = c1.to_vec2();
-    let c = c2.to_vec2();
-    let d = to.to_vec2();
-    (0..=24)
-        .map(|i| {
-            let t = i as f32 / 24.0;
-            let u = 1.0 - t;
-            let q = a * (u * u * u) + b * (3.0 * u * u * t) + c * (3.0 * u * t * t) + d * (t * t * t);
-            Pos2::new(q.x, q.y)
-        })
-        .collect()
 }
 
 /// The screen's header: an etched title and its one-line explanation.
@@ -830,7 +849,7 @@ pub fn show(
         .id_salt("flow-graph")
         .max_height(graph_h)
         .auto_shrink([false, false])
-        .show(ui, |ui| graph(ui, v, skin, st, editable, &mut actions));
+        .show(ui, |ui| graph(ui, v, skin, st, motion, editable, &mut actions));
     ui.add_space(10.0);
     let w = ui.available_width();
     let gap = 14.0;
@@ -867,6 +886,7 @@ fn graph(
     v: &Views,
     skin: &GearSkin,
     st: &mut ScreenState,
+    motion: &mut Motion,
     editable: bool,
     actions: &mut Vec<FlowAction>,
 ) {
@@ -875,14 +895,16 @@ fn graph(
     let col_h =
         |nodes: &[Node]| nodes.iter().map(node_height).sum::<f32>() + NODE_GAP * nodes.len().saturating_sub(1) as f32;
     let body_h = cols.iter().map(|c| col_h(c)).fold(0.0, f32::max).max(140.0);
-    let width = 3.0 * NODE_W + 2.0 * COL_GAP + 24.0;
+    // A wide window gives the currents the room.
+    let gap = ((ui.available_width() - 3.0 * NODE_W - 24.0) / 2.0).clamp(COL_GAP, COL_GAP_MAX);
+    let width = 3.0 * NODE_W + 2.0 * gap + 24.0;
     let (canvas, _) = ui.allocate_exact_size(Vec2::new(width, body_h + 16.0), Sense::hover());
 
     // Place every node; a node's ports follow at fixed rows.
     let mut placed: Vec<(&Node, Rect)> = Vec::new();
     for (ci, nodes) in cols.iter().enumerate() {
         let mut y = canvas.top() + 8.0;
-        let x = canvas.left() + 12.0 + ci as f32 * (NODE_W + COL_GAP);
+        let x = canvas.left() + 12.0 + ci as f32 * (NODE_W + gap);
         for n in nodes.iter() {
             let h = node_height(n);
             placed.push((n, Rect::from_min_size(Pos2::new(x, y), Vec2::new(NODE_W, h))));
@@ -901,65 +923,8 @@ fn graph(
         }
     }
 
-    // Routes: geometry first, then interactions, then the lines themselves
-    // (highlighted ones last, over the rest).
-    struct Drawn {
-        pts: Vec<Pos2>,
-        highlight: bool,
-        hover: bool,
-        mute: bool,
-        color: Color32,
-    }
-    let mut drawn: Vec<Drawn> = Vec::new();
-    for e in &f.edges {
-        let (Some(s), Some(t)) = (anchors.get(&(true, e.input)), anchors.get(&(false, e.output))) else {
-            continue;
-        };
-        let from = Pos2::new(s.node.right(), s.y);
-        let to = Pos2::new(t.node.left(), t.y);
-        let pts = curve(from, to);
-        let mid = pts[pts.len() / 2];
-        let resp = ui.interact(
-            Rect::from_center_size(mid, Vec2::new(30.0, 16.0)),
-            Id::new(("flow-edge", e.input, e.output)),
-            Sense::click(),
-        );
-        let label = point_label(&v.state.slots, e.input, e.output);
-        let what = format!(
-            "{label} route \u{b7} {:.1} dB{}{}",
-            e.gain_db,
-            if e.mute { " \u{b7} muted" } else { "" },
-            if e.invert { " \u{b7} inverted" } else { "" }
-        );
-        resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &what));
-        if resp.clicked() {
-            actions.push(FlowAction::Select(Selection::Cell { input: e.input, output: e.output }));
-        }
-        drawn.push(Drawn {
-            pts,
-            highlight: edge_on_path(v.state, &v.selection, e.input, e.output),
-            hover: resp.hovered(),
-            mute: e.mute,
-            color: slot_color(v, s.slot),
-        });
-    }
-    for pass in [false, true] {
-        for d in drawn.iter().filter(|d| d.highlight == pass) {
-            let stroke = if d.highlight {
-                Stroke::new(2.4, skin.accent)
-            } else if d.hover {
-                Stroke::new(2.0, paint::alpha(d.color, 0.95))
-            } else if d.mute {
-                Stroke::new(1.1, paint::alpha(d.color, 0.16))
-            } else {
-                Stroke::new(1.1, paint::alpha(d.color, 0.45))
-            };
-            if d.highlight {
-                ui.painter().add(egui::Shape::line(d.pts.clone(), Stroke::new(6.0, paint::alpha(skin.accent, 0.16))));
-            }
-            ui.painter().add(egui::Shape::line(d.pts.clone(), stroke));
-        }
-    }
+    let cards: Vec<Rect> = placed.iter().map(|(_, r)| *r).collect();
+    currents(ui, v, skin, st, motion, &f.edges, &anchors, &cards, canvas, actions);
 
     // The nodes and their ports.
     for (n, r) in &placed {
@@ -1004,6 +969,337 @@ fn graph(
             0.0,
             0.55,
         );
+    }
+}
+
+/// One route as drawn this frame.
+struct Strand<'a> {
+    edge: &'a Edge,
+    level: f32,
+    on_path: bool,
+    /// Its ports' heights: at the source, at the destination.
+    y: (f32, f32),
+}
+
+/// The ribbon between two devices: its routes, and how far it is open (0:
+/// merged, 1: each route on its own).
+struct Ribbon<'a> {
+    key: (u32, u32),
+    /// The source's right edge and the destination's left edge.
+    x: (f32, f32),
+    strands: Vec<Strand<'a>>,
+    /// Where the merged ribbon runs, clear of the ports.
+    merged: Course,
+    width: f32,
+    open: f32,
+}
+
+impl Ribbon<'_> {
+    fn center(&self) -> (f32, f32) {
+        let n = self.strands.len().max(1) as f32;
+        let (a, b) = self.strands.iter().fold((0.0, 0.0), |(a, b), s| (a + s.y.0, b + s.y.1));
+        (a / n, b / n)
+    }
+
+    /// Each route's own course, as far apart as the ribbon is open.
+    fn courses(&self, steps: usize) -> Vec<Course> {
+        let (ca, cb) = self.center();
+        let at = |c: f32, y: f32| c + (y - c) * self.open;
+        let ends = |s: &Strand| (Pos2::new(self.x.0, at(ca, s.y.0)), Pos2::new(self.x.1, at(cb, s.y.1)));
+        self.strands
+            .iter()
+            .map(|s| {
+                let (from, to) = ends(s);
+                Course::new(from, to, steps)
+            })
+            .collect()
+    }
+}
+
+/// The routes: how loud each is, which share a ribbon, what the pointer is
+/// on, and the light on them. Movement is only ever signal.
+#[allow(clippy::too_many_arguments)]
+fn currents(
+    ui: &mut egui::Ui,
+    v: &Views,
+    skin: &GearSkin,
+    st: &mut ScreenState,
+    motion: &mut Motion,
+    edges: &[Edge],
+    anchors: &HashMap<(bool, u32), Anchor>,
+    cards: &[Rect],
+    canvas: Rect,
+    actions: &mut Vec<FlowAction>,
+) {
+    let dt = ((motion.now() - st.moved_at) as f32).clamp(0.0, 0.05);
+    st.moved_at = motion.now();
+    let reduce = motion.reduce;
+    // Fewer bends each when there are very many.
+    let steps = if edges.len() > 300 { 16 } else { 28 };
+
+    // How loud each route is. Reduced motion shows the level itself.
+    let mut levels = HashMap::new();
+    let mut strands: Vec<(Strand, &Anchor, &Anchor)> = Vec::with_capacity(edges.len());
+    for e in edges {
+        let (Some(s), Some(t)) = (anchors.get(&(true, e.input)), anchors.get(&(false, e.output))) else {
+            continue;
+        };
+        let heard = grid_view::route_level(input_byte(v.meters, e.input), &e.point());
+        let shown = st.levels.get(&(e.input, e.output)).copied().unwrap_or(0.0);
+        let level = if reduce || e.mute { heard } else { river::ease(shown, heard, dt) };
+        if level > 0.0 {
+            levels.insert((e.input, e.output), level);
+        }
+        let on_path = edge_on_path(v.state, &v.selection, e.input, e.output);
+        strands.push((Strand { edge: e, level, on_path, y: (s.y, t.y) }, s, t));
+    }
+    st.levels = levels;
+
+    // Which are open: one with a route or an end selected, one under the
+    // pointer, one with a focused route.
+    let pointer = ui.input(|i| i.pointer.hover_pos()).filter(|p| {
+        st.drag.is_none() && ui.rect_contains_pointer(canvas) && !cards.iter().any(|r| r.expand(5.0).contains(*p))
+    });
+    let edge_id = |e: &Edge| Id::new(("flow-edge", e.input, e.output));
+    let focused = ui.memory(|m| m.focused());
+    let pairs = river::merge(strands.iter().map(|(_, s, t)| (s.slot, t.slot)));
+    let mut drawn: Vec<Option<(Strand, &Anchor, &Anchor)>> = strands.into_iter().map(Some).collect();
+    let mut ribbons: Vec<Ribbon> = Vec::with_capacity(pairs.len());
+    for p in pairs {
+        let mut x = (0.0, 0.0);
+        let mut own = Vec::with_capacity(p.routes.len());
+        for (s, from, to) in p.routes.iter().filter_map(|i| drawn[*i].take()) {
+            x = (from.node.right(), to.node.left());
+            own.push(s);
+        }
+        let mut r = Ribbon {
+            key: (p.from, p.to),
+            x,
+            width: river::merged_width(
+                own.iter().filter(|s| s.level > 0.0).map(|s| river::strand_width(s.edge.gain_db, s.level)),
+            ),
+            strands: own,
+            merged: Course { bends: Vec::new() },
+            open: 1.0,
+        };
+        if r.strands.len() > 1 {
+            let (a, b) = r.center();
+            r.merged = Course::new(Pos2::new(x.0 + DELTA, a), Pos2::new(x.1 - DELTA, b), steps);
+        }
+        ribbons.push(r);
+    }
+    // Where the pointer opened one it stays open while among its strands.
+    let still = st.open.take().filter(|key| {
+        let r = ribbons.iter().find(|r| r.key == *key);
+        r.zip(pointer).is_some_and(|(r, p)| river::among(&r.courses(steps).iter().collect::<Vec<_>>(), p))
+    });
+    st.open = still.or_else(|| {
+        let p = pointer?;
+        let near = ribbons.iter().filter(|r| r.strands.len() > 1).map(|r| (r, r.merged.distance(p)));
+        let hit = near.filter(|(r, d)| *d <= r.width / 2.0 + 5.0).min_by(|a, b| a.1.total_cmp(&b.1));
+        hit.map(|(r, _)| r.key)
+    });
+    for r in ribbons.iter_mut().filter(|r| r.strands.len() > 1) {
+        let open = st.open == Some(r.key)
+            || r.strands.iter().any(|s| s.on_path || focused.is_some_and(|id| id == edge_id(s.edge)));
+        r.open = motion.tween(Id::new(("flow-open", r.key)), if open { 1.0 } else { 0.0 }, Curve::Enter, 0.16);
+    }
+    let courses: Vec<Vec<Course>> =
+        ribbons.iter().map(|r| if r.open > 0.0 { r.courses(steps) } else { Vec::new() }).collect();
+
+    // The route under the pointer, among those on their own.
+    let near = pointer.and_then(|p| {
+        let all = ribbons.iter().zip(&courses).enumerate().flat_map(|(i, (r, cs))| {
+            r.strands.iter().zip(cs).enumerate().map(move |(k, (s, c))| {
+                let reach = river::strand_width(s.edge.gain_db, s.level) / 2.0 + 5.0;
+                ((i, k), c.distance(p) - reach)
+            })
+        });
+        all.filter(|(_, d)| *d <= 0.0).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(at, _)| at)
+    });
+    // Every route stays a button at its middle, merged or not; the one under
+    // the pointer takes the click wherever on it that is. It goes last, over
+    // the others.
+    let mut hovered = near;
+    let order = ribbons.iter().enumerate().flat_map(|(i, r)| (0..r.strands.len()).map(move |k| (i, k)));
+    for (i, k) in order.filter(|at| Some(*at) != near).chain(near) {
+        let (r, s) = (&ribbons[i], &ribbons[i].strands[k]);
+        let mid = Pos2::new((r.x.0 + r.x.1) / 2.0, (s.y.0 + s.y.1) / 2.0);
+        let hit = match pointer.filter(|_| near == Some((i, k))) {
+            Some(p) => Rect::from_center_size(p, Vec2::splat(12.0)),
+            None => Rect::from_center_size(mid, Vec2::new(30.0, 16.0)),
+        };
+        let e = s.edge;
+        let resp = ui.interact(hit, edge_id(e), Sense::click());
+        resp.widget_info(|| {
+            let what = format!(
+                "{} route \u{b7} {:.1} dB{}{}",
+                point_label(&v.state.slots, e.input, e.output),
+                e.gain_db,
+                if e.mute { " \u{b7} muted" } else { "" },
+                if e.invert { " \u{b7} inverted" } else { "" }
+            );
+            WidgetInfo::labeled(WidgetType::Button, true, what)
+        });
+        if resp.clicked() {
+            actions.push(FlowAction::Select(Selection::Cell { input: e.input, output: e.output }));
+        }
+        if resp.hovered() || resp.has_focus() {
+            hovered = hovered.or(Some((i, k)));
+            if resp.hovered() && r.strands.len() > 1 && st.open.is_none() {
+                st.open = Some(r.key);
+                motion.wake();
+            }
+        }
+    }
+
+    // The light. It travels only where signal passes and can be seen.
+    let clip = ui.clip_rect().expand(20.0);
+    let mut phases = HashMap::new();
+    let mut under = Mesh::default();
+    let mut over = Mesh::default();
+    let palette: HashMap<u32, Color32> = ribbons.iter().map(|r| (r.key.0, slot_color(v, r.key.0))).collect();
+    for (i, (r, cs)) in ribbons.iter().zip(&courses).enumerate() {
+        let level = r.strands.iter().map(|s| s.level).fold(0.0, f32::max);
+        let seen = if cs.is_empty() {
+            clip.intersects(r.merged.bounds())
+        } else {
+            cs.iter().any(|c| clip.intersects(c.bounds()))
+        };
+        if !seen {
+            continue;
+        }
+        let phase = (level > 0.0 && !reduce).then(|| {
+            let from = st.phases.get(&r.key).copied().unwrap_or(0.0);
+            (from + river::speed(level) * dt).rem_euclid(river::WAVE)
+        });
+        if let Some(ph) = phase {
+            phases.insert(r.key, ph);
+        }
+        let colour = palette[&r.key.0];
+        if cs.is_empty() {
+            merged_ribbon(&mut under, r, colour, level, phase, skin);
+            continue;
+        }
+        for (k, (s, c)) in r.strands.iter().zip(cs).enumerate() {
+            let hover = hovered == Some((i, k));
+            let mesh = if s.on_path || hover { &mut over } else { &mut under };
+            strand(mesh, s, c, colour, phase, hover, skin);
+        }
+    }
+    st.phases = phases;
+    if st.flowing() {
+        motion.wake();
+    }
+    for mesh in [under, over].into_iter().filter(|m| !m.is_empty()) {
+        ui.painter().add(egui::Shape::mesh(mesh));
+    }
+    // How many routes a merged ribbon stands for, where there is room to say so.
+    let merged: Vec<&Ribbon> = ribbons.iter().filter(|r| r.strands.len() > 1 && r.open <= 0.0).collect();
+    let mut taken: Vec<Rect> = cards.to_vec();
+    for r in &merged {
+        let free = |at: &Rect| {
+            let on = |c: &Course, reach: f32| c.bends.iter().any(|b| at.expand(reach).contains(b.at));
+            let crossed = || {
+                merged.iter().any(|o| o.key != r.key && on(&o.merged, o.width / 2.0))
+                    || courses.iter().flatten().any(|c| on(c, 2.0))
+            };
+            // Among very many there is no clear water, and looking for it costs.
+            clip.contains_rect(*at) && !taken.iter().any(|t| t.intersects(*at)) && (edges.len() > 300 || !crossed())
+        };
+        let Some(at) = label_spots(&r.merged, r.width).find(free) else { continue };
+        taken.push(at);
+        let text = format!("{} routes", r.strands.len());
+        let font = paint::font(ui.ctx(), "label", 9.5);
+        ui.painter().text(at.center(), Align2::CENTER_CENTER, text, font, skin.text(skin.ground_ink, 0.7));
+    }
+}
+
+/// Where a ribbon's label may go, best first: beside it, near its middle.
+fn label_spots(c: &Course, width: f32) -> impl Iterator<Item = Rect> + '_ {
+    const HALF: Vec2 = Vec2::new(21.0, 6.0);
+    [0.5, 0.4, 0.6, 0.3, 0.7, 0.2, 0.8].into_iter().flat_map(move |t| {
+        let b = c.bends[((c.bends.len() - 1) as f32 * t) as usize];
+        let up = if b.normal.y > 0.0 { -b.normal } else { b.normal };
+        let off = width / 2.0 + 4.0 + HALF.x * up.x.abs() + HALF.y * up.y.abs();
+        [up, -up].map(|side| Rect::from_center_size(b.at + side * off, HALF * 2.0))
+    })
+}
+
+/// A resting route's colour: its device's, quiet, and grey when muted.
+fn rest_colour(colour: Color32, muted: bool, skin: &GearSkin) -> Color32 {
+    let deep = if skin.light() { skins::shift(colour, -0.35) } else { colour };
+    if muted {
+        paint::alpha(skins::desaturate(deep, 0.85), if skin.light() { 0.7 } else { 0.5 })
+    } else {
+        paint::alpha(deep, if skin.light() { 0.75 } else { 0.55 })
+    }
+}
+
+/// Several routes as one: each port's line joins the ribbon.
+fn merged_ribbon(mesh: &mut Mesh, r: &Ribbon, colour: Color32, level: f32, phase: Option<f32>, skin: &GearSkin) {
+    let muted = r.strands.iter().all(|s| s.edge.mute);
+    let rest = rest_colour(colour, muted, skin);
+    let (a, b) = r.center();
+    // Loudest line per port: a port feeding ten routes has one line.
+    let mut ports: HashMap<(bool, u32), (f32, f32)> = HashMap::new();
+    for s in &r.strands {
+        for (key, y) in [((true, s.edge.input), s.y.0), ((false, s.edge.output), s.y.1)] {
+            let w = river::strand_width(s.edge.gain_db, s.level);
+            let e = ports.entry(key).or_insert((y, w));
+            e.1 = e.1.max(w);
+        }
+    }
+    let mut mouth: f32 = 3.0;
+    for ((source, _), (y, w)) in ports {
+        let c = if source {
+            Course::new(Pos2::new(r.x.0, y), Pos2::new(r.x.0 + DELTA, a), 8)
+        } else {
+            Course::new(Pos2::new(r.x.1 - DELTA, b), Pos2::new(r.x.1, y), 8)
+        };
+        let live = w > river::REST;
+        let tint = if live { paint::alpha(colour, 0.45 + 0.3 * level) } else { rest };
+        let wide = if live { (w * 0.35).max(1.6) } else { river::REST };
+        mouth = mouth.max(wide * 1.3);
+        river::line(mesh, &c, wide, tint);
+    }
+    if level > 0.0 {
+        river::current(
+            mesh,
+            &r.merged,
+            &Current { width: r.width, level, phase, colour, mouth: Some(mouth), light: skin.light() },
+        );
+    } else if muted {
+        river::dashes(mesh, &r.merged, 1.4, rest);
+    } else {
+        // A few still routes are a slightly fuller line than one.
+        river::line(mesh, &r.merged, river::REST + 0.6, rest);
+    }
+}
+
+/// One route on its own.
+fn strand(mesh: &mut Mesh, s: &Strand, c: &Course, colour: Color32, phase: Option<f32>, hover: bool, skin: &GearSkin) {
+    let live = s.level > 0.0;
+    let width = river::strand_width(s.edge.gain_db, s.level);
+    if s.on_path {
+        // The selected path keeps its colour and gets the accent's casing.
+        let casing = if live { width + 3.0 } else { 2.4 };
+        river::line(mesh, c, casing + 6.0, paint::alpha(skin.accent, 0.16));
+        river::line(mesh, c, casing, paint::alpha(skin.accent, if s.edge.mute { 0.45 } else { 0.95 }));
+    } else if hover {
+        river::line(mesh, c, width + 5.0, paint::alpha(skin.ground_ink, 0.22));
+    }
+    if live {
+        // On the casing the stream would mix with the accent: a bed first.
+        if s.on_path {
+            river::line(mesh, c, width + 0.5, skin.ground);
+        }
+        river::current(mesh, c, &Current { width, level: s.level, phase, colour, mouth: None, light: skin.light() });
+    } else if s.edge.mute {
+        let ink = if s.on_path { skin.ground } else { rest_colour(colour, true, skin) };
+        river::dashes(mesh, c, 1.6, ink);
+    } else if !s.on_path {
+        river::line(mesh, c, if hover { 1.8 } else { river::REST }, rest_colour(colour, false, skin));
     }
 }
 
@@ -1339,7 +1635,7 @@ fn ranked_panel(ui: &mut egui::Ui, v: &Views, skin: &GearSkin, actions: &mut Vec
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use confluence_api::{BusRef, DeviceInfo, EngineStatus, PointState, SceneInfo};
+    use confluence_api::{BusRef, DeviceInfo, EngineStatus, SceneInfo};
 
     fn slot(id: u32, name: &str, first_in: u32, ins: u32, first_out: u32, outs: u32) -> SlotState {
         SlotState {
@@ -1590,5 +1886,181 @@ pub(crate) mod tests {
             Some(Edit::SetPoint { input: 0, output: 1, gain_db: -6.0, mute: true, invert: true })
         );
         let _ = BusRef::Id(1);
+    }
+
+    // The river, drawn headlessly.
+
+    struct Desk {
+        ctx: egui::Context,
+        st: ScreenState,
+        motion: Motion,
+        time: f64,
+    }
+
+    impl Desk {
+        fn new() -> Desk {
+            let ctx = egui::Context::default();
+            crate::gear::install_fonts(&ctx);
+            let mut d = Desk { ctx, st: ScreenState::default(), motion: Motion::default(), time: 0.0 };
+            // The screen's own reveal is over before anything is looked at.
+            let nothing = state(vec![], vec![], vec![]);
+            for _ in 0..40 {
+                d.frame(&views(&nothing, &[], None), vec![]);
+            }
+            d
+        }
+
+        fn frame(&mut self, v: &Views, events: Vec<egui::Event>) -> (egui::FullOutput, Vec<FlowAction>) {
+            self.time += 1.0 / 60.0;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 900.0))),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let mut actions = Vec::new();
+            let mut out = self.ctx.clone().run_ui(input, |ui| {
+                self.motion.begin_frame(ui.ctx());
+                let skin = GearSkin::preset(skins::Finish::Graphite);
+                actions = show(ui, v, &skin, &mut self.st, &mut self.motion, true);
+            });
+            out.textures_delta.clear(); // there is no painter to give them to
+            (out, actions)
+        }
+
+        fn frames(&mut self, v: &Views, n: usize) {
+            for _ in 0..n {
+                self.frame(v, vec![]);
+            }
+        }
+    }
+
+    fn levels(db: &[f32]) -> MeterFrame {
+        MeterFrame {
+            inputs: db.iter().map(|d| [confluence_api::meter_byte(*d); 2]).collect(),
+            outputs: vec![],
+            first_input: 0,
+            first_output: 0,
+            clipped_in: vec![],
+            clipped_out: vec![],
+        }
+    }
+
+    fn two_devices(points: Vec<PointState>) -> State {
+        state(vec![slot(1, "In", 0, 2, 0, 0), slot(2, "Out", 0, 0, 0, 2)], points, vec![])
+    }
+
+    #[test]
+    fn the_river_asks_for_frames_only_while_signal_passes() {
+        let s = two_devices(vec![point(0, 0), PointState { mute: true, ..point(1, 1) }]);
+        let mut d = Desk::new();
+        d.frames(&views(&s, &[], None), 60); // the new cards have arrived
+        assert!(!d.motion.active() && !d.st.flowing(), "no meters: still");
+        d.frames(&views(&s, &[], Some(&levels(&[f32::NEG_INFINITY, f32::NEG_INFINITY]))), 3);
+        assert!(!d.motion.active(), "silence: still");
+        d.frames(&views(&s, &[], Some(&levels(&[f32::NEG_INFINITY, -6.0]))), 3);
+        assert!(!d.motion.active(), "signal on a muted route only: still");
+        let loud = levels(&[-6.0, -6.0]);
+        d.frames(&views(&s, &[], Some(&loud)), 3);
+        assert!(d.motion.active() && d.st.flowing());
+        let before = d.st.phases[&(1, 2)];
+        d.frames(&views(&s, &[], Some(&loud)), 1);
+        assert_ne!(before, d.st.phases[&(1, 2)], "the light travels");
+        // It falls away and comes to rest.
+        d.frames(&views(&s, &[], Some(&levels(&[f32::NEG_INFINITY; 2]))), 120);
+        assert!(!d.motion.active() && !d.st.flowing() && d.st.levels.is_empty());
+    }
+
+    #[test]
+    fn reduced_motion_shows_the_level_without_travel() {
+        let s = two_devices(vec![point(0, 0)]);
+        let mut d = Desk::new();
+        d.motion.reduce = true;
+        let loud = levels(&[-6.0, -6.0]);
+        d.frames(&views(&s, &[], Some(&loud)), 3);
+        assert!(!d.motion.active() && !d.st.flowing(), "nothing travels, no frames are asked for");
+        assert!(d.st.levels[&(0, 0)] > 0.8, "the level is there");
+        d.frames(&views(&s, &[], Some(&levels(&[-40.0, 0.0]))), 1);
+        assert!((d.st.levels[&(0, 0)] - 1.0 / 3.0).abs() < 0.02, "and lands at once");
+    }
+
+    #[test]
+    fn the_pointer_opens_a_ribbon_and_its_click_selects_a_route() {
+        let s = two_devices(vec![point(0, 0), point(1, 1)]);
+        let mut d = Desk::new();
+        let v = views(&s, &[], None);
+        d.frames(&v, 2);
+        assert_eq!(d.st.open, None);
+        // Midway between the two ports' heights, off the exact middle.
+        let height = |d: &Desk, input, ch: u32| {
+            d.ctx.read_response(Id::new(("flow-port", input, ch))).expect("a port").rect.center().y
+        };
+        let (y0, y1) = (height(&d, true, 0), height(&d, true, 1));
+        let x = d.ctx.read_response(Id::new(("flow-edge", 0u32, 0u32))).expect("the route").rect.center().x;
+        let to = |x, y| vec![egui::Event::PointerMoved(Pos2::new(x, y))];
+        d.frame(&v, to(x + 40.0, (y0 + y1) / 2.0));
+        d.frames(&v, 30);
+        assert_eq!(d.st.open, Some((1, 2)));
+        // On to the second route, well away from its middle; it takes the click there.
+        d.frame(&v, to(x + 80.0, y1));
+        d.frames(&v, 2);
+        assert_eq!(d.st.open, Some((1, 2)), "it stays open among its strands");
+        let click = |pressed| egui::Event::PointerButton {
+            pos: Pos2::new(x + 80.0, y1),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        d.frame(&v, vec![click(true)]);
+        let (_, actions) = d.frame(&v, vec![click(false)]);
+        assert_eq!(actions, [FlowAction::Select(Selection::Cell { input: 1, output: 1 })]);
+        d.frame(&v, to(x, y1 + 200.0));
+        d.frames(&v, 30);
+        assert_eq!(d.st.open, None, "and closes when the pointer leaves");
+    }
+
+    /// A desk of `n` routes: eight devices of 16 in and 16 out.
+    fn big(n: u32) -> State {
+        let slots = (0..8).flat_map(|i| [slot(i + 1, "In", i * 16, 16, 0, 0), slot(i + 11, "Out", 0, 0, i * 16, 16)]);
+        let points = (0..n).map(|k| point((k * 7) % 128, (k * 7 / 128 + k * 5) % 128)).collect();
+        state(slots.collect(), points, vec![])
+    }
+
+    /// What a frame costs with 1,000 sounding routes. Run in release:
+    ///     cargo test --release -p confluence-app --lib river_cost -- --ignored --nocapture
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn river_cost_of_a_thousand_routes() {
+        let m = levels(&[-12.0; 128]);
+        for (what, n, loud, select) in [
+            ("no routes", 0, true, Selection::None),
+            ("1000 silent", 1000, false, Selection::None),
+            ("1000 sounding, merged", 1000, true, Selection::None),
+            ("1000 sounding, all open", 1000, true, Selection::Block { inputs: (0, 128), outputs: (0, 128) }),
+        ] {
+            let s = big(n);
+            let v = Views { selection: select, ..views(&s, &[], loud.then_some(&m)) };
+            let mut d = Desk::new();
+            d.frames(&v, 30);
+            let (mut ui, mut tess, mut verts) = (0.0, 0.0, 0);
+            const N: usize = 100;
+            for _ in 0..N {
+                let t = std::time::Instant::now();
+                let (out, _) = d.frame(&v, vec![]);
+                ui += t.elapsed().as_secs_f64();
+                let t = std::time::Instant::now();
+                let prims = d.ctx.tessellate(out.shapes, 1.0);
+                tess += t.elapsed().as_secs_f64();
+                verts = prims
+                    .iter()
+                    .map(|p| match &p.primitive {
+                        egui::epaint::Primitive::Mesh(m) => m.vertices.len(),
+                        _ => 0,
+                    })
+                    .sum();
+            }
+            let ms = 1000.0 / N as f64;
+            println!("{what}: ui {:.2} ms, tessellate {:.2} ms, {verts} vertices", ui * ms, tess * ms);
+        }
     }
 }
