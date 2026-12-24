@@ -918,7 +918,7 @@ pub fn powered_off(ui: &mut egui::Ui, s: &GearSkin, motion: &mut Motion, ready: 
         b.paint(&p);
     }
     let c = Pos2::new(plate.center().x, plate.top() + 112.0 * u);
-    emblem(&p, c, 74.0 * u, s, 0.10 + glow);
+    emblem(&p, c, 74.0 * u, s, 0.55 + glow);
     let glass = Rect::from_center_size(Pos2::new(c.x, plate.top() + 224.0 * u), Vec2::new(340.0, 44.0) * u);
     paint::oled_well(&p, glass, s);
     let ink = paint::alpha(s.oled, 0.62 + 0.38 * glow);
@@ -950,7 +950,7 @@ pub fn powered_off(ui: &mut egui::Ui, s: &GearSkin, motion: &mut Motion, ready: 
         let face = Material::plastic(paint::mix(s.p2, s.accent, if ready { 0.9 } else { 0.25 }));
         b.lamp(key, radius, 8.0 * u, 6.0 * u, face, s.accent, 0.30 * k, 1.0);
         b.paint(&p);
-        lit::light(ui.ctx(), key.center(), 40.0, s.accent, 0.8 * k, 340.0 * u);
+        lit::light(ui.ctx(), key.center_bottom(), 130.0, s.accent, 0.3 * k, 340.0 * u);
     } else {
         p.rect_filled(key, radius, paint::mix(s.p2, s.accent, if ready { 0.9 } else { 0.25 }));
     }

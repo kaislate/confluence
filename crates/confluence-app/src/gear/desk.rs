@@ -48,11 +48,16 @@ fn header(ui: &mut Ui, title: &str, sense: Sense, open: Option<bool>) -> Respons
     let hot = if open.is_some() { paint::touch(ui.ctx(), &resp).hover } else { 0.0 };
     let mut b = Batch::new();
     b.glow(r, 7.0, 9.0, s.accent, 0.30 * hot);
-    b.pane(r, 7.0, paint::mix(s.p2, s.accent, 0.10 + 0.10 * hot), 0.55 + 0.3 * hot, s.accent, 0.16 + 0.7 * hot, hot);
+    let face = if s.light() { s.p2 } else { paint::mix(s.p2, Color32::BLACK, 0.25) };
+    b.pane(r, 7.0, paint::mix(face, s.accent, 0.10 * hot), 0.80, s.accent, 0.80 * hot, hot);
+    // A jewel at its left end says it is a title.
+    let bar = Rect::from_min_size(r.min + Vec2::new(5.0, 6.0), Vec2::new(3.0, r.height() - 12.0));
+    b.glow(bar, 1.5, 8.0, s.accent, 0.45 + 0.3 * hot);
+    b.lamp(bar, 1.5, 1.0, 1.0, Material::plastic(s.accent), s.accent, 0.7, 1.0);
     b.paint(p);
     lit::light(ui.ctx(), Pos2::new(r.right() - 13.0, r.center().y), 16.0, s.accent, 0.35 * hot, 150.0);
     let ink = s.text(s.ground_ink, 0.78 + 0.22 * hot);
-    let mut x = r.left() + 9.0;
+    let mut x = r.left() + 15.0;
     if let Some(icon) = icon_of(title) {
         let at = Rect::from_center_size(Pos2::new(x + 6.0, r.center().y), Vec2::splat(13.0));
         icons::draw(p, at, icon, if s.light() { ink } else { paint::mix(ink, s.accent, 0.55) });
@@ -204,8 +209,8 @@ impl Widget for Key {
         paint::glass_key(&mut b, r, 8.0, &s, t, glow);
         b.paint(p);
         // Lit, or under the pointer, it spills light on what is round it.
-        let k = if glow.is_some() { 0.5 + 0.3 * hover } else { 0.35 * hover };
-        lit::light(ui.ctx(), r.center(), 22.0, glow.unwrap_or(s.accent), k, r.width().max(70.0) * 1.3);
+        let k = if glow.is_some() { 0.12 + 0.15 * hover } else { 0.30 * hover };
+        lit::light(ui.ctx(), r.center(), 40.0, glow.unwrap_or(s.accent), k, r.width().max(70.0) * 1.3);
         let ink = match glow {
             Some(c) => skins::ink_on(c),
             None if !enabled => paint::alpha(s.ink, 0.40),
@@ -356,7 +361,18 @@ pub fn cap_inset(slider_height: f32, v: &egui::Visuals) -> f32 {
 
 /// The plate anything that floats stands on: a menu, a tool window.
 pub fn plate(p: &egui::Painter, r: Rect, radius: u8) {
-    paint::floating(&p.with_clip_rect(r.expand(70.0)), r, &super::skin(p.ctx()), radius);
+    // Its shadow falls outside what it holds.
+    let mut out = p.clone();
+    out.set_clip_rect(r.expand(70.0));
+    paint::floating(&out, r, &super::skin(p.ctx()), radius);
+}
+
+/// Text in the inks that read on a [`plate`], which may differ from the ground.
+fn on_plate(ui: &mut Ui) {
+    let s = super::skin(ui.ctx());
+    let v = ui.visuals_mut();
+    v.widgets.noninteractive.fg_stroke.color = s.text(s.ink, 0.92);
+    v.weak_text_color = Some(s.text(s.ink, 0.72));
 }
 
 /// A tool's window: a plate with its pictogram and name along the top, moved
@@ -408,6 +424,7 @@ pub fn window<R>(
             let shut = Rect::from_center_size(Pos2::new(head.right() - 11.0, y), Vec2::splat(22.0));
             close = paint::icon_key(ui, shut, Icon::Close, &format!("Close {title}"), &s, None).clicked();
             ui.add_space(4.0);
+            on_plate(ui);
             add(ui)
         });
     if close {
@@ -441,6 +458,7 @@ pub fn unfold<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
         }
     }
     ui.spacing_mut().item_spacing.y = 2.0;
+    on_plate(ui);
     let out = add(ui);
     let now = ui.min_rect().size();
     if size != Some(now) {
@@ -477,6 +495,16 @@ pub fn item(ui: &mut Ui, icon: Option<Icon>, label: &str, on: bool) -> Response 
     resp
 }
 
+/// A row that opens a menu beside it.
+pub fn sub<R>(ui: &mut Ui, icon: Option<Icon>, label: &str, add: impl FnOnce(&mut Ui) -> R) {
+    let resp = item(ui, icon, label, false);
+    let c = Pos2::new(ui.min_rect().right().max(resp.rect.right()) - 12.0, resp.rect.center().y);
+    let ink = ui.visuals().text_color();
+    let pts = [Vec2::new(-2.0, -3.6), Vec2::new(1.8, 0.0), Vec2::new(-2.0, 3.6)].map(|d| c + d);
+    ui.painter().add(egui::Shape::line(pts.to_vec(), Stroke::new(1.6, ink)));
+    egui::containers::menu::SubMenu::new().show(ui, &resp, add);
+}
+
 /// The body of a row in a list: raised and lit along its edge by `hover`, and
 /// with a lamp at its left by `on`.
 pub fn glow_row(p: &egui::Painter, r: Rect, s: &super::skins::GearSkin, hover: f32, on: f32) {
@@ -488,13 +516,13 @@ pub fn glow_row(p: &egui::Painter, r: Rect, s: &super::skins::GearSkin, hover: f
     let mut b = Batch::new();
     b.fade(k);
     b.shadow(r, 8.0, 6.0, Vec2::new(1.0, 3.0), 0.5);
-    b.pane(r, 8.0, paint::mix(s.p2, s.accent, 0.16 + 0.12 * on), 0.85, s.accent, 0.35 + 0.35 * hover, hover);
+    b.pane(r, 8.0, paint::mix(s.p2, s.accent, 0.10 + 0.08 * on), 0.92, s.accent, 0.22 + 0.16 * hover, hover);
     b.fade(1.0);
     b.glow(bar, 1.5, 12.0, s.accent, 0.6 * k);
     b.fade(k);
     b.lamp(bar, 1.5, 1.0, 1.0, Material::plastic(s.accent), s.accent, 0.9 * k, 1.0);
     b.paint(p);
-    lit::light(p.ctx(), bar.center(), 18.0, s.accent, 0.5 * k, 130.0);
+    lit::light(p.ctx(), bar.center(), 40.0, s.accent, 0.14 * k, 130.0);
 }
 
 /// Adds one of egui's own controls with `draw`'s glass under it in place of

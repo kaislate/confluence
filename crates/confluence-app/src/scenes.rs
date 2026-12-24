@@ -60,8 +60,8 @@ fn pad(ui: &mut egui::Ui, name: &str, said: &str, current: bool, run: Option<f32
         } else {
             b.glow(r, 8.0, 12.0, s.accent, 0.34 * hover);
             lit::light(ui.ctx(), r.center_bottom(), 20.0, s.accent, 0.40 * hover, 130.0);
-            let face = paint::mix(s.p2, s.accent, 0.05 + 0.14 * hover);
-            b.pane(r, 8.0, face, 0.94, s.accent, 0.10 + 0.85 * hover, hover);
+            let face = paint::mix(paint::mix(s.p1, s.p2, 0.6), s.accent, 0.10 * hover);
+            b.pane(r, 8.0, face, 0.94, s.accent, 0.95 * hover, hover);
             b.recess(foot, 1.2, 1.0, Material::coat(skins::shift(s.p3, -0.4)));
             b.glow(foot, 1.2, 7.0, s.accent, 0.5 * hover);
         }

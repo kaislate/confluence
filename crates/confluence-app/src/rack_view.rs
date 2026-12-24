@@ -287,7 +287,7 @@ fn plates(p: &egui::Painter, blanks: &[Rect], base: &GearSkin) {
 
 /// Inward from corner `k` (left top, right top, left bottom, right bottom).
 fn corner(k: usize) -> Vec2 {
-    Vec2::new(if k % 2 == 0 { 1.0 } else { -1.0 }, if k < 2 { 1.0 } else { -1.0 })
+    Vec2::new(if k.is_multiple_of(2) { 1.0 } else { -1.0 }, if k < 2 { 1.0 } else { -1.0 })
 }
 
 /// A section's name, what it holds and how much of it is in use; a click
@@ -641,7 +641,7 @@ fn unit(
         }
         keys_left = key(1).left();
     }
-    let tag_r = paint::tag(&painter, led_at + Vec2::new(13.0, 0.0), Align2::LEFT_CENTER, &f.tag, &skin, 0.82);
+    let tag_r = paint::tag(&painter, led_at + Vec2::new(17.0, 0.0), Align2::LEFT_CENTER, &f.tag, &skin, 0.82);
     let mut x = tag_r.right() + 8.0;
     if !compact {
         // Pills only where they fit before the keys.
@@ -760,7 +760,7 @@ fn unit(
                 let run = Rect::from_center_size(Pos2::new(meter.center().x, y), Vec2::new(meter.width(), h));
                 oled_meter::led_run(&mut mesh, run, (run.width() / 5.0) as usize, level, hold, clip, false);
                 let head = Pos2::new(run.left() + run.width() * level, y);
-                lit::light(ui.ctx(), head, 16.0, oled_meter::led_color(level), 0.4 * level, 80.0);
+                lit::light(ui.ctx(), head, 34.0, oled_meter::led_color(level), 0.3 * level, 80.0);
             }
             glass.add(egui::Shape::mesh(mesh));
             ui.interact(well, id.with("meter"), Sense::click())
@@ -904,7 +904,7 @@ fn menu_items(
         ui.close();
     }
     if let Some(slot) = slot {
-        ui.menu_button("Colour", |ui| {
+        desk::sub(ui, Some(Icon::Palette), "Colour", |ui| {
             ui.horizontal_wrapped(|ui| {
                 for c in palette {
                     let (r, cell) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
@@ -921,7 +921,7 @@ fn menu_items(
                     }
                 }
             });
-            if ui.button("Default").clicked() {
+            if desk::item(ui, None, "Default", false).clicked() {
                 actions.push(ScreenAction::Edit(Edit::SetSlotColor { id: slot, color: None }));
                 ui.close();
             }
@@ -929,9 +929,9 @@ fn menu_items(
     }
     if p.pos.group == PosGroup::Vasio && !off {
         let (ins, outs) = p.shape.unwrap_or((8, 8)); // engine side: (DAW outputs, DAW inputs)
-        ui.menu_button("VASIO size", |ui| {
+        desk::sub(ui, Some(Icon::Pads), "VASIO size", |ui| {
             for n in SHAPES {
-                if ui.button(format!("{n}\u{d7}{n}")).clicked() {
+                if desk::item(ui, None, &format!("{n}\u{d7}{n}"), ins == n && outs == n).clicked() {
                     actions.push(ScreenAction::Edit(Edit::SetVirtual { pos: p.pos, on: true, shape: Some((n, n)) }));
                     ui.close();
                 }
@@ -968,7 +968,7 @@ fn menu_items(
             ui.horizontal(|ui| {
                 desk::drag(ui, egui::DragValue::new(&mut daw_in).range(2..=128).prefix("in "));
                 desk::drag(ui, egui::DragValue::new(&mut daw_out).range(2..=128).prefix("out "));
-                if ui.button("Set").clicked() {
+                if ui.add(desk::small("Set")).clicked() {
                     actions.push(ScreenAction::Edit(Edit::SetVirtual {
                         pos: p.pos,
                         on: true,
@@ -981,7 +981,7 @@ fn menu_items(
     }
     if p.pos.group == PosGroup::Vaio && !off {
         let (playback, recording) = p.shape.unwrap_or((2, 2));
-        ui.menu_button("VAIO channels", |ui| {
+        desk::sub(ui, Some(Icon::Pads), "VAIO channels", |ui| {
             for (label, now, other_way) in [("Apps play", playback, false), ("Apps record", recording, true)] {
                 ui.label(label);
                 ui.horizontal(|ui| {

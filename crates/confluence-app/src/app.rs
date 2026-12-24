@@ -1884,7 +1884,7 @@ impl ConfluenceApp {
                 Icon::Chip,
                 &mut self.scriptlets_open,
                 1,
-                Vec2::new(520.0, 220.0),
+                Vec2::new(520.0, 320.0),
                 |ui| crate::scriptlets::show(ui, state, &skin, editable),
             )
             .unwrap_or_default();
@@ -1905,7 +1905,7 @@ impl ConfluenceApp {
                 Icon::Pads,
                 &mut self.soundboard_open,
                 2,
-                Vec2::new(780.0, 440.0),
+                Vec2::new(600.0, 330.0),
                 |ui| crate::soundboard::show(ui, state, sb, &skin, editable),
             )
             .unwrap_or_default();

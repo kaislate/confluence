@@ -203,7 +203,7 @@ pub fn slot_head(ui: &mut egui::Ui, view: &StoreView, look: &Look, id: u32, skin
         p.add(egui::Shape::mesh(m));
         if now > 0.02 {
             let at = Pos2::new(run.left() + run.width() * now, run.center().y);
-            lit::light(ui.ctx(), at, 14.0, oled_meter::led_color(now), 0.45 * now, 90.0);
+            lit::light(ui.ctx(), at, 34.0, oled_meter::led_color(now), 0.35 * now, 90.0);
         }
         x += w + 12.0;
     }
@@ -253,7 +253,7 @@ pub fn route_head(
         p.add(egui::Shape::mesh(m));
         if now > 0.02 {
             let at = Pos2::new(run.left() + run.width() * now, run.center().y);
-            lit::light(ui.ctx(), at, 14.0, oled_meter::led_color(now), 0.45 * now, 90.0);
+            lit::light(ui.ctx(), at, 34.0, oled_meter::led_color(now), 0.35 * now, 90.0);
         }
     }
     // The way across.
@@ -386,10 +386,14 @@ fn point_panel(
             let mut toggled = None;
             let field = ui
                 .horizontal(|ui| {
-                    let field = ui.add_sized(
-                        [84.0, paint::PILL_H],
-                        DragValue::new(&mut typed).range(GAIN_MIN_DB..=GAIN_MAX_DB).speed(0.1).suffix(" dB"),
-                    );
+                    let field = ui
+                        .scope(|ui| {
+                            ui.spacing_mut().interact_size = Vec2::new(84.0, paint::PILL_H);
+                            let value =
+                                DragValue::new(&mut typed).range(GAIN_MIN_DB..=GAIN_MAX_DB).speed(0.1).suffix(" dB");
+                            desk::drag(ui, value)
+                        })
+                        .inner;
                     // Mute cuts in the fault colour, phase lights in the accent.
                     let cut = ui.visuals().error_fg_color;
                     if desk::latch(ui, "Mute", p.mute, Some(cut)).clicked() {

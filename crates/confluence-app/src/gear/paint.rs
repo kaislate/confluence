@@ -275,7 +275,8 @@ pub fn lit_panel(b: &mut Batch, r: Rect, s: &GearSkin, tint: Option<Color32>, li
     let k = if s.light() { 0.45 } else { 0.85 };
     b.shadow(r, radius, 22.0 + 10.0 * lift, Vec2::new(7.0 + 4.0 * lift, 11.0 + 6.0 * lift), 0.75 * k);
     b.shadow(r, radius, 4.0, Vec2::new(1.5, 2.5), 0.8 * k);
-    let body = tint.map_or(s.p2, |c| mix(s.p2, c, if s.light() { 0.10 } else { 0.07 }));
+    let base = if s.light() { s.p2 } else { mix(s.p2, Color32::BLACK, 0.42) };
+    let body = tint.map_or(base, |c| mix(base, c, 0.10));
     // Smoked glass on a dark finish, frosted on a light one; a device's colour
     // is in its edge, not washed over its face.
     let (edge, glow) = tint.map_or((Color32::WHITE, 0.0), |c| (c, if s.light() { 0.30 } else { 0.42 }));
@@ -313,7 +314,10 @@ pub fn floating(p: &Painter, r: Rect, s: &GearSkin, radius: u8) {
     if lit::on(p.ctx()) {
         let mut b = Batch::new();
         b.shadow(r, radius as f32, 44.0, Vec2::new(14.0, 24.0), 0.8);
-        lit_panel(&mut b, r, s, None, 1.0, radius as f32);
+        // Dark glass with the accent in its rim.
+        let body = if s.light() { s.p2 } else { mix(s.p2, Color32::BLACK, 0.50) };
+        b.shadow(r, radius as f32, 5.0, Vec2::new(2.0, 3.0), 0.7);
+        b.pane(r, radius as f32, body, 0.95, s.accent, if s.light() { 0.0 } else { 0.32 }, 0.0);
         return b.paint(p);
     }
     let cr = CornerRadius::same(radius);
@@ -473,7 +477,7 @@ pub fn oled_well(p: &Painter, r: Rect, s: &GearSkin) {
         // A machined bezel let into the panel, the glass sunk in it.
         b.recess(r.expand(4.0), 11.0, 2.5, Material { rough: 0.4, ..Material::brushed(shift_dark(s.p3)) });
         b.slab(r.expand(2.6), 10.0, 1.6, 1.6, Material::chrome(mix(s.p3, Color32::from_gray(90), 0.35)));
-        b.recess(r, 8.0, 5.0, Material { rough: 0.25, ..Material::plastic(Color32::from_rgb(5, 6, 9)) });
+        b.recess(r, 8.0, 5.0, Material { rough: 0.75, ..Material::matte(Color32::from_rgb(4, 5, 8)) });
         b.glass(r, 8.0, 1.0);
         b.paint(p);
         return scanlines(p, r);
@@ -591,9 +595,9 @@ pub fn glass_key(b: &mut Batch, r: Rect, radius: f32, s: &GearSkin, t: Touch, gl
     match glow {
         Some(c) => {
             let m = Material::plastic(mix(c, Color32::BLACK, 0.12));
+            b.glow(r, radius, 12.0, c, 0.30 + 0.25 * hover);
             b.lamp(r, radius, 4.0, 3.2 * up, m, c, 0.28 + 0.14 * hover, 1.0);
             b.pane(r, radius, c, 0.10, c, 0.5 + 0.5 * hover, hover);
-            b.glow(r, radius, 12.0, c, 0.22 + 0.25 * hover);
         }
         None => {
             b.pane(r, radius, mix(s.p1, s.p2, 0.6 + 0.4 * pressed), 0.96, s.accent, 0.95 * hover, hover);
@@ -609,8 +613,8 @@ fn pill_body(p: &Painter, r: Rect, s: &GearSkin, t: Touch, lit: bool) {
         let mut b = Batch::new();
         glass_key(&mut b, r, r.height() / 2.0, s, t, lit.then_some(s.accent));
         b.paint(p);
-        let k = if lit { 0.5 + 0.3 * t.hover } else { 0.35 * t.hover };
-        lit::light(p.ctx(), r.center(), 26.0, s.accent, k, r.width().max(70.0) * 1.3);
+        let k = if lit { 0.12 + 0.15 * t.hover } else { 0.30 * t.hover };
+        lit::light(p.ctx(), r.center(), 40.0, s.accent, k, r.width().max(70.0) * 1.3);
         return;
     }
     let radius = CornerRadius::same((r.height() / 2.0) as u8);

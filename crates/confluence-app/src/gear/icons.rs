@@ -324,8 +324,8 @@ mod tests {
     fn every_icon_draws_and_keeps_to_its_square() {
         let ctx = egui::Context::default();
         let r = Rect::from_min_size(Pos2::new(40.0, 40.0), Vec2::splat(16.0));
-        let mut input = egui::RawInput::default();
-        input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::splat(200.0)));
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::splat(200.0));
+        let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
         for icon in Icon::ALL {
             let mut out = ctx.run_ui(input.clone(), |ui| draw(ui.painter(), r, icon, Color32::RED));
             out.textures_delta.clear();

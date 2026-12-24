@@ -270,7 +270,9 @@ impl Batch {
         let was = self.opacity;
         self.opacity = was * density;
         let bevel = (r.size().min_elem() * 0.16).clamp(1.5, 5.0);
-        self.push(r, [radius, bevel, bevel, 8.0], &Material::matte(tint), Some((edge, k)), [1.0, gleam, 0.0, 0.0]);
+        // On a large pane the reflections would read as haze: they thin out.
+        let shine = 1.0 - 0.75 * ((r.size().min_elem() - 60.0) / 180.0).clamp(0.0, 1.0);
+        self.push(r, [radius, bevel, bevel, 8.0], &Material::matte(tint), Some((edge, k)), [shine, gleam, 0.0, 0.0]);
         self.opacity = was;
         self
     }

@@ -460,8 +460,11 @@ pub fn set_calm(ctx: &egui::Context, calm: bool) {
     ctx.data_mut(|d| d.insert_temp(calm_id(), calm));
 }
 
+/// Unit tests start calm: they are about what a control does, not how it gets
+/// there, and the harness gives a frame count to settle in. A test of movement
+/// asks for it.
 pub fn calm(ctx: &egui::Context) -> bool {
-    ctx.data(|d| d.get_temp(calm_id())).unwrap_or(false)
+    ctx.data(|d| d.get_temp(calm_id())).unwrap_or(cfg!(test))
 }
 
 /// A spring kept in `ctx`, stepped once a frame, that starts at `target`.
@@ -539,18 +542,20 @@ mod tests {
     #[test]
     fn a_spring_in_the_context_moves_rests_and_is_calm_when_asked() {
         let ctx = egui::Context::default();
+        set_calm(&ctx, false);
         let id = Id::new("k");
         let frame = |t: f64, target: f32| {
             let input = egui::RawInput { time: Some(t), ..Default::default() };
             let mut v = 0.0;
-            let _ = ctx.run_ui(input, |ui| v = spring(ui.ctx(), id, target, SETTLE));
+            let mut out = ctx.run_ui(input, |ui| v = spring(ui.ctx(), id, target, SETTLE));
+            out.textures_delta.clear();
             v
         };
         assert_eq!(frame(0.0, 0.0), 0.0);
         frame(0.016, 1.0);
         let v = frame(0.032, 1.0);
         assert!(v > 0.0 && v < 1.0, "on its way: {v}");
-        let v = (3..200).map(|k| frame(k as f64 * 0.016, 1.0)).last().unwrap();
+        let v = (3..200).map(|k| frame(k as f64 * 0.016, 1.0)).fold(0.0, |_, v| v);
         assert_eq!(v, 1.0);
         set_calm(&ctx, true);
         assert_eq!(frame(4.0, 0.0), 0.0, "at once");

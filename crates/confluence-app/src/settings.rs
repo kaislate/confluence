@@ -123,10 +123,10 @@ pub fn screen(
             if on {
                 let bar = Rect::from_min_size(r.min + Vec2::new(6.0, 8.0), Vec2::new(3.0, r.height() - 16.0));
                 b.shadow(r, 8.0, 5.0, Vec2::new(1.0, 3.0), 0.7);
-                b.pane(r, 8.0, paint::mix(skin.p2, skin.accent, 0.14), 0.95, skin.accent, 0.55, 0.0);
+                b.pane(r, 8.0, paint::mix(skin.p2, skin.accent, 0.12), 0.95, skin.accent, 0.32, 0.0);
                 b.glow(bar, 1.5, 12.0, skin.accent, 0.6);
                 b.lamp(bar, 1.5, 1.0, 1.0, Material::plastic(skin.accent), skin.accent, 0.9, 1.0);
-                lit::light(ui.ctx(), bar.center(), 18.0, skin.accent, 0.5, 120.0);
+                lit::light(ui.ctx(), bar.center(), 40.0, skin.accent, 0.15, 120.0);
             } else if hover > 0.01 {
                 b.fade(hover);
                 b.glow(r, 8.0, 9.0, skin.accent, 0.28);

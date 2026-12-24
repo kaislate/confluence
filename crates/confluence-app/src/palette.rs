@@ -405,7 +405,7 @@ pub fn show(
         let (r, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
         paint::floating(ui.painter(), r, skin, 14);
         // The search glass lights the plate under it.
-        lit::light(ctx, Pos2::new(r.left() + 40.0, r.top() + 70.0), 60.0, OLED_CYAN, 0.45, w * 0.7);
+        lit::light(ctx, Pos2::new(r.left() + 40.0, r.top() + 70.0), 110.0, OLED_CYAN, 0.40, w * 0.7);
         let well = Rect::from_min_size(r.min + Vec2::splat(14.0), Vec2::new(w - 28.0, 44.0));
         paint::oled_well(ui.painter(), well, skin);
         let glass = Rect::from_center_size(Pos2::new(well.left() + 21.0, well.center().y), Vec2::splat(17.0));

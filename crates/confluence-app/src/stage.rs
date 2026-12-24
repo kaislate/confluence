@@ -408,7 +408,7 @@ fn key(
                 let m = Material { rough: 0.4, ..Material::plastic(shift(c, -0.06 * press)) };
                 b.lamp(r, radius, 7.0, 5.0 - 3.0 * press, m, c, 0.12, 1.0);
                 b.paint(p);
-                lit::light(p.ctx(), r.center(), 60.0, c, 0.7, (r.width() * 1.1).clamp(160.0, 620.0));
+                lit::light(p.ctx(), r.center_bottom(), 150.0, c, 0.2, (r.width() * 1.1).clamp(160.0, 620.0));
             } else {
                 // Lit from above, no further from `c` than its ink still reads on.
                 paint::rounded_shade(p, r, radius, |q, _, _| {
@@ -620,7 +620,7 @@ fn level_bars(ui: &egui::Ui, p: &egui::Painter, r: Rect, outs: &[OutMeter], u: f
             oled_meter::led_run(&mut mesh, bar, rows, level, hold, *clip, true);
             if level > 0.05 {
                 let top = Pos2::new(bar.center().x, bar.bottom() - bar.height() * level);
-                lit::light(p.ctx(), top, 24.0 * u, oled_meter::led_color(level), 0.4 * level, 200.0 * u);
+                lit::light(p.ctx(), top, 70.0 * u, oled_meter::led_color(level), 0.3 * level, 200.0 * u);
             }
         }
         let width = device_width(channels.len(), fit.bar, u);

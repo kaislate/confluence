@@ -662,7 +662,7 @@ fn shine(ctx: &egui::Context, l: &MeterLayout, levels: &[(f32, f32, f32)], style
         let r = bars.iter().fold(Rect::NOTHING, |a, b| a.union(b.rect));
         let at = Pos2::new(r.center().x, r.bottom() - r.height() * loudest * 0.7);
         let c = if style == MeterStyle::Segments { led_color(loudest) } else { LIT };
-        lit::light(ctx, at, 26.0, c, 0.42 * loudest, r.height().max(60.0) * 1.7);
+        lit::light(ctx, at, 44.0, c, 0.34 * loudest, r.height().max(60.0) * 1.7);
     }
 }
 
