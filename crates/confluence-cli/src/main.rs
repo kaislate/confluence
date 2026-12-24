@@ -4,8 +4,8 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use confluence_api::{
-    BusRef, Change, Command, DeviceKind, EngineStatus, Event, PosId, PositionStatus, Response, TapCapacity, TapInfo,
-    TapSource,
+    BusChain, BusRef, Change, Command, DeviceKind, EffectSource, EngineStatus, Event, PosId, PositionStatus, Response,
+    TapCapacity, TapInfo, TapSource,
 };
 
 #[derive(Parser)]
@@ -52,16 +52,117 @@ enum Cmd {
     AddBus { name: String, channels: u32 },
     /// List the CLAP and VST3 plugins found on this PC.
     Plugins,
-    /// Load plugin ID from the CLAP file or VST3 bundle PATH onto insert bus BUS (a slot id).
-    LoadPlugin { bus: u32, path: String, id: String },
-    /// Load the built-in effect NAME onto insert bus BUS (a slot id).
-    LoadBuiltin { bus: u32, name: String },
-    /// Take the plugin off insert bus BUS.
-    UnloadPlugin { bus: u32 },
-    /// Open the editor of the plugin on insert bus BUS.
-    ShowEditor { bus: u32 },
-    /// Close the editor of the plugin on insert bus BUS.
-    HideEditor { bus: u32 },
+    /// Load plugin ID from the CLAP file or VST3 bundle PATH onto insert bus BUS (a slot id), in place of an effect that is there.
+    LoadPlugin {
+        bus: u32,
+        path: String,
+        id: String,
+        /// Another effect of the bus's chain, by its key (see `chain`); default: the first.
+        #[arg(long, value_name = "KEY")]
+        fx: Option<u32>,
+    },
+    /// Load the built-in effect NAME onto insert bus BUS (a slot id), in place of an effect that is there.
+    LoadBuiltin {
+        bus: u32,
+        name: String,
+        /// Another effect of the bus's chain, by its key (see `chain`); default: the first.
+        #[arg(long, value_name = "KEY")]
+        fx: Option<u32>,
+    },
+    /// Take an effect off insert bus BUS.
+    UnloadPlugin {
+        bus: u32,
+        /// Another effect of the bus's chain, by its key (see `chain`); default: the first.
+        #[arg(long, value_name = "KEY")]
+        fx: Option<u32>,
+    },
+    /// Open the editor of a plugin on insert bus BUS.
+    ShowEditor {
+        bus: u32,
+        /// Another effect of the bus's chain, by its key (see `chain`); default: the first.
+        #[arg(long, value_name = "KEY")]
+        fx: Option<u32>,
+    },
+    /// Close the editor of a plugin on insert bus BUS.
+    HideEditor {
+        bus: u32,
+        /// Another effect of the bus's chain, by its key (see `chain`); default: the first.
+        #[arg(long, value_name = "KEY")]
+        fx: Option<u32>,
+    },
+    /// Show the effects on insert bus BUS, in order, with their keys.
+    Chain { bus: u32 },
+    /// Add the built-in effect NAME to insert bus BUS's chain.
+    InsertEffect {
+        bus: u32,
+        name: String,
+        /// Its place in the chain, 1 being the first (default: last).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        at: Option<u32>,
+    },
+    /// Add plugin ID from the CLAP file or VST3 bundle PATH to insert bus BUS's chain.
+    InsertPlugin {
+        bus: u32,
+        path: String,
+        id: String,
+        /// Its place in the chain, 1 being the first (default: last).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        at: Option<u32>,
+    },
+    /// Move the effect with key KEY to place AT in its chain, 1 being the first.
+    MoveEffect {
+        bus: u32,
+        key: u32,
+        #[arg(value_parser = clap::value_parser!(u32).range(1..))]
+        at: u32,
+    },
+    /// Bypass the effect with key KEY, or bring it back (`--off`).
+    Bypass {
+        bus: u32,
+        key: u32,
+        /// Not bypassed.
+        #[arg(long)]
+        off: bool,
+    },
+    /// Copy the effect with key KEY, with its settings, into the chain of bus TO.
+    CopyEffect {
+        bus: u32,
+        key: u32,
+        to: u32,
+        /// Its place in the chain, 1 being the first (default: last).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        at: Option<u32>,
+    },
+    /// Take every effect off insert bus BUS.
+    ClearChain { bus: u32 },
+    /// List effect presets, or only those for EFFECT (a built-in's name or a plugin's id).
+    Presets { effect: Option<String> },
+    /// Save an effect's settings as preset NAME.
+    SavePreset {
+        bus: u32,
+        name: String,
+        /// Another effect of the bus's chain, by its key (see `chain`); default: the first.
+        #[arg(long, value_name = "KEY")]
+        fx: Option<u32>,
+    },
+    /// Give an effect the settings of preset NAME for its type.
+    LoadPreset {
+        bus: u32,
+        name: String,
+        /// Another effect of the bus's chain, by its key (see `chain`); default: the first.
+        #[arg(long, value_name = "KEY")]
+        fx: Option<u32>,
+    },
+    /// Delete your preset NAME for EFFECT.
+    DeletePreset { effect: String, name: String },
+    /// List the presets for whole chains.
+    ChainPresets,
+    /// Save insert bus BUS's whole chain as preset NAME.
+    SaveChain { bus: u32, name: String },
+    /// Replace insert bus BUS's whole chain with preset NAME.
+    LoadChain { bus: u32, name: String },
+    /// Delete your chain preset NAME.
+    DeleteChain { name: String },
     /// List the scenes.
     Scenes,
     /// Save the current routes and plugin settings as scene NAME.
@@ -112,6 +213,9 @@ enum Cmd {
         param: u32,
         #[arg(allow_negative_numbers = true)]
         value: f64,
+        /// Another effect of the bus's chain, by its key (see `chain`); default: the first.
+        #[arg(long, value_name = "KEY")]
+        fx: Option<u32>,
     },
     /// Show the engine's master clock, rate, block, DSP load and xruns.
     Status,
@@ -385,12 +489,47 @@ impl Cmd {
                 Command::AddBus { name: name.clone(), channels, first_input: None, first_output: None }
             }
             Cmd::Plugins => Command::ListPlugins,
-            Cmd::LoadPlugin { bus, ref path, ref id } => {
-                Command::LoadPlugin { bus: BusRef::Id(bus), path: path.clone(), plugin_id: id.clone() }
+            Cmd::LoadPlugin { bus, ref path, ref id, fx } => {
+                Command::LoadPlugin { bus: effect(bus, fx), path: path.clone(), plugin_id: id.clone() }
             }
-            Cmd::LoadBuiltin { bus, ref name } => Command::LoadBuiltin { bus: BusRef::Id(bus), name: name.clone() },
-            Cmd::UnloadPlugin { bus } => Command::UnloadPlugin { bus: BusRef::Id(bus) },
-            Cmd::ShowEditor { bus } => Command::ShowEditor { bus: BusRef::Id(bus) },
+            Cmd::LoadBuiltin { bus, ref name, fx } => Command::LoadBuiltin { bus: effect(bus, fx), name: name.clone() },
+            Cmd::UnloadPlugin { bus, fx } => Command::UnloadPlugin { bus: effect(bus, fx) },
+            Cmd::ShowEditor { bus, fx } => Command::ShowEditor { bus: effect(bus, fx) },
+            Cmd::Chain { .. } => Command::Subscribe,
+            Cmd::InsertEffect { bus, ref name, at } => Command::InsertEffect {
+                bus: BusRef::Id(bus),
+                position: place(at),
+                source: EffectSource::Builtin { name: name.clone() },
+                key: None,
+            },
+            Cmd::InsertPlugin { bus, ref path, ref id, at } => Command::InsertEffect {
+                bus: BusRef::Id(bus),
+                position: place(at),
+                source: EffectSource::Plugin { path: path.clone(), plugin_id: id.clone() },
+                key: None,
+            },
+            Cmd::MoveEffect { bus, key, at } => {
+                Command::MoveEffect { bus: BusRef::IdFx(bus, key), position: place(Some(at)) }
+            }
+            Cmd::Bypass { bus, key, off } => Command::SetEffectBypass { bus: BusRef::IdFx(bus, key), bypass: !off },
+            Cmd::CopyEffect { bus, key, to, at } => {
+                Command::CopyEffect { from: BusRef::IdFx(bus, key), to: BusRef::Id(to), position: place(at) }
+            }
+            Cmd::ClearChain { bus } => Command::ClearChain { bus: BusRef::Id(bus) },
+            Cmd::Presets { ref effect } => Command::ListEffectPresets { effect: effect.clone() },
+            Cmd::SavePreset { bus, ref name, fx } => {
+                Command::SaveEffectPreset { bus: effect(bus, fx), name: name.clone() }
+            }
+            Cmd::LoadPreset { bus, ref name, fx } => {
+                Command::LoadEffectPreset { bus: effect(bus, fx), name: name.clone() }
+            }
+            Cmd::DeletePreset { ref effect, ref name } => {
+                Command::DeleteEffectPreset { effect: effect.clone(), name: name.clone() }
+            }
+            Cmd::ChainPresets => Command::ListChainPresets,
+            Cmd::SaveChain { bus, ref name } => Command::SaveChainPreset { bus: BusRef::Id(bus), name: name.clone() },
+            Cmd::LoadChain { bus, ref name } => Command::LoadChainPreset { bus: BusRef::Id(bus), name: name.clone() },
+            Cmd::DeleteChain { ref name } => Command::DeleteChainPreset { name: name.clone() },
             Cmd::Scenes => Command::ListScenes,
             Cmd::SaveScene { ref name, morph } => {
                 Command::SaveScene { name: name.clone(), morph_ms: (morph.clamp(0.0, 10.0) * 1000.0).round() as u32 }
@@ -409,8 +548,8 @@ impl Cmd {
             Cmd::InjectMidi { ref device, ref bytes } => {
                 Command::InjectMidi { device: device.clone(), bytes: bytes.clone() }
             }
-            Cmd::HideEditor { bus } => Command::HideEditor { bus: BusRef::Id(bus) },
-            Cmd::SetParam { bus, param, value } => Command::SetParam { bus: BusRef::Id(bus), param, value },
+            Cmd::HideEditor { bus, fx } => Command::HideEditor { bus: effect(bus, fx) },
+            Cmd::SetParam { bus, param, value, fx } => Command::SetParam { bus: effect(bus, fx), param, value },
             Cmd::Status => Command::Status,
             Cmd::EngineSettings => Command::GetEngineSettings,
             Cmd::SetEngineSettings { rate, block, lan } => {
@@ -639,8 +778,48 @@ fn parse_byte(s: &str) -> Result<u8, String> {
     r.map_err(|e| format!("{s}: {e}"))
 }
 
+/// The effect with this key on a bus, or its first.
+fn effect(bus: u32, key: Option<u32>) -> BusRef {
+    key.map_or(BusRef::Id(bus), |key| BusRef::IdFx(bus, key))
+}
+
+/// A place in a chain as people count (from 1) as the API does; none: last.
+fn place(at: Option<u32>) -> u32 {
+    at.map_or(u32::MAX, |n| n.saturating_sub(1))
+}
+
+/// The effects of a bus in order, one per line.
+fn render_chain(chains: &[BusChain], bus: u32) -> String {
+    let Some(c) = chains.iter().find(|c| c.bus == bus) else { return format!("no effects on bus #{bus}") };
+    let effects = c.effects.iter().enumerate().map(|(i, e)| {
+        let bypassed = if e.bypassed { "  bypassed" } else { "" };
+        let p = &e.plugin;
+        format!("{}. {}  key {}  {:?}  {} frames{bypassed}", i + 1, p.info.name, e.key, p.status, p.latency)
+    });
+    effects.chain([format!("latency {} frames", c.latency)]).collect::<Vec<_>>().join("\n")
+}
+
+fn origin(factory: bool) -> &'static str {
+    if factory {
+        "  (factory)"
+    } else {
+        ""
+    }
+}
+
 fn render(resp: &Response) -> String {
     match resp {
+        Response::EffectAdded { key, .. } => format!("ok, key {key}"),
+        Response::EffectPresets(p) if p.is_empty() => "no presets".into(),
+        Response::EffectPresets(p) => {
+            let lines = p.iter().map(|p| format!("{}: {}{}", p.effect, p.name, origin(p.factory)));
+            lines.collect::<Vec<_>>().join("\n")
+        }
+        Response::ChainPresets(p) if p.is_empty() => "no chain presets".into(),
+        Response::ChainPresets(p) => {
+            let lines = p.iter().map(|p| format!("{}{}: {}", p.name, origin(p.factory), p.effects.join(" > ")));
+            lines.collect::<Vec<_>>().join("\n")
+        }
         Response::Ok => "ok".into(),
         Response::Scenes(s) if s.is_empty() => "no scenes".into(),
         Response::Scenes(s) => s
@@ -864,6 +1043,11 @@ fn main() -> ExitCode {
             println!("{}", render_midi(&s));
             ExitCode::SUCCESS
         }
+        Ok(Response::Snapshot(s)) if matches!(cli.command, Cmd::Chain { .. }) => {
+            let Cmd::Chain { bus } = cli.command else { return ExitCode::FAILURE };
+            println!("{}", render_chain(&s.bus_chains, bus));
+            ExitCode::SUCCESS
+        }
         Ok(Response::Snapshot(s)) if matches!(cli.command, Cmd::Scripts) => {
             println!("{}", render_scripts(&s));
             ExitCode::SUCCESS
@@ -973,6 +1157,17 @@ fn render_change(c: &Change) -> String {
             format!("{} plugins found, {} failed the load check", found.len(), bad.len())
         }
         Change::BusPluginSet(p) => format!("bus #{}: {} {:?}", p.bus, p.info.name, p.status),
+        Change::BusChainSet(c) => {
+            let effects = c.effects.iter().map(|e| {
+                let bypassed = if e.bypassed { " (bypassed)" } else { "" };
+                format!("{}{bypassed}", e.plugin.info.name)
+            });
+            format!("bus #{}: chain {}", c.bus, effects.collect::<Vec<_>>().join(" > "))
+        }
+        Change::BusChainRemoved { bus } => format!("bus #{bus}: chain empty"),
+        Change::EffectParamChanged { bus, key, id, text, .. } => {
+            format!("bus #{bus} effect {key}: parameter {id} = {text}")
+        }
         Change::BusPluginRemoved { bus } => format!("bus #{bus}: plugin removed"),
         Change::MidiChanged(inputs, bindings, learning) => format!(
             "MIDI: {} inputs, {} bindings{}",
@@ -1326,6 +1521,7 @@ v7  slot #3 removed"
             scriptlet_chain: Vec::new(),
             tail: Default::default(),
             soundboard: Default::default(),
+            bus_chains: Vec::new(),
         };
         let text = render_midi(&st);
         assert!(text.contains("nanoKONTROL2"), "{text}");
@@ -1518,5 +1714,100 @@ v7  slot #3 removed"
         }
         let cli = Cli::try_parse_from(["confluence-cli", "restore", "setup.json"]).unwrap();
         assert!(matches!(cli.command, Cmd::Restore { dry_run: false, .. }));
+    }
+
+    fn parse(args: &[&str]) -> Command {
+        Cli::try_parse_from([&["confluence-cli"], args].concat()).unwrap().command.to_command()
+    }
+
+    #[test]
+    fn chain_commands_parse() {
+        let builtin = |name: &str| EffectSource::Builtin { name: name.into() };
+        let bus = BusRef::Id(4);
+        let fx = BusRef::IdFx(4, 2);
+        let insert = |position, source| Command::InsertEffect { bus, position, source, key: None };
+        let plugin = EffectSource::Plugin { path: "C:\\x.clap".into(), plugin_id: "dev.x".into() };
+        for (args, want) in [
+            (&["chain", "4"][..], Command::Subscribe),
+            (&["insert-effect", "4", "equalizer"], insert(u32::MAX, builtin("equalizer"))),
+            (&["insert-effect", "4", "limiter", "--at", "1"], insert(0, builtin("limiter"))),
+            (&["insert-plugin", "4", "C:\\x.clap", "dev.x", "--at", "3"], insert(2, plugin)),
+            (&["move-effect", "4", "2", "1"], Command::MoveEffect { bus: fx, position: 0 }),
+            (&["bypass", "4", "2"], Command::SetEffectBypass { bus: fx, bypass: true }),
+            (&["bypass", "4", "2", "--off"], Command::SetEffectBypass { bus: fx, bypass: false }),
+            (&["copy-effect", "4", "2", "5"], Command::CopyEffect { from: fx, to: BusRef::Id(5), position: u32::MAX }),
+            (&["clear-chain", "4"], Command::ClearChain { bus }),
+            (&["set-param", "4", "1", "-6", "--fx", "2"], Command::SetParam { bus: fx, param: 1, value: -6.0 }),
+            (&["unload-plugin", "4", "--fx", "2"], Command::UnloadPlugin { bus: fx }),
+            (&["load-builtin", "4", "amp", "--fx", "2"], Command::LoadBuiltin { bus: fx, name: "amp".into() }),
+        ] {
+            assert_eq!(parse(args), want, "{args:?}");
+        }
+        assert!(Cli::try_parse_from(["confluence-cli", "move-effect", "4", "2", "0"]).is_err(), "places start at 1");
+    }
+
+    #[test]
+    fn preset_commands_parse() {
+        let (bus, name) = (BusRef::Id(4), "Warm".to_string());
+        let fx = BusRef::IdFx(4, 2);
+        for (args, want) in [
+            (&["presets"][..], Command::ListEffectPresets { effect: None }),
+            (&["presets", "drive"], Command::ListEffectPresets { effect: Some("drive".into()) }),
+            (&["save-preset", "4", "Warm"], Command::SaveEffectPreset { bus, name: name.clone() }),
+            (&["load-preset", "4", "Warm", "--fx", "2"], Command::LoadEffectPreset { bus: fx, name: name.clone() }),
+            (
+                &["delete-preset", "drive", "Warm"],
+                Command::DeleteEffectPreset { effect: "drive".into(), name: name.clone() },
+            ),
+            (&["chain-presets"], Command::ListChainPresets),
+            (&["save-chain", "4", "Warm"], Command::SaveChainPreset { bus, name: name.clone() }),
+            (&["load-chain", "4", "Warm"], Command::LoadChainPreset { bus, name: name.clone() }),
+            (&["delete-chain", "Warm"], Command::DeleteChainPreset { name: name.clone() }),
+        ] {
+            assert_eq!(parse(args), want, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn chains_and_presets_render() {
+        use confluence_api::{ChainEffect, ChainPresetInfo, EffectPresetInfo, LoadedPlugin, PluginInfo, PluginStatus};
+        let effect = |key, name: &str, bypassed| ChainEffect {
+            key,
+            bypassed,
+            plugin: LoadedPlugin {
+                bus: 4,
+                info: PluginInfo {
+                    path: String::new(),
+                    id: String::new(),
+                    name: name.into(),
+                    vendor: String::new(),
+                    version: String::new(),
+                },
+                status: PluginStatus::Running,
+                latency: 48,
+                has_editor: false,
+                editor_open: false,
+                params: Vec::new(),
+            },
+        };
+        let c = BusChain { bus: 4, latency: 96, effects: vec![effect(1, "Drive", false), effect(0, "Amp", true)] };
+        assert_eq!(
+            render_chain(std::slice::from_ref(&c), 4),
+            "1. Drive  key 1  Running  48 frames\n2. Amp  key 0  Running  48 frames  bypassed\nlatency 96 frames"
+        );
+        assert_eq!(render_chain(&[], 4), "no effects on bus #4");
+        assert_eq!(render_change(&Change::BusChainSet(c)), "bus #4: chain Drive > Amp (bypassed)");
+        assert_eq!(render_change(&Change::BusChainRemoved { bus: 4 }), "bus #4: chain empty");
+        let value = Change::EffectParamChanged { bus: 4, key: 1, id: 2, value: 0.0, text: "50 %".into() };
+        assert_eq!(render_change(&value), "bus #4 effect 1: parameter 2 = 50 %");
+        assert_eq!(render(&Response::EffectAdded { key: 3, version: 1 }), "ok, key 3");
+        let preset = |name: &str, factory| EffectPresetInfo { effect: "drive".into(), name: name.into(), factory };
+        assert_eq!(
+            render(&Response::EffectPresets(vec![preset("Warm Tube", true), preset("Mine", false)])),
+            "drive: Warm Tube  (factory)\ndrive: Mine"
+        );
+        let chain = ChainPresetInfo { name: "Voice".into(), factory: true, effects: vec!["A".into(), "B".into()] };
+        assert_eq!(render(&Response::ChainPresets(vec![chain])), "Voice  (factory): A > B");
+        assert_eq!(render(&Response::EffectPresets(Vec::new())), "no presets");
     }
 }
