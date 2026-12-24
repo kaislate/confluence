@@ -244,6 +244,8 @@ mod app {
         journal: Journal,
         devices: DeviceManager,
         publisher: Publisher,
+        /// The library's revision whose plugins were published last.
+        listed: Option<u64>,
         /// What can be undone and redone (this run only).
         history: History,
         /// The command being remembered, until its change is published.
@@ -441,8 +443,16 @@ mod app {
     }
 
     /// Adds what `published_state` does not know about: plugins.
-    fn with_plugins(mut st: confluence_api::State, engine: &mut Engine, scanner: &Scanner) -> confluence_api::State {
-        (st.plugins, st.bad_plugins) = scanner.list();
+    /// The plugin lists stay empty if the library is still at revision `listed`.
+    fn with_plugins(
+        mut st: confluence_api::State,
+        engine: &mut Engine,
+        scanner: &Scanner,
+        listed: Option<u64>,
+    ) -> confluence_api::State {
+        if listed != Some(scanner.revision()) {
+            (st.plugins, st.bad_plugins) = scanner.list();
+        }
         st.library = scanner.status();
         st.bus_chains = engine.bus_chains();
         // Clients from before chains see each bus's first effect.
@@ -483,6 +493,8 @@ mod app {
     const LOOK_FOR_RETURNED: Duration = Duration::from_secs(3);
     /// One that came back but could not be opened is tried again after this.
     const RETRY_RETURNED: Duration = Duration::from_secs(30);
+    /// What the effects cost is told every half second.
+    const LOADS_TICKS: u64 = 50;
     /// The control loop's tick.
     const TICK: Duration = Duration::from_millis(10);
     /// Between meter frames: about 60 a second.
@@ -588,9 +600,15 @@ mod app {
         let mut list = s.device_list.lock().map(|l| l.clone()).unwrap_or_default();
         list.extend(s.devices.net_devices());
         let now = published_state(&mut s.engine, &s.devices, &list, status);
-        let mut now = with_plugins(now, &mut s.engine, &s.scanner);
+        // Read before the lists: a change in between is published next time.
+        let revision = s.scanner.revision();
+        let mut now = with_plugins(now, &mut s.engine, &s.scanner, s.listed);
         (now.undo, now.redo) = (s.history.undo_label(), s.history.redo_label());
-        s.publisher.publish(now)
+        if s.listed.replace(revision) == Some(revision) && now.plugins.is_empty() && now.bad_plugins.is_empty() {
+            s.publisher.publish_same_plugins(now)
+        } else {
+            s.publisher.publish(now)
+        }
     }
 
     /// Changes the plugin library, then publishes it.
@@ -1286,13 +1304,14 @@ mod app {
             dsp_load: 0.0,
             xruns: 0,
         };
-        let first = with_plugins(published_state(&mut engine, &devices, &[], first), &mut engine, &scanner);
+        let first = with_plugins(published_state(&mut engine, &devices, &[], first), &mut engine, &scanner, None);
         let publisher = Publisher::new(first);
         let state = Arc::new(Mutex::new(State {
             engine,
             journal,
             devices,
             publisher,
+            listed: None,
             history: History::default(),
             remembering: Vec::new(),
             settings_file,
@@ -1439,6 +1458,10 @@ mod app {
                 // keeping its slots and routes (the master is left to a restart).
                 for pos in devices.take_recovery_requests(Instant::now()) {
                     let _ = recover_tx.send(pos);
+                }
+                if ticks.is_multiple_of(LOADS_TICKS) && s.publisher.has_meter_subscribers() {
+                    let loads = s.engine.effect_loads();
+                    s.publisher.loads(loads);
                 }
                 // Catches changes no command made: devices lost or back, a DAW attaching.
                 publish(&mut s);

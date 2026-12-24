@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -111,9 +111,9 @@ pub enum Repaint {
 
 /// How to repaint for `what`: meter frames only while meters are on screen
 /// (the Devices screen), telemetry slowly unless live graphs are shown.
-pub fn repaint_for(what: Update, graphs_shown: bool, meters_shown: bool) -> Repaint {
+pub fn repaint_for(what: Update, graphs_shown: bool, meters_shown: Option<Duration>) -> Repaint {
     match what {
-        Update::Meters if !meters_shown => Repaint::Skip,
+        Update::Meters => meters_shown.map_or(Repaint::Skip, Repaint::After),
         Update::Telemetry => telemetry_repaint(graphs_shown).map_or(Repaint::Now, Repaint::After),
         _ => Repaint::Now,
     }
@@ -265,7 +265,7 @@ pub struct ConfluenceApp {
     /// Whether live health graphs are on screen (telemetry repaints at full rate).
     graphs_live: Arc<AtomicBool>,
     /// Whether meters are on screen (meter frames repaint only then).
-    meters_live: Arc<AtomicBool>,
+    meters_live: Arc<AtomicU32>,
     look: Look,
     skin_dir: Option<PathBuf>,
     /// A slot waiting for "Remove ‹name›?" to be confirmed.
@@ -401,7 +401,8 @@ impl ConfluenceApp {
             })
         };
         let graphs_live = Arc::new(AtomicBool::new(false));
-        let meters_live = Arc::new(AtomicBool::new(false));
+        // Milliseconds between frames for the meters; 0: none are shown.
+        let meters_live = Arc::new(AtomicU32::new(0));
         // Always with meters: the Devices screen shows them.
         let store = StateStore::spawn_with_meters(config.pipe.clone(), {
             let (repaint, graphs_live, meters_live) = (repaint.clone(), graphs_live.clone(), meters_live.clone());
@@ -410,6 +411,7 @@ impl ConfluenceApp {
                     if let Some(ctx) = ctx.as_ref() {
                         let (graphs, meters) =
                             (graphs_live.load(Ordering::Relaxed), meters_live.load(Ordering::Relaxed));
+                        let meters = (meters > 0).then(|| Duration::from_millis(u64::from(meters)));
                         match repaint_for(what, graphs, meters) {
                             Repaint::Now => ctx.request_repaint(),
                             Repaint::After(after) => ctx.request_repaint_after(after),
@@ -549,7 +551,7 @@ impl ConfluenceApp {
     }
 
     fn layout(&self) -> Option<GridLayout> {
-        let state = self.view.state.as_ref()?;
+        let state = self.view.state.as_deref()?;
         Some(GridLayout::arranged(&state.slots, &state.positions, self.cell, &self.prefs.layout))
     }
 
@@ -601,7 +603,7 @@ impl ConfluenceApp {
         }
         let live = matches!(view.conn, ConnState::Live);
         // Without the engine only the window's own things can be done.
-        let state = view.state.as_ref().filter(|_| live);
+        let state = view.state.as_deref().filter(|_| live);
         // Only where an effect is added rather than put in another's place.
         let rack = view.state.as_ref().filter(|_| has(Capability::EffectChains));
         let rack = rack.and_then(|s| crate::rack_screen::shown_bus(self.rack_state.bus, &crate::rack_screen::buses(s)));
@@ -806,7 +808,7 @@ impl ConfluenceApp {
         let away = was_hidden || window.visible() == Some(false);
         if away {
             // Nothing is on screen: no meter or graph may wake us.
-            self.meters_live.store(false, Ordering::Relaxed);
+            self.meters_live.store(0, Ordering::Relaxed);
             self.graphs_live.store(false, Ordering::Relaxed);
             self.hotkeys.cancel(); // or they would stay released
             self.housekeeping(ctx, now);
@@ -869,7 +871,7 @@ impl ConfluenceApp {
 
     /// Does what a hotkey or the tray asks of the engine.
     fn act(&mut self, action: &crate::hotkeys::Action, now: Instant) {
-        let state = self.view.state.as_ref();
+        let state = self.view.state.as_deref();
         let edit = match state.filter(|_| self.live()) {
             Some(s) => action.edit(s, &mut self.place, now),
             None => Err("The engine is not running".into()),
@@ -884,7 +886,7 @@ impl ConfluenceApp {
     fn tell_tray(&mut self) {
         let live = self.live();
         let Some(tray) = &mut self.tray else { return };
-        let state = self.view.state.as_ref().filter(|_| live);
+        let state = self.view.state.as_deref().filter(|_| live);
         let scene =
             |s: &confluence_api::State, name: &str| (name.to_string(), s.current_scene.as_deref() == Some(name));
         tray.want(crate::tray::Wanted {
@@ -1024,13 +1026,12 @@ impl ConfluenceApp {
         self.graphs_live.store(graphs, Ordering::Relaxed);
         // Meters are on screen everywhere but on Pairing and Settings, and in
         // the popped-out bridge.
-        self.meters_live.store(
-            matches!(self.screen, Screen::Devices | Screen::Matrix | Screen::Rack | Screen::Flow)
-                || (on_stage && !minimized)
-                || self.prefs.bridge.popped
-                || (self.inspector_open && matches!(self.selection, Selection::Cell { .. } | Selection::Slot(_))),
-            Ordering::Relaxed,
-        );
+        let metered =
+            matches!(self.screen, Screen::Devices | Screen::Matrix | Screen::Rack | Screen::Flow | Screen::Stage)
+                || (self.inspector_open && matches!(self.selection, Selection::Cell { .. } | Selection::Slot(_)));
+        let shown = (metered && !minimized) || self.prefs.bridge.popped;
+        let pace = if shown { self.motion.signal_frame().as_millis() as u32 } else { 0 };
+        self.meters_live.store(pace, Ordering::Relaxed);
         if !full_screen(&ctx) {
             shell::edge_resize(&ctx);
         }
@@ -1495,7 +1496,7 @@ impl ConfluenceApp {
 
     /// The engine's state as last heard (for tests).
     pub fn state(&self) -> Option<&confluence_api::State> {
-        self.view.state.as_ref()
+        self.view.state.as_deref()
     }
 
     pub fn finish(&self) -> Finish {
@@ -1530,7 +1531,7 @@ impl ConfluenceApp {
         let master = self.view.status.as_ref().map(|s| s.master.clone()).unwrap_or_default();
         let (prefs, motion, hotkeys) = (&mut self.prefs, &mut self.motion, &mut self.hotkeys);
         let around = crate::hotkeys::Around {
-            state: self.view.state.as_ref(),
+            state: self.view.state.as_deref(),
             selection: self.selection,
             bound: &self.bound,
             icon: self.tray_icon,
@@ -2459,11 +2460,12 @@ mod tests {
 
     #[test]
     fn meters_repaint_only_while_they_are_on_screen() {
-        assert_eq!(repaint_for(Update::Meters, false, false), Repaint::Skip, "the matrix shows no meters");
-        assert_eq!(repaint_for(Update::Meters, false, true), Repaint::Now, "the Devices screen does");
-        assert_eq!(repaint_for(Update::State, false, false), Repaint::Now);
-        assert_eq!(repaint_for(Update::Telemetry, false, false), Repaint::After(TELEMETRY_REPAINT));
-        assert_eq!(repaint_for(Update::Telemetry, true, false), Repaint::Now);
+        let pace = Duration::from_millis(33);
+        assert_eq!(repaint_for(Update::Meters, false, None), Repaint::Skip, "Settings shows no meters");
+        assert_eq!(repaint_for(Update::Meters, false, Some(pace)), Repaint::After(pace), "the Devices screen does");
+        assert_eq!(repaint_for(Update::State, false, None), Repaint::Now);
+        assert_eq!(repaint_for(Update::Telemetry, false, None), Repaint::After(TELEMETRY_REPAINT));
+        assert_eq!(repaint_for(Update::Telemetry, true, None), Repaint::Now);
     }
 
     #[test]

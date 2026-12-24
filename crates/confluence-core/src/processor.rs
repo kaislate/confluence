@@ -24,6 +24,13 @@ pub trait Processor: Any + Send {
     /// thread; it must not allocate, lock or block.
     fn midi(&mut self, _msg: &[u8]) {}
 
+    /// Nothing waits to be told to it, and silence in gives silence out once
+    /// its tail is over: it need not be called while there is nothing to hear.
+    /// False (the default) keeps it running always.
+    fn may_rest(&self) -> bool {
+        false
+    }
+
     /// Called on the audio thread when the processor is taken off its bus.
     fn stop(&mut self) {}
 }

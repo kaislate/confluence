@@ -761,7 +761,7 @@ pub fn show(ui: &mut Ui, v: &Views, skin: &GearSkin, st: &mut ScreenState, motio
 
     carried_chip(ui, skin);
     if st.flowing() {
-        motion.wake();
+        motion.follow_signal();
     }
     // The window's selection follows, for the matrix and the inspector.
     let chosen = told(st, &scene);

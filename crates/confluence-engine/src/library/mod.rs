@@ -25,6 +25,7 @@ pub mod census;
 mod pe;
 pub mod photos;
 pub mod projects;
+mod watch;
 
 pub use census::{stamp, Stamp};
 
@@ -34,8 +35,18 @@ pub const FILE: &str = "library.json";
 pub const SCANS_FILE: &str = "plugin-scans.json";
 
 const FORMAT: u32 = 1;
-/// How often the plugin folders are looked at again.
-const RESCAN: Duration = Duration::from_secs(30);
+/// How often the plugin folders are looked at again when nothing says that
+/// they changed (a folder on a network drive, or behind a link, does not).
+const RESCAN: Duration = Duration::from_secs(15 * 60);
+/// Folders that could not be watched are looked at this often.
+const RESCAN_UNWATCHED: Duration = Duration::from_secs(2 * 60);
+/// How long the folders must have been quiet after a change: an installer
+/// writes many files.
+const SETTLE: Duration = Duration::from_secs(2);
+/// The least time between two looks at folders that keep changing.
+const LEAST: Duration = Duration::from_secs(20);
+/// How often the watched folders are asked whether they changed.
+const WATCH_EVERY: Duration = Duration::from_secs(1);
 /// Scans are written down at least this often while there are more to come.
 const SAVE_EVERY: Duration = Duration::from_secs(5);
 /// Choices remembered for files that are gone (a drive that is not connected).
@@ -134,7 +145,7 @@ struct Shared {
     photo_limit: Mutex<Duration>,
 }
 
-/// The library at work: looks at the plugin folders at start and every 30 s,
+/// The library at work: looks at the plugin folders at start and when they change,
 /// and scans what is kept and new or changed. Stops when dropped.
 pub struct Scanner {
     shared: Arc<Shared>,
@@ -230,6 +241,11 @@ impl Scanner {
             spawn("confluence-plugin-scan", Shared::keep_scanning);
         }
         (Scanner { shared }, warning)
+    }
+
+    /// Rises with every change of what the library lists.
+    pub fn revision(&self) -> u64 {
+        lock(&self.shared.inner).revision
     }
 
     /// Kept plugins found (sorted by name), and kept files that failed: (path, why).
@@ -692,16 +708,31 @@ impl Shared {
         }
     }
 
-    /// Looks at the plugin folders now and then.
+    /// Looks at the plugin folders when they change, and now and then.
     fn keep_counting(&self) {
         while !self.stopped() {
+            // Watched before they are read, so no change falls in between.
+            let mut watch = watch::Folders::new(&self.dirs);
+            let began = Instant::now();
             self.count_photos();
             self.count();
-            let next = Instant::now() + RESCAN;
+            // However large the folders, looking takes a few percent at most.
+            let least = LEAST.max(began.elapsed() * 50);
+            let began = Instant::now();
+            let last = began + if watch.all() { RESCAN } else { RESCAN_UNWATCHED };
+            let mut changed: Option<Instant> = None;
             let mut s = lock(&self.inner);
-            while !self.stopped() && !s.look_now && Instant::now() < next {
-                let left = next.saturating_duration_since(Instant::now());
-                s = self.wake.wait_timeout(s, left).unwrap_or_else(PoisonError::into_inner).0;
+            loop {
+                let now = Instant::now();
+                if watch.changed() {
+                    changed = Some(now);
+                }
+                let due = changed.map_or(last, |c| (c + SETTLE).max(began + least).min(last));
+                if self.stopped() || s.look_now || now >= due {
+                    break;
+                }
+                let wait = due.saturating_duration_since(now).min(WATCH_EVERY);
+                s = self.wake.wait_timeout(s, wait).unwrap_or_else(PoisonError::into_inner).0;
             }
             s.look_now = false;
         }

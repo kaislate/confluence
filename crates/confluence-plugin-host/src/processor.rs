@@ -1,5 +1,8 @@
 //! The audio-thread half of a hosted plugin.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
 use clack_host::events::event_types::{NoteOffEvent, NoteOnEvent, ParamValueEvent};
 use clack_host::events::spaces::CoreEventSpace;
 use clack_host::prelude::*;
@@ -29,6 +32,8 @@ pub(crate) struct ClapProcessor {
     reported: Sender<(u32, f64)>,
     max_frames: usize,
     steady: u64,
+    /// Its editor is open: the user may do anything there at any time.
+    editor_open: Arc<AtomicBool>,
 }
 
 impl ClapProcessor {
@@ -41,6 +46,7 @@ impl ClapProcessor {
         max_frames: usize,
         params: Receiver<(u32, f64)>,
         reported: Sender<(u32, f64)>,
+        editor_open: Arc<AtomicBool>,
     ) -> Self {
         let bufs = |counts: &[u32]| -> Vec<Vec<Vec<f32>>> {
             counts.iter().map(|&n| (0..n).map(|_| vec![0.0; max_frames]).collect()).collect()
@@ -59,6 +65,7 @@ impl ClapProcessor {
             reported,
             max_frames,
             steady: 0,
+            editor_open,
         }
     }
 }
@@ -153,6 +160,13 @@ impl Processor for ClapProcessor {
             0x80 | 0x90 => self.events_in.push(&NoteOffEvent::new(0, pckn, velocity)),
             _ => {}
         }
+    }
+
+    fn may_rest(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.params.is_empty()
+            && self.events_in.is_empty()
+            && !self.editor_open.load(Ordering::Relaxed)
     }
 
     fn stop(&mut self) {

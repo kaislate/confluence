@@ -54,6 +54,11 @@ impl<T> Sender<T> {
 }
 
 impl<T> Receiver<T> {
+    /// True while nothing waits to be taken.
+    pub fn is_empty(&self) -> bool {
+        self.shared.head.load(Ordering::Relaxed) == self.shared.tail.load(Ordering::Acquire)
+    }
+
     /// Takes the oldest value, if any.
     pub fn try_recv(&mut self) -> Option<T> {
         let s = &*self.shared;

@@ -19,7 +19,7 @@ pub use positions::*;
 pub use state::diff;
 
 /// Protocol version. Bump the major part for incompatible changes.
-pub const API_VERSION: u16 = 32;
+pub const API_VERSION: u16 = 33;
 
 /// The oldest protocol this build speaks. The pipe serves any client in
 /// `MIN_API_VERSION..=API_VERSION` (a newer engine for an older client) and
@@ -2274,6 +2274,9 @@ pub enum Event {
     /// Where the modulators have every parameter they move, with every
     /// `Meters` while there are any, then once more with none (since API 32).
     Modulated(Vec<ModulatedParam>),
+    /// What every effect costs, a few times a second to `SubscribeMeters`
+    /// clients, when it changed (since API 33).
+    EffectLoads(Vec<EffectLoad>),
 }
 
 impl Event {
@@ -2281,6 +2284,7 @@ impl Event {
     pub fn since(&self) -> u16 {
         match self {
             Event::EffectMeters(_) | Event::Modulated(_) => 32,
+            Event::EffectLoads(_) => 33,
             _ => 13,
         }
     }
@@ -2294,6 +2298,17 @@ pub struct EffectLevel {
     pub key: u32,
     /// Its loudest channel's peak (see [`meter_byte`]).
     pub peak: u8,
+}
+
+/// What one effect costs the audio thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectLoad {
+    pub bus: u32,
+    pub key: u32,
+    /// The share of a block's time it takes, in thousandths.
+    pub permille: u16,
+    /// It rests: nothing goes in and its tail is over.
+    pub resting: bool,
 }
 
 /// The engine channel space a tap reads.
@@ -2585,7 +2600,7 @@ mod tests {
         assert!(!c.is_mutation(), "positions persist in devices.json");
         let s = PositionStatus::Disabled;
         assert_eq!(postcard::from_bytes::<PositionStatus>(&postcard::to_allocvec(&s).unwrap()).unwrap(), s);
-        assert_eq!(API_VERSION, 32, "bump once per batch of appended API");
+        assert_eq!(API_VERSION, 33, "bump once per batch of appended API");
         assert_eq!(MIN_API_VERSION, 13, "a change filtered by shape() keeps the window open");
     }
 

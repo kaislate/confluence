@@ -387,7 +387,7 @@ pub fn show(
         // The route under the pointer shows its whole path, signal or not.
         let traced = gs.hover.filter(|(r, c)| layout.point(*r, *c).is_some_and(|p| routes.contains(&p)));
         if traced.is_some() && !motion.reduce {
-            motion.wake();
+            motion.follow_signal();
         }
         // Reduced motion: the light stands still in the fibres.
         let flowing = if motion.reduce { 0.0 } else { motion.now() };

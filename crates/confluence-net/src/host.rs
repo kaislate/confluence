@@ -27,7 +27,10 @@ const HEARD_FOR: Duration = Duration::from_secs(5);
 /// Most streams listed (a flood of names cannot grow it further).
 const MAX_HEARD: usize = 64;
 /// The socket thread wakes at least this often (concealment, sending).
-const TICK: Duration = Duration::from_millis(1);
+pub(crate) const TICK: Duration = Duration::from_millis(1);
+/// The same while nothing streams: how late the first packet of a new stream
+/// may be.
+const QUIET_TICK: Duration = Duration::from_millis(20);
 /// Socket buffers: a stalled network thread (a busy PC) loses nothing for
 /// tens of milliseconds even on wide streams.
 const SOCKET_BUFFER: i32 = 1 << 20;
@@ -852,36 +855,47 @@ impl Drop for FineTimer {
     }
 }
 
-/// Waits until one of the sockets is readable or `TICK` has passed.
+/// Waits until one of the sockets is readable or `tick` has passed.
 #[cfg(windows)]
-pub(crate) fn wait_readable(sockets: &[&UdpSocket]) {
+pub(crate) fn wait_readable(sockets: &[&UdpSocket], tick: Duration) {
     use std::os::windows::io::AsRawSocket;
     use windows::Win32::Networking::WinSock::{WSAPoll, POLLRDNORM, SOCKET, WSAPOLLFD};
     if sockets.is_empty() {
-        return std::thread::sleep(TICK);
+        return std::thread::sleep(tick);
     }
     let mut fds: Vec<WSAPOLLFD> = sockets
         .iter()
         .map(|s| WSAPOLLFD { fd: SOCKET(s.as_raw_socket() as usize), events: POLLRDNORM, revents: Default::default() })
         .collect();
     // SAFETY: valid descriptors for sockets borrowed for the call.
-    unsafe { WSAPoll(fds.as_mut_ptr(), fds.len() as u32, TICK.as_millis() as i32) };
+    unsafe { WSAPoll(fds.as_mut_ptr(), fds.len() as u32, tick.as_millis() as i32) };
 }
 
 #[cfg(not(windows))]
-pub(crate) fn wait_readable(_sockets: &[&UdpSocket]) {
-    std::thread::sleep(TICK);
+pub(crate) fn wait_readable(_sockets: &[&UdpSocket], tick: Duration) {
+    std::thread::sleep(tick);
 }
 
 fn run(socket: UdpSocket, inner: Arc<Mutex<Inner>>, stop: Arc<AtomicBool>) {
     #[cfg(windows)]
     let _mmcss = confluence_rt::ProAudioThread::enter().ok();
-    let _timer = FineTimer::start();
+    let mut timer = None;
     let mut buf = [0u8; 2048];
     let mut samples = vec![0.0f32; 64 * 2048];
     let mut opened = Vec::new();
     while !stop.load(Ordering::Relaxed) {
-        wait_readable(&[&socket]);
+        // Nothing streams and nobody pairs: only a packet needs an answer soon,
+        // and one wakes the wait.
+        let quiet = {
+            let g = lock(&inner);
+            g.senders.is_empty() && g.receivers.is_empty() && g.pairings.is_empty()
+        };
+        if quiet {
+            timer = None;
+        } else {
+            timer.get_or_insert_with(FineTimer::start);
+        }
+        wait_readable(&[&socket], if quiet { QUIET_TICK } else { TICK });
         let mut g = lock(&inner);
         // Everything waiting, then the periodic work.
         loop {
