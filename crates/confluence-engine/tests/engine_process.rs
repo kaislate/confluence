@@ -1275,6 +1275,129 @@ fn must(c: &mut Client, cmd: Command) -> Response {
     r
 }
 
+/// Macros, modulators and learned controls over the pipe, on a built-in and a
+/// plugin: what a window sees, undo, a preset, and two hard stops.
+#[test]
+fn macros_modulators_and_learned_controls_work_over_the_pipe() {
+    use confluence_api::{
+        BusRef, ControlTarget, EffectSource, Event, LfoShape, MacroLink, ModLink, ModSource, Modulator,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let journal = dir.path().join("journal.bin");
+    let clap_dir = dir.path().join("clap");
+    std::fs::create_dir(&clap_dir).unwrap();
+    let file = clap_dir.join("Test.clap");
+    std::fs::copy(test_plugin_dll(), &file).unwrap();
+    let pipe = format!("confluence-macros-{}", std::process::id());
+    let state = |pipe: &str| confluence_client::Subscription::connect(pipe, Duration::from_secs(10)).unwrap().0;
+
+    let mut child = spawn_with_plugins(&pipe, &journal, &clap_dir);
+    let mut c = Client::connect(&pipe, Duration::from_secs(10)).unwrap();
+    let add = Command::AddBus { name: "FX".into(), channels: 2, first_input: None, first_output: None };
+    let Response::Added { ids, .. } = c.call(add).unwrap() else { panic!() };
+    let (bus, fx) = (BusRef::Id(ids[0]), |key| BusRef::IdFx(ids[0], key));
+    let plugin =
+        EffectSource::Plugin { path: file.display().to_string(), plugin_id: "dev.confluence.test.gain".into() };
+    for source in [EffectSource::Builtin { name: "limiter".into() }, plugin] {
+        must(&mut c, Command::InsertEffect { bus, position: 9, source, key: None });
+    }
+    // The limiter's drive (0 to 24 dB) and the plugin's gain (-60 to 12 dB).
+    let gain = 1;
+    let links =
+        vec![MacroLink { key: 0, param: 0, from: 0.0, to: 1.0 }, MacroLink { key: 1, param: gain, from: 1.0, to: 0.5 }];
+    must(&mut c, Command::EditMacro { bus, index: 0, name: Some("Push".into()), links });
+    must(&mut c, Command::SetMacro { bus, index: 0, value: 0.5 });
+    let values = |pipe: &str| {
+        let chain = bus_chain(pipe);
+        let value = |e: usize, id| chain[e].plugin.params.iter().find(|p| p.id == id).unwrap().value;
+        (value(0, 0), value(1, gain))
+    };
+    assert_eq!(values(&pipe), (12.0, -6.0));
+
+    // Learned from the next control change, then it turns the macro.
+    let target = ControlTarget::Macro { bus, index: 0 };
+    let cc = |value| Command::InjectMidi { device: "Pad".into(), bytes: vec![0xB0, 20, value] };
+    must(&mut c, Command::LearnControl { target: Some(target) });
+    assert_eq!(state(&pipe).control_learning, Some(target));
+    must(&mut c, cc(1));
+    must(&mut c, cc(127));
+    let s = state(&pipe);
+    assert_eq!((s.control_bindings.len(), s.control_bindings[0].target, s.control_learning), (1, target, None));
+    assert_eq!((s.bus_controls[0].macros[0].value, values(&pipe)), (1.0, (24.0, -24.0)));
+
+    // A modulator is seen moving, with the meters; the state stays still.
+    let (before, mut sub) =
+        confluence_client::Subscription::connect_with_meters(&pipe, Duration::from_secs(10)).unwrap();
+    let source = ModSource::Lfo { shape: LfoShape::Sine, rate_hz: 5.0, phase: 0.0 };
+    let links = [0, 1].map(|key| ModLink { key, param: if key == 0 { 0 } else { gain }, depth: -0.25 }).to_vec();
+    let put = |on| Command::PutModulator {
+        bus,
+        index: 0,
+        to: Some(Modulator { on, source: source.clone(), links: links.clone() }),
+    };
+    must(&mut c, put(true));
+    let mut seen = std::collections::BTreeSet::new();
+    let mut changes = Vec::new();
+    while seen.len() < 20 {
+        match sub.recv().unwrap() {
+            Event::Modulated(m) => seen.extend(m.iter().map(|m| (m.key, (m.value * 1e3) as i64))),
+            Event::Changed { changes: more, .. } => changes.extend(more),
+            _ => {}
+        }
+    }
+    must(&mut c, put(false));
+    loop {
+        match sub.recv().unwrap() {
+            Event::Modulated(m) if m.is_empty() => break,
+            Event::Changed { changes: more, .. } => changes.extend(more),
+            _ => {}
+        }
+    }
+    // The plugin's text for the value the macro set may still come in.
+    let moved = |c: &&confluence_api::Change| match c {
+        confluence_api::Change::EffectParamChanged { key, value, .. } => *value != [24.0, -24.0][*key as usize],
+        confluence_api::Change::ParamChanged { .. } => true,
+        _ => false,
+    };
+    assert_eq!(changes.iter().find(moved), None, "modulation is not a change");
+    must(&mut c, put(true));
+    let now = state(&pipe);
+    let shown = |s: &confluence_api::State| outline(&s.bus_chains[0].effects);
+    assert_eq!(shown(&now), shown(&before));
+
+    // Undo: the modulator's switches, then the macro (MIDI moves are not steps).
+    let link_count = |s: &confluence_api::State| s.bus_controls[0].macros[0].links.len();
+    must(&mut c, Command::UnloadPlugin { bus: fx(1) });
+    assert_eq!(link_count(&state(&pipe)), 1);
+    must(&mut c, Command::Undo);
+    let back = state(&pipe);
+    assert_eq!((link_count(&back), shown(&back)), (2, shown(&now)));
+    assert_eq!(back.bus_controls, now.bus_controls);
+
+    // A chain preset brings the macros and modulators along.
+    must(&mut c, Command::SaveChainPreset { bus, name: "Moving".into() });
+    must(&mut c, Command::ClearChain { bus });
+    assert_eq!(link_count(&state(&pipe)), 0);
+    must(&mut c, Command::LoadChainPreset { bus, name: "Moving".into() });
+    assert_eq!(state(&pipe).bus_controls, now.bus_controls);
+
+    // Killed twice: from the journal's records, then from its compacted form.
+    for _ in 0..2 {
+        child.kill();
+        child = spawn_with_plugins(&pipe, &journal, &clap_dir);
+        c = Client::connect(&pipe, Duration::from_secs(10)).unwrap();
+        let s = state(&pipe);
+        let id = s.bus_chains[0].bus;
+        let there = |b: &confluence_api::BusControls| confluence_api::BusControls { bus: id, ..b.clone() };
+        assert_eq!(s.bus_controls, [there(&now.bus_controls[0])]);
+        assert_eq!(shown(&s), shown(&now));
+        assert_eq!(s.control_bindings[0].target, ControlTarget::Macro { bus: BusRef::Id(id), index: 0 });
+    }
+    must(&mut c, cc(0));
+    assert_eq!(values(&pipe), (0.0, 12.0));
+    shutdown(child, &mut c);
+}
+
 /// A chain of plugins and built-ins, changed in every way over the pipe,
 /// comes back the same: from the journal's own records (the engine is killed)
 /// and from its compacted form (it is killed again).

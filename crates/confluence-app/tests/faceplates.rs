@@ -55,6 +55,7 @@ fn unit<'a>(key: u32, e: &'static confluence_builtin::EffectInfo, params: &'a [P
         has_editor: false,
         editor_open: false,
         place: None,
+        wires: None,
     }
 }
 
@@ -157,6 +158,7 @@ fn a_plugins_faceplate() {
             has_editor: true,
             editor_open: false,
             place: None,
+            wires: None,
         };
         let mut bench = Bench { skin: &skin, motion: &mut motion, sample_rate: 48_000.0 };
         faces::show(ui, 860.0, &unit, Levels { input: -12.0, output: -9.0 }, &mut memory, &mut bench);

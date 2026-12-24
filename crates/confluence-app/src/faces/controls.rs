@@ -7,8 +7,8 @@ use confluence_api::ParamState;
 use confluence_builtin::ParamSpec;
 use eframe::egui::accesskit::{Action, ActionData};
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, CursorIcon, EventFilter, Id, Key, Pos2, Rect, Response, Sense, Stroke,
-    StrokeKind, TextEdit, Ui, Vec2, WidgetInfo, WidgetType,
+    self, Align2, Color32, CornerRadius, CursorIcon, EventFilter, Id, Key, PointerButton, Pos2, Rect, Response, Sense,
+    Stroke, StrokeKind, TextEdit, Ui, Vec2, WidgetInfo, WidgetType,
 };
 
 use super::plan::{Kind, Size, KEY_H, LABEL_H};
@@ -16,6 +16,7 @@ use super::{plan, travel, Change};
 use crate::gear::motion::{Motion, SETTLE};
 use crate::gear::paint::{self, KnobLook};
 use crate::gear::skins::{self, Finish, GearSkin};
+use crate::wires::{self, Marks, On, Wires};
 
 /// Points of drag for a knob's whole travel, and how much slower Shift is.
 const DRAG_TRAVEL: f32 = 190.0;
@@ -46,6 +47,8 @@ pub struct Desk<'a> {
     pub out: &'a mut Vec<Change>,
     /// The unit's own id: two of the same effect do not share their knobs.
     pub id: Id,
+    /// What else can move these controls.
+    pub wires: Option<(Wires<'a>, On)>,
 }
 
 /// `accent` as it is drawn on the plate itself: darkened on a light finish
@@ -97,10 +100,46 @@ impl Desk<'_> {
     ) {
         let labels = plan::labels(spec);
         match plan::kind(p, labels) {
-            Kind::Knob => self.knob(ui, cell, p, spec, label, size),
+            Kind::Knob => {
+                let resp = self.knob(ui, cell, p, spec, label, size);
+                self.menu(&resp, p);
+            }
             Kind::Keys => self.keys(ui, cell, p, labels, label),
             Kind::Latch => self.latch(ui, cell, p, label),
             Kind::Readout => self.readout(ui, cell, p, label),
+        }
+    }
+
+    fn marks(&self, p: &ParamState) -> Marks {
+        self.wires.map_or_else(Marks::default, |(w, on)| w.marks(on, p.id))
+    }
+
+    /// The menu that ties a control of an effect to a macro, a modulator or a
+    /// MIDI control.
+    fn menu(&mut self, resp: &Response, p: &ParamState) {
+        if let Some((w, On::Effect(key))) = self.wires {
+            let mut done = Vec::new();
+            resp.context_menu(|ui| wires::param_menu(ui, &w, key, p, &mut done));
+            self.out.extend(done.into_iter().map(Change::Wire));
+        }
+    }
+
+    /// The marks beside a control: the number of the macro that moves it at
+    /// `right`, and a dot for a MIDI control at `left`, blinking while one is
+    /// waited for.
+    fn mark(&mut self, ui: &Ui, left: Pos2, right: Pos2, m: Marks) {
+        let ink = on_plate(self.accent, self.skin);
+        if let Some(i) = m.by_macro {
+            let p = ui.painter();
+            p.circle_filled(right, 6.0, ink);
+            let f = paint::font(ui.ctx(), "label-bold", 9.5);
+            p.text(right, Align2::CENTER_CENTER, (i + 1).to_string(), f, skins::ink_on(ink));
+        }
+        if m.midi || m.learning {
+            let lit = if m.learning { 0.35 + 0.65 * self.motion.pulse(1.2) } else { 1.0 };
+            let p = ui.painter();
+            p.circle_stroke(left, 5.0, Stroke::new(1.3, paint::alpha(ink, lit)));
+            p.circle_filled(left, 2.0, paint::alpha(ink, lit));
         }
     }
 
@@ -125,7 +164,7 @@ impl Desk<'_> {
         let held = |hands: &Hands| hands.grip.filter(|(id, _)| *id == p.id).map(|(_, x)| x);
         let mut new = None;
         let fine = ui.input(|i| i.modifiers.shift);
-        if resp.dragged() {
+        if resp.dragged_by(PointerButton::Primary) {
             let d = resp.drag_delta();
             let by = (d.x * 0.35 - d.y) / DRAG_TRAVEL * if fine { FINE } else { 1.0 };
             let to = (held(self.hands).unwrap_or(at) + by).clamp(0.0, 1.0);
@@ -200,7 +239,16 @@ impl Desk<'_> {
         }
     }
 
-    fn knob(&mut self, ui: &mut Ui, cell: Rect, p: &ParamState, spec: Option<&ParamSpec>, label: &str, size: Size) {
+    /// A knob with its label and its value under it.
+    pub fn knob(
+        &mut self,
+        ui: &mut Ui,
+        cell: Rect,
+        p: &ParamState,
+        spec: Option<&ParamSpec>,
+        label: &str,
+        size: Size,
+    ) -> Response {
         let side = size.knob();
         let cap_r = side * crate::gear::knob_maps::CAP_FRACTION / 2.0;
         let arc_r = cap_r * 1.62;
@@ -244,11 +292,25 @@ impl Desk<'_> {
                 let ring = Stroke::new(1.5, on_plate(self.skin.accent, self.skin));
                 ui.painter().circle_stroke(c, cap_r + 2.5, ring);
             }
+            let marks = self.marks(p);
+            if let Some(v) = marks.modulated {
+                // Where it is heard now: a dot on the arc, tied to the pointer.
+                let now = travel::position(p, v);
+                let ink = paint::mix(look.arc, self.skin.ink, 0.45);
+                let r = arc_r + 3.5;
+                paint::arc(ui.painter(), c, r, at.min(now), at.max(now), Stroke::new(1.5, paint::alpha(ink, 0.6)));
+                let dot = paint::arc_point(c, r, now);
+                ui.painter().circle_filled(dot, 4.0, Color32::from_black_alpha(140));
+                ui.painter().circle_filled(dot, 2.8, ink);
+            }
+            let side = arc_r * 0.82 + 3.0;
+            self.mark(ui, c + Vec2::new(-side, -side), c + Vec2::new(side, -side), marks);
         }
         let y = c.y + arc_r * 0.78 + 9.0;
         self.label(ui, cell, y, label);
         let value = Rect::from_min_max(Pos2::new(cell.left(), y + 7.0), Pos2::new(cell.right(), y + 22.0));
         self.figure(ui, value, p, spec);
+        resp
     }
 
     /// The value as text: click it to type another.
@@ -327,6 +389,7 @@ impl Desk<'_> {
             let (enabled, on) = (ui.is_enabled(), i == chosen);
             let what = format!("{}: {name}", p.name);
             resp.widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, enabled, on, &what));
+            self.menu(&resp, p);
             if resp.clicked() {
                 self.set(p, p.min + i as f64);
             }
@@ -352,6 +415,8 @@ impl Desk<'_> {
             let at = Pos2::new(key.left() + 16.0, key.center().y);
             paint::truncated(painter, at, Align2::LEFT_CENTER, name, f, ink, key.right() - at.x - 3.0);
         }
+        let marks = self.marks(p);
+        self.mark(ui, bed.left_top() + Vec2::new(1.0, 1.0), bed.right_top() + Vec2::new(-1.0, 1.0), marks);
         self.label(ui, cell, cell.bottom() - LABEL_H / 2.0 + 2.0, label);
     }
 
@@ -362,6 +427,7 @@ impl Desk<'_> {
         let on = p.value > (p.min + p.max) / 2.0;
         let enabled = ui.is_enabled();
         resp.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, enabled, on, &p.name));
+        self.menu(&resp, p);
         if resp.clicked() {
             self.set(p, if on { p.min } else { p.max });
         }
@@ -388,6 +454,8 @@ impl Desk<'_> {
         let ink = if on { skins::ink_on(self.accent) } else { s.text(s.ink, 0.6) };
         let f = paint::font(ui.ctx(), "label-bold", 11.0);
         painter.text(key.center(), Align2::CENTER_CENTER, if on { "ON" } else { "OFF" }, f, ink);
+        let marks = self.marks(p);
+        self.mark(ui, r.left_top() + Vec2::new(1.0, 1.0), r.right_top() + Vec2::new(-1.0, 1.0), marks);
         self.label(ui, cell, cell.top() + 58.0, label);
     }
 
@@ -409,6 +477,7 @@ impl Desk<'_> {
             self.set(p, travel::value(p, at));
         }
         self.announce(ui, &resp, p);
+        self.menu(&resp, p);
         if resp.double_clicked() {
             self.hands.grip = None;
             self.set(p, p.default);

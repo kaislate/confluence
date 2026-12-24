@@ -230,6 +230,28 @@ CLAP and VST3 in any mix. Without any it is a plain sum. The control half is
   sound of its own. Bypassing it lets the rest of the chain play. One that could
   not be loaded keeps its place, state and values for when it can be.
 
+### Macros, modulators and controls
+
+`crates/confluence-engine/src/engine/macros.rs` moves effect parameters by other
+means than their own knobs. Everything belongs to a bus by its id, and a link or a
+MIDI binding goes when its effect does.
+
+- **Macros** (`MACROS` per bus) set the parameters linked to them, as `SetParam`
+  would. A parameter has one macro at most. `SetMacro` moves parameters;
+  `EditMacro` and `PutMacro` (the journal's and undo's form) do not. After a scene
+  recall a macro shows the value that puts its links where the scene has them.
+- **Modulators** (`MAX_MODULATORS` per bus: LFO, envelope follower, step
+  sequencer) move parameters around the user's values on the 10 ms control tick.
+  `PluginControl::modulate` sends the effect where it should be for now, while
+  `params`, the saved state and so the published state, scenes, undo, presets and
+  the journal keep the user's value. `Event::Modulated` tells meter subscribers
+  where the parameters are.
+- **Envelope followers** read the peak of the bus's sends, which the audio thread
+  measures into atomics (`SendLevel`).
+- **MIDI controls** bound to a parameter, a macro or a bypass (`midi_map.rs`) share
+  learn, curves, groups and feedback with those bound to routes; a control has one
+  binding of either kind. They are not part of a rig.
+
 ### Presets
 
 `crates/confluence-engine/src/presets.rs` keeps effect presets (one type of
@@ -248,11 +270,11 @@ changed or deleted without changing a saved setup.
 Every message is an `Envelope { version, id, body }` written as a little-endian
 `u32` length followed by postcard bytes (`confluence-api/src/lib.rs`,
 `write_frame`/`read_frame`). The frame limit is 4 MiB (journal
-records stay within 1 MiB). `API_VERSION` is 31 and
+records stay within 1 MiB). `API_VERSION` is 32 and
 `MIN_API_VERSION` is 13: the pipe serves any client in that window, replying at
 the client's own version, and `shape()` trims a reply to what that version can
-decode (capabilities in `Welcome`, `Change` variants in events, chains in the
-first snapshot).
+decode (capabilities in `Welcome`, `Change` variants in events, chains and macros
+in the first snapshot). An `Event` it does not have is not sent (`Event::since`).
 
 The version discipline is append-only. `Command`, `Response` and `Change`
 variants are only ever added at the end, because postcard encodes the variant
@@ -270,8 +292,8 @@ enum that an old client decodes as a whole needs an entry in `shape()` - or
 - `Change` is one difference between two states, and `diff`/`apply` are its two
   directions (`confluence-api/src/state.rs`) - shared by the engine, which
   publishes diffs, and every client, which applies them.
-- `Event` is `Changed { version, changes }`, `Telemetry { status, health }` or
-  `Meters(MeterFrame)`.
+- `Event` is `Changed { version, changes }`, `Telemetry { status, health }`, or,
+  for meter subscribers, `Meters`, `EffectMeters` and `Modulated`.
 
 ### Undo
 

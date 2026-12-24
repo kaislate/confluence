@@ -6,7 +6,7 @@ mod support;
 
 use std::time::Duration;
 
-use confluence_api::{Command, DeviceKind, Response, SoundPad};
+use confluence_api::{BusRef, Command, DeviceKind, Response, SoundPad};
 use eframe::egui::accesskit::Role;
 use egui_kittest::kittest::{NodeT, Queryable};
 use support::*;
@@ -445,6 +445,57 @@ fn an_insert_bus_is_added_routed_and_cannot_loop() {
     pump_until(&mut h, "the loop error", LONG, |h| h.query_by_label_contains("back into itself").is_some());
     pump_until(&mut h, "no loop route", LONG, |h| h.state().point(bus.first_input, bus.first_output).is_none());
     assert!(!engine_points(&mut c).contains(&(bus.first_input, bus.first_output)));
+    c.call(Command::Shutdown).unwrap();
+}
+
+/// From the menu of a knob to the engine and back: a macro moves it, a
+/// modulator goes round it, and one undo takes the modulator away.
+#[test]
+fn a_knob_is_linked_to_a_macro_and_a_modulator_on_the_rack() {
+    let d = EngineDir::new("macros");
+    let _engine = Engine::spawn(&d);
+    let mut c = client(&d);
+    let add = Command::AddBus { name: "Voice".into(), channels: 2, first_input: None, first_output: None };
+    let Response::Added { ids, .. } = c.call(add).unwrap() else { panic!() };
+    let bus = ids[0];
+    c.call(Command::LoadBuiltin { bus: BusRef::Id(bus), name: "limiter".into() }).unwrap();
+    let state = || match client(&d).call(Command::Subscribe).unwrap() {
+        Response::Snapshot(s) => s,
+        other => panic!("{other:?}"),
+    };
+    let ceiling = || state().bus_chains[0].effects[0].plugin.params[1].clone();
+    let before = ceiling();
+    let mut h = harness_sized(app_for(&d), 1_280.0, 900.0);
+    pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+    h.get_by_label("Rack").click();
+    pump_until(&mut h, "the macros", LONG, |h| h.query_by_label("Macro 1").is_some());
+    let pick = |h: &mut egui_kittest::Harness<'static, confluence_app::app::ConfluenceApp>, menu: &str, item: &str| {
+        settle(h);
+        h.get_by_label("Ceiling").click_secondary();
+        settle(h);
+        h.get_by_label_contains(menu).click();
+        settle(h);
+        h.get_by_role_and_label(Role::Button, item).click();
+        settle(h);
+    };
+    pick(&mut h, "Macro \u{23f5}", "Macro 2");
+    pump_until(&mut h, "the link", LONG, |_| {
+        state().bus_controls.first().is_some_and(|b| b.macros[1].links.len() == 1)
+    });
+    assert_eq!(ceiling().value, before.value, "linking moves nothing");
+    h.get_by_label("Macro 2").focus();
+    settle(&mut h);
+    for _ in 0..5 {
+        h.key_press(eframe::egui::Key::ArrowDown);
+        settle(&mut h);
+    }
+    pump_until(&mut h, "the parameter to follow", LONG, |_| ceiling().value < before.value);
+    pick(&mut h, "Modulate \u{23f5}", "New LFO");
+    pump_until(&mut h, "the modulator", LONG, |_| state().bus_controls[0].modulators[0].is_some());
+    pump_until(&mut h, "its tile", LONG, |h| h.query_by_label("Modulator 1: LFO").is_some());
+    h.key_press_modifiers(eframe::egui::Modifiers::COMMAND, eframe::egui::Key::Z);
+    pump_until(&mut h, "one undo", LONG, |_| state().bus_controls[0].modulators[0].is_none());
+    assert_eq!(state().bus_controls[0].macros[1].links.len(), 1, "the macro stays");
     c.call(Command::Shutdown).unwrap();
 }
 

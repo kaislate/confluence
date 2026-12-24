@@ -10,6 +10,7 @@ use std::sync::Arc;
 use confluence_core::meter::MeterBank;
 
 use crate::chain::{Chain, ChainOp, Effect, Io};
+use crate::engine::macros::SendLevel;
 use crate::soundboard::{DuckAudio, SoundClipEntry, SoundboardAudio};
 use crate::tap::TapSide;
 use confluence_core::bridge::{InputEngineSide, OutputEngineSide};
@@ -70,6 +71,8 @@ pub(crate) struct BusEntry {
     pub chain: Chain,
     /// Faults of all its effects, ever.
     pub faults: Arc<AtomicU64>,
+    /// What it receives, for envelope followers.
+    pub level: Arc<SendLevel>,
     /// A rack that moved out of a scene: its inputs are muted and it keeps
     /// running until its output is silent (or its timeout cuts it).
     pub draining: bool,
@@ -87,6 +90,7 @@ pub(crate) struct BusEntry {
 impl BusEntry {
     fn run(&mut self, sends: &PlanarBuffer, returns: &mut PlanarBuffer, give_back: &mut impl FnMut(Box<Effect>)) {
         let (first_send, first_return, channels) = (self.first_send, self.first_return, self.channels);
+        self.level.measure(sends, first_send, channels);
         let mut io = Io { sends, first_send, returns, first_return, channels };
         if self.suspended {
             io.bus().silence();

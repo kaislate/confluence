@@ -153,8 +153,11 @@ pub fn command(state: &Mutex<State>, cmd: &Command) -> Option<Response> {
         Command::DeleteEffectPreset { effect, name } => done(presets().delete_effect(effect, name)),
         Command::ListChainPresets => Response::ChainPresets(presets().chains()),
         Command::SaveChainPreset { bus, name } => {
-            let setups = lock(state).engine.chain_setup(bus);
-            done(setups.and_then(|s| presets().save_chain(name, &s)))
+            let chain = {
+                let mut s = lock(state);
+                s.engine.chain_setup(bus).and_then(|c| Ok((c, s.engine.chain_controls(bus)?)))
+            };
+            done(chain.and_then(|(setups, controls)| presets().save_chain(name, &setups, &controls)))
         }
         Command::LoadChainPreset { bus, name } => answer(state, |state| load_chain(state, bus, name)),
         Command::DeleteChainPreset { name } => done(presets().delete_chain(name)),
@@ -215,7 +218,8 @@ fn load_chain<'a>(state: &'a Mutex<State>, bus: &BusRef, name: &str) -> Result<D
         (Loader::new(&s, bus)?, s.presets.clone(), s.scanner.list().0)
     };
     let mut effects = Vec::new();
-    for mut setup in presets.chain(name)? {
+    let (setups, controls) = presets.chain(name)?;
+    for mut setup in setups {
         if setup.builtin.is_none() {
             // The plugin may have moved since, or the preset come from another PC.
             if let Some(p) = found.iter().find(|p| p.id == setup.info.id) {
@@ -247,6 +251,13 @@ fn load_chain<'a>(state: &'a Mutex<State>, bus: &BusRef, name: &str) -> Result<D
         }
         match insert(&mut s.engine, bus, i as u32, parts, &setup) {
             Ok((_, more)) => records.extend(more),
+            Err(e) => failed = Some(e),
+        }
+    }
+    // One from before macros says nothing about them.
+    if let (None, Some(controls)) = (&failed, controls) {
+        match s.engine.apply_chain_controls(&bus, &controls) {
+            Ok(more) => records.extend(more),
             Err(e) => failed = Some(e),
         }
     }
@@ -303,9 +314,18 @@ pub fn by_key(engine: &Engine, cmd: &Command) -> Command {
                 *bus = saved;
             }
         }
-        Command::ClearChain { bus } => {
+        Command::ClearChain { bus }
+        | Command::SetMacro { bus, .. }
+        | Command::EditMacro { bus, .. }
+        | Command::PutMacro { bus, .. }
+        | Command::PutModulator { bus, .. } => {
             if let Some((at, _)) = engine.resolve_bus(bus).ok().and_then(|b| bus_place(engine, b)) {
                 *bus = BusRef::At(at);
+            }
+        }
+        Command::SetControlBinding { binding } => {
+            if let Some(saved) = engine.saved_target(&binding.target) {
+                binding.target = saved;
             }
         }
         _ => {}

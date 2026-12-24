@@ -104,6 +104,16 @@ Presets are for one type of effect or for a whole chain. Some come with Confluen
 
 Bypassing, moving, adding and removing effects does not click, and a bypassed effect keeps its delay so the sound never shifts in time. An effect that crashes or cannot be loaded silences its bus until it is bypassed, removed or loaded again.
 
+### Macros, modulators and MIDI
+
+Every insert bus has eight macros and up to four modulators, on the plate over its rack (the **Macros** button shows and hides it). Right-click any knob on an effect to:
+
+- link it to a **macro**, one knob that moves several parameters. Right-click the macro to name it and to set how far each parameter goes;
+- let a **modulator** move it: an LFO, an envelope that follows the sound, or a step sequencer. The knob keeps your setting; a dot on its ring shows where it is now;
+- **learn a MIDI control**: choose it, then move a knob or fader on your controller. Macros learn the same way, and so does an effect's **On** button.
+
+A small number on a knob says which macro moves it. All of this can be undone, and comes back when the engine starts again.
+
 ### Scriptlets
 
 Scriptlets are small Luau MIDI processors chained on the MIDI input path. Each file in `%LOCALAPPDATA%\Confluence\scriptlets` returns a table with a manifest and a `process(event)` function; the chain, edited in the Scriptlets window, runs every MIDI input event through them in order. The folder starts with `transpose.luau` and `filter.luau`; a changed file reloads by itself, and a failing scriptlet passes nothing on and is reported without stopping MIDI.

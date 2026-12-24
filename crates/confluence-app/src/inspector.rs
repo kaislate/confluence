@@ -916,6 +916,9 @@ mod tests {
             undo: Default::default(),
             redo: Default::default(),
             bus_chains: Vec::new(),
+            bus_controls: Vec::new(),
+            control_bindings: Vec::new(),
+            control_learning: None,
         };
         assert_eq!(routes_of(&state, &a), 2, "0→2 (its input) and 1→1 (both)");
         assert_eq!(routes_of(&state, &b), 2, "0→2 (its output) and 3→3");
@@ -991,6 +994,9 @@ mod display_tests {
                 undo: Default::default(),
                 redo: Default::default(),
                 bus_chains: Vec::new(),
+                bus_controls: Vec::new(),
+                control_bindings: Vec::new(),
+                control_learning: None,
             }),
             conn: ConnState::Live,
             status: None,
@@ -999,6 +1005,7 @@ mod display_tests {
             snapshots: 1,
             meters: None,
             effect_levels: Vec::new(),
+            modulated: Vec::new(),
             capabilities: Vec::new(),
         }
     }
