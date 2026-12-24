@@ -7,11 +7,11 @@
 use std::time::{Duration, Instant};
 
 use confluence_api::{Command, FoundPeer, IdentityInfo, PairedInfo, PairingInfo, PairingState, Peer, Response};
-use eframe::egui::{self, Align2, Color32, RichText, Sense, TextEdit, Vec2, WidgetInfo, WidgetType};
+use eframe::egui::{self, Align2, Color32, RichText, Sense, Vec2, WidgetInfo, WidgetType};
 
 use crate::gear::desk;
-use crate::gear::paint;
 use crate::gear::skins::{GearSkin, GREEN};
+use crate::gear::{lit, motion, paint};
 
 /// What the screen asks the app to do.
 #[derive(Clone, Debug, PartialEq)]
@@ -91,26 +91,41 @@ fn state_word(s: PairingState) -> &'static str {
     }
 }
 
-/// The width of the screen's one column: every card is this wide, so the
-/// screen reads as a single strip of modules rather than ragged boxes.
-pub const COLUMN_W: f32 = 600.0;
+/// The most a column takes: its cards are all this wide, so it reads as a
+/// strip of modules rather than ragged boxes.
+pub const COLUMN_W: f32 = 680.0;
+/// How wide the screen is before the other engines get a column of their own.
+const TWO_COLUMNS: f32 = 940.0;
 /// Body and caption sizes. Captions are the smallest text on the screen.
 const BODY: f32 = 13.0;
 const CAPTION: f32 = 11.5;
 
-/// A recessed card on the screen's ground, the column's full width.
+/// A raised card on the screen's ground, the column's full width.
 fn card<R>(ui: &mut egui::Ui, skin: &GearSkin, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    let stroke = if skin.light() { Color32::from_black_alpha(40) } else { Color32::from_black_alpha(110) };
-    egui::Frame::NONE
-        .fill(skin.bed)
-        .stroke(egui::Stroke::new(1.0, stroke))
-        .corner_radius(egui::CornerRadius::same(14))
-        .inner_margin(egui::Margin::symmetric(16, 12))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            add(ui)
-        })
-        .inner
+    let under = ui.painter().add(egui::Shape::Noop);
+    let id = ui.next_auto_id().with("card");
+    // The plate goes under what is on it: it has the size of the last frame.
+    let at = ui.cursor().min;
+    let size = ui.ctx().data(|d| d.get_temp::<Vec2>(id));
+    if let (Some(size), true) = (size, lit::on(ui.ctx())) {
+        let r = egui::Rect::from_min_size(at, size);
+        paint::panel_lifted(ui.painter(), r, skin, None, 0.2, 12);
+    }
+    let inner = egui::Frame::NONE.inner_margin(egui::Margin::symmetric(16, 12)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        add(ui)
+    });
+    let r = inner.response.rect;
+    if size != Some(r.size()) {
+        ui.ctx().data_mut(|d| d.insert_temp(id, r.size()));
+        ui.ctx().request_repaint();
+    }
+    if !lit::on(ui.ctx()) {
+        let edge = egui::Stroke::new(1.0, Color32::from_black_alpha(if skin.light() { 40 } else { 110 }));
+        let plate = egui::epaint::RectShape::new(r, 14.0, skin.bed, edge, egui::StrokeKind::Inside);
+        ui.painter().set(under, plate);
+    }
+    inner.inner
 }
 
 /// Primary text on a card.
@@ -143,7 +158,16 @@ pub fn show(ui: &mut egui::Ui, skin: &GearSkin, st: &mut ScreenState, peers: &[P
     let full = ui.max_rect();
     paint::ground(ui.painter(), full, skin);
     let inner = full.shrink2(Vec2::new(28.0, 20.0));
-    let column = egui::Rect::from_min_size(inner.min, Vec2::new(inner.width().min(COLUMN_W), inner.height()));
+    // With room for two columns, the other engines have the second.
+    let two = inner.width() >= TWO_COLUMNS;
+    let column_w = if two { (inner.width() - 24.0) / 2.0 } else { inner.width() }.min(COLUMN_W);
+    let column = egui::Rect::from_min_size(inner.min, Vec2::new(column_w, inner.height()));
+    let beside = two.then(|| column.translate(Vec2::new(column_w + 24.0, 0.0)));
+    let nobody = peers.is_empty() && st.pairings.is_empty() && st.paired.is_empty();
+    let mut beside = beside.map(|r| {
+        let b = egui::UiBuilder::new().id_salt("pairing-others").max_rect(r);
+        ui.new_child(b.layout(egui::Layout::top_down(egui::Align::Min)))
+    });
     let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(column).layout(egui::Layout::top_down(egui::Align::Min)));
     egui::ScrollArea::vertical().id_salt("pairing-scroll").auto_shrink([false, false]).show(&mut ui, |ui| {
         ui.spacing_mut().item_spacing = Vec2::new(10.0, 8.0);
@@ -186,7 +210,7 @@ pub fn show(ui: &mut egui::Ui, skin: &GearSkin, st: &mut ScreenState, peers: &[P
         card(ui, skin, |ui| {
             desk::section(ui, "Pair with an engine");
             ui.horizontal(|ui| {
-                ui.add(TextEdit::singleline(&mut st.address).hint_text("192.168.1.20:6990").desired_width(240.0));
+                desk::field(ui, &mut st.address, "192.168.1.20:6990", 240.0);
                 let address = st.address.trim().to_string();
                 let ok = address.parse::<std::net::SocketAddr>().is_ok();
                 let pressed = ui.add_enabled_ui(ok, |ui| paint::pill_labeled(ui, "Pair", "Start pairing", skin)).inner;
@@ -221,90 +245,123 @@ pub fn show(ui: &mut egui::Ui, skin: &GearSkin, st: &mut ScreenState, peers: &[P
             ui.label(caption(skin, "A pairing is only started while you are here to approve it."));
         });
 
-        if !peers.is_empty() {
-            group(ui, "Found on the network");
-            for p in peers {
-                let announced = st.found.iter().find(|f| (&f.peer.address, f.peer.port) == (&p.address, p.port));
-                let announced = announced.map(|f| f.fingerprint.clone());
-                card(ui, skin, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.set_max_width(ui.available_width() - 90.0);
-                            ui.horizontal(|ui| {
-                                ui.label(body(skin, &p.name).strong());
-                                ui.label(caption(skin, peer_address(p)));
-                            });
-                            if let Some(f) = &announced {
-                                ui.label(caption(skin, format!("Says its fingerprint is {f}: check it when you pair")));
-                            }
-                        });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if paint::pill_labeled(ui, "Use", "Use this address", skin).clicked() {
-                                st.address = peer_address(p);
-                            }
-                        });
-                    });
-                });
-            }
-        }
-
-        if !st.pairings.is_empty() {
-            group(ui, "Waiting for approval");
-            for p in &st.pairings {
-                card(ui, skin, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.set_max_width(ui.available_width() - 170.0);
-                            ui.label(body(skin, &p.address).strong());
-                            fingerprint(ui, skin, &p.fingerprint, paint::OLED_S);
-                            ui.label(caption(
-                                skin,
-                                format!("{} \u{b7} must match THIS ENGINE on the other machine", state_word(p.state)),
-                            ));
-                        });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if paint::pill_labeled(ui, "Deny", "Deny pairing", skin).clicked() {
-                                actions.push(Action::Send(Command::DenyPairing { address: p.address.clone() }));
-                            }
-                            // Only a key the handshake has proved can be approved,
-                            // and only once until the engine answers.
-                            if p.state == PairingState::Asking
-                                && st.busy.is_none()
-                                && paint::pill_lit(ui, "Approve", "Approve pairing", true, skin).clicked()
-                            {
-                                st.busy = Some(p.peer);
-                                actions.push(Action::Send(Command::ApprovePairing {
-                                    address: p.address.clone(),
-                                    peer: p.peer,
-                                }));
-                            }
-                        });
-                    });
-                });
-            }
-        }
-
-        if !st.paired.is_empty() {
-            group(ui, "Paired");
-            for p in &st.paired {
-                card(ui, skin, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.set_max_width(ui.available_width() - 90.0);
-                            fingerprint(ui, skin, &p.fingerprint, paint::OLED_S);
-                            ui.label(caption(skin, &p.address));
-                        });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if paint::pill_labeled(ui, "Unpair", "Unpair", skin).clicked() {
-                                actions.push(Action::Send(Command::Unpair { peer: p.peer }));
-                            }
-                        });
-                    });
-                });
-            }
+        if !two {
+            others(ui, skin, st, peers, &mut actions);
         }
     });
+    if let Some(ui) = &mut beside {
+        egui::ScrollArea::vertical().id_salt("pairing-others-scroll").auto_shrink([false, false]).show(ui, |ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(10.0, 8.0);
+            ui.set_opacity(motion::opening(ui.ctx(), egui::Id::new("pairing-others"), 0.5));
+            network(ui, skin, st, peers, nobody);
+            others(ui, skin, st, peers, &mut actions);
+        });
+    }
     actions
+}
+
+/// The network as a scene, and how many engines are on it.
+fn network(ui: &mut egui::Ui, skin: &GearSkin, st: &ScreenState, peers: &[Peer], nobody: bool) {
+    card(ui, skin, |ui| {
+        let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 172.0), Sense::hover());
+        let colour = crate::bays::Bay::Network.color();
+        crate::picture::window(ui.painter(), r, 10.0, "device-net", colour, if nobody { 0.35 } else { 1.0 });
+        ui.add_space(2.0);
+        let text = if nobody {
+            "No other engine yet: those on this network with network audio on appear here.".to_string()
+        } else {
+            let n = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+            let found = n(peers.len(), "engine found", "engines found");
+            format!("{found} \u{b7} {} waiting \u{b7} {} paired", st.pairings.len(), st.paired.len())
+        };
+        ui.label(caption(skin, text));
+    });
+}
+
+/// The engines found, those waiting for approval and those paired.
+fn others(ui: &mut egui::Ui, skin: &GearSkin, st: &mut ScreenState, peers: &[Peer], actions: &mut Vec<Action>) {
+    if !peers.is_empty() {
+        group(ui, "Found on the network");
+        for p in peers {
+            let announced = st.found.iter().find(|f| (&f.peer.address, f.peer.port) == (&p.address, p.port));
+            let announced = announced.map(|f| f.fingerprint.clone());
+            card(ui, skin, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_max_width(ui.available_width() - 90.0);
+                        ui.horizontal(|ui| {
+                            ui.label(body(skin, &p.name).strong());
+                            ui.label(caption(skin, peer_address(p)));
+                        });
+                        if let Some(f) = &announced {
+                            ui.label(caption(skin, format!("Says its fingerprint is {f}: check it when you pair")));
+                        }
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if paint::pill_labeled(ui, "Use", "Use this address", skin).clicked() {
+                            st.address = peer_address(p);
+                        }
+                    });
+                });
+            });
+        }
+    }
+
+    if !st.pairings.is_empty() {
+        group(ui, "Waiting for approval");
+        for p in &st.pairings {
+            card(ui, skin, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_max_width(ui.available_width() - 170.0);
+                        ui.label(body(skin, &p.address).strong());
+                        fingerprint(ui, skin, &p.fingerprint, paint::OLED_S);
+                        ui.label(caption(
+                            skin,
+                            format!("{} \u{b7} must match THIS ENGINE on the other machine", state_word(p.state)),
+                        ));
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if paint::pill_labeled(ui, "Deny", "Deny pairing", skin).clicked() {
+                            actions.push(Action::Send(Command::DenyPairing { address: p.address.clone() }));
+                        }
+                        // Only a key the handshake has proved can be approved,
+                        // and only once until the engine answers.
+                        if p.state == PairingState::Asking
+                            && st.busy.is_none()
+                            && paint::pill_lit(ui, "Approve", "Approve pairing", true, skin).clicked()
+                        {
+                            st.busy = Some(p.peer);
+                            actions.push(Action::Send(Command::ApprovePairing {
+                                address: p.address.clone(),
+                                peer: p.peer,
+                            }));
+                        }
+                    });
+                });
+            });
+        }
+    }
+
+    if !st.paired.is_empty() {
+        group(ui, "Paired");
+        for p in &st.paired {
+            card(ui, skin, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_max_width(ui.available_width() - 90.0);
+                        fingerprint(ui, skin, &p.fingerprint, paint::OLED_S);
+                        ui.label(caption(skin, &p.address));
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if paint::pill_labeled(ui, "Unpair", "Unpair", skin).clicked() {
+                            actions.push(Action::Send(Command::Unpair { peer: p.peer }));
+                        }
+                    });
+                });
+            });
+        }
+    }
 }
 
 #[cfg(test)]

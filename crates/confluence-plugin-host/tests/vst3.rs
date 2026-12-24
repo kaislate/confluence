@@ -46,7 +46,7 @@ fn a_real_vst3_plugin_loads_processes_and_round_trips_state() {
     let path = PathBuf::from(path);
     let plugins = confluence_plugin_host::describe(&path).unwrap();
     assert!(!plugins.is_empty(), "no plugin class in {}", path.display());
-    let info = plugins.first().unwrap();
+    let info = &plugins.first().unwrap().info;
     let thread = PluginThread::start().unwrap();
     let (mut link, mut processor) = thread.load(Source::File(path.clone()), &info.id, 48_000.0, 64, 2).unwrap();
     assert_eq!(link.info().id, info.id);

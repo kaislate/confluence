@@ -22,7 +22,7 @@ use super::picker::{self, Choice, For, Picker};
 use super::tag::{self, Tag};
 use super::{art, bench, drawer, FlowAction, Views};
 use crate::commands::Edit;
-use crate::faces::{Grip, CARRIED};
+use crate::faces::{Carried, Grip};
 use crate::gear::lit::{self, Batch};
 use crate::gear::motion::{Curve, Motion, ENTER, SETTLE};
 use crate::gear::paint;
@@ -1268,9 +1268,8 @@ fn carried_chip(ui: &Ui, s: &GearSkin) {
     if !(DragAndDrop::has_payload_of_type::<Pick>(ui.ctx()) || DragAndDrop::has_payload_of_type::<Grip>(ui.ctx())) {
         return;
     }
-    let held = ui.ctx().data(|d| d.get_temp::<(String, Color32)>(Id::new(CARRIED)));
-    if let (Some((name, accent)), Some(at)) = (held, ui.ctx().pointer_interact_pos()) {
-        chip(ui, at, &name, accent, s, ui.max_rect());
+    if let (Some(held), Some(at)) = (Carried::get(ui.ctx()), ui.ctx().pointer_interact_pos()) {
+        chip(ui, at, &held.name, held.who.accent, s, ui.max_rect());
     }
 }
 
@@ -1394,7 +1393,7 @@ fn drops(
         return;
     }
     let Some(pick) = DragAndDrop::payload::<Pick>(ui.ctx()) else { return };
-    let name = ui.ctx().data(|d| d.get_temp::<(String, Color32)>(Id::new(CARRIED))).map_or("Effect".into(), |c| c.0);
+    let name = Carried::get(ui.ctx()).map_or("Effect".into(), |c| c.name);
     DragAndDrop::clear_payload(ui.ctx());
     if let Some((bus, at)) = chain {
         actions.push(FlowAction::Edit(pick.insert(bus, at)));

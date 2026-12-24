@@ -18,6 +18,7 @@ use egui::{
 
 use super::knob_maps::{self, KnobMaps, CAP_FRACTION};
 use super::lit::{self, Batch, Material};
+use super::motion::{spring, POP, SETTLE};
 use super::skins::GearSkin;
 
 /// Corner radius of raised panels (cards).
@@ -274,7 +275,8 @@ pub fn lit_panel(b: &mut Batch, r: Rect, s: &GearSkin, tint: Option<Color32>, li
     let k = if s.light() { 0.45 } else { 0.85 };
     b.shadow(r, radius, 22.0 + 10.0 * lift, Vec2::new(7.0 + 4.0 * lift, 11.0 + 6.0 * lift), 0.75 * k);
     b.shadow(r, radius, 4.0, Vec2::new(1.5, 2.5), 0.8 * k);
-    let body = tint.map_or(s.p2, |c| mix(s.p2, c, if s.light() { 0.10 } else { 0.07 }));
+    let base = if s.light() { s.p2 } else { mix(s.p2, Color32::BLACK, 0.42) };
+    let body = tint.map_or(base, |c| mix(base, c, 0.10));
     // Smoked glass on a dark finish, frosted on a light one; a device's colour
     // is in its edge, not washed over its face.
     let (edge, glow) = tint.map_or((Color32::WHITE, 0.0), |c| (c, if s.light() { 0.30 } else { 0.42 }));
@@ -295,13 +297,15 @@ impl Touch {
     }
 }
 
-/// `resp`'s [`Touch`], eased. It settles, so a still pointer costs nothing.
+/// `resp`'s [`Touch`], on springs: let go, a control comes up a little past
+/// where it rests. It settles, so a still pointer costs nothing.
 pub fn touch(ctx: &egui::Context, resp: &Response) -> Touch {
-    let ease = |what: &str, on: bool, secs: f32| ctx.animate_bool_with_time(resp.id.with(what), on, secs);
     let on = resp.enabled();
+    let near = on && (resp.hovered() || resp.has_focus() || resp.dragged());
+    let one = |on: bool| if on { 1.0 } else { 0.0 };
     Touch {
-        hover: ease("hover", on && (resp.hovered() || resp.has_focus()), 0.16),
-        press: ease("press", on && resp.is_pointer_button_down_on(), 0.07),
+        hover: spring(ctx, resp.id.with("hover"), one(near), SETTLE).clamp(0.0, 1.0),
+        press: spring(ctx, resp.id.with("press"), one(on && resp.is_pointer_button_down_on()), POP),
     }
 }
 
@@ -310,7 +314,10 @@ pub fn floating(p: &Painter, r: Rect, s: &GearSkin, radius: u8) {
     if lit::on(p.ctx()) {
         let mut b = Batch::new();
         b.shadow(r, radius as f32, 44.0, Vec2::new(14.0, 24.0), 0.8);
-        lit_panel(&mut b, r, s, None, 1.0, radius as f32);
+        // Dark glass with the accent in its rim.
+        let body = if s.light() { s.p2 } else { mix(s.p2, Color32::BLACK, 0.50) };
+        b.shadow(r, radius as f32, 5.0, Vec2::new(2.0, 3.0), 0.7);
+        b.pane(r, radius as f32, body, 0.95, s.accent, if s.light() { 0.0 } else { 0.32 }, 0.0);
         return b.paint(p);
     }
     let cr = CornerRadius::same(radius);
@@ -470,7 +477,7 @@ pub fn oled_well(p: &Painter, r: Rect, s: &GearSkin) {
         // A machined bezel let into the panel, the glass sunk in it.
         b.recess(r.expand(4.0), 11.0, 2.5, Material { rough: 0.4, ..Material::brushed(shift_dark(s.p3)) });
         b.slab(r.expand(2.6), 10.0, 1.6, 1.6, Material::chrome(mix(s.p3, Color32::from_gray(90), 0.35)));
-        b.recess(r, 8.0, 5.0, Material { rough: 0.25, ..Material::plastic(Color32::from_rgb(5, 6, 9)) });
+        b.recess(r, 8.0, 5.0, Material { rough: 0.75, ..Material::matte(Color32::from_rgb(4, 5, 8)) });
         b.glass(r, 8.0, 1.0);
         b.paint(p);
         return scanlines(p, r);
@@ -535,16 +542,33 @@ pub fn oled_text(p: &Painter, pos: Pos2, text: &str, size: f32, color: Color32) 
     p.text(pos, Align2::LEFT_CENTER, text, f, color);
 }
 
+/// [`oled_text`] no wider than `room`: smaller where it has to be, and cut
+/// with an ellipsis where that is not enough.
+pub fn oled_fit(p: &Painter, pos: Pos2, text: &str, size: f32, color: Color32, room: f32) {
+    let width = |t: &str, size: f32| p.layout_no_wrap(t.to_string(), font(p.ctx(), "oled", size), color).size().x;
+    if width(text, size) <= room {
+        return oled_text(p, pos, text, size, color);
+    }
+    let at = (size * room / width(text, size)).floor().max((size * 0.7).round());
+    let mut text = text.to_string();
+    while width(&text, at) > room && text.chars().count() > 2 {
+        text.truncate(text.trim_end_matches('\u{2026}').char_indices().last().map_or(0, |(i, _)| i));
+        text.push('\u{2026}');
+    }
+    oled_text(p, pos, &text, at, color);
+}
+
 /// An OLED screen in a ringed well: line 1 at 24 px, line 2 at 16 px.
 pub fn oled(p: &Painter, r: Rect, s: &GearSkin, line1: &str, line2: &str, color: Color32) {
     oled_well(p, r, s);
     let p = p.with_clip_rect(r.shrink(2.0));
     let x = r.left() + 10.0;
+    let room = r.width() - 18.0;
     if line2.is_empty() {
-        oled_text(&p, Pos2::new(x, r.center().y), line1, OLED_L, color);
+        oled_fit(&p, Pos2::new(x, r.center().y), line1, OLED_L, color, room);
     } else {
-        oled_text(&p, Pos2::new(x, r.top() + 15.0), line1, OLED_L, color);
-        oled_text(&p, Pos2::new(x, r.bottom() - 11.0), line2, OLED_S, alpha(color, 0.82));
+        oled_fit(&p, Pos2::new(x, r.top() + 15.0), line1, OLED_L, color, room);
+        oled_fit(&p, Pos2::new(x, r.bottom() - 11.0), line2, OLED_S, alpha(color, 0.82), room);
     }
 }
 
@@ -571,9 +595,9 @@ pub fn glass_key(b: &mut Batch, r: Rect, radius: f32, s: &GearSkin, t: Touch, gl
     match glow {
         Some(c) => {
             let m = Material::plastic(mix(c, Color32::BLACK, 0.12));
+            b.glow(r, radius, 12.0, c, 0.30 + 0.25 * hover);
             b.lamp(r, radius, 4.0, 3.2 * up, m, c, 0.28 + 0.14 * hover, 1.0);
             b.pane(r, radius, c, 0.10, c, 0.5 + 0.5 * hover, hover);
-            b.glow(r, radius, 12.0, c, 0.22 + 0.25 * hover);
         }
         None => {
             b.pane(r, radius, mix(s.p1, s.p2, 0.6 + 0.4 * pressed), 0.96, s.accent, 0.95 * hover, hover);
@@ -589,8 +613,8 @@ fn pill_body(p: &Painter, r: Rect, s: &GearSkin, t: Touch, lit: bool) {
         let mut b = Batch::new();
         glass_key(&mut b, r, r.height() / 2.0, s, t, lit.then_some(s.accent));
         b.paint(p);
-        let k = if lit { 0.5 + 0.3 * t.hover } else { 0.35 * t.hover };
-        lit::light(p.ctx(), r.center(), 26.0, s.accent, k, r.width().max(70.0) * 1.3);
+        let k = if lit { 0.12 + 0.15 * t.hover } else { 0.30 * t.hover };
+        lit::light(p.ctx(), r.center(), 40.0, s.accent, k, r.width().max(70.0) * 1.3);
         return;
     }
     let radius = CornerRadius::same((r.height() / 2.0) as u8);
@@ -644,22 +668,40 @@ pub fn switch(ui: &mut Ui, r: Rect, on: &mut bool, label: &str, sub: &str, s: &G
     let p = ui.painter();
     let k = ui.ctx().animate_bool_with_time(resp.id.with("knob"), state, 0.15);
     let track = Rect::from_min_size(Pos2::new(r.left(), r.center().y - 12.0), Vec2::new(46.0, 24.0));
-    // The track is a well in the finish; on, it fills with the accent, and
-    // the cap (the same machined cap on every finish) slides across.
-    let well = if s.light() { super::skins::shift(s.bed, -0.45) } else { super::skins::shift(s.bed, -0.25) };
-    p.rect_filled(track, CornerRadius::same(12), well);
-    p.rect_filled(track, CornerRadius::same(12), alpha(s.accent, 0.85 * k));
-    inset(p, track, 12.0, 5.0, 0.35, 0.0);
-    p.rect_stroke(
-        track,
-        CornerRadius::same(12),
-        egui::Stroke::new(1.0, alpha(Color32::BLACK, 0.5)),
-        egui::StrokeKind::Inside,
-    );
     let c = Pos2::new(track.left() + 12.0 + 22.0 * k, track.center().y);
-    p.circle_filled(c + Vec2::new(0.0, 1.0), 9.5, alpha(Color32::BLACK, 0.35));
-    p.circle_filled(c, 9.0, Color32::from_rgb(0xd6, 0xd6, 0xda));
-    p.circle_filled(c - Vec2::new(0.0, 2.0), 5.0, alpha(Color32::WHITE, 0.35));
+    if lit::on(ui.ctx()) {
+        // A lamp in a slot, and a machined cap that uncovers it.
+        let mut b = Batch::new();
+        let floor = Material { rough: 0.5, ..Material::coat(super::skins::shift(s.bed, -0.35)) };
+        b.recess(track, 12.0, 4.0, floor);
+        let run = Rect::from_min_max(track.min + Vec2::splat(4.0), Pos2::new(c.x, track.bottom() - 4.0));
+        if k > 0.02 {
+            b.glow(run, 8.0, 14.0, s.accent, 0.45 * k);
+            b.lamp(run, 8.0, 3.0, 2.0, Material::plastic(mix(s.accent, Color32::BLACK, 0.2)), s.accent, 0.6 * k, 1.0);
+        }
+        let cap = Rect::from_center_size(c, Vec2::splat(20.0));
+        b.shadow(cap, 10.0, 6.0, Vec2::new(1.5, 3.5), 0.9);
+        let metal = if resp.hovered() { 0xdc } else { 0xc2 };
+        b.key(cap, 10.0, 4.0, 5.0, Material { rough: 0.28, ..Material::brushed(Color32::from_gray(metal)) }, 0.4);
+        b.paint(p);
+        lit::light(ui.ctx(), run.center(), 16.0, s.accent, 0.5 * k, 90.0);
+    } else {
+        // The track is a well in the finish; on, it fills with the accent, and
+        // the cap (the same machined cap on every finish) slides across.
+        let well = if s.light() { super::skins::shift(s.bed, -0.45) } else { super::skins::shift(s.bed, -0.25) };
+        p.rect_filled(track, CornerRadius::same(12), well);
+        p.rect_filled(track, CornerRadius::same(12), alpha(s.accent, 0.85 * k));
+        inset(p, track, 12.0, 5.0, 0.35, 0.0);
+        p.rect_stroke(
+            track,
+            CornerRadius::same(12),
+            egui::Stroke::new(1.0, alpha(Color32::BLACK, 0.5)),
+            egui::StrokeKind::Inside,
+        );
+        p.circle_filled(c + Vec2::new(0.0, 1.0), 9.5, alpha(Color32::BLACK, 0.35));
+        p.circle_filled(c, 9.0, Color32::from_rgb(0xd6, 0xd6, 0xda));
+        p.circle_filled(c - Vec2::new(0.0, 2.0), 5.0, alpha(Color32::WHITE, 0.35));
+    }
     let ink = s.ground_ink;
     p.text(
         Pos2::new(track.right() + 12.0, r.center().y - 8.0),
@@ -790,6 +832,37 @@ pub fn chevron_button(ui: &mut Ui, r: Rect, open: bool, accessible: &str, s: &Ge
     let ink = alpha(s.ink, if resp.hovered() { 1.0 } else { 0.82 });
     p.line_segment([pts[0], pts[1]], Stroke::new(1.6, ink));
     p.line_segment([pts[1], pts[2]], Stroke::new(1.6, ink));
+    resp
+}
+
+/// A small key over `r` with a pictogram on it, lit in `glow`.
+pub fn icon_key(
+    ui: &mut Ui,
+    r: Rect,
+    icon: super::icons::Icon,
+    accessible: &str,
+    s: &GearSkin,
+    glow: Option<Color32>,
+) -> Response {
+    let resp = ui.interact(r, ui.id().with(("icon-key", accessible)), Sense::click());
+    let enabled = ui.is_enabled();
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, accessible));
+    if !ui.is_rect_visible(r) {
+        return resp;
+    }
+    let p = ui.painter();
+    let t = touch(ui.ctx(), &resp);
+    let r = r.translate(Vec2::new(0.0, -0.7 * t.lift()));
+    let mut b = Batch::new();
+    glass_key(&mut b, r, 5.0, s, t, glow);
+    b.paint(p);
+    lit::light(ui.ctx(), r.center(), 20.0, glow.unwrap_or(s.accent), 0.3 * t.hover, 80.0);
+    let ink = match glow {
+        Some(c) => super::skins::ink_on(c),
+        None => s.text(s.ink, if resp.hovered() || resp.has_focus() { 1.0 } else { 0.72 }),
+    };
+    let side = r.height().min(r.width()) * 0.56;
+    super::icons::draw(p, Rect::from_center_size(r.center(), Vec2::splat(side)), icon, ink);
     resp
 }
 
@@ -1125,7 +1198,7 @@ fn lit_knob(p: &Painter, c: Pos2, cap_r: f32, k: &KnobLook, s: &GearSkin) {
         }
     }
     let way = (to - from).max(0.0);
-    lit::light(p.ctx(), arc_point(c, arc_r, k.at), 16.0, k.arc, 0.20 + 0.30 * way, cap_r * 4.0);
+    lit::light(p.ctx(), arc_point(c, arc_r, k.at), 30.0, k.arc, 0.04 + 0.05 * way, cap_r * 4.0);
 }
 
 const METER_GREEN: Color32 = Color32::from_rgb(0x4c, 0xd9, 0x64);

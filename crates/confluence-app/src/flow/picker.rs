@@ -13,8 +13,9 @@ use super::art;
 use super::model::node_name;
 use super::patch::Jack;
 use super::pen::Pen;
+use crate::faces::picture::Portrait;
 use crate::faces::plan::Category;
-use crate::faces::CARRIED;
+use crate::faces::Carried;
 use crate::gear::lit::Batch;
 use crate::gear::paint;
 use crate::gear::skins::{self, GearSkin};
@@ -311,9 +312,14 @@ pub fn show(
                 if resp.drag_started() {
                     if let Choice::Effect(pick, name) = &e.choice {
                         DragAndDrop::set_payload(ui.ctx(), pick.clone());
-                        ui.ctx().data_mut(|d| {
-                            d.insert_temp(Id::new(CARRIED), (name.clone(), e.colour));
-                        });
+                        let who = match pick {
+                            Pick::Builtin(n) => confluence_builtin::effect(n).map(Portrait::effect),
+                            Pick::Plugin { path, .. } => Some(Portrait::plugin(path, name, "")),
+                        };
+                        if let Some(mut who) = who {
+                            who.accent = e.colour;
+                            Carried { name: name.clone(), who, key: String::new(), from: resp.rect }.put(ui.ctx());
+                        }
                         out = Outcome::Dragged;
                     }
                 }

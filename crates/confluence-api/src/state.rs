@@ -153,6 +153,9 @@ pub fn diff(old: &State, new: &State) -> Vec<Change> {
     if old.control_bindings != new.control_bindings || old.control_learning != new.control_learning {
         out.push(Change::ControlBindingsChanged(new.control_bindings.clone(), new.control_learning));
     }
+    if old.library != new.library {
+        out.push(Change::LibraryChanged(new.library.clone()));
+    }
     out
 }
 
@@ -332,6 +335,7 @@ impl State {
                     self.control_bindings = bindings.clone();
                     self.control_learning = *learning;
                 }
+                Change::LibraryChanged(l) => self.library = l.clone(),
             }
         }
     }
@@ -419,6 +423,7 @@ mod tests {
             bus_controls: Vec::new(),
             control_bindings: Vec::new(),
             control_learning: None,
+            library: Default::default(),
         }
     }
 
@@ -659,9 +664,11 @@ mod tests {
         b.recall_safe = crate::RecallSafe { inputs: vec![1], outputs: vec![2, 3] };
         b.undo = Some("route change".into());
         b.redo = Some("rename".into());
+        b.library = crate::LibraryStatus { revision: 4, kept: 2, ..Default::default() };
         let mut followed = a.clone();
         followed.apply(&diff(&a, &b));
         assert_eq!((followed.scene_routes, followed.recall_safe), (b.scene_routes.clone(), b.recall_safe.clone()));
+        assert_eq!(followed.library, b.library);
         assert_eq!((followed.undo, followed.redo), (b.undo.clone(), b.redo.clone()));
         let ea = postcard::to_allocvec(&a).unwrap();
         let eb = postcard::to_allocvec(&b).unwrap();
@@ -683,6 +690,7 @@ mod tests {
             (a.scene_routes.clone(), a.recall_safe.clone(), a.undo.clone(), a.redo.clone()),
             a.bus_chains.clone(),
             (a.bus_controls.clone(), a.control_bindings.clone(), a.control_learning),
+            a.library.clone(),
         ))
         .unwrap();
         assert!(ea.ends_with(&tail), "the appended fields are the last bytes");

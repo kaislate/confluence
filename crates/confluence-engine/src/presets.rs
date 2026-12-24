@@ -228,6 +228,16 @@ impl Presets {
         out
     }
 
+    /// The plugin files the user's presets load, with each preset's name.
+    pub fn plugin_files(&self) -> Vec<(String, String)> {
+        let effects = self.effect_files().into_iter().map(|(_, f)| (f.name, vec![f.effect]));
+        let chains = self.chain_files().into_iter().map(|(_, f)| (f.name, f.effects));
+        let each = effects
+            .chain(chains)
+            .flat_map(|(name, effects)| effects.into_iter().filter_map(move |e| Some((e.path?, name.clone()))));
+        each.collect()
+    }
+
     /// A chain's effects, in order, and the macros and modulators that go with
     /// them (`None`: it says nothing about those), linked to effects by their
     /// places in the chain.

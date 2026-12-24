@@ -135,7 +135,7 @@ pub fn plan(name: &str) -> Option<&'static Plan> {
 const PLANS: &[Plan] = &[
     Plan {
         name: "equalizer",
-        accent: rgb(0x7ee0a8),
+        accent: rgb(0x2ee07a),
         form: Form::Top,
         screen_h: 190.0,
         category: Category::Tone,
@@ -153,7 +153,7 @@ const PLANS: &[Plan] = &[
     },
     Plan {
         name: "compressor",
-        accent: rgb(0xffb454),
+        accent: rgb(0xff9917),
         form: Form::Left(0.42),
         screen_h: 200.0,
         category: Category::Dynamics,
@@ -166,7 +166,7 @@ const PLANS: &[Plan] = &[
     },
     Plan {
         name: "noise-gate",
-        accent: rgb(0x8fd4ff),
+        accent: rgb(0x34b1ff),
         form: Form::Top,
         screen_h: 118.0,
         category: Category::Dynamics,
@@ -178,7 +178,7 @@ const PLANS: &[Plan] = &[
     },
     Plan {
         name: "limiter",
-        accent: rgb(0xff6f61),
+        accent: rgb(0xff301c),
         form: Form::Right(0.56),
         screen_h: 126.0,
         category: Category::Dynamics,
@@ -187,7 +187,7 @@ const PLANS: &[Plan] = &[
     },
     Plan {
         name: "drive",
-        accent: rgb(0xff8a3d),
+        accent: rgb(0xff6e0f),
         form: Form::Right(0.40),
         screen_h: 150.0,
         category: Category::Drive,
@@ -199,7 +199,7 @@ const PLANS: &[Plan] = &[
     },
     Plan {
         name: "chorus",
-        accent: rgb(0x6fb7ff),
+        accent: rgb(0x2291ff),
         form: Form::Left(0.44),
         screen_h: 150.0,
         category: Category::Movement,
@@ -211,7 +211,7 @@ const PLANS: &[Plan] = &[
     },
     Plan {
         name: "phaser",
-        accent: rgb(0xb49bff),
+        accent: rgb(0x6d3cff),
         form: Form::Right(0.48),
         screen_h: 150.0,
         category: Category::Movement,
@@ -223,7 +223,7 @@ const PLANS: &[Plan] = &[
     },
     Plan {
         name: "tremolo",
-        accent: rgb(0xffd166),
+        accent: rgb(0xffbb1e),
         form: Form::Left(0.40),
         screen_h: 124.0,
         category: Category::Movement,
@@ -235,7 +235,7 @@ const PLANS: &[Plan] = &[
     },
     Plan {
         name: "amp",
-        accent: rgb(0xff9b4a),
+        accent: rgb(0xff7d13),
         form: Form::Top,
         screen_h: 132.0,
         category: Category::Drive,
@@ -258,7 +258,7 @@ const PLANS: &[Plan] = &[
     },
     Plan {
         name: "tuner",
-        accent: rgb(0x7dffb0),
+        accent: rgb(0x29ff7d),
         form: Form::Left(0.70),
         screen_h: 130.0,
         category: Category::Utility,
@@ -267,7 +267,7 @@ const PLANS: &[Plan] = &[
     },
     Plan {
         name: "prism-shifter",
-        accent: rgb(0xe7a6ff),
+        accent: rgb(0xcd45ff),
         form: Form::Left(0.44),
         screen_h: 190.0,
         category: Category::Pitch,
@@ -280,7 +280,7 @@ const PLANS: &[Plan] = &[
     },
     Plan {
         name: "membrane-reverb",
-        accent: rgb(0xffc04a),
+        accent: rgb(0xffad13),
         form: Form::Left(0.48),
         screen_h: 170.0,
         category: Category::Space,
@@ -302,7 +302,7 @@ const PLANS: &[Plan] = &[
     },
     Plan {
         name: "tesseract-delay",
-        accent: rgb(0xd58cff),
+        accent: rgb(0xb432ff),
         form: Form::Right(0.46),
         screen_h: 200.0,
         category: Category::Space,
@@ -324,7 +324,7 @@ const PLANS: &[Plan] = &[
     },
     Plan {
         name: "orbit-spatial",
-        accent: rgb(0x5ee6d0),
+        accent: rgb(0x1ce6c5),
         form: Form::Left(0.52),
         screen_h: 190.0,
         category: Category::Space,
@@ -336,7 +336,7 @@ const PLANS: &[Plan] = &[
     },
     Plan {
         name: "infinity-comb",
-        accent: rgb(0x9be564),
+        accent: rgb(0x73e51f),
         form: Form::Top,
         screen_h: 128.0,
         category: Category::Movement,
@@ -349,7 +349,7 @@ const PLANS: &[Plan] = &[
     },
     Plan {
         name: "choir-of-one",
-        accent: rgb(0xff9ecb),
+        accent: rgb(0xff3f98),
         form: Form::Left(0.50),
         screen_h: 180.0,
         category: Category::Pitch,
@@ -361,7 +361,7 @@ const PLANS: &[Plan] = &[
     },
     Plan {
         name: "morphing-ladder",
-        accent: rgb(0x4fd8ff),
+        accent: rgb(0x15cbff),
         form: Form::Right(0.50),
         screen_h: 180.0,
         category: Category::Tone,
@@ -373,7 +373,7 @@ const PLANS: &[Plan] = &[
     },
     Plan {
         name: "variable-tape",
-        accent: rgb(0xf4a261),
+        accent: rgb(0xf47c1c),
         form: Form::Left(0.46),
         screen_h: 190.0,
         category: Category::Drive,
@@ -388,7 +388,7 @@ const PLANS: &[Plan] = &[
     },
     Plan {
         name: "shards",
-        accent: rgb(0xff5fa2),
+        accent: rgb(0xff1b7b),
         form: Form::Left(0.40),
         screen_h: 190.0,
         category: Category::Drive,
@@ -400,7 +400,7 @@ const PLANS: &[Plan] = &[
     },
     Plan {
         name: "impact",
-        accent: rgb(0xffe14d),
+        accent: rgb(0xffd714),
         form: Form::Right(0.42),
         screen_h: 150.0,
         category: Category::Dynamics,
@@ -412,7 +412,7 @@ const PLANS: &[Plan] = &[
     },
     Plan {
         name: "matrix-mutator",
-        accent: rgb(0x58e08a),
+        accent: rgb(0x1ae063),
         form: Form::Left(0.70),
         screen_h: 210.0,
         category: Category::Space,
@@ -421,7 +421,7 @@ const PLANS: &[Plan] = &[
     },
     Plan {
         name: "grain-constellation",
-        accent: rgb(0xa8c7ff),
+        accent: rgb(0x4789ff),
         form: Form::Left(0.50),
         screen_h: 200.0,
         category: Category::Space,
@@ -434,7 +434,7 @@ const PLANS: &[Plan] = &[
     },
     Plan {
         name: "spectral-memory",
-        accent: rgb(0x9fe8ff),
+        accent: rgb(0x3fd1ff),
         form: Form::Top,
         screen_h: 140.0,
         category: Category::Space,
@@ -446,7 +446,7 @@ const PLANS: &[Plan] = &[
     },
     Plan {
         name: "mimic",
-        accent: rgb(0xc6f06a),
+        accent: rgb(0xaff021),
         form: Form::Right(0.54),
         screen_h: 180.0,
         category: Category::Pitch,

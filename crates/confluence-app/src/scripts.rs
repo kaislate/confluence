@@ -5,6 +5,7 @@ use confluence_api::{ScriptStatus, State};
 use eframe::egui::{self, RichText, TextEdit, WidgetInfo, WidgetType};
 
 use crate::commands::Edit;
+use crate::gear::desk;
 
 /// What a new script starts from.
 pub const EXAMPLE: &str = r#"-- Runs for every MIDI message. m.kind is "cc", "note_on", "note_off" or
@@ -68,7 +69,7 @@ pub fn show(ui: &mut egui::Ui, state: &State, w: &mut ScriptsUi, editable: bool)
             for s in &state.scripts {
                 let mut on = s.enabled;
                 let verb = if s.enabled { "Disable" } else { "Enable" };
-                let c = ui.checkbox(&mut on, "");
+                let c = desk::check(ui, &mut on, "");
                 c.widget_info(|| {
                     WidgetInfo::selected(WidgetType::Checkbox, true, s.enabled, format!("{verb} {}", s.name))
                 });
@@ -76,7 +77,7 @@ pub fn show(ui: &mut egui::Ui, state: &State, w: &mut ScriptsUi, editable: bool)
                     edits.push(Edit::SetScript { name: s.name.clone(), source: s.source.clone(), enabled: on });
                 }
                 let open = w.opened.as_deref() == Some(s.name.as_str());
-                let r = ui.selectable_label(open, &s.name);
+                let r = desk::choice(ui, open, &s.name);
                 r.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, open, format!("Open {}", s.name)));
                 if r.clicked() {
                     w.open(&s.name, &s.source);
@@ -88,7 +89,7 @@ pub fn show(ui: &mut egui::Ui, state: &State, w: &mut ScriptsUi, editable: bool)
                 ui.end_row();
             }
         });
-        let new = ui.button("New");
+        let new = ui.add(crate::gear::desk::key("New"));
         new.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "New script"));
         if new.clicked() {
             let n = (1..).find(|n| !state.scripts.iter().any(|s| s.name == format!("Script {n}"))).unwrap_or(1);
@@ -101,11 +102,11 @@ pub fn show(ui: &mut egui::Ui, state: &State, w: &mut ScriptsUi, editable: bool)
         let saved = w.opened.as_ref().and_then(|n| state.scripts.iter().find(|s| &s.name == n));
         ui.horizontal(|ui| {
             ui.label("Name");
-            ui.add(TextEdit::singleline(&mut w.name).desired_width(160.0));
+            desk::text(ui, TextEdit::singleline(&mut w.name).margin(desk::FIELD).desired_width(160.0));
             let name = w.name.trim().to_string();
             let problem = save_problem(state, w.opened.as_deref(), &name, &w.source);
             let ok = problem.is_none();
-            let save = ui.add_enabled(ok, egui::Button::new("Save"));
+            let save = ui.add_enabled(ok, crate::gear::desk::key("Save"));
             save.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ok, "Save script"));
             if let Some(p) = &problem {
                 ui.colored_label(ui.visuals().warn_fg_color, p);
@@ -119,7 +120,7 @@ pub fn show(ui: &mut egui::Ui, state: &State, w: &mut ScriptsUi, editable: bool)
                 w.opened = Some(name);
             }
             if let Some(s) = saved {
-                let del = ui.button("Delete");
+                let del = ui.add(crate::gear::desk::key("Delete"));
                 del.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Delete script"));
                 if del.clicked() {
                     edits.push(Edit::DeleteScript { name: s.name.clone() });
@@ -131,7 +132,10 @@ pub fn show(ui: &mut egui::Ui, state: &State, w: &mut ScriptsUi, editable: bool)
             ui.colored_label(ui.visuals().error_fg_color, format!("Stopped: {why}"));
         }
         egui::ScrollArea::vertical().id_salt("script-source").max_height(320.0).show(ui, |ui| {
-            ui.add(TextEdit::multiline(&mut w.source).code_editor().desired_rows(14).desired_width(f32::INFINITY));
+            desk::text(
+                ui,
+                TextEdit::multiline(&mut w.source).code_editor().desired_rows(14).desired_width(f32::INFINITY),
+            );
         });
         if let Some(s) = saved.filter(|s| !s.log.is_empty()) {
             ui.label(RichText::new("Log").strong());
@@ -198,6 +202,7 @@ mod tests {
             bus_controls: Vec::new(),
             control_bindings: Vec::new(),
             control_learning: None,
+            library: Default::default(),
         }
     }
 

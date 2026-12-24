@@ -28,14 +28,15 @@ Status: Milestone 0 in progress. Done so far:
 - click a cell to select it; Space or a double-click routes or unroutes it;
 - drag up or down (or use the wheel) on a route to change its gain, holding Shift for fine steps;
 - right-click a cell for mute, invert and remove;
-- a routed cell fills with the level passing through it;
+- a routed cell fills with the level passing through it, and light runs along the fibres from its input's port to its output's; pointing at a route shows its whole path, signal or not;
+- cells open as large as the window lets them; Ctrl and the wheel zooms;
 - drag from an empty cell (or hold Ctrl and drag from any), or hold Shift and click or use the arrows, to select a zone. Ctrl+C, Ctrl+X and Ctrl+V copy, cut and paste its routes, Space patches it one to one, and its menu has more patterns; each is one step to undo;
 - Ctrl+K finds anything by name and makes routes: type `mic to stream`, `mic to stream -6`, `mute mic to stream` or `remove mic to stream`;
 - Ctrl+Z takes back the last change (routes, effects, buses, names, scenes, a recall) and Ctrl+Y makes it again; opening and closing devices is not undone, and clears the list;
-- the pills along the bottom are scenes: a click glides the whole mix there, making and removing routes as needed (a scene's menu can limit it to levels), and **Safe from scenes** in a channel's menu keeps that channel out of every recall;
+- the pads along the bottom are scenes: a click glides the whole mix there, making and removing routes as needed (a scene's menu can limit it to levels), and **Safe from scenes** in a channel's menu keeps that channel out of every recall;
 - with a cell selected: arrows move, `+`/`-` change gain by 1 dB (hold Alt for 0.1 dB), `M` mutes, `I` inverts, Delete removes.
 
-Click a slot's header to see its clock health. The **Rack** screen holds the effects of each insert bus: add a bus, drag an effect into it from the list on the left, and turn its knobs (hold Shift for fine steps, double-click for the default, click a value to type one). The **Devices** screen fills and switches devices, **Flow** is a bench to patch on (below), and **Tools** opens the soundboard, actions and scripts. Ctrl and a number switch screens, in the order of their tabs, and F11 fills the screen. **Settings > Engine** sets the internal clock's sample rate and buffer; they apply when the engine restarts. If no engine is running, **Start engine** starts the one next to the window's executable. Closing the window never stops the audio.
+Click a slot's header to see its clock health. The inspector's sections fold with a click on their titles and stay as you leave them (the MIDI monitor starts folded). The **Rack** screen holds the effects of each insert bus: add a bus, drag an effect into it from the gallery on the left, and turn its knobs (hold Shift for fine steps, double-click for the default, click a value to type one). The **Devices** screen shows each device as a unit with its state and meters; the "+" bays under a section are its free positions, and a click on one picks a device for it. **Tools** opens the soundboard, actions and scripts. Ctrl and a number switch screens, in the order of their tabs, and F11 fills the screen. **Settings > Lighting** switches from lit surfaces (Full) to plain ones (Simple), for a slow or shared graphics card. **Settings > Engine** sets the internal clock's sample rate and buffer; they apply when the engine restarts. If no engine is running, **Start engine** starts the one next to the window's executable. Closing the window never stops the audio.
 
 **Flow** shows every device and insert bus as a module on a bench, joined by cables; light moves along a cable only while signal passes.
 - Drag from jack to jack, in either direction, or drop the cable on a module. The big jack is the stereo pair. Hold Shift to connect the pair from a mono jack, and do it again to disconnect it; hold Alt to keep the cable for more jacks.
@@ -111,6 +112,33 @@ Presets are for one type of effect or for a whole chain. Some come with Confluen
     cargo run -p confluence-cli -- save-chain 4 "My chain"
 
 Bypassing, moving, adding and removing effects does not click, and a bypassed effect keeps its delay so the sound never shifts in time. An effect that crashes or cannot be loaded silences its bus until it is bypassed, removed or loaded again.
+
+### The rack's gallery and keys
+
+The shelf beside the rack shows one kind of effect at a time as cards with pictures; the signs down its side choose which: favourites, what you used last, seven kinds of built-in effects, and your plugins by maker. The wheel moves it a row at a time, a double-click adds an effect, and a drag puts it between two others. Click the star on a card to keep it among the favourites.
+
+**Tab** opens the whole gallery over the window, and **/** opens it with the cursor in the search, which finds names, makers, kinds and words such as "warm" or "wide". Arrows move, Enter adds, Shift+Enter adds and leaves it open, 1 to 9 add one of the first nine, F makes a favourite and Esc closes it. The light between two units opens it for that place, and **Replace** (on a unit's picture or in its menu) puts another effect in a unit's place.
+
+On the rack itself, Up and Down select a unit; then B or 0 bypasses it, Alt+Up and Alt+Down move it, Enter folds it to a strip, R replaces it, Delete removes it, Ctrl+D duplicates it, and Ctrl+C and Ctrl+V copy it, also to another bus. Ctrl+Left and Ctrl+Right change the bus, Shift+F folds the whole chain, and **?** lists the keys.
+
+### The plugin library
+
+**Plugin library...** (in Settings, in the command palette and in the rack's gallery) shows every CLAP and VST3 file in your plugin folders as a wall of tiles, by maker, kind, use or folder. Confluence reads their names, makers and sizes without running any of their code, and scans and offers only the ones you keep. Until you choose something, everything is kept.
+
+- **Paint the choice.** Drag with the left button to light tiles (kept), with the right button or Alt to put them out (resting). Click a nameplate for all of a maker. The wheel moves the wall, Ctrl+wheel zooms, F shows all of it.
+- **Search and decide.** `/` or Ctrl+F searches names, makers and kinds, and `-word` leaves out: `reverb -mono`. Enter keeps everything found, Shift+Enter rests it. Ctrl+Z and Ctrl+Y go back and forth.
+- **Keys.** Arrows move, Space flips a tile, M its maker, S stars it, 1 to 4 change the grouping, Ctrl+A keeps all that is found, D opens the deck.
+- **The deck** shows undecided plugins one card at a time: Right or K keeps, Left or R rests, Up skips, Down or M decides for the whole maker.
+- **Learn from my projects** (in Options) counts which plugins your own music uses and offers to keep just those. It only reads the project files, on this PC, and remembers the counts and the folders.
+- **Shelves** are named selections, such as "Vocals".
+
+A resting plugin is never opened by the library, but one that a chain uses keeps loading; the library says where it is in use. Plugins installed later wait under **New**, unscanned, until you decide; Options can keep them on its own instead. Scans are remembered, so a start scans only files that changed. The choices are in `library.json`, next to the setup (a backup does not include them).
+
+    cargo run -p confluence-cli -- library                            # every file, and what you chose
+    cargo run -p confluence-cli -- rest-plugin "C:\path\Verb.vst3"
+    cargo run -p confluence-cli -- keep-plugin "C:\path\Verb.vst3"
+    cargo run -p confluence-cli -- rescan-plugins                     # look for new ones; with a path: scan it again
+    cargo run -p confluence-cli -- learn-projects "D:\Songs"
 
 ### Macros, modulators and MIDI
 

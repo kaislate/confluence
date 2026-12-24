@@ -4,6 +4,7 @@ use confluence_api::{PluginInfo, State};
 use eframe::egui::{self, RichText, TextEdit};
 
 use crate::commands::Edit;
+use crate::gear::desk;
 
 /// The picker while it is open: for which bus, and the filter typed so far.
 pub struct Picker {
@@ -37,7 +38,13 @@ pub fn show(ctx: &egui::Context, state: &State, picker: &mut Picker, builtins: b
     let modal = egui::Modal::new(egui::Id::new("plugin-picker")).show(ctx, |ui| {
         ui.set_min_width(420.0);
         ui.heading("Load a plugin");
-        ui.add(TextEdit::singleline(&mut picker.filter).hint_text("Filter").desired_width(f32::INFINITY));
+        desk::text(
+            ui,
+            TextEdit::singleline(&mut picker.filter)
+                .margin(desk::FIELD)
+                .hint_text("Filter")
+                .desired_width(f32::INFINITY),
+        );
         ui.add_space(4.0);
         let matches = |name: &str, vendor: &str| matches_filter(name, vendor, &picker.filter);
         egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
@@ -50,7 +57,7 @@ pub fn show(ctx: &egui::Context, state: &State, picker: &mut Picker, builtins: b
                 ui.label(RichText::new("Built-in effects").strong());
                 for e in builtins {
                     ui.horizontal(|ui| {
-                        let load = ui.button("Load");
+                        let load = ui.add(crate::gear::desk::key("Load"));
                         load.widget_info(|| {
                             egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Load {}", e.display))
                         });
@@ -78,7 +85,7 @@ pub fn show(ctx: &egui::Context, state: &State, picker: &mut Picker, builtins: b
             }
             for p in found {
                 ui.horizontal(|ui| {
-                    let load = ui.button("Load");
+                    let load = ui.add(crate::gear::desk::key("Load"));
                     load.widget_info(|| {
                         egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Load {}", p.name))
                     });
@@ -98,7 +105,7 @@ pub fn show(ctx: &egui::Context, state: &State, picker: &mut Picker, builtins: b
             }
         });
         ui.add_space(4.0);
-        if ui.button("Cancel").clicked() {
+        if ui.add(crate::gear::desk::key("Cancel")).clicked() {
             choice = Some(Choice::Close);
         }
     });

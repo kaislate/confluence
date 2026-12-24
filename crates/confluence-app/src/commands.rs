@@ -73,6 +73,8 @@ pub enum Edit {
     /// Anything else about effect chains and presets. A list of presets comes
     /// back as `Outcome::Reply`.
     Fx(Command),
+    /// A command of the plugin library's.
+    Library(Command),
     ShowEditor {
         bus: u32,
     },
@@ -336,7 +338,7 @@ impl Edit {
             Edit::SetSlotLabel { id, channel, name } => {
                 Command::SetSlotLabel { id: *id, channel: *channel, name: name.clone() }
             }
-            Edit::Pairing(c) | Edit::EngineSettings(c) | Edit::Fx(c) => c.clone(),
+            Edit::Pairing(c) | Edit::EngineSettings(c) | Edit::Fx(c) | Edit::Library(c) => c.clone(),
             Edit::PutActionList { list } => Command::PutActionList { list: list.clone() },
             Edit::DeleteActionList { name } => Command::DeleteActionList { name: name.clone() },
             Edit::PutSetlist { setlist } => Command::PutSetlist { setlist: setlist.clone() },
@@ -672,7 +674,7 @@ fn send(caller: &mut Option<Caller>, pipe: &str, edit: Edit, timeout: Duration) 
         }
         Ok(Response::Error(reason)) => Outcome::Failed { edit, reason },
         // Pairing queries bring data back rather than a state change.
-        Ok(response) if matches!(edit, Edit::Pairing(_) | Edit::EngineSettings(_)) => {
+        Ok(response) if matches!(edit, Edit::Pairing(_) | Edit::EngineSettings(_) | Edit::Library(_)) => {
             Outcome::Reply { edit, response: Box::new(response) }
         }
         Ok(_) => Outcome::Done { edit, version: None, ids: Vec::new() },

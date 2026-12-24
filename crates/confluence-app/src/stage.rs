@@ -12,9 +12,11 @@ use std::time::{Duration, Instant};
 use confluence_api::{byte_db, Action, MeterFrame, SetlistState, Song, State, Trigger};
 use eframe::egui::{self, Align, Align2, Color32, Id, Key, Layout, Pos2, Rect, Sense, Vec2, WidgetInfo, WidgetType};
 
+use crate::gear::lit::{self, Batch, Material};
 use crate::gear::motion::{Curve, Motion, ENTER, SETTLE};
+use crate::gear::oled_meter;
 use crate::gear::paint;
-use crate::gear::skins::{ink_on, shift, GearSkin, AMBER, DEVICE_PALETTE, GREEN, RED};
+use crate::gear::skins::{ink_on, shift, GearSkin, DEVICE_PALETTE};
 
 /// A place in the setlist: (song, part), both from 0.
 pub type Pos = (usize, usize);
@@ -400,11 +402,20 @@ fn key(
         }
         Face::Lit(c) => {
             paint::panel_lifted(p, r, &body, None, lift - press, radius as u8);
-            // Lit from above, no further from `c` than its ink still reads on.
-            paint::rounded_shade(p, r, radius, |q, _, _| {
-                let t = (q.y - r.top()) / r.height().max(1.0);
-                shift(c, 0.12 - 0.12 * t - 0.06 * press)
-            });
+            if lit::on(p.ctx()) {
+                let mut b = Batch::new();
+                b.glow(r, radius, 30.0, c, 0.34);
+                let m = Material { rough: 0.4, ..Material::plastic(shift(c, -0.06 * press)) };
+                b.lamp(r, radius, 7.0, 5.0 - 3.0 * press, m, c, 0.12, 1.0);
+                b.paint(p);
+                lit::light(p.ctx(), r.center_bottom(), 150.0, c, 0.2, (r.width() * 1.1).clamp(160.0, 620.0));
+            } else {
+                // Lit from above, no further from `c` than its ink still reads on.
+                paint::rounded_shade(p, r, radius, |q, _, _| {
+                    let t = (q.y - r.top()) / r.height().max(1.0);
+                    shift(c, 0.12 - 0.12 * t - 0.06 * press)
+                });
+            }
             ink_on(c)
         }
         Face::Off => {
@@ -513,7 +524,24 @@ fn now_playing(
         let wash = Rect::from_min_max(r.min, Pos2::new(r.left() + r.width() * 0.7, r.bottom())).shrink(4.0);
         paint::fade(&p, wash, paint::alpha(c, 0.26 + 0.3 * (1.0 - k)), Color32::TRANSPARENT, false);
         let bar = Rect::from_min_size(r.min + Vec2::splat(4.0), Vec2::new(8.0 * u, r.height() - 8.0));
-        p.rect_filled(bar, egui::CornerRadius::same(3), c);
+        let mut b = Batch::new();
+        b.glow(bar, 3.0, 46.0 * u, c, 0.35 + 0.65 * (1.0 - k));
+        b.lamp(bar, 3.0, 2.0, 2.0, Material::plastic(c), c, 0.7 + 0.8 * (1.0 - k), 1.0);
+        b.paint(&p);
+        if !lit::on(ui.ctx()) {
+            p.rect_filled(bar, egui::CornerRadius::same(3), c);
+        }
+        let reach = r.height() * (0.9 + 1.2 * (1.0 - k));
+        lit::light(ui.ctx(), Pos2::new(r.left() + r.width() * 0.8 * (1.0 - k), r.center().y), 80.0, c, 0.8, reach);
+        // The change itself: a band of its light goes across.
+        if k < 1.0 {
+            let x = r.left() + r.width() * 1.2 * k;
+            let w = r.width() * 0.22;
+            let band = paint::alpha(c, 0.55 * (1.0 - k));
+            let (a, m, z) = (Pos2::new(x - w, r.top()), Pos2::new(x, r.bottom()), Pos2::new(x + 0.2 * w, r.bottom()));
+            paint::fade(&p, Rect::from_min_max(a, m), Color32::TRANSPARENT, band, false);
+            paint::fade(&p, Rect::from_min_max(Pos2::new(x, r.top()), z), band, Color32::TRANSPARENT, false);
+        }
     }
     let inner = Rect::from_min_max(r.min + Vec2::new(28.0, 14.0) * u, r.max - Vec2::new(20.0, 12.0) * u);
     let (w, h) = (inner.width(), inner.height());
@@ -578,8 +606,6 @@ fn level_bars(ui: &egui::Ui, p: &egui::Painter, r: Rect, outs: &[OutMeter], u: f
     }
     let bars = Rect::from_min_max(r.min, Pos2::new(r.right(), r.bottom() - size * 1.4));
     let rows = ((bars.height() / (7.0 * u)) as usize).clamp(5, 24);
-    let pitch = bars.height() / rows as f32;
-    let off = Color32::from_white_alpha(20);
     let mut mesh = egui::epaint::Mesh::default();
     let mut x = r.left();
     for o in &outs[..fit.shown] {
@@ -590,19 +616,11 @@ fn level_bars(ui: &egui::Ui, p: &egui::Painter, r: Rect, outs: &[OutMeter], u: f
             let (level, hold) = motion.ppm(Id::new(("stage-level", *c)), *db);
             let (level, hold) = (paint::meter_frac(level), paint::meter_frac(hold));
             let left = x + i as f32 * fit.bar * (1.0 + BAR_GAP);
-            for row in 0..rows {
-                let (lo, hi) = (row as f32 / rows as f32, (row + 1) as f32 / rows as f32);
-                let lit = level > lo + 0.001 || (hold > lo && hold <= hi) || (*clip && row + 1 == rows);
-                let colour = if hi > paint::meter_frac(-3.0) + 0.001 {
-                    RED
-                } else if hi > paint::meter_frac(-12.0) + 0.001 {
-                    AMBER
-                } else {
-                    GREEN
-                };
-                let bottom = bars.bottom() - row as f32 * pitch;
-                let seg = Rect::from_min_max(Pos2::new(left, bottom - pitch * 0.72), Pos2::new(left + fit.bar, bottom));
-                mesh.add_colored_rect(seg, if lit { colour } else { off });
+            let bar = Rect::from_min_max(Pos2::new(left, bars.top()), Pos2::new(left + fit.bar, bars.bottom()));
+            oled_meter::led_run(&mut mesh, bar, rows, level, hold, *clip, true);
+            if level > 0.05 {
+                let top = Pos2::new(bar.center().x, bar.bottom() - bar.height() * level);
+                lit::light(p.ctx(), top, 70.0 * u, oled_meter::led_color(level), 0.3 * level, 200.0 * u);
             }
         }
         let width = device_width(channels.len(), fit.bar, u);
@@ -649,7 +667,14 @@ fn part_row(
                 Pos2::new(r.left() + radius, r.bottom() - 8.0 * u),
                 Pos2::new(r.right() - radius, r.bottom() - 4.0 * u),
             );
-            p.rect_filled(foot, egui::CornerRadius::same(2), c);
+            if lit::on(ui.ctx()) {
+                let mut b = Batch::new();
+                b.glow(foot, 2.0, 10.0 * u, c, 0.4);
+                b.lamp(foot, 2.0, 1.4, 1.2, Material::plastic(c), c, 0.6, 1.0);
+                b.paint(p);
+            } else {
+                p.rect_filled(foot, egui::CornerRadius::same(2), c);
+            }
         }
         let mut left = r.left() + 12.0 * u;
         let y = r.center().y - 2.0 * u;
@@ -721,9 +746,16 @@ fn setlist(
             let ink = if on {
                 // Flat, lit from above: a cast shadow would be cut by the list's edge.
                 let body = neutral(s);
-                paint::rounded_shade(ui.painter(), r, 8.0 * u, |q, _, _| {
-                    paint::mix(body.p1, body.p2, (q.y - r.top()) / r.height().max(1.0))
-                });
+                if lit::on(ui.ctx()) {
+                    let mut b = Batch::new();
+                    b.slab(r, 8.0 * u, 4.0, 3.0, Material::coat(paint::mix(body.p1, body.p2, 0.5)));
+                    b.paint(ui.painter());
+                    lit::light(ui.ctx(), r.left_center(), 20.0, s.accent, 0.5, 160.0);
+                } else {
+                    paint::rounded_shade(ui.painter(), r, 8.0 * u, |q, _, _| {
+                        paint::mix(body.p1, body.p2, (q.y - r.top()) / r.height().max(1.0))
+                    });
+                }
                 let bar = Rect::from_center_size(
                     Pos2::new(r.left() + 7.0, r.center().y),
                     Vec2::new((3.0 * u).max(3.0), r.height() * 0.6),

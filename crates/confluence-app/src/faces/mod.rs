@@ -9,6 +9,7 @@
 //! - `glass`: what the live screens are drawn with; `everyday` and
 //!   `experimental` hold one screen per built-in.
 //! - `hosted`: the plate every CLAP and VST3 plugin gets.
+//! - `picture`: the picture a unit is known by.
 
 pub mod controls;
 mod everyday;
@@ -16,6 +17,7 @@ mod experimental;
 pub mod glass;
 mod hosted;
 pub mod layout;
+pub mod picture;
 pub mod plan;
 pub mod travel;
 
@@ -30,8 +32,9 @@ use eframe::egui::{
 
 use self::controls::{Desk, Hands};
 use self::glass::{Curves, Glass, Pulse};
+use self::picture::{Lean, Light, Portrait};
 use self::plan::Plan;
-use crate::gear::motion::Motion;
+use crate::gear::motion::{Motion, SETTLE};
 use crate::gear::skins::{self, GearSkin, RED};
 use crate::gear::{lit, paint};
 use crate::presets_menu::{self, PresetAct};
@@ -40,11 +43,15 @@ use crate::wires::{self, On, Wires};
 /// The rack ears either side of a plate, its header, and the margin round
 /// its body.
 pub const EAR: f32 = 20.0;
-const HEAD: f32 = 38.0;
+const HEAD: f32 = 42.0;
 const PAD: f32 = 12.0;
 
-/// The colour of a hosted plugin's plate.
-const HOSTED: Color32 = Color32::from_rgb(0x9a, 0xc4, 0xd8);
+/// How high a folded unit is.
+pub const SLIM: f32 = 48.0;
+/// The column a wide plate's picture stands in, and the narrowest plate that
+/// has one; on a narrower plate the picture is in the header.
+const COLUMN: f32 = 158.0;
+const COLUMN_FROM: f32 = 780.0;
 
 /// One effect in a rack, as its faceplate shows it.
 pub struct Unit<'a> {
@@ -53,6 +60,8 @@ pub struct Unit<'a> {
     pub key: (u32, u32),
     pub name: &'a str,
     pub vendor: &'a str,
+    /// A plugin's file.
+    pub path: &'a str,
     /// The built-in it is; `None` for a CLAP or VST3 plugin.
     pub effect: Option<&'static EffectInfo>,
     pub params: Cow<'a, [ParamState]>,
@@ -80,9 +89,26 @@ pub struct Place<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Grip(pub u32, pub u32);
 
-/// What is drawn under the pointer while something is dragged: a name and its
-/// colour, in egui's memory under this id.
-pub const CARRIED: &str = "rack-carried";
+/// What is drawn under the pointer while an effect is dragged.
+#[derive(Clone)]
+pub struct Carried {
+    pub name: String,
+    pub who: Portrait,
+    /// Its key in the gallery's library (empty for a unit already in a rack).
+    pub key: String,
+    /// Where it was taken from.
+    pub from: Rect,
+}
+
+impl Carried {
+    pub fn put(self, ctx: &egui::Context) {
+        ctx.data_mut(|d| d.insert_temp(Id::new("rack-carried"), self));
+    }
+
+    pub fn get(ctx: &egui::Context) -> Option<Carried> {
+        ctx.data(|d| d.get_temp(Id::new("rack-carried")))
+    }
+}
 
 /// The loudest channel going in and coming out, in dBFS.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -109,6 +135,10 @@ pub enum Change {
     /// To this place in the chain.
     Move(usize),
     Duplicate,
+    /// It was pressed: the keyboard acts on it from here on.
+    Select,
+    /// Another effect is wanted in its place.
+    Replace,
     Preset(PresetAct),
     /// Ties a control to a macro, a modulator or a MIDI control, or unties it.
     Wire(Command),
@@ -124,6 +154,24 @@ pub struct Memory {
     search: String,
     /// The name a preset is being saved under.
     naming: String,
+    /// Shown as a strip: its picture, name, levels and switch.
+    pub folded: bool,
+    /// How far it is folded, 0..1.
+    fold: f32,
+    /// The keyboard acts on it.
+    pub chosen: bool,
+    /// When it came into the rack, if that was seen.
+    pub landed: Option<f64>,
+    /// Where its picture was last drawn.
+    pub window: Option<Rect>,
+    /// It has just come: it opens from a strip.
+    arriving: bool,
+}
+
+impl Memory {
+    pub fn arrive(&mut self) {
+        self.arriving = true;
+    }
 }
 
 /// What every plate in a rack is drawn with.
@@ -144,7 +192,14 @@ impl Unit<'_> {
     }
 
     pub fn accent(&self) -> Color32 {
-        self.plan().map_or(HOSTED, |p| p.accent)
+        self.plan().map_or_else(|| picture::maker_color(self.vendor), |p| p.accent)
+    }
+
+    pub fn portrait(&self) -> Portrait {
+        match self.effect {
+            Some(e) => Portrait::effect(e),
+            None => Portrait::plugin(self.path, self.name, self.vendor),
+        }
     }
 
     fn specs(&self) -> &'static [confluence_builtin::ParamSpec] {
@@ -158,7 +213,15 @@ impl Unit<'_> {
 
 /// The body's width on a plate `width` wide.
 fn body_width(width: f32) -> f32 {
-    (width - 2.0 * (EAR + PAD)).max(120.0)
+    (width - 2.0 * (EAR + PAD) - column(width)).max(120.0)
+}
+
+fn column(width: f32) -> f32 {
+    if width >= COLUMN_FROM {
+        COLUMN
+    } else {
+        0.0
+    }
 }
 
 /// How high `unit`'s plate is when it is `width` wide.
@@ -168,7 +231,8 @@ pub fn height(unit: &Unit, memory: &Memory, width: f32) -> f32 {
         Some(plan) if !unit.params.is_empty() => unit.arranged(plan, w).height,
         _ => hosted::height(unit, &memory.search, w),
     };
-    HEAD + body + PAD
+    let full = HEAD + body + PAD;
+    full + (SLIM - full) * memory.fold
 }
 
 /// Draws `unit`'s faceplate across `width` and returns what was done on it.
@@ -180,8 +244,11 @@ pub fn show(
     memory: &mut Memory,
     bench: &mut Bench,
 ) -> Vec<Change> {
-    let (r, _) = ui.allocate_exact_size(Vec2::new(width, height(unit, memory, width)), Sense::hover());
     let id = Id::new(("faceplate", unit.key));
+    let from = if std::mem::take(&mut memory.arriving) || memory.folded { 1.0 } else { 0.0 };
+    let to = if memory.folded { 1.0 } else { 0.0 };
+    memory.fold = bench.motion.spring_from(id.with("fold"), from, to, SETTLE).clamp(0.0, 1.0);
+    let (r, _) = ui.allocate_exact_size(Vec2::new(width, height(unit, memory, width)), Sense::hover());
     let accent = unit.accent();
     let skin = bench.skin.for_device(Some(accent));
     let v: Vec<f64> = unit.params.iter().map(|p| p.value).collect();
@@ -191,59 +258,94 @@ pub fn show(
     let still = bench.motion.reduce;
     memory.pulse.step(bench.motion.now(), (levels.input, levels.output), rate, still);
     let present = glass::present((levels.input, levels.output));
+    // Bypassed, its lights go down and come up again.
+    let power = bench.motion.decay(id.with("power"), if unit.bypassed() { 0.0 } else { 1.0 }, 0.14);
     let glow = bench.motion.phosphor(id.with("glow"), if present && !unit.bypassed() { 1.0 } else { 0.0 }, 0.25);
     if !ui.is_rect_visible(r.expand(24.0)) {
         // Scrolled out of sight: its clocks go on, nothing is drawn.
+        memory.window = None;
         return Vec::new();
     }
     let mut out = Vec::new();
-    plate(ui.painter(), r, &skin);
-    let body =
-        Rect::from_min_size(r.min + Vec2::new(EAR + PAD, HEAD), Vec2::new(body_width(width), r.height() - HEAD - PAD));
+    let plate_resp = ui.interact(r, id.with("plate"), Sense::click());
+    if plate_resp.clicked() {
+        out.push(Change::Select);
+    }
+    let born = memory.landed.map_or(0.0, |at| 1.0 - bench.motion.since(at, 0.9));
+    let level = paint::meter_frac(output) * power;
+    let ease = |what: &str, on: bool| ui.ctx().animate_bool_with_time(id.with(what), on, 0.16);
+    let stand = Stand {
+        hover: ease("near", ui.rect_contains_pointer(r)),
+        chosen: ease("chosen", memory.chosen),
+        power,
+        level,
+        born,
+    };
+    // Dark, the accent goes grey with everything it lights.
+    let seen = paint::mix(paint::mix(skin.p2, skin.ink, 0.30), accent, power);
+    glass_plate(ui.painter(), r, &skin, accent, stand);
+    let fold = memory.fold;
+    let column = column(width) * (1.0 - fold);
+    memory.window = Some(window(ui, r, column, fold, unit, (input, output), stand, &skin, &mut out));
+    let body = Rect::from_min_size(
+        r.min + Vec2::new(EAR + PAD + column, HEAD),
+        Vec2::new(body_width(width), (r.height() - HEAD - PAD).max(0.0)),
+    );
     memory.hands.touched = None;
-    let Memory { pulse, curves, hands, page, search, naming } = memory;
-    let wires = unit.wires.map(|w| (w, On::Effect(unit.key.1)));
-    let mut desk = Desk { skin: &skin, accent, motion: bench.motion, hands, out: &mut out, id, wires };
-    match unit.plan() {
-        Some(plan) if !unit.params.is_empty() => {
-            let a = unit.arranged(plan, body.width());
-            let well = a.screen.translate(body.min.to_vec2());
-            paint::oled_well(ui.painter(), well, &skin);
-            let mut glass = Glass {
-                p: ui.painter().with_clip_rect(well.shrink(3.0).intersect(ui.clip_rect())),
-                r: well.shrink2(Vec2::new(10.0, 9.0)),
-                accent,
-                params: &unit.params,
-                v: &v,
-                sample_rate: bench.sample_rate.max(8_000.0),
-                input,
-                output,
-                glow,
-                pulse,
-                curves,
-                plain: false,
-            };
-            screen(plan.name, ui, &mut glass, &mut desk);
-            glare(ui.painter(), well, &skin);
-            for g in &a.groups {
-                title(ui.painter(), g.head.translate(body.min.to_vec2()), g.title, &skin);
-                for (param, cell) in &g.cells {
-                    let Some(p) = unit.params.iter().find(|p| p.id == *param) else { continue };
-                    let spec = unit.specs().iter().find(|s| s.id == *param);
-                    let Some(c) = plan.control(*param) else { continue };
-                    desk.control(ui, cell.translate(body.min.to_vec2()), p, spec, c.label, c.size);
+    let Memory { pulse, curves, hands, page, search, naming, folded, .. } = memory;
+    if fold < 0.98 {
+        let mut inside = ui.new_child(egui::UiBuilder::new().id_salt(id.with("body")).max_rect(body));
+        if fold > 0.0 {
+            inside.set_clip_rect(ui.clip_rect().intersect(Rect::from_min_max(r.min, r.max - Vec2::new(0.0, 4.0))));
+            inside.set_opacity(1.0 - fold);
+        }
+        let ui = &mut inside;
+        let wires = unit.wires.map(|w| (w, On::Effect(unit.key.1)));
+        let mut desk = Desk { skin: &skin, accent: seen, motion: bench.motion, hands, out: &mut out, id, wires };
+        match unit.plan() {
+            Some(plan) if !unit.params.is_empty() => {
+                let a = unit.arranged(plan, body.width());
+                let well = a.screen.translate(body.min.to_vec2());
+                paint::oled_well(ui.painter(), well, &skin);
+                let mut glass = Glass {
+                    p: ui.painter().with_clip_rect(well.shrink(3.0).intersect(ui.clip_rect())),
+                    r: well.shrink2(Vec2::new(10.0, 9.0)),
+                    accent: seen,
+                    params: &unit.params,
+                    v: &v,
+                    sample_rate: bench.sample_rate.max(8_000.0),
+                    input,
+                    output,
+                    glow,
+                    pulse,
+                    curves,
+                    plain: false,
+                };
+                screen(plan.name, ui, &mut glass, &mut desk);
+                glare(ui.painter(), well, &skin);
+                for g in &a.groups {
+                    title(ui.painter(), g.head.translate(body.min.to_vec2()), g.title, &skin);
+                    for (param, cell) in &g.cells {
+                        let Some(p) = unit.params.iter().find(|p| p.id == *param) else { continue };
+                        let spec = unit.specs().iter().find(|s| s.id == *param);
+                        let Some(c) = plan.control(*param) else { continue };
+                        desk.control(ui, cell.translate(body.min.to_vec2()), p, spec, c.label, c.size);
+                    }
                 }
             }
+            _ => hosted::body(ui, body, unit, page, search, &mut desk),
         }
-        _ => hosted::body(ui, body, unit, page, search, &mut desk),
+        if power < 0.99 {
+            // Still there to be read and turned, but plainly out of the path.
+            let veil = Rect::from_min_max(body.min - Vec2::new(4.0, 2.0), body.max + Vec2::new(PAD - 3.0, PAD - 5.0));
+            let dark = paint::alpha(skin.p3, 0.50 * (1.0 - power));
+            ui.painter().rect_filled(veil, CornerRadius::same(5), dark);
+        }
     }
-    let touched = desk.hands.touched;
-    if unit.bypassed() {
-        // Still there to be read and turned, but plainly out of the path.
-        let veil = Rect::from_min_max(body.min - Vec2::new(PAD, 2.0), body.max + Vec2::new(PAD, PAD - 3.0));
-        ui.painter().rect_filled(veil, CornerRadius::same(3), paint::alpha(skin.p3, 0.55));
-    }
-    header(ui, r, unit, (input, output, glow), touched, naming, &skin, &mut out);
+    let touched = hands.touched;
+    let meters = column < COLUMN * 0.5;
+    let left = r.left() + EAR + PAD + column.max(HEAD_ART.x + 10.0);
+    header(ui, r, left, unit, (input, output, glow), meters, touched, (naming, folded), &skin, &mut out);
     out
 }
 
@@ -286,6 +388,140 @@ pub fn miniature(ui: &mut Ui, r: Rect, unit: &Unit, levels: Levels, memory: &mut
     true
 }
 
+/// The picture in a header.
+const HEAD_ART: Vec2 = Vec2::new(58.0, 34.0);
+
+/// How a plate stands: every value 0..1.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stand {
+    pub hover: f32,
+    pub chosen: f32,
+    /// Its lights: 0 when it is bypassed.
+    pub power: f32,
+    /// How loud what comes out of it is.
+    pub level: f32,
+    /// 1 as it lands in the rack, 0 soon after.
+    pub born: f32,
+}
+
+/// The unit's picture behind glass, as bright as its signal, and its levels
+/// under it where there is room. Returns where the picture is.
+#[allow(clippy::too_many_arguments)]
+fn window(
+    ui: &Ui,
+    r: Rect,
+    column: f32,
+    fold: f32,
+    unit: &Unit,
+    (input, output): (f32, f32),
+    st: Stand,
+    s: &GearSkin,
+    out: &mut Vec<Change>,
+) -> Rect {
+    let head = Rect::from_min_size(r.min + Vec2::new(EAR + PAD - 3.0, (HEAD - HEAD_ART.y) / 2.0 + 2.0), HEAD_ART);
+    let art = if column > 1.0 {
+        let (w, tall) = (COLUMN - 12.0, r.height() - 22.0);
+        let meters = if tall >= 150.0 { 46.0 } else { 0.0 };
+        let big =
+            Rect::from_min_size(r.min + Vec2::new(EAR + 9.0, 11.0), Vec2::new(w, (tall - meters).clamp(20.0, 186.0)));
+        let k = fold * fold;
+        Rect::from_min_max(big.min + (head.min - big.min) * k, big.max + (head.max - big.max) * k)
+    } else {
+        head
+    };
+    let id = Id::new(("faceplate-art", unit.key));
+    let resp = ui.interact(art, id, Sense::click());
+    if resp.clicked() {
+        out.push(Change::Select);
+    }
+    let accent = unit.accent();
+    let near = ui.ctx().animate_bool_with_time(id.with("near"), ui.rect_contains_pointer(art), 0.18);
+    let pointer = ui.ctx().pointer_hover_pos();
+    let radius = if art.width() > 90.0 { 10.0 } else { 6.0 };
+    let p = ui.painter();
+    let shine = st.power * (0.10 + 0.55 * st.level + 0.20 * near) + 0.8 * st.born;
+    let mut b = lit::Batch::new();
+    b.recess(art.expand(3.0), radius + 3.0, 4.0, lit::Material::matte(skins::shift(s.p3, -0.6)));
+    b.glow(art, radius, art.height() * 0.32, accent, shine);
+    b.paint(p);
+    lit::light(
+        ui.ctx(),
+        art.center(),
+        70.0,
+        accent,
+        (0.08 + 0.30 * st.level) * st.power + 0.6 * st.born,
+        art.width() * 1.8,
+    );
+    let mut lean = Lean::toward(art, pointer, near * 0.6);
+    lean.grow = 1.0;
+    let light = Light {
+        power: st.power * (0.88 + 0.42 * st.level + 0.12 * near) + 0.3 * st.born,
+        fade: 1.0,
+        foot: 0.0,
+        zoom: (art.width() / art.height()).min(1.0),
+    };
+    picture::paint(p, art, radius, &Lean { turn: Vec2::ZERO, ..lean }, &unit.portrait(), light);
+    let mut b = lit::Batch::new();
+    let dark = paint::mix(accent, Color32::BLACK, 0.8);
+    b.pane(art, radius, dark, 0.12, accent, st.power * (1.0 + 1.2 * st.level + near), near);
+    b.glass(art, radius, 1.0);
+    b.paint(p);
+    picture::glint(p, art, radius, &Lean { turn: lean.turn, grow: 1.0, ..lean }, pointer, near * 0.8);
+    if unit.place.is_some() && near > 0.02 && art.width() > 90.0 {
+        // A way to put another effect in its place.
+        let key = Rect::from_center_size(Pos2::new(art.center().x, art.bottom() - 18.0), Vec2::new(76.0, 22.0));
+        let swap = ui.interact(key, id.with("swap"), Sense::click());
+        swap.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, format!("Replace {}", unit.name)));
+        if swap.clicked() {
+            out.push(Change::Replace);
+        }
+        let mut b = lit::Batch::new();
+        b.fade(near);
+        paint::glass_key(&mut b, key, 11.0, s, paint::touch(ui.ctx(), &swap), None);
+        b.paint(p);
+        let f = paint::font(ui.ctx(), "label-bold", 11.0);
+        p.text(key.center(), Align2::CENTER_CENTER, "Replace", f, paint::alpha(s.ink, near));
+    }
+    let foot = Rect::from_min_max(Pos2::new(art.left(), art.bottom() + 8.0), Pos2::new(art.right(), r.bottom() - 9.0));
+    if column > COLUMN * 0.9 && foot.height() >= 30.0 {
+        let row = (foot.height() / 2.0).min(22.0);
+        for (i, (name, db)) in [("IN", input), ("OUT", output)].into_iter().enumerate() {
+            let y = foot.top() + row * (i as f32 + 0.5);
+            let bar = Rect::from_min_max(Pos2::new(foot.left() + 28.0, y - 4.0), Pos2::new(foot.right(), y + 4.0));
+            ladder(p, bar, db, accent, st.power);
+            let at = Pos2::new(foot.left() + 1.0, y);
+            paint::etched_text(p, at, Align2::LEFT_CENTER, name, s, s.ink, 9.5, true, 0.08, 0.7);
+        }
+    }
+    art
+}
+
+/// A level as a row of small lamps in `color`, amber and red at the top.
+pub fn ladder(p: &Painter, r: Rect, db: f32, color: Color32, power: f32) {
+    let n = (r.width() / 6.0).floor().max(6.0);
+    let (step, on) = (r.width() / n, paint::meter_frac(db) * n);
+    let hue = |i: f32| match i / n {
+        x if x >= paint::meter_frac(-3.0) => Color32::from_rgb(0xff, 0x45, 0x38),
+        x if x >= paint::meter_frac(-12.0) => Color32::from_rgb(0xff, 0xb8, 0x2e),
+        _ => color,
+    };
+    let dark = Color32::from_rgb(0x0a, 0x0b, 0x0f);
+    let mut b = lit::Batch::new();
+    b.recess(r.expand(2.0), 3.0, 2.0, lit::Material::matte(dark));
+    for i in 0..n as usize {
+        let i = i as f32;
+        let k = ((on - i).clamp(0.0, 1.0) * 1.2).min(1.0) * power;
+        let c = Rect::from_min_size(Pos2::new(r.left() + i * step + 0.7, r.top()), Vec2::new(step - 1.4, r.height()));
+        let seat = lit::Material::plastic(paint::mix(hue(i), dark, 0.80));
+        b.lamp(c, 1.0, 1.0, 0.8, seat, hue(i), k, 1.0);
+    }
+    if on > 0.2 {
+        let lit = Rect::from_min_max(r.min, Pos2::new(r.left() + r.width() * (on / n).min(1.0), r.bottom()));
+        b.glow(lit, 2.0, 8.0, color, 0.24 * power);
+    }
+    b.paint(p);
+}
+
 /// The screen of the built-in registered as `name`.
 fn screen(name: &str, ui: &mut Ui, g: &mut Glass, desk: &mut Desk) {
     match name {
@@ -326,15 +562,16 @@ const ROOMY: f32 = 640.0;
 fn header(
     ui: &mut Ui,
     r: Rect,
+    left: f32,
     unit: &Unit,
     (input, output, glow): (f32, f32, f32),
+    meters: bool,
     touched: Option<u32>,
-    naming: &mut String,
+    (naming, folded): (&mut String, &mut bool),
     s: &GearSkin,
     out: &mut Vec<Change>,
 ) {
-    let y = r.top() + HEAD / 2.0 + 1.0;
-    let left = r.left() + EAR + PAD;
+    let y = r.top() + HEAD / 2.0 + 2.0;
     let right = r.right() - EAR - PAD;
     let ok = *unit.status == PluginStatus::Running;
     let (lamp, lit) = if ok { (unit.accent(), glow) } else { (RED, 1.0) };
@@ -348,6 +585,13 @@ fn header(
     buttons.spacing_mut().item_spacing.x = 6.0;
     paint::compact_pills(&mut buttons, |ui| {
         let roomy = unit.place.is_none() || r.width() >= ROOMY;
+        if unit.place.is_some() {
+            let (k, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+            let what = format!("{} {}", if *folded { "Unfold" } else { "Fold" }, unit.name);
+            if paint::chevron_button(ui, k, !*folded, &what, s).clicked() {
+                *folded = !*folded;
+            }
+        }
         if roomy && paint::pill_labeled(ui, "Unload", &format!("Unload {}", unit.name), s).clicked() {
             out.push(Change::Unload);
         }
@@ -368,18 +612,20 @@ fn header(
     });
     x -= right - buttons.min_rect().left() + 12.0;
     let room = x - left;
-    if room > 400.0 {
+    if meters && room > 380.0 {
         for (name, db) in [("OUT", output), ("IN", input)] {
-            let bar = Rect::from_min_max(Pos2::new(x - 54.0, y - 3.0), Pos2::new(x, y + 3.0));
-            paint::tray(ui.painter(), bar.expand(2.0), s);
-            paint::meter(ui.painter(), bar, db, f32::NEG_INFINITY, false);
+            let w = (room * 0.13).clamp(54.0, 110.0);
+            let bar = Rect::from_min_max(Pos2::new(x - w, y - 4.0), Pos2::new(x, y + 4.0));
+            ladder(ui.painter(), bar, db, unit.accent(), if unit.bypassed() { 0.25 } else { 1.0 });
             let tag = Pos2::new(bar.left() - 6.0, y);
             let drawn =
                 paint::etched_text(ui.painter(), tag, Align2::RIGHT_CENTER, name, s, s.ink, 9.5, true, 0.08, 0.6);
             x = drawn.left() - 10.0;
         }
     }
-    if room > 260.0 {
+    let quiet = touched.is_none() && *unit.status == PluginStatus::Running && unit.latency == 0 && !unit.bypassed();
+    // A folded unit with nothing to say has more room for its name.
+    if room > if *folded && quiet { 640.0 } else { 260.0 } {
         let w = (room * 0.30).clamp(110.0, 176.0);
         let display = Rect::from_min_max(Pos2::new(x - w, y - 11.0), Pos2::new(x, y + 11.0));
         let learning = unit.wires.is_some_and(|w| w.learns_on(unit.key.1));
@@ -404,11 +650,18 @@ fn header(
     let sense = if grip { Sense::click_and_drag() } else { Sense::hover() };
     let label = ui.interact(area, Id::new(("faceplate-name", unit.key)), sense);
     if grip {
+        if label.clicked() {
+            out.push(Change::Select);
+        }
+        if label.double_clicked() {
+            *folded = !*folded;
+        }
         if label.dragged() {
             label.dnd_set_drag_payload(Grip(unit.key.0, unit.key.1));
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-            ui.ctx().data_mut(|d| d.insert_temp(Id::new(CARRIED), (unit.name.to_string(), unit.accent())));
-            ui.painter().rect_filled(r, CornerRadius::same(5), paint::alpha(s.ground, 0.45));
+            let who = unit.portrait();
+            Carried { name: unit.name.to_string(), who, key: String::new(), from: r }.put(ui.ctx());
+            ui.painter().rect_filled(r, CornerRadius::same(8), paint::alpha(s.ground, 0.62));
         } else if label.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
         }
@@ -436,6 +689,9 @@ fn place(ui: &mut Ui, unit: &Unit, p: &Place, roomy: bool, naming: &mut String, 
         }
         if ui.add_enabled(p.of < confluence_api::MAX_CHAIN, egui::Button::new("Duplicate")).clicked() {
             out.push(Change::Duplicate);
+        }
+        if ui.button("Replace\u{2026}").clicked() {
+            out.push(Change::Replace);
         }
         if !roomy && ui.button("Unload").clicked() {
             out.push(Change::Unload);
@@ -495,29 +751,68 @@ pub fn engraved(p: &Painter, a: Pos2, b: Pos2, s: &GearSkin) {
     p.line_segment([a + across, b + across], Stroke::new(1.0, Color32::from_white_alpha((10.0 + 90.0 * s.hl) as u8)));
 }
 
-/// The metal of a rack unit: its face, brushed along its height, the bevel
-/// round it and an ear with two screws at each end.
+/// The face of a rack unit without a picture (see [`glass_plate`]).
 pub fn plate(p: &Painter, r: Rect, s: &GearSkin) {
+    let st = Stand { power: 1.0, ..Stand::default() };
+    let steel = Color32::from_rgb(0x86, 0x9c, 0xc4);
+    glass_plate(p, r, s, if s.light() { s.accent } else { steel }, st);
+}
+
+/// A rack unit: a pane of smoked glass with `accent` in its rim, held by a
+/// metal ear with two screws at each end.
+pub fn glass_plate(p: &Painter, r: Rect, s: &GearSkin, accent: Color32, st: Stand) {
     if lit::on(p.ctx()) {
+        let light = s.light();
         let mut b = lit::Batch::new();
-        b.shadow(r, 5.0, 14.0, Vec2::new(4.0, 9.0), 0.8);
-        let m = lit::Material { metal: 0.72, rough: 0.40, ..lit::Material::brushed(s.p2) };
-        b.slab(r, 5.0, 4.0, 3.4, m);
+        let k = if light { 0.5 } else { 0.9 };
+        let up = 0.4 * st.hover + 0.6 * st.born;
+        b.shadow(r, 8.0, 16.0 + 10.0 * up, Vec2::new(4.0, 9.0 + 5.0 * up), k);
+        b.glow(r, 8.0, 22.0, accent, st.power * (0.05 + 0.10 * st.level) + 0.45 * st.chosen + 0.9 * st.born);
+        let m = lit::Material { metal: 0.75, rough: 0.36, ..lit::Material::brushed(paint::mix(s.p2, s.p3, 0.4)) };
+        for ear in [
+            Rect::from_min_max(r.min, Pos2::new(r.left() + EAR + 6.0, r.bottom())),
+            Rect::from_min_max(Pos2::new(r.right() - EAR - 6.0, r.top()), r.max),
+        ] {
+            b.slab(ear, 6.0, 3.0, 2.8, m);
+        }
         for (x, dir) in [(r.left() + EAR, 1.0), (r.right() - EAR, -1.0)] {
-            let slot = Rect::from_min_max(Pos2::new(x - 0.9, r.top() + 5.0), Pos2::new(x + 0.9, r.bottom() - 5.0));
-            b.recess(slot, 0.9, 2.0, lit::Material::matte(skins::shift(s.p3, -0.5)));
-            for (i, y) in [r.top() + 17.0, r.bottom() - 17.0].into_iter().enumerate() {
+            for (i, y) in [r.top() + 15.0, r.bottom() - 15.0].into_iter().enumerate() {
                 let c = Pos2::new(x - dir * EAR / 2.0, y);
-                b.recess(
-                    Rect::from_center_size(c, Vec2::splat(15.0)),
-                    7.5,
-                    2.5,
-                    lit::Material::matte(skins::shift(s.p3, -0.3)),
-                );
-                b.screw(c, 5.2, 0.5 + x * 0.013 + i as f32 * 1.1);
+                let hole = Rect::from_center_size(c, Vec2::splat(14.0));
+                b.recess(hole, 7.0, 2.5, lit::Material::matte(skins::shift(s.p3, -0.3)));
+                b.screw(c, 5.0, 0.5 + x * 0.013 + i as f32 * 1.1);
             }
         }
-        return b.paint(p);
+        let glass = r.shrink2(Vec2::new(EAR, 0.0));
+        b.shadow(glass, 8.0, 5.0, Vec2::new(1.0, 2.0), 0.6 * k);
+        // Deep glass in a dark finish; on a light one it is only tinted, to
+        // keep its dark lettering readable.
+        let body = if s.mould {
+            s.p2
+        } else if light {
+            paint::mix(s.p1, accent, 0.10)
+        } else {
+            paint::mix(paint::mix(s.p2, Color32::from_rgb(0x08, 0x0a, 0x12), 0.68), accent, 0.07 * st.power)
+        };
+        let rim = if s.mould { paint::mix(accent, Color32::WHITE, 0.4) } else { accent };
+        let rim = paint::mix(rim, Color32::WHITE, 0.55 * st.chosen);
+        // On a slim plate the light of both edges meets.
+        let slim = (r.height() / 130.0).clamp(0.55, 1.0);
+        let edge = st.power * slim * (0.20 + 0.24 * st.level) + 0.12 * st.hover + 0.55 * st.chosen + 0.9 * st.born;
+        b.pane(glass, 8.0, body, 0.95, rim, edge, if st.born > 0.0 { 1.0 - st.born } else { 0.0 });
+        b.paint(p);
+        if !light {
+            // Its own light on the glass, strongest by the picture.
+            let wash =
+                Rect::from_min_max(glass.min + Vec2::new(6.0, 2.0), glass.max - Vec2::new(glass.width() * 0.35, 2.0));
+            let c = paint::alpha(accent, (0.09 + 0.10 * st.level) * st.power + 0.2 * st.born);
+            paint::fade(p, wash, c, Color32::TRANSPARENT, false);
+        }
+        return;
+    }
+    if st.chosen > 0.01 {
+        let ring = Stroke::new(2.0, paint::alpha(on_ground(accent, s), st.chosen));
+        p.rect_stroke(r.expand(2.0), CornerRadius::same(7), ring, egui::StrokeKind::Outside);
     }
     let round = CornerRadius::same(5);
     let shadow =

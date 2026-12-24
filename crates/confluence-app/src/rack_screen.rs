@@ -1,9 +1,15 @@
 //! The Rack screen: every insert bus is a rack of effects. The buses stand
-//! along the top, a browser of effects on the left, and the selected bus's
+//! along the top, the gallery's shelf at the left, and the selected bus's
 //! units in the middle, each with its own faceplate (see [`crate::faces`]).
+//! The whole gallery opens over the window (see [`gallery`]).
 //!
 //! A bus runs its units from the top one down. An older engine's buses hold
 //! one unit each, and [`units`] is the only place that knows it.
+
+mod card;
+pub mod gallery;
+pub mod keys;
+pub mod stock;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
@@ -14,39 +20,52 @@ use confluence_api::{
 };
 use confluence_builtin::EffectInfo;
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, CursorIcon, DragAndDrop, Id, Layout, Pos2, Rect, ScrollArea, Sense,
-    Stroke, StrokeKind, Ui, UiBuilder, Vec2, WidgetInfo, WidgetType,
+    self, Align, Align2, Color32, CornerRadius, DragAndDrop, Id, Layout, Pos2, Rect, ScrollArea, Sense, Stroke,
+    StrokeKind, Ui, UiBuilder, Vec2, WidgetInfo, WidgetType,
 };
 
+use self::gallery::{Gallery, Goal, Got, Room};
+use self::keys::Ask;
+use self::stock::Library;
 use crate::commands::Edit;
-use crate::faces::plan::Category;
-use crate::faces::{self, Bench, Change, Grip, Levels, Memory, Place, Unit, CARRIED};
+use crate::faces::picture::{self, Lean, Light, Portrait};
+use crate::faces::{self, Bench, Carried, Change, Grip, Levels, Memory, Place, Unit};
 use crate::flow::peak_db;
-use crate::gear::motion::Motion;
+use crate::gear::lit::{self, Batch, Cable, Material};
+use crate::gear::motion::{Curve, Motion, SETTLE};
 use crate::gear::skins::{self, GearSkin, GREEN, RED};
 use crate::gear::{desk, paint};
 use crate::macro_plate::{self, Part, PlateState};
-use crate::plugins::matches_filter;
 use crate::presets_menu::{self, PresetAct};
 use crate::wires::{self, WireKey, Wires};
 
-/// The strip of buses along the top.
-const BUSES_H: f32 = 58.0;
-/// How wide the browser is, and the least room the rack keeps beside it.
-/// With less than both the two take turns.
-const BROWSER_W: (f32, f32) = (196.0, 280.0);
+/// The strip of buses along the top, and on a short window.
+const BUSES_H: f32 = 80.0;
+const BUSES_LOW: f32 = 58.0;
+/// How wide the gallery's shelf is, and the least room the rack keeps beside
+/// it. With less than both there is no shelf, only the whole gallery.
+const SHELF_W: (f32, f32) = (196.0, 330.0);
 const RACK_MIN: f32 = 400.0;
 /// The widest a unit is drawn; a wider rack stands in the middle.
-const UNIT_MAX: f32 = 1_060.0;
+const UNIT_MAX: f32 = 1_180.0;
 const MARGIN: f32 = 14.0;
-/// The strip over a chain: how full it is, its presets.
-const CHAIN_H: f32 = 30.0;
+/// The strip over a chain: a window for each place, and its presets.
+const CHAIN_H: f32 = 36.0;
 /// The least height of a rack that shows its macros without being asked, and
 /// what the plate leaves for the units before it scrolls along with them.
-const PLATE_FROM: f32 = 520.0;
+const PLATE_FROM: f32 = 500.0;
 const UNITS_MIN: f32 = 240.0;
-/// A row in the browser.
-const ROW_H: f32 = 42.0;
+/// Between two units: as they stand, with the pointer there, and parted for
+/// something to be let go.
+const GAP: f32 = 12.0;
+const GAP_NEAR: f32 = 26.0;
+const GAP_OPEN: f32 = 62.0;
+/// How long a picture flies from its card to its unit, and how long it waits
+/// for the engine to make the unit.
+const FLIGHT: f32 = 0.55;
+const FLIGHT_WAIT: f64 = 1.5;
+/// How long a unit put in another's place may take to load.
+const SWAP_WAIT: f64 = 60.0;
 
 /// What the user did on the Rack screen.
 #[derive(Clone, Debug, PartialEq)]
@@ -56,7 +75,7 @@ pub enum RackAction {
     Select(u32),
 }
 
-/// Something the browser can put into a rack.
+/// Something the gallery can put into a rack.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Pick {
     Builtin(&'static str),
@@ -95,13 +114,24 @@ impl Pick {
     }
 }
 
-/// Which shelf of the browser is open.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Shelf {
-    #[default]
-    All,
-    Built(Category),
-    Plugins,
+/// A picture on its way from the gallery into the rack.
+struct Flight {
+    who: Portrait,
+    from: Rect,
+    bus: u32,
+    /// Asked for at, and under way since: once its unit is there.
+    asked: f64,
+    since: Option<(f64, u32)>,
+}
+
+/// An effect that is to go once the one for its place has come.
+struct Swap {
+    bus: u32,
+    old: u32,
+    /// What it makes way for, and the units there were.
+    pick: Pick,
+    had: Vec<u32>,
+    asked: f64,
 }
 
 /// What the screen keeps from frame to frame.
@@ -109,10 +139,11 @@ pub enum Shelf {
 pub struct RackState {
     /// The bus whose rack is shown (the first one when it is gone).
     pub bus: Option<u32>,
-    pub filter: String,
-    pub shelf: Shelf,
-    /// Too narrow for both: the browser is shown instead of the rack.
-    browsing: bool,
+    pub gallery: Gallery,
+    /// The unit the keyboard acts on.
+    pub chosen: Option<u32>,
+    /// Bring this unit into view.
+    reveal: Option<u32>,
     /// The tray for a new bus is open; its name, and whether it is on its way.
     adding: bool,
     pub waiting: bool,
@@ -126,10 +157,24 @@ pub struct RackState {
     pub presets_known: bool,
     /// The name a chain is being saved under.
     naming: String,
-    /// Put the cursor into the browser's search.
-    seek: bool,
     /// The bus's macros and modulators.
     pub plate: PlateState,
+    /// What was copied: the unit, and its effect if the unit is gone.
+    clip: Option<(Grip, Pick)>,
+    swap: Option<Swap>,
+    flights: Vec<Flight>,
+    /// The units of the shown bus in the last frame.
+    known: Option<(u32, Vec<u32>)>,
+    /// Where something held would land, as of the last frame.
+    parted: Option<usize>,
+    /// Something had the keyboard in the last frame.
+    had_focus: bool,
+    /// The frame the screen was last drawn in.
+    frame: u64,
+    /// The sheet of keys, open since.
+    pub help: Option<f64>,
+    /// Said over the rack for a moment.
+    note: Option<(&'static str, f64)>,
 }
 
 /// What the screen draws from.
@@ -229,169 +274,420 @@ pub(crate) fn with_pending<'a>(
     Cow::Owned(params)
 }
 
-/// How the screen divides `width`: the browser's share and the rack's.
+/// How the screen divides `width`: the shelf's share and the rack's.
 /// `None` when there is no room for both.
 pub fn split(width: f32) -> Option<(f32, f32)> {
-    let browser = (width * 0.25).clamp(BROWSER_W.0, BROWSER_W.1);
-    (width - browser >= RACK_MIN).then_some((browser, width - browser))
+    let shelf = (width * 0.265).clamp(SHELF_W.0, SHELF_W.1);
+    (width - shelf >= RACK_MIN).then_some((shelf, width - shelf))
 }
 
-/// A line of the browser.
-struct Entry<'a> {
-    pick: Pick,
-    name: &'a str,
-    /// What it does, or who makes it.
-    about: &'a str,
-    accent: Color32,
+/// What a gallery's pick is in a loaded unit.
+fn is(info: &PluginInfo, pick: &Pick) -> bool {
+    match pick {
+        Pick::Builtin(name) => builtin_of(info).is_some_and(|e| e.name == *name),
+        Pick::Plugin { path, id } => info.path == *path && info.id == *id,
+    }
 }
 
-/// The shelves that have something on them for `filter`: a title, and what
-/// stands under it.
-fn shelves<'a>(state: &'a State, builtins: bool, shelf: Shelf, filter: &str) -> Vec<(&'static str, Vec<Entry<'a>>)> {
-    let mut out = Vec::new();
-    for c in Category::ALL.into_iter().filter(|c| builtins && matches!(shelf, Shelf::All) || shelf == Shelf::Built(*c))
-    {
-        let found = confluence_builtin::effects()
-            .iter()
-            .filter_map(|e| Some((e, faces::plan::plan(e.name)?)))
-            .filter(|(e, p)| {
-                p.category == c
-                    && (matches_filter(e.display, e.description, filter) || matches_filter(c.title(), "", filter))
-            })
-            .map(|(e, p)| Entry {
-                pick: Pick::Builtin(e.name),
-                name: e.display,
-                about: e.description,
-                accent: p.accent,
-            })
-            .collect::<Vec<_>>();
-        if !found.is_empty() {
-            out.push((c.title(), found));
+/// What would load the effect `info` again.
+fn pick_of(info: &PluginInfo) -> Pick {
+    match builtin_of(info) {
+        Some(e) => Pick::Builtin(e.name),
+        None => Pick::Plugin { path: info.path.clone(), id: info.id.clone() },
+    }
+}
+
+/// The picture and the name of what is on a bus.
+fn portrait(info: &PluginInfo) -> Portrait {
+    match builtin_of(info) {
+        Some(e) => Portrait::effect(e),
+        None => Portrait::plugin(&info.path, &info.name, &info.vendor),
+    }
+}
+
+/// The screen while it is drawn: what it draws from, and what was done.
+struct Scene<'a, 'b> {
+    v: &'a Views<'a>,
+    s: &'b GearSkin,
+    motion: &'b mut Motion,
+    lib: &'b mut dyn Library,
+    out: Vec<RackAction>,
+}
+
+/// Draws the screen over all of `ui`.
+pub fn show(
+    ui: &mut Ui,
+    views: &Views,
+    s: &GearSkin,
+    st: &mut RackState,
+    lib: &mut dyn Library,
+    motion: &mut Motion,
+) -> Vec<RackAction> {
+    let mut c = Scene { v: views, s, motion, lib, out: Vec::new() };
+    let area = ui.max_rect();
+    let buses = buses(views.state);
+    let bus = shown_bus(st.bus, &buses);
+    let slot = buses.iter().find(|b| Some(b.id) == bus).copied();
+    st.memories.retain(|(id, _), _| buses.iter().any(|b| b.id == *id));
+    if views.chains && views.editable && !st.presets_known {
+        st.presets_known = true;
+        c.edit(Edit::Fx(Command::ListEffectPresets { effect: None }));
+        c.edit(Edit::Fx(Command::ListChainPresets));
+    }
+    // Another screen was shown meanwhile: what was open over this one is not
+    // what one comes back for.
+    let frame = ui.ctx().cumulative_frame_nr();
+    if frame > st.frame + 1 {
+        (st.gallery.wall, st.help) = (None, None);
+    }
+    st.frame = frame;
+    arrivals(st, &mut c, slot);
+    work_keys(ui, st, &mut c, &buses, slot);
+
+    let both = split(area.width());
+    let h = if area.height() < 480.0 { BUSES_LOW } else { BUSES_H };
+    let top = Rect::from_min_size(area.min, Vec2::new(area.width(), h));
+    bus_strip(ui, top, &mut c, &buses, bus, both.is_none(), st);
+    let below = Rect::from_min_max(top.left_bottom(), area.max);
+    let items = stock::all(views.state, views.builtins, &*c.lib);
+    let held = slot.map_or(0, |b| units(views.state, b.id).len());
+    let full = (views.chains && held >= MAX_CHAIN).then_some("This rack is full");
+    let mut got = Vec::new();
+    let rack = match both {
+        Some((w, _)) => {
+            let edge = below.left() + w;
+            let shelf = Rect::from_min_max(below.min, Pos2::new(edge, below.bottom()));
+            got = gallery::docked(ui, shelf, &mut c.room(&items, slot, full), &mut st.gallery);
+            Rect::from_min_max(Pos2::new(edge, below.top()), below.max)
+        }
+        None => below,
+    };
+    for g in got {
+        put(st, &mut c, slot, g, &Goal::Add(None));
+    }
+    match slot {
+        Some(slot) => rack_column(ui, rack, &mut c, slot, st),
+        None => no_bus(ui, rack.shrink2(Vec2::new(MARGIN, 10.0)), &mut c, st),
+    }
+    fly(ui.ctx(), st, &mut c);
+    carried(ui, c.motion);
+
+    // The whole gallery, over everything.
+    if let Some(goal) = st.gallery.wall.as_ref().map(|w| w.goal.clone()) {
+        let screen = ui.ctx().content_rect();
+        let top = if screen.height() < 560.0 { screen.top() } else { area.top() - 8.0 };
+        // It stands in a light of its own: what shines under it is dimmed.
+        lit::douse(ui.ctx());
+        let got = gallery::wall(ui.ctx(), top, &mut c.room(&items, slot, full), &mut st.gallery);
+        for g in got {
+            let stay = g.stay;
+            put(st, &mut c, slot, g, &goal);
+            if let (true, Some(w)) = (stay, &mut st.gallery.wall) {
+                // The next one goes under it.
+                w.goal = match &goal {
+                    Goal::Add(at) => Goal::Add(at.map(|i| i + 1)),
+                    Goal::Replace { .. } => Goal::Add(None),
+                };
+            }
         }
     }
-    if matches!(shelf, Shelf::All | Shelf::Plugins) {
-        let found = crate::plugins::matching(&state.plugins, filter)
-            .into_iter()
-            .map(|p| Entry {
-                pick: Pick::Plugin { path: p.path.clone(), id: p.id.clone() },
-                name: &p.name,
-                about: &p.vendor,
-                accent: Color32::from_gray(0x9a),
-            })
-            .collect::<Vec<_>>();
-        if !found.is_empty() {
-            out.push(("Installed plugins", found));
+    if let Some(opened) = st.help {
+        if !keys::sheet(ui.ctx(), c.motion, opened) {
+            st.help = None;
         }
+    }
+    st.had_focus = ui.ctx().memory(|m| m.focused().is_some());
+    let mut out = c.out;
+    if !views.editable {
+        // Without an engine there is nobody to send an edit to.
+        out.retain(|a| matches!(a, RackAction::Select(_)));
+    }
+    if let Some(RackAction::Select(id)) = out.iter().rev().find(|a| matches!(a, RackAction::Select(_))) {
+        if st.bus != Some(*id) {
+            st.chosen = None;
+        }
+        st.bus = Some(*id);
     }
     out
 }
 
-/// Draws the screen over all of `ui`.
-pub fn show(ui: &mut Ui, views: &Views, s: &GearSkin, st: &mut RackState, motion: &mut Motion) -> Vec<RackAction> {
-    let mut actions = Vec::new();
-    let area = ui.max_rect();
-    let buses = buses(views.state);
-    let bus = shown_bus(st.bus, &buses);
-    st.memories.retain(|(id, _), _| buses.iter().any(|b| b.id == *id));
-    if views.chains && views.editable && !st.presets_known {
-        st.presets_known = true;
-        actions.push(RackAction::Edit(Edit::Fx(Command::ListEffectPresets { effect: None })));
-        actions.push(RackAction::Edit(Edit::Fx(Command::ListChainPresets)));
+impl<'a> Scene<'a, '_> {
+    fn edit(&mut self, e: Edit) {
+        self.out.push(RackAction::Edit(e));
     }
-    let both = split(area.width());
 
-    let top = Rect::from_min_size(area.min, Vec2::new(area.width(), BUSES_H));
-    bus_strip(ui, top, views, &buses, bus, both.is_none(), s, st, motion, &mut actions);
-    let below = Rect::from_min_max(top.left_bottom(), area.max);
-    let (browser, rack) = match both {
-        Some((w, _)) => {
-            let edge = below.left() + w;
-            paint::seam(ui.painter(), below.left_top(), below.right_top(), s);
-            let (l, r) = (
-                Rect::from_min_max(below.min, Pos2::new(edge, below.bottom())),
-                Rect::from_min_max(Pos2::new(edge, below.top()), below.max),
-            );
-            (Some(l), Some(r))
+    fn fx(&mut self, c: Command) {
+        self.edit(Edit::Fx(c));
+    }
+
+    fn room<'r>(
+        &'r mut self,
+        all: &'r [stock::Item<'r>],
+        slot: Option<&SlotState>,
+        full: Option<&'static str>,
+    ) -> Room<'r, 'r> {
+        Room {
+            all,
+            lib: &mut *self.lib,
+            motion: &mut *self.motion,
+            target: slot.map(|b| b.label.clone().unwrap_or_else(|| b.name.clone())),
+            editable: self.v.editable && slot.is_some(),
+            builtins: self.v.builtins,
+            full,
         }
-        None if st.browsing => (Some(below), None),
-        None => (None, Some(below)),
-    };
-    if let Some(r) = browser {
-        let slot = buses.iter().find(|b| Some(b.id) == bus).copied();
-        browse(ui, r, views, slot, s, st, &mut actions);
     }
-    if let Some(r) = rack {
-        rack_column(ui, r, views, &buses, bus, s, st, motion, &mut actions);
-    }
-    carried(ui, s);
-    if !views.editable {
-        // Without an engine there is nobody to send an edit to.
-        actions.retain(|a| matches!(a, RackAction::Select(_)));
-    }
-    if let Some(RackAction::Select(id)) = actions.iter().rev().find(|a| matches!(a, RackAction::Select(_))) {
-        st.bus = Some(*id);
-    }
-    actions
 }
 
-/// The buses along the top: a lamp each for its signal, and "+ Bus".
-#[allow(clippy::too_many_arguments)]
+/// Puts what the gallery gave into the rack of `slot`.
+fn put(st: &mut RackState, c: &mut Scene, slot: Option<&SlotState>, got: Got, goal: &Goal) {
+    let Some(slot) = slot.filter(|_| c.v.editable) else { return };
+    let (holds, now) = (units(c.v.state, slot.id), c.motion.now());
+    let had: Vec<u32> = holds.iter().filter_map(|h| h.key).collect();
+    let end = holds.len();
+    if !c.v.chains {
+        c.edit(got.pick.load(slot.id));
+    } else {
+        let full = end >= MAX_CHAIN;
+        match goal {
+            Goal::Add(_) if full => {
+                st.note = Some(("This rack is full", now));
+                return;
+            }
+            Goal::Add(at) => c.edit(got.pick.insert(slot.id, at.unwrap_or(end).min(end))),
+            Goal::Replace { key, .. } => match holds.iter().position(|h| h.key == Some(*key)) {
+                // No room for both: the old one goes first.
+                Some(at) if full => {
+                    c.fx(Command::UnloadPlugin { bus: BusRef::IdFx(slot.id, *key) });
+                    c.edit(got.pick.insert(slot.id, at));
+                }
+                // The old one stays until the new one is there.
+                Some(at) => {
+                    c.edit(got.pick.insert(slot.id, at));
+                    st.swap = Some(Swap { bus: slot.id, old: *key, pick: got.pick.clone(), had, asked: now });
+                }
+                None => c.edit(got.pick.insert(slot.id, end)),
+            },
+        }
+    }
+    c.lib.used(&got.key);
+    if !c.motion.reduce {
+        st.flights.push(Flight { who: got.who, from: got.from, bus: slot.id, asked: now, since: None });
+    }
+}
+
+/// Greets the units that came since the last frame, and lets those go that
+/// they stand in for.
+fn arrivals(st: &mut RackState, c: &mut Scene, slot: Option<&SlotState>) {
+    let now = c.motion.now();
+    if let Some(swap) = &st.swap {
+        let here = units(c.v.state, swap.bus);
+        let come = here.iter().any(|h| h.key.is_some_and(|k| !swap.had.contains(&k)) && is(&h.plugin.info, &swap.pick));
+        let gone = !here.iter().any(|h| h.key == Some(swap.old));
+        if come && !gone {
+            c.out.push(RackAction::Edit(Edit::Fx(Command::UnloadPlugin { bus: BusRef::IdFx(swap.bus, swap.old) })));
+        }
+        if come || gone || now - swap.asked > SWAP_WAIT {
+            st.swap = None;
+        }
+    }
+    let Some(slot) = slot else {
+        st.known = None;
+        return;
+    };
+    let keys: Vec<u32> = units(c.v.state, slot.id).iter().map(|h| h.key.unwrap_or(0)).collect();
+    if let Some((_, had)) = st.known.take().filter(|k| k.0 == slot.id) {
+        for key in keys.iter().filter(|k| !had.contains(k)) {
+            let memory = st.memories.entry((slot.id, *key)).or_default();
+            // A picture on its way lands on it; else it lights up at once.
+            match st.flights.iter_mut().find(|f| f.bus == slot.id && f.since.is_none()) {
+                Some(f) => f.since = Some((now, *key)),
+                None => memory.landed = Some(now),
+            }
+            memory.arrive();
+            st.reveal = Some(*key);
+        }
+        st.memories.retain(|(bus, key), _| *bus != slot.id || keys.contains(key));
+    }
+    if st.chosen.is_some_and(|k| !keys.contains(&k)) {
+        st.chosen = None;
+    }
+    st.known = Some((slot.id, keys));
+}
+
+/// Does what the keys ask for.
+fn work_keys(ui: &Ui, st: &mut RackState, c: &mut Scene, buses: &[&SlotState], slot: Option<&SlotState>) {
+    if st.gallery.wall.is_some() || st.help.is_some() || st.adding {
+        return;
+    }
+    let now = c.motion.now();
+    for ask in keys::asked(ui.ctx(), st.had_focus) {
+        let holds = slot.map(|b| units(c.v.state, b.id)).unwrap_or_default();
+        let at = holds.iter().position(|h| h.key.is_some() && h.key == st.chosen);
+        match ask {
+            Ask::Help => st.help = Some(now),
+            Ask::Open(seek) => {
+                if slot.is_some() {
+                    // Under the unit in hand, or at the end.
+                    let goal = Goal::Add(at.map(|i| i + 1).filter(|i| *i < holds.len()));
+                    st.gallery.open(goal, now, seek);
+                }
+            }
+            Ask::Bus(by) => {
+                let i = buses.iter().position(|b| Some(b.id) == slot.map(|s| s.id));
+                let to = i.map(|i| (i as i32 + by).clamp(0, buses.len() as i32 - 1) as usize);
+                if let Some(b) = to.filter(|to| Some(*to) != i).and_then(|to| buses.get(to)) {
+                    c.out.push(RackAction::Select(b.id));
+                }
+            }
+            Ask::Drop => st.chosen = None,
+            Ask::Go(by) => {
+                let last = holds.len() as i32 - 1;
+                let to = match at {
+                    Some(i) => (i as i32 + by).clamp(0, last.max(0)),
+                    None if by > 0 => 0,
+                    None => last.max(0),
+                };
+                st.chosen = holds.get(to as usize).and_then(|h| h.key);
+                st.reveal = st.chosen;
+            }
+            Ask::FoldAll => fold_all(st, slot.map_or(0, |b| b.id), &holds),
+            Ask::Paste => {
+                let (Some(slot), Some((g, pick))) = (slot.filter(|_| c.v.chains), st.clip.clone()) else { continue };
+                if holds.len() >= MAX_CHAIN {
+                    st.note = Some(("This rack is full", now));
+                    continue;
+                }
+                let to = at.map_or(holds.len(), |i| i + 1);
+                let there = units(c.v.state, g.0).iter().any(|h| h.key == Some(g.1));
+                c.edit(if there { copy(g, slot.id, to) } else { pick.insert(slot.id, to) });
+            }
+            _ => {
+                let Some(i) = at else { continue };
+                let h = holds[i];
+                let bus = h.plugin.bus;
+                let Some(key) = h.key else { continue };
+                let change = match ask {
+                    Ask::Remove => {
+                        let next = holds.get(i + 1).or(if i > 0 { holds.get(i - 1) } else { None });
+                        st.chosen = next.and_then(|h| h.key);
+                        Change::Unload
+                    }
+                    Ask::Duplicate if holds.len() >= MAX_CHAIN => {
+                        st.note = Some(("This rack is full", now));
+                        continue;
+                    }
+                    Ask::Duplicate => Change::Duplicate,
+                    Ask::Bypass => Change::Bypass(!h.bypassed),
+                    Ask::Shift(by) => {
+                        let to = i as i32 + by;
+                        if to < 0 || to >= holds.len() as i32 {
+                            continue;
+                        }
+                        st.reveal = Some(key);
+                        Change::Move(to as usize)
+                    }
+                    Ask::Fold => {
+                        let m = st.memories.entry((bus, key)).or_default();
+                        m.folded = !m.folded;
+                        st.reveal = Some(key);
+                        continue;
+                    }
+                    Ask::Replace => {
+                        let name = h.plugin.info.name.clone();
+                        st.gallery.open(Goal::Replace { key, name }, now, false);
+                        continue;
+                    }
+                    Ask::Copy => {
+                        st.clip = Some((Grip(bus, key), pick_of(&h.plugin.info)));
+                        // Without text there, Ctrl+V would not reach the app.
+                        ui.ctx().copy_text(h.plugin.info.name.clone());
+                        continue;
+                    }
+                    _ => continue,
+                };
+                if let Some(e) = edit(h.plugin, h.key, i, change) {
+                    c.edit(e);
+                }
+            }
+        }
+    }
+}
+
+/// Folds every unit, or opens them all if all are folded.
+fn fold_all(st: &mut RackState, bus: u32, holds: &[Held]) {
+    let keys = || holds.iter().map(|h| (bus, h.key.unwrap_or(0)));
+    let all = keys().all(|k| st.memories.get(&k).is_some_and(|m| m.folded));
+    for k in keys() {
+        st.memories.entry(k).or_default().folded = !all;
+    }
+}
+
+/// The buses along the top, a glass key each, and "+ Bus".
 fn bus_strip(
     ui: &mut Ui,
     r: Rect,
-    views: &Views,
+    c: &mut Scene,
     buses: &[&SlotState],
     bus: Option<u32>,
     narrow: bool,
-    s: &GearSkin,
     st: &mut RackState,
-    motion: &mut Motion,
-    actions: &mut Vec<RackAction>,
 ) {
-    let row = Rect::from_min_max(r.min + Vec2::new(MARGIN, 10.0), r.max - Vec2::new(MARGIN, 10.0));
+    let (s, views) = (c.s, c.v);
+    // Room round the keys for their light.
+    let row = Rect::from_min_max(r.min, r.max - Vec2::new(MARGIN, 0.0));
     let mut ui = ui.new_child(UiBuilder::new().max_rect(row).layout(Layout::left_to_right(Align::Center)));
-    ui.spacing_mut().item_spacing.x = 8.0;
-    if narrow && !buses.is_empty() {
-        let (label, what) = if st.browsing { ("Rack", "Back to the rack") } else { ("Effects", "Browse effects") };
-        if paint::pill_labeled(&mut ui, label, what, s).clicked() {
-            st.browsing = !st.browsing;
-        }
+    ui.spacing_mut().item_spacing.x = 10.0;
+    if narrow || st.adding {
+        ui.add_space(MARGIN - 10.0);
+    }
+    if narrow && !buses.is_empty() && paint::pill_labeled(&mut ui, "Effects", "Browse effects", s).clicked() {
+        st.gallery.open(Goal::Add(None), c.motion.now(), false);
     }
     if st.adding {
-        bus_tray(&mut ui, s, st, actions);
+        bus_tray(&mut ui, s, st, &mut c.out);
         return;
     }
     // "+ Bus" keeps its place at the right; the buses scroll beside it.
-    let (add_w, row_w) = (74.0, ui.available_width());
-    ScrollArea::horizontal()
+    let add_w = 84.0;
+    let from = ui.cursor().left();
+    let field = Rect::from_min_max(Pos2::new(from, row.top()), row.max);
+    let mut keys = ui.new_child(UiBuilder::new().max_rect(field).layout(Layout::top_down(Align::Min)));
+    let ran = ScrollArea::horizontal()
         .id_salt("rack-buses")
-        .max_width(row_w - add_w)
+        .max_width(field.width() - add_w)
         .auto_shrink([true, true])
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-        .show(&mut ui, |ui| {
+        .show(&mut keys, |ui| {
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.spacing_mut().item_spacing.x = 10.0;
+                ui.set_min_height(row.height());
+                ui.add_space(if narrow { 4.0 } else { MARGIN });
                 for slot in buses {
                     let holds = units(views.state, slot.id);
                     let on = Some(slot.id) == bus;
-                    let key = bus_key(ui, slot, &holds, on, levels(views.meters, slot), views.palette, s, motion);
+                    let key = bus_key(ui, slot, &holds, on, levels(views.meters, slot), row.height(), c);
                     if key.clicked() {
-                        actions.push(RackAction::Select(slot.id));
-                        st.browsing = false;
+                        c.out.push(RackAction::Select(slot.id));
                     }
                     let end = holds.len();
                     if let Some(pick) = released::<Pick>(&key) {
-                        actions.push(RackAction::Edit(pick.add(slot.id, end, views.chains)));
-                        actions.push(RackAction::Select(slot.id));
+                        c.edit(pick.add(slot.id, end, views.chains));
+                        c.out.push(RackAction::Select(slot.id));
+                        if let Some(held) = Carried::get(ui.ctx()) {
+                            c.lib.used(&held.key);
+                        }
                     }
                     // A unit let go on another bus is copied there.
                     if let Some(g) = released::<Grip>(&key).filter(|g| g.0 != slot.id) {
-                        actions.push(RackAction::Edit(copy(*g, slot.id, end)));
-                        actions.push(RackAction::Select(slot.id));
+                        c.edit(copy(*g, slot.id, end));
+                        c.out.push(RackAction::Select(slot.id));
                     }
                 }
             });
         });
+    let right = field.left() + ran.content_size.x.min(field.width() - add_w) + 10.0;
+    let rest = Rect::from_min_max(Pos2::new(right, row.top()), Pos2::new(right + add_w, row.bottom()));
+    let mut ui = ui.new_child(UiBuilder::new().max_rect(rest).layout(Layout::left_to_right(Align::Center)));
     let add = ui.add_enabled_ui(views.editable, |ui| paint::pill_labeled(ui, "+ Bus", "Add a bus", s)).inner;
     if add.clicked() && views.editable {
         open_tray(st, buses);
@@ -407,61 +703,110 @@ fn open_tray(st: &mut RackState, buses: &[&SlotState]) {
     st.name = (1..).map(|n| format!("FX {n}")).find(|n| !taken(n)).unwrap_or_default();
 }
 
-/// One bus in the strip.
-#[allow(clippy::too_many_arguments)]
+/// The colour a bus has on every screen.
+fn bus_color(slot: &SlotState, palette: &[Color32]) -> Color32 {
+    let own = slot.color.map(|[a, b, c]| Color32::from_rgb(a, b, c));
+    own.unwrap_or_else(|| skins::palette_color(palette, slot.id))
+}
+
+/// One bus in the strip: a glass key with the picture of its first effect, its
+/// level and a lamp for each of its effects.
 fn bus_key(
     ui: &mut Ui,
     slot: &SlotState,
     holds: &[Held],
     on: bool,
     level: Levels,
-    palette: &[Color32],
-    s: &GearSkin,
-    motion: &mut Motion,
+    tall: f32,
+    c: &mut Scene,
 ) -> egui::Response {
+    let s = c.s;
     let name = slot.label.as_deref().unwrap_or(&slot.name);
     let about = match holds {
         [] => "Empty".to_string(),
         [one] => one.plugin.info.name.clone(),
         many => format!("{} effects", many.len()),
     };
-    let title = paint::font(ui.ctx(), "label-bold", 13.0);
-    let small = paint::font(ui.ctx(), "label", 10.5);
+    let title = paint::font(ui.ctx(), "label-bold", 14.0);
+    let small = paint::font(ui.ctx(), "label", 11.0);
+    let h = tall - if tall < 70.0 { 14.0 } else { 22.0 };
+    let art_w = (h - 10.0) * 1.12;
     let width = |text: &str, f: &egui::FontId| ui.painter().layout_no_wrap(text.to_string(), f.clone(), s.ink).size().x;
-    let w = (width(name, &title).max(width(&about, &small)) + 40.0).clamp(96.0, 190.0);
-    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 38.0), Sense::click());
+    let w = (width(name, &title).max(width(&about, &small)) + art_w + 32.0).clamp(art_w + 92.0, art_w + 176.0);
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
     let what = format!("Bus {name}");
     resp.widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, true, on, &what));
-    // The key stands proud; the selected one is pressed in and lit.
-    let p = ui.painter();
-    let round = CornerRadius::same(7);
+    let id = Id::new(("rack-bus", slot.id));
     let offered = resp.dnd_hover_payload::<Pick>().is_some() || resp.dnd_hover_payload::<Grip>().is_some();
-    let hover = if resp.hovered() || offered { 0.10 } else { 0.0 };
-    paint::rounded_shade(p, r, 7.0, |q, _, _| {
-        let k = ((q.y - r.top()) / r.height()).clamp(0.0, 1.0);
-        let (a, b) = if on { (s.p3, s.p2) } else { (s.p1, s.p3) };
-        paint::mix(paint::mix(a, b, k), Color32::WHITE, hover)
-    });
-    let edge =
-        if on { faces::on_ground(s.accent, s) } else { Color32::from_black_alpha(if s.light() { 60 } else { 130 }) };
-    p.rect_stroke(r, round, Stroke::new(if on { 1.6 } else { 1.0 }, edge), StrokeKind::Inside);
+    let t = paint::touch(ui.ctx(), &resp);
+    let near = t.hover.max(ui.ctx().animate_bool_with_time(id.with("offered"), offered, 0.12));
+    let lit_up = ui.ctx().animate_bool_with_time(id.with("on"), on, 0.18);
+    let own = bus_color(slot, c.v.palette);
     let heard = level.input > faces::glass::PRESENT_DB || level.output > faces::glass::PRESENT_DB;
-    let glow = motion.phosphor(Id::new(("rack-bus-lamp", slot.id)), if heard { 1.0 } else { 0.0 }, 0.25);
+    let glow = c.motion.phosphor(id.with("lamp"), if heard { 1.0 } else { 0.0 }, 0.25);
+    let (loud, _) = c.motion.ppm(id.with("level"), level.output.max(level.input));
     let fault = holds.iter().any(|u| u.plugin.status != confluence_api::PluginStatus::Running);
-    let lamp = Pos2::new(r.left() + 15.0, r.center().y);
+    let art = Rect::from_min_size(r.min + Vec2::splat(5.0), Vec2::new(art_w, h - 10.0)).translate(Vec2::new(3.0, 0.0));
+    let who = match holds.first() {
+        Some(h) => portrait(&h.plugin.info),
+        None => Portrait { art: "bus", accent: own, letters: None },
+    };
+    let k = paint::meter_frac(loud) * glow;
+    let p = ui.painter();
+    let gl = lit::on(ui.ctx());
+    let r = r.translate(Vec2::new(0.0, t.press * 1.5));
+    if gl {
+        let mut b = Batch::new();
+        b.shadow(r, 10.0, 10.0 + 5.0 * near, Vec2::new(2.5, 6.0), 0.8);
+        let glass = if s.light() {
+            paint::mix(s.p1, own, 0.14)
+        } else {
+            paint::mix(paint::mix(s.p2, Color32::BLACK, 0.45), own, 0.08 + 0.20 * lit_up)
+        };
+        b.glow(r, 10.0, 14.0, own, 0.45 * lit_up + 0.18 * near + 0.12 * k);
+        b.pane(r, 10.0, glass, 0.97, own, 0.14 + 0.62 * lit_up + 0.3 * near, near);
+        b.recess(art.expand(2.0), 8.0, 3.0, Material::matte(Color32::from_rgb(8, 9, 12)));
+        b.paint(p);
+        lit::light(ui.ctx(), r.center(), 60.0, own, 0.12 * lit_up + 0.1 * near + 0.1 * k, w);
+    } else {
+        p.rect_filled(r, CornerRadius::same(10), paint::mix(s.p2, own, 0.10 + 0.20 * lit_up + 0.08 * near));
+        let edge = paint::alpha(faces::on_ground(own, s), 0.35 + 0.65 * lit_up);
+        p.rect_stroke(r, CornerRadius::same(10), Stroke::new(1.0 + lit_up, edge), StrokeKind::Inside);
+    }
+    let pointer = ui.ctx().pointer_hover_pos();
+    let dim = if holds.is_empty() { 0.55 } else { 0.92 };
+    let light = Light { power: dim + 0.3 * k + 0.12 * near, fade: 1.0, foot: 0.0, zoom: 1.0 };
+    picture::paint(p, art, 6.0, &Lean { grow: 1.0, ..Lean::toward(art, pointer, near * 0.6) }, &who, light);
+    let mut b = Batch::new();
+    b.glass(art, 6.0, 1.0);
+    let x = art.right() + 10.0;
+    let room = r.right() - x - 8.0;
+    // A lamp for every effect, dark while it is bypassed.
+    let low = h < 50.0;
+    let pips = r.bottom() - if low { 6.5 } else { 11.0 };
+    let bar = Rect::from_min_max(Pos2::new(x, pips - 2.0), Pos2::new(r.right() - 10.0, pips + 2.0));
+    let step = (bar.width() / MAX_CHAIN as f32).min(13.0);
+    for i in 0..MAX_CHAIN {
+        let at = Rect::from_center_size(Pos2::new(x + (i as f32 + 0.5) * step, pips), Vec2::new(step - 3.0, 4.0));
+        let (hue, k) = match holds.get(i) {
+            Some(h) => (portrait(&h.plugin.info).accent, if h.bypassed { 0.05 } else { 0.45 + 0.55 * glow }),
+            None => (Color32::from_gray(0x60), 0.0),
+        };
+        if gl {
+            b.lamp(at, 2.0, 1.0, 0.8, Material::plastic(paint::mix(hue, Color32::BLACK, 0.75)), hue, k, 1.0);
+        } else {
+            p.rect_filled(at, CornerRadius::same(2), paint::mix(s.p3, hue, k));
+        }
+    }
+    b.paint(p);
+    let mid = if low { r.center().y - 3.0 } else { r.center().y - 6.0 };
+    let gap = if low { 7.5 } else { 9.0 };
+    let ink = paint::mix(s.ink, Color32::WHITE, if s.light() { 0.0 } else { lit_up });
+    paint::truncated(p, Pos2::new(x, mid - gap), Align2::LEFT_CENTER, name, title, ink, room - 12.0);
+    paint::truncated(p, Pos2::new(x, mid + gap), Align2::LEFT_CENTER, &about, small, s.text(s.ink, 0.72), room);
+    let lamp = Pos2::new(r.right() - 12.0, mid - gap);
     let (colour, glow) = if fault { (RED, 1.0) } else { (GREEN, glow) };
     paint::led_glow(p, lamp, s, colour, glow);
-    let x = r.left() + 29.0;
-    let room = r.right() - x - 8.0;
-    paint::truncated(p, Pos2::new(x, r.top() + 12.5), Align2::LEFT_CENTER, name, title, s.ink, room);
-    paint::truncated(p, Pos2::new(x, r.top() + 27.0), Align2::LEFT_CENTER, &about, small, s.text(s.ink, 0.62), room);
-    // Its colour, the same one it has on every other screen.
-    let own = slot
-        .color
-        .map(|[a, b, c]| Color32::from_rgb(a, b, c))
-        .unwrap_or_else(|| skins::palette_color(palette, slot.id));
-    let mark = Rect::from_min_size(r.min + Vec2::new(1.5, 9.0), Vec2::new(3.0, r.height() - 18.0));
-    p.rect_filled(mark, CornerRadius::same(1), own);
     resp
 }
 
@@ -497,150 +842,77 @@ impl RackState {
     }
 }
 
-/// The browser: search, shelves, and a row for every effect.
-fn browse(
-    ui: &mut Ui,
-    r: Rect,
-    views: &Views,
-    target: Option<&SlotState>,
-    s: &GearSkin,
-    st: &mut RackState,
-    actions: &mut Vec<RackAction>,
-) {
-    let inner = Rect::from_min_max(r.min + Vec2::new(MARGIN, 12.0), r.max - Vec2::new(6.0, 0.0));
-    let mut ui =
-        ui.new_child(UiBuilder::new().id_salt("rack-browser").max_rect(inner).layout(Layout::top_down(Align::Min)));
-    ui.spacing_mut().item_spacing = Vec2::new(5.0, 6.0);
-    let w = inner.width() - 8.0;
-    let search = desk::field(&mut ui, &mut st.filter, "Search effects", w);
-    if std::mem::take(&mut st.seek) {
-        search.request_focus();
-    }
-    ui.allocate_ui(Vec2::new(w, 0.0), |ui| {
-        paint::compact_pills(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                let mut all = vec![(Shelf::All, "All")];
-                if views.builtins {
-                    all.extend(Category::ALL.map(|c| (Shelf::Built(c), c.title())));
-                }
-                all.push((Shelf::Plugins, "Plugins"));
-                for (shelf, name) in all {
-                    if paint::pill_lit(ui, name, &format!("Show {name}"), st.shelf == shelf, s).clicked() {
-                        st.shelf = shelf;
-                    }
-                }
-            });
-        });
-    });
-    ui.add_space(2.0);
-    let found = shelves(views.state, views.builtins, st.shelf, &st.filter);
-    ScrollArea::vertical().id_salt("rack-browser-list").auto_shrink([false, false]).show(&mut ui, |ui| {
-        ui.spacing_mut().item_spacing.y = 2.0;
-        ui.set_width(w);
-        if found.is_empty() {
-            let text = match (st.shelf, st.filter.trim().is_empty()) {
-                (Shelf::Plugins, true) => "No CLAP or VST3 plugins were found on this machine.",
-                _ => "Nothing here by that name.",
-            };
-            ui.add_space(10.0);
-            ui.label(egui::RichText::new(text).color(s.text(s.ground_ink, 0.7)));
-        }
-        for (title, entries) in found {
-            let (head, _) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::hover());
-            paint::etched_text(
-                ui.painter(),
-                head.left_center() + Vec2::new(0.0, 3.0),
-                Align2::LEFT_CENTER,
-                &title.to_uppercase(),
-                s,
-                s.ground_ink,
-                10.0,
-                true,
-                0.12,
-                0.6,
-            );
-            for e in &entries {
-                if row(ui, e, w, target, s) {
-                    if let Some(bus) = target {
-                        let held = units(views.state, bus.id).len();
-                        actions.push(RackAction::Edit(e.pick.add(bus.id, held, views.chains)));
-                        st.browsing = false;
-                    }
-                }
-            }
-        }
-        ui.add_space(12.0);
-    });
-}
-
-/// One effect in the browser; true when it was asked to load.
-fn row(ui: &mut Ui, e: &Entry, w: f32, target: Option<&SlotState>, s: &GearSkin) -> bool {
-    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, ROW_H), Sense::click_and_drag());
-    let what = format!("Load {}", e.name);
-    let enabled = ui.is_enabled() && target.is_some();
-    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, &what));
-    if resp.drag_started() || resp.dragged() {
-        resp.dnd_set_drag_payload(e.pick.clone());
-        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
-        ui.ctx().data_mut(|d| d.insert_temp(Id::new(CARRIED), (e.name.to_string(), e.accent)));
-    }
-    if !ui.is_rect_visible(r) {
-        return false;
-    }
-    let hot = resp.hovered() || resp.dragged() || resp.has_focus();
-    let p = ui.painter();
-    if hot {
-        p.rect_filled(r, CornerRadius::same(6), paint::alpha(s.ground_ink, 0.10));
-    }
-    let mark = Rect::from_min_size(r.min + Vec2::new(5.0, 9.0), Vec2::new(4.0, r.height() - 18.0));
-    p.rect_filled(mark, CornerRadius::same(2), faces::on_ground(e.accent, s));
-    let x = r.left() + 17.0;
-    let room = r.right() - x - 6.0;
-    let name = paint::font(ui.ctx(), "label-bold", 13.0);
-    let about = paint::font(ui.ctx(), "label", 11.0);
-    paint::truncated(p, Pos2::new(x, r.top() + 14.0), Align2::LEFT_CENTER, e.name, name, s.ground_ink, room);
-    paint::truncated(
-        p,
-        Pos2::new(x, r.top() + 29.0),
-        Align2::LEFT_CENTER,
-        e.about,
-        about,
-        s.text(s.ground_ink, 0.66),
-        room,
-    );
-    // A press that no pointer made: Enter or Space, or a screen reader.
-    let pressed = resp.clicked() && !resp.clicked_by(egui::PointerButton::Primary);
-    let hint = match target {
-        Some(b) => format!(
-            "{}\n\nDouble-click to add it to {}, or drag it onto a rack.",
-            e.about,
-            b.label.as_deref().unwrap_or(&b.name)
-        ),
-        None => format!("{}\n\nAdd a bus first: effects are loaded into one.", e.about),
-    };
-    let resp = resp.on_hover_text(hint);
-    resp.double_clicked() || pressed
-}
-
-/// The effect or unit being dragged, under the pointer.
-fn carried(ui: &Ui, s: &GearSkin) {
+/// What is being dragged, under the pointer: its picture on glass, high over
+/// the rack.
+fn carried(ui: &Ui, motion: &mut Motion) {
+    let id = Id::new("rack-carried-lift");
     if !dragging(ui) {
         return;
     }
-    let held = ui.ctx().data(|d| d.get_temp::<(String, Color32)>(Id::new(CARRIED)));
-    let (Some((name, accent)), Some(at)) = (held, ui.ctx().pointer_interact_pos()) else { return };
+    let (Some(held), Some(at)) = (Carried::get(ui.ctx()), ui.ctx().pointer_interact_pos()) else { return };
+    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    let come = motion.spring_from(id, 0.0, 1.0, SETTLE);
     let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, Id::new("rack-carried-layer")));
-    let f = paint::font(ui.ctx(), "label-bold", 13.0);
-    let w = p.layout_no_wrap(name.clone(), f.clone(), s.ink).size().x + 34.0;
-    let r = Rect::from_min_size(at + Vec2::new(12.0, 6.0), Vec2::new(w, 30.0));
-    paint::floating(&p, r, s, 7);
-    p.rect_filled(
-        Rect::from_min_size(r.min + Vec2::new(8.0, 8.0), Vec2::new(4.0, 14.0)),
-        CornerRadius::same(2),
-        accent,
-    );
-    p.text(Pos2::new(r.left() + 20.0, r.center().y), Align2::LEFT_CENTER, name, f, s.ink);
+    let size = Vec2::new(132.0, 92.0) * (0.80 + 0.20 * come);
+    let r = Rect::from_min_size(at + Vec2::new(10.0, 6.0) - size * 0.12, size);
+    // It hangs from the hand: the faster it goes, the more it leans.
+    let v = if motion.reduce { Vec2::ZERO } else { ui.input(|i| i.pointer.velocity()) };
+    let to = |x: f32| (x * 0.0004).clamp(-0.32, 0.32);
+    let turn = Vec2::new(motion.spring(id.with("x"), to(v.x), SETTLE), motion.spring(id.with("y"), to(v.y), SETTLE));
+    floating(&p, r, &held.who, &held.name, turn, come);
+}
+
+/// A card in the air.
+fn floating(p: &egui::Painter, r: Rect, who: &Portrait, name: &str, turn: Vec2, k: f32) {
+    let mut b = Batch::new();
+    b.shadow(r, 12.0, 26.0, Vec2::new(9.0, 20.0) * k, 0.75);
+    b.glow(r, 12.0, 30.0, who.accent, 0.40 * k);
+    b.paint(p);
+    lit::light(p.ctx(), r.center(), 46.0, who.accent, 0.6 * k, 220.0);
+    let lean = Lean { centre: r.center(), turn, grow: 1.0 };
+    let foot = if name.is_empty() { 0.0 } else { 0.9 };
+    picture::paint(p, r, 12.0, &lean, who, Light { power: 1.1, fade: 1.0, foot, zoom: 1.0 - 0.14 * foot });
+    picture::glint(p, r, 12.0, &lean, Some(r.left_top() + r.size() * (0.3 + turn.x)), 0.8);
+    let rim = Stroke::new(1.6, paint::mix(who.accent, Color32::WHITE, 0.25));
+    picture::rim(p, r.shrink(0.8), 12.0, &lean, rim);
+    if !name.is_empty() {
+        let f = paint::font(p.ctx(), "label-bold", 13.0);
+        let at = lean.at(Pos2::new(r.center().x, r.bottom() - 13.0), 8.0);
+        paint::truncated(p, at, Align2::CENTER_CENTER, name, f, Color32::WHITE, r.width() - 14.0);
+    }
+}
+
+/// The pictures on their way from the gallery to their units.
+fn fly(ctx: &egui::Context, st: &mut RackState, c: &mut Scene) {
+    let now = c.motion.now();
+    let memories = &mut st.memories;
+    st.flights.retain(|f| {
+        let Some((since, key)) = f.since else {
+            // It waits where its card was, and gives up in the end.
+            let left = 1.0 - ((now - f.asked) / FLIGHT_WAIT) as f32;
+            if left > 0.0 {
+                c.motion.wake();
+            }
+            return left > 0.0;
+        };
+        let Some(memory) = memories.get_mut(&(f.bus, key)) else { return false };
+        let k = c.motion.since(since, FLIGHT);
+        if k >= 1.0 {
+            memory.landed = Some(now);
+            c.motion.wake();
+            return false;
+        }
+        let Some(to) = memory.window else { return true };
+        let e = Curve::Enter.at(k);
+        let arc = (k * std::f32::consts::PI).sin();
+        let mid = f.from.center() + (to.center() - f.from.center()) * e - Vec2::new(0.0, 70.0 * arc);
+        let size = (f.from.size() + (to.size() - f.from.size()) * e) * (1.0 + 0.12 * arc);
+        let r = Rect::from_center_size(mid, size);
+        let layer = egui::LayerId::new(egui::Order::Tooltip, Id::new("rack-flight"));
+        let way = (to.center() - f.from.center()).normalized();
+        floating(&ctx.layer_painter(layer), r, &f.who, "", way * 0.34 * arc, 0.35 + 0.65 * arc);
+        true
+    });
 }
 
 /// Something is being dragged that a rack takes.
@@ -684,89 +956,191 @@ fn unit_levels(views: &Views, bus: u32, holds: &[Held], i: usize, whole: Levels)
     Levels { input: if i == 0 { whole.input } else { out(&holds[i - 1]) }, output: out(&holds[i]) }
 }
 
-/// The strip over the units: how full the chain is, how much it delays, and
-/// its presets.
-#[allow(clippy::too_many_arguments)]
-fn chain_strip(
-    ui: &mut Ui,
-    r: Rect,
-    views: &Views,
-    bus: u32,
-    held: usize,
-    plate: bool,
-    s: &GearSkin,
-    st: &mut RackState,
-    actions: &mut Vec<RackAction>,
-) {
-    let latency = views.state.bus_chains.iter().find(|c| c.bus == bus).map_or(0, |c| c.latency);
-    let mut text = format!("{held} OF {MAX_CHAIN}");
-    if latency > 0 && r.width() >= 480.0 {
-        let ms = f64::from(latency) * 1_000.0 / views.state.status.sample_rate.max(1.0);
-        text += &format!("  \u{b7}  {ms:.1} MS LATENCY");
-    }
-    let at = r.left_center() + Vec2::new(4.0, -2.0);
-    paint::etched_text(ui.painter(), at, Align2::LEFT_CENTER, &text, s, s.ground_ink, 10.0, true, 0.12, 0.7);
-    let mut ui = ui.new_child(UiBuilder::new().max_rect(r).layout(Layout::right_to_left(Align::Center)));
-    ui.spacing_mut().item_spacing.x = 6.0;
-    paint::compact_pills(&mut ui, |ui| {
+/// The strip over the units: a small window for every place in the chain, how
+/// much it delays, its presets.
+fn chain_strip(ui: &mut Ui, r: Rect, c: &mut Scene, bus: u32, holds: &[Held], plate: bool, st: &mut RackState) {
+    let (s, views, held) = (c.s, c.v, holds.len());
+    let mut pills = ui.new_child(UiBuilder::new().max_rect(r).layout(Layout::right_to_left(Align::Center)));
+    pills.spacing_mut().item_spacing.x = 6.0;
+    paint::compact_pills(&mut pills, |ui| {
+        if paint::pill_labeled(ui, "?", "Keys", s).clicked() {
+            st.help = Some(c.motion.now());
+        }
         let clear = ui.add_enabled_ui(held > 0, |ui| paint::pill_labeled(ui, "Clear", "Clear the rack", s)).inner;
         if clear.clicked() && held > 0 {
-            actions.push(RackAction::Edit(Edit::Fx(Command::ClearChain { bus: BusRef::Id(bus) })));
+            c.fx(Command::ClearChain { bus: BusRef::Id(bus) });
         }
-        let pill = paint::pill_labeled(ui, "Rack presets", "Rack presets", s);
+        let pill = paint::pill_labeled(ui, "Presets", "Rack presets", s);
         let items: Vec<_> = st
             .chain_presets
             .iter()
             .map(|p| presets_menu::Item { name: &p.name, factory: p.factory, about: p.effects.join(" \u{2192} ") })
             .collect();
         let act = presets_menu::show(&pill, &items, held > 0, &mut st.naming);
-        let bus = BusRef::Id(bus);
-        actions.extend(act.map(|a| {
-            RackAction::Edit(Edit::Fx(match a {
-                PresetAct::Load(name) => Command::LoadChainPreset { bus, name },
-                PresetAct::Save(name) => Command::SaveChainPreset { bus, name },
+        let to = BusRef::Id(bus);
+        if let Some(a) = act {
+            c.fx(match a {
+                PresetAct::Load(name) => Command::LoadChainPreset { bus: to, name },
+                PresetAct::Save(name) => Command::SaveChainPreset { bus: to, name },
                 PresetAct::Delete(name) => Command::DeleteChainPreset { name },
-            }))
-        }));
+            });
+        }
         if views.macros && paint::pill_latched(ui, "Macros", "Macros and modulators", plate, s).clicked() {
             st.plate.open = Some(!plate);
         }
+        let all =
+            held > 0 && holds.iter().all(|h| st.memories.get(&(bus, h.key.unwrap_or(0))).is_some_and(|m| m.folded));
+        let what = if all { "Unfold every unit" } else { "Fold every unit" };
+        let fold = ui.add_enabled_ui(held > 0, |ui| paint::pill_latched(ui, "Fold", what, all, s)).inner;
+        if fold.clicked() && held > 0 {
+            fold_all(st, bus, holds);
+        }
     });
+    // The places at the left, as large as there is room for.
+    let room = pills.min_rect().left() - r.left() - 12.0;
+    let h = r.height() - 8.0;
+    let step = (room / MAX_CHAIN as f32).min(h * 1.45 + 5.0);
+    if step < 11.0 {
+        return;
+    }
+    let pointer = ui.ctx().pointer_hover_pos();
+    let gl = lit::on(ui.ctx());
+    let mut pictures = Vec::new();
+    let mut b = Batch::new();
+    for i in 0..MAX_CHAIN {
+        let at =
+            Rect::from_min_size(Pos2::new(r.left() + 3.0 + i as f32 * step, r.top() + 3.0), Vec2::new(step - 5.0, h));
+        b.recess(at.expand(1.5), 5.5, 3.0, Material::matte(skins::shift(s.p3, -0.5)));
+        if !gl {
+            ui.painter().rect_filled(at, CornerRadius::same(4), skins::shift(s.p3, -0.4));
+        }
+        let Some(h) = holds.get(i) else { continue };
+        let name = &h.plugin.info.name;
+        let resp = ui.interact(at, Id::new(("rack-place", bus, i)), Sense::click());
+        resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, format!("Go to {name}")));
+        if resp.clicked() {
+            st.chosen = h.key;
+            st.reveal = h.key;
+        }
+        let t = paint::touch(ui.ctx(), &resp);
+        let (who, on) = (portrait(&h.plugin.info), st.chosen.is_some() && st.chosen == h.key);
+        let k = if h.bypassed { 0.0 } else { 1.0 };
+        b.glow(at, 4.0, 8.0, who.accent, k * 0.25 + 0.4 * t.hover + if on { 0.5 } else { 0.0 });
+        pictures.push((at, who, k, t.hover, on));
+        resp.on_hover_text(name);
+    }
+    b.paint(ui.painter());
+    for (at, who, k, near, on) in pictures {
+        let lean = Lean::toward(at, pointer, near);
+        let light = Light { power: 0.25 + 0.75 * k + 0.2 * near, fade: 1.0, foot: 0.0, zoom: 1.0 };
+        picture::paint(ui.painter(), at, 4.0, &lean, &who, light);
+        let rim = if on { Color32::WHITE } else { paint::alpha(who.accent, 0.35 + 0.65 * near) };
+        picture::rim(ui.painter(), at.shrink(0.5), 4.0, &lean, Stroke::new(1.2, rim));
+    }
+    let latency = views.state.bus_chains.iter().find(|c| c.bus == bus).map_or(0, |c| c.latency);
+    let end = r.left() + step * MAX_CHAIN as f32 + 10.0;
+    if latency > 0 && room - step * MAX_CHAIN as f32 > 92.0 {
+        let ms = f64::from(latency) * 1_000.0 / views.state.status.sample_rate.max(1.0);
+        let at = Pos2::new(end, r.top() + 3.0 + h / 2.0);
+        let text = format!("{ms:.1} MS LATE");
+        paint::etched_text(ui.painter(), at, Align2::LEFT_CENTER, &text, s, s.ground_ink, 10.0, true, 0.10, 0.75);
+    }
+}
+
+/// The place under or between units where an effect can go. `open`: how far
+/// it is parted for something held, 0..1; true when it was pressed.
+fn seam(ui: &mut Ui, w: f32, what: &str, c: &mut Scene, id: Id, parted: bool) -> bool {
+    let near_id = id.with("near");
+    let was = ui.data(|d| d.get_temp::<bool>(near_id)).unwrap_or(false);
+    let want = match (parted, was) {
+        (true, _) => GAP_OPEN,
+        (_, true) => GAP_NEAR,
+        _ => GAP,
+    };
+    let h = c.motion.spring(id, want, SETTLE).max(0.0);
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, what));
+    let near = (resp.hovered() || resp.has_focus()) && !parted;
+    ui.data_mut(|d| d.insert_temp(near_id, near));
+    let s = c.s;
+    if parted {
+        let held = Carried::get(ui.ctx());
+        let accent = held.as_ref().map_or(s.accent, |h| h.who.accent);
+        let k = ((h - GAP) / (GAP_OPEN - GAP)).clamp(0.0, 1.0);
+        let slot = r.shrink2(Vec2::new(faces::EAR + 4.0, 6.0));
+        if slot.height() > 8.0 {
+            berth(ui, slot, accent, k, s);
+            if let Some(h) = held.filter(|_| k > 0.6) {
+                let f = paint::font(ui.ctx(), "label-bold", 13.0);
+                let ink = paint::alpha(faces::on_ground(accent, s), k);
+                ui.painter().text(slot.center(), Align2::CENTER_CENTER, &h.name, f, ink);
+            }
+        }
+        return false;
+    }
+    let k = ((h - GAP) / (GAP_NEAR - GAP)).clamp(0.0, 1.0);
+    if k > 0.02 {
+        let y = r.center().y;
+        let accent = s.accent;
+        let bar = Rect::from_center_size(Pos2::new(r.center().x, y), Vec2::new((w - 2.0 * faces::EAR - 40.0) * k, 3.0));
+        let mut b = Batch::new();
+        b.lamp(bar, 1.5, 1.0, 1.0, Material::plastic(accent), accent, 0.45 * k, 1.0).glow(
+            bar,
+            2.0,
+            11.0,
+            accent,
+            0.35 * k,
+        );
+        b.paint(ui.painter());
+        if !lit::on(ui.ctx()) {
+            ui.painter().rect_filled(bar, CornerRadius::same(2), paint::alpha(accent, k));
+        }
+        lit::light(ui.ctx(), bar.center(), 60.0, accent, 0.25 * k, w * 0.35);
+        card::plus(ui.painter(), bar.center(), 11.0 * k, accent, k);
+    }
+    resp.clicked()
+}
+
+/// A lit slot waiting for a unit.
+fn berth(ui: &Ui, r: Rect, accent: Color32, k: f32, s: &GearSkin) {
+    let p = ui.painter();
+    if lit::on(ui.ctx()) {
+        let mut b = Batch::new();
+        let floor = Material::plastic(paint::mix(skins::shift(s.p3, -0.5), accent, 0.10 * k));
+        b.glow(r, 8.0, 14.0, accent, 0.30 * k);
+        b.glowing_recess(r, 8.0, 5.0, floor, accent, 0.05 * k);
+        b.pane(r, 8.0, paint::mix(accent, Color32::BLACK, 0.7), 0.12, accent, 0.9 * k, 0.0);
+        b.paint(p);
+        lit::light(ui.ctx(), r.center(), 60.0, accent, 0.25 * k, r.width() * 0.5);
+    }
+    let ink = paint::alpha(faces::on_ground(accent, s), 0.35 + 0.6 * k);
+    let c = r.shrink(3.0);
+    let corners = [c.left_top(), c.right_top(), c.right_bottom(), c.left_bottom(), c.left_top()];
+    p.extend(egui::Shape::dashed_line(&corners, Stroke::new(1.0, ink), 6.0, 5.0));
 }
 
 /// The free place under the last unit; true when it was pressed.
 fn free_place(ui: &mut Ui, w: f32, s: &GearSkin, wanted: bool) -> bool {
-    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 46.0), Sense::click());
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 58.0), Sense::click());
     resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Add an effect"));
-    let r = r.shrink2(Vec2::new(faces::EAR + 14.0, 6.0));
-    let lit = wanted || resp.hovered() || resp.has_focus();
-    let ink = if lit { faces::on_ground(s.accent, s) } else { s.text(s.ground_ink, 0.30) };
-    let corners = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
-    ui.painter().extend(egui::Shape::dashed_line(&corners, Stroke::new(1.0, ink), 6.0, 5.0));
-    let f = paint::font(ui.ctx(), "label-bold", 12.0);
-    let text = s.text(s.ground_ink, if lit { 0.95 } else { 0.6 });
-    ui.painter().text(r.center(), Align2::CENTER_CENTER, "+ Effect", f, text);
+    let r = r.shrink2(Vec2::new(faces::EAR + 4.0, 5.0));
+    let t = paint::touch(ui.ctx(), &resp);
+    let k = t.hover.max(ui.ctx().animate_bool_with_time(resp.id.with("wanted"), wanted, 0.15));
+    berth(ui, r, s.accent, k, s);
+    let f = paint::font(ui.ctx(), "label-bold", 13.0);
+    let text = "Add an effect";
+    let g = ui.painter().layout_no_wrap(text.into(), f, s.text(s.ground_ink, 0.72 + 0.28 * k));
+    let x = r.center().x - g.size().x / 2.0 + 14.0;
+    card::plus(ui.painter(), Pos2::new(x - 18.0, r.center().y), 10.0 + 1.5 * k, s.accent, 0.65 + 0.35 * k);
+    let at = Pos2::new(x, r.center().y - g.size().y / 2.0);
+    ui.painter().galley(at, g, s.ground_ink);
     resp.clicked()
 }
 
 /// The selected bus's rack: its units one under the other between two rails.
-#[allow(clippy::too_many_arguments)]
-fn rack_column(
-    ui: &mut Ui,
-    r: Rect,
-    views: &Views,
-    buses: &[&SlotState],
-    bus: Option<u32>,
-    s: &GearSkin,
-    st: &mut RackState,
-    motion: &mut Motion,
-    actions: &mut Vec<RackAction>,
-) {
-    let bay = r.shrink2(Vec2::new(MARGIN, 10.0));
-    let Some(slot) = buses.iter().find(|b| Some(b.id) == bus) else {
-        no_bus(ui, bay, views, s, st, actions);
-        return;
-    };
+fn rack_column(ui: &mut Ui, r: Rect, c: &mut Scene, slot: &SlotState, st: &mut RackState) {
+    let (s, views) = (c.s, c.v);
+    let bay = Rect::from_min_max(r.min + Vec2::new(MARGIN, 8.0), r.max - Vec2::new(MARGIN, 10.0));
     let mut ui = ui.new_child(UiBuilder::new().id_salt(("rack-bay", slot.id)).max_rect(bay));
     let holds = units(views.state, slot.id);
     let w = (bay.width() - 2.0 * 6.0).min(UNIT_MAX);
@@ -783,7 +1157,7 @@ fn rack_column(
     let plate = st.plate.open.unwrap_or(bay.height() >= PLATE_FROM);
     if views.chains {
         let strip = Rect::from_min_size(cabinet.min, Vec2::new(cabinet.width(), CHAIN_H - 4.0));
-        chain_strip(&mut ui, strip, views, slot.id, holds.len(), plate, s, st, actions);
+        chain_strip(&mut ui, strip, c, slot.id, &holds, plate, st);
         cabinet.min.y += CHAIN_H;
     }
     let mut plate = wires.filter(|_| plate);
@@ -791,30 +1165,33 @@ fn rack_column(
         let h = macro_plate::height(w, wires, &st.plate);
         if cabinet.height() - h - 8.0 >= UNITS_MIN {
             let r = Rect::from_min_size(Pos2::new(left, cabinet.top()), Vec2::new(w, h));
-            bus_plate(&mut ui, r, wires, &holds, st, s, motion, actions);
+            bus_plate(&mut ui, r, wires, &holds, st, s, c.motion, &mut c.out);
             cabinet.min.y += h + 8.0;
             plate = None;
         }
     }
-    paint::recess(ui.painter(), cabinet, s, 8);
-    rails(ui.painter(), cabinet, s);
+    cabinet_box(ui.painter(), cabinet, s);
     let dragged = dragging(&ui);
     let own = DragAndDrop::payload::<Grip>(ui.ctx()).filter(|g| g.0 == slot.id);
     // A unit moved within its rack always fits.
     let full = views.chains && holds.len() >= MAX_CHAIN && own.is_none();
-    let mut plates = Vec::with_capacity(holds.len());
+    let mut plates: Vec<Rect> = Vec::with_capacity(holds.len());
+    let mut powers = Vec::with_capacity(holds.len());
     let pointer = ui.ctx().pointer_interact_pos();
     let level = levels(views.meters, slot);
     let loading = views.loading == Some(slot.id);
     let inside = cabinet.shrink2(Vec2::new(6.0, 6.0));
     let mut list = ui.new_child(UiBuilder::new().max_rect(inside));
     list.set_clip_rect(cabinet.shrink(1.0).intersect(ui.clip_rect()));
+    let parted = st.parted.take().filter(|_| dragged);
+    let mut open = None;
+    let gap = |i: usize| Id::new(("rack-gap", slot.id, i));
     ScrollArea::vertical()
-        .id_salt("rack-units")
+        .id_salt(("rack-units", slot.id))
         .auto_shrink([false, false])
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
         .show(&mut list, |ui| {
-            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.spacing_mut().item_spacing.y = 0.0;
             // Something held near an edge brings on what is beyond it.
             if let Some(at) = pointer.filter(|at| dragged && cabinet.contains(*at)) {
                 let near = |d: f32| (1.0 - d / 48.0).clamp(0.0, 1.0);
@@ -827,10 +1204,17 @@ fn rack_column(
             if let Some(wires) = &plate {
                 let size = Vec2::new(w, macro_plate::height(w, wires, &st.plate));
                 let (r, _) = ui.allocate_exact_size(size, Sense::hover());
-                bus_plate(ui, r, wires, &holds, st, s, motion, actions);
+                bus_plate(ui, r, wires, &holds, st, s, c.motion, &mut c.out);
+                ui.add_space(6.0);
             }
             for (i, h) in holds.iter().enumerate() {
                 let u = h.plugin;
+                if !views.chains || full && !dragged {
+                    ui.add_space(if i == 0 { 2.0 } else { GAP });
+                } else if seam(ui, w, &format!("Insert an effect above {}", u.info.name), c, gap(i), parted == Some(i))
+                {
+                    open = Some(Goal::Add(Some(i)));
+                }
                 let effect = builtin_of(&u.info);
                 let pending = |param: u32| match h.key {
                     Some(key) => views.fx_pending.get(&(u.bus, key, param)).copied(),
@@ -847,6 +1231,7 @@ fn rack_column(
                     key: (u.bus, h.key.unwrap_or(0)),
                     name: &u.info.name,
                     vendor: &u.info.vendor,
+                    path: &u.info.path,
                     effect,
                     params: with_pending(u, effect, pending),
                     status: &u.status,
@@ -856,69 +1241,162 @@ fn rack_column(
                     place,
                     wires: wires.filter(|_| h.key.is_some()),
                 };
-                let mut bench = Bench { skin: s, motion, sample_rate: views.state.status.sample_rate as f32 };
+                let mut bench = Bench { skin: s, motion: c.motion, sample_rate: views.state.status.sample_rate as f32 };
                 let memory = st.memories.entry(unit.key).or_default();
+                memory.chosen = h.key.is_some() && st.chosen == h.key;
                 let top = ui.cursor().top();
                 let level = unit_levels(views, u.bus, &holds, i, level);
-                for change in faces::show(ui, w, &unit, level, memory, &mut bench) {
-                    actions.extend(edit(u, h.key, i, change).map(RackAction::Edit));
+                let done = faces::show(ui, w, &unit, level, memory, &mut bench);
+                for change in done {
+                    match (change, h.key) {
+                        (Change::Select, key) => st.chosen = key,
+                        (Change::Replace, Some(key)) => {
+                            open = Some(Goal::Replace { key, name: u.info.name.clone() });
+                        }
+                        (change, key) => {
+                            c.out.extend(edit(u, key, i, change).map(RackAction::Edit));
+                        }
+                    }
                 }
-                let bottom = ui.min_rect().bottom();
-                plates.push(Rect::from_min_max(Pos2::new(left, top), Pos2::new(left + w, bottom)));
+                let r = Rect::from_min_max(Pos2::new(left, top), Pos2::new(left + w, ui.min_rect().bottom()));
+                if h.key.is_some() && st.reveal == h.key {
+                    ui.scroll_to_rect(r.expand(GAP), None);
+                    st.reveal = None;
+                }
+                plates.push(r);
+                let accent = unit.accent();
+                powers.push((accent, level, !h.bypassed));
             }
             if loading {
+                ui.add_space(GAP);
                 blank(ui, w, 86.0, "Loading\u{2026}", "", s, false);
             } else if holds.is_empty() {
                 let what =
-                    "Double-click an effect in the browser, or drag it here. Until then audio passes straight through.";
-                blank(ui, w, 150.0, "This rack is empty", what, s, dragged);
-            } else if views.chains && holds.len() < MAX_CHAIN && free_place(ui, w, s, dragged && own.is_none()) {
-                // Shown beside the rack, or in its place when it is narrow.
-                st.browsing = true;
-                st.seek = true;
+                    "Double-click a card in the gallery, or drag it here. Until then audio passes straight through.";
+                if blank(ui, w, 170.0, "This rack is empty", what, s, dragged) {
+                    open = Some(Goal::Add(None));
+                }
+            } else if views.chains && holds.len() < MAX_CHAIN {
+                let h = c.motion.spring(gap(holds.len()), if parted == Some(holds.len()) { 6.0 } else { 3.0 }, SETTLE);
+                ui.add_space(h);
+                if free_place(ui, w, s, parted == Some(holds.len())) {
+                    // Shown over the window: there every effect has its card.
+                    open = Some(Goal::Add(None));
+                }
             }
+            ui.add_space(6.0);
         });
+    pipes(&ui, cabinet, &plates, &powers, c.motion);
+    if let Some(goal) = open {
+        st.gallery.open(goal, c.motion.now(), false);
+    }
     // The whole cabinet takes a drop, between the units it is let go at. On an
     // older engine it takes the place of what is there.
     let over = ui.interact(cabinet, Id::new(("rack-drop", slot.id)), Sense::hover());
+    let lands = pointer.map(|at| landing(&plates, at.y));
     if dragged && over.contains_pointer() {
-        let lit = faces::on_ground(s.accent, s);
+        let accent = Carried::get(ui.ctx()).map_or(s.accent, |h| h.who.accent);
+        let lit = faces::on_ground(accent, s);
         ui.painter().rect_stroke(cabinet, CornerRadius::same(8), Stroke::new(2.0, lit), StrokeKind::Inside);
-        let lands = pointer.map(|at| landing(&plates, at.y));
         let stays = own.as_ref().is_some_and(|g| {
             let at = holds.iter().position(|h| h.key == Some(g.1));
             at.zip(lands).is_some_and(|(at, to)| moved(at, to).is_none())
         });
-        if let Some(i) = lands.filter(|_| views.chains && !full && !stays && !plates.is_empty()) {
-            let y = plates.get(i).map_or_else(|| plates[i - 1].bottom() + 3.0, |r| r.top() - 3.0);
-            let p = ui.painter().with_clip_rect(cabinet.shrink(2.0));
-            let line = [Pos2::new(left + 4.0, y), Pos2::new(left + w - 4.0, y)];
-            p.line_segment(line, Stroke::new(7.0, paint::alpha(lit, 0.28)));
-            p.line_segment(line, Stroke::new(2.5, lit));
-        }
+        st.parted = lands.filter(|_| views.chains && !full && !stays && !plates.is_empty());
         let why = match (views.chains, full) {
             (true, true) => Some("This rack is full"),
             (false, _) if !holds.is_empty() => Some("Drop to replace what is loaded"),
             _ => None,
         };
         if let Some(why) = why {
-            let note =
-                Rect::from_center_size(Pos2::new(cabinet.center().x, cabinet.bottom() - 24.0), Vec2::new(250.0, 28.0));
-            paint::floating(ui.painter(), note, s, 8);
-            let f = paint::font(ui.ctx(), "label-bold", 12.0);
-            ui.painter().text(note.center(), Align2::CENTER_CENTER, why, f, s.ink);
+            say(&ui, cabinet, why, s);
         }
     }
-    let to = pointer.map_or(holds.len(), |at| landing(&plates, at.y));
+    if let Some((why, at)) = st.note {
+        if c.motion.since(at, 2.4) < 1.0 {
+            say(&ui, cabinet, why, s);
+        } else {
+            st.note = None;
+        }
+    }
+    let to = lands.unwrap_or(holds.len());
     if let Some(pick) = released::<Pick>(&over).filter(|_| !full) {
-        actions.push(RackAction::Edit(if views.chains { pick.insert(slot.id, to) } else { pick.load(slot.id) }));
+        let at = pointer.unwrap_or(cabinet.center());
+        let held = Carried::get(ui.ctx());
+        let got = Got {
+            pick: (*pick).clone(),
+            key: held.as_ref().map(|h| h.key.clone()).unwrap_or_default(),
+            who: held.map_or(Portrait { art: "plugin", accent: s.accent, letters: None }, |h| h.who),
+            from: Rect::from_min_size(at, Vec2::new(132.0, 92.0)),
+            stay: false,
+        };
+        put(st, c, Some(slot), got, &Goal::Add(Some(to)));
     }
     if let Some(g) = released::<Grip>(&over) {
         let at = holds.iter().position(|h| g.0 == slot.id && h.key == Some(g.1));
         if let Some(position) = at.and_then(|at| moved(at, to)) {
             let bus = BusRef::IdFx(g.0, g.1);
-            actions.push(RackAction::Edit(Edit::Fx(Command::MoveEffect { bus, position: position as u32 })));
+            c.fx(Command::MoveEffect { bus, position: position as u32 });
         }
+    }
+}
+
+/// A few words at the foot of the cabinet.
+fn say(ui: &Ui, cabinet: Rect, why: &str, s: &GearSkin) {
+    let at = Pos2::new(cabinet.center().x, cabinet.bottom() - 26.0);
+    let note = Rect::from_center_size(at, Vec2::new(250.0, 30.0));
+    paint::floating(ui.painter(), note, s, 8);
+    let f = paint::font(ui.ctx(), "label-bold", 12.5);
+    ui.painter().text(note.center(), Align2::CENTER_CENTER, why, f, s.ink);
+}
+
+/// The signal as light in two tubes, down the ears of every unit and across to
+/// the next, each stretch in the colour of the unit and as bright as what
+/// comes out of it. The light moves only while there is a signal.
+fn pipes(ui: &Ui, cabinet: Rect, plates: &[Rect], units: &[(Color32, Levels, bool)], motion: &mut Motion) {
+    if !lit::on(ui.ctx()) || plates.is_empty() {
+        return;
+    }
+    let p = ui.painter().with_clip_rect(cabinet.shrink(2.0).intersect(ui.clip_rect()));
+    let mut b = Batch::new();
+    let mut moving = false;
+    for (i, (r, (accent, level, on))) in plates.iter().zip(units).enumerate() {
+        let k = paint::meter_frac(level.output.max(level.input));
+        let heard = level.output.max(level.input) > faces::glass::PRESENT_DB;
+        moving |= heard;
+        let to = plates.get(i + 1).map_or(r.bottom() + 4.0, |n| n.top());
+        // Bypassed, the signal goes by without the unit's colour.
+        let hue = if *on { *accent } else { Color32::from_gray(0x8a) };
+        for x in [r.left() + faces::EAR + 0.5, r.right() - faces::EAR - 0.5] {
+            let n = 1 + ((to - r.top()) / 40.0) as usize;
+            let course: Vec<_> =
+                (0..=n).map(|j| (Pos2::new(x, r.top() + (to - r.top()) * j as f32 / n as f32), Vec2::RIGHT)).collect();
+            let phase = if motion.reduce { 0.0 } else { (motion.now() * 90.0) as f32 % 3_600.0 - r.top() };
+            b.cable(
+                &course,
+                &Cable {
+                    color: paint::mix(hue, Color32::BLACK, 0.72),
+                    width: 4.0,
+                    glow: hue,
+                    level: if heard {
+                        0.35 + 0.65 * k
+                    } else if *on {
+                        0.10
+                    } else {
+                        0.0
+                    },
+                    phase,
+                    wave: 72.0,
+                    selected: 0.0,
+                    opacity: 1.0,
+                    lift: 0.0,
+                },
+            );
+        }
+    }
+    b.paint(&p);
+    if moving && !motion.reduce {
+        motion.wake();
     }
 }
 
@@ -954,6 +1432,8 @@ fn edit(u: &LoadedPlugin, key: Option<u32>, at: usize, change: Change) -> Option
             Change::Bypass(bypass) => Command::SetEffectBypass { bus: fx, bypass },
             Change::Move(to) => Command::MoveEffect { bus: fx, position: to as u32 },
             Change::Wire(c) => c,
+            // The screen's own affair.
+            Change::Select | Change::Replace => return None,
             Change::Duplicate => return Some(copy(Grip(bus, key), bus, at + 1)),
             Change::Preset(PresetAct::Load(name)) => Command::LoadEffectPreset { bus: fx, name },
             Change::Preset(PresetAct::Save(name)) => Command::SaveEffectPreset { bus: fx, name },
@@ -969,7 +1449,32 @@ fn edit(u: &LoadedPlugin, key: Option<u32>, at: usize, change: Change) -> Option
         Change::Unload => Edit::UnloadPlugin { bus },
         // Only a unit in a chain is offered these.
         Change::Bypass(_) | Change::Move(_) | Change::Duplicate | Change::Preset(_) | Change::Wire(_) => return None,
+        Change::Select | Change::Replace => return None,
     })
+}
+
+/// The cabinet: a dark well with a drilled steel rail down each side.
+fn cabinet_box(p: &egui::Painter, r: Rect, s: &GearSkin) {
+    if !lit::on(p.ctx()) {
+        paint::recess(p, r, s, 8);
+        rails(p, r, s);
+        return;
+    }
+    let mut b = Batch::new();
+    let floor = if s.light() { skins::shift(s.p3, -0.25) } else { skins::shift(s.p3, -0.45) };
+    b.recess(r, 10.0, 7.0, Material { rough: 0.55, ..Material::plastic(floor) });
+    let metal = Material { rough: 0.42, ..Material::brushed(paint::mix(s.p2, Color32::from_gray(0x90), 0.12)) };
+    for x in [r.left() + 6.0, r.right() - 6.0 - faces::EAR] {
+        let rail = Rect::from_min_max(Pos2::new(x, r.top() + 5.0), Pos2::new(x + faces::EAR, r.bottom() - 5.0));
+        b.slab(rail, 2.0, 1.5, 1.5, metal);
+        let mut y = rail.top() + 14.0;
+        while y < rail.bottom() - 10.0 {
+            let hole = Rect::from_center_size(Pos2::new(rail.center().x, y), Vec2::splat(8.0));
+            b.recess(hole, 2.0, 3.0, Material::matte(Color32::from_rgb(6, 7, 9)));
+            y += 22.0;
+        }
+    }
+    b.paint(p);
 }
 
 /// The cabinet's two rails, with a square hole every rack step.
@@ -990,21 +1495,24 @@ fn rails(p: &egui::Painter, cabinet: Rect, s: &GearSkin) {
     }
 }
 
-/// An empty bay: what to do with it.
-fn blank(ui: &mut Ui, w: f32, h: f32, title: &str, about: &str, s: &GearSkin, wanted: bool) {
-    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
-    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, title));
-    let r = r.shrink2(Vec2::new(faces::EAR + 14.0, 12.0));
+/// An empty bay: what to do with it. True when it was pressed.
+fn blank(ui: &mut Ui, w: f32, h: f32, title: &str, about: &str, s: &GearSkin, wanted: bool) -> bool {
+    let sense = if about.is_empty() { Sense::hover() } else { Sense::click() };
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, h), sense);
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, title));
+    let r = r.shrink2(Vec2::new(faces::EAR + 4.0, 5.0));
+    let near = paint::touch(ui.ctx(), &resp).hover;
+    let k = near.max(ui.ctx().animate_bool_with_time(resp.id.with("wanted"), wanted, 0.15));
+    berth(ui, r, s.accent, k, s);
     let p = ui.painter();
-    let ink = if wanted { faces::on_ground(s.accent, s) } else { s.text(s.ground_ink, 0.45) };
-    let corners = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
-    p.extend(egui::Shape::dashed_line(&corners, Stroke::new(1.2, ink), 6.0, 5.0));
-    let f = paint::font(ui.ctx(), "label-bold", 15.0);
-    let up = if about.is_empty() { 0.0 } else { 18.0 };
+    let f = paint::font(ui.ctx(), "label-bold", 16.0);
+    let up = if about.is_empty() { 0.0 } else { 6.0 };
     p.text(r.center() - Vec2::new(0.0, up), Align2::CENTER_CENTER, title, f, s.text(s.ground_ink, 0.95));
     if !about.is_empty() {
-        wrapped(ui, r.center() + Vec2::new(0.0, 14.0), r.width() - 30.0, about, s);
+        card::plus(p, r.center() - Vec2::new(0.0, 42.0), 15.0 + 2.0 * k, s.accent, 0.7 + 0.3 * k);
+        wrapped(ui, r.center() + Vec2::new(0.0, 28.0), r.width() - 30.0, about, s);
     }
+    resp.clicked()
 }
 
 /// Centred text over as many lines as it needs, its middle at `at`.
@@ -1018,25 +1526,32 @@ fn wrapped(ui: &Ui, at: Pos2, width: f32, text: &str, s: &GearSkin) {
 }
 
 /// No bus at all: what one is, and a way to make it.
-fn no_bus(ui: &mut Ui, r: Rect, views: &Views, s: &GearSkin, st: &mut RackState, actions: &mut Vec<RackAction>) {
-    paint::recess(ui.painter(), r, s, 8);
-    rails(ui.painter(), r, s);
-    let c = r.center();
-    let f = paint::font(ui.ctx(), "label-bold", 17.0);
-    ui.painter().text(c - Vec2::new(0.0, 52.0), Align2::CENTER_CENTER, "No rack yet", f, s.text(s.ground_ink, 0.95));
+fn no_bus(ui: &mut Ui, r: Rect, c: &mut Scene, st: &mut RackState) {
+    let s = c.s;
+    cabinet_box(ui.painter(), r, s);
+    let mid = r.center();
+    let side = (r.height() * 0.34).clamp(0.0, 150.0);
+    if side > 70.0 {
+        let art = Rect::from_center_size(mid - Vec2::new(0.0, 66.0 + side / 2.0), Vec2::new(side * 1.5, side));
+        let who = Portrait { art: "bus", accent: s.accent, letters: None };
+        let mut b = Batch::new();
+        b.glow(art, 12.0, 30.0, s.accent, 0.25);
+        b.paint(ui.painter());
+        picture::paint(ui.painter(), art, 12.0, &Lean::flat(art), &who, Light::FULL);
+        picture::rim(ui.painter(), art, 12.0, &Lean::flat(art), Stroke::new(1.2, paint::alpha(s.accent, 0.7)));
+    }
+    let f = paint::font(ui.ctx(), "label-bold", 18.0);
+    ui.painter().text(mid - Vec2::new(0.0, 48.0), Align2::CENTER_CENTER, "No rack yet", f, s.text(s.ground_ink, 0.95));
     let what = "A bus holds effects. Route something into it on the matrix, and its output out to where you listen.";
-    wrapped(ui, c - Vec2::new(0.0, 16.0), r.width() - 2.0 * faces::EAR - 50.0, what, s);
-    let row = Rect::from_center_size(c + Vec2::new(0.0, 30.0), Vec2::new(150.0, 28.0));
+    wrapped(ui, mid - Vec2::new(0.0, 12.0), r.width() - 2.0 * faces::EAR - 50.0, what, s);
+    let row = Rect::from_center_size(mid + Vec2::new(0.0, 36.0), Vec2::new(160.0, 30.0));
     let mut ui = ui
         .new_child(UiBuilder::new().max_rect(row).layout(Layout::centered_and_justified(egui::Direction::LeftToRight)));
-    let make = ui
-        .add_enabled_ui(views.editable && !st.waiting, |ui| {
-            paint::pill_labeled(ui, "Add an FX bus", "Add the first bus", s)
-        })
-        .inner;
-    if make.clicked() && views.editable && !st.waiting {
+    let ready = c.v.editable && !st.waiting;
+    let make = ui.add_enabled_ui(ready, |ui| paint::pill_labeled(ui, "Add an FX bus", "Add the first bus", s)).inner;
+    if make.clicked() && ready {
         st.waiting = true;
-        actions.push(RackAction::Edit(Edit::AddBus { name: "FX 1".into(), channels: 2 }));
+        c.edit(Edit::AddBus { name: "FX 1".into(), channels: 2 });
     }
 }
 
@@ -1047,6 +1562,7 @@ mod tests {
     use egui_kittest::kittest::Queryable;
     use egui_kittest::Harness;
 
+    use super::stock::LocalLibrary;
     use crate::gear::skins::Finish;
 
     fn slot(id: u32, name: &str, bus: bool) -> SlotState {
@@ -1117,6 +1633,7 @@ mod tests {
             bus_controls: Vec::new(),
             control_bindings: Vec::new(),
             control_learning: None,
+            library: Default::default(),
         }
     }
 
@@ -1136,6 +1653,7 @@ mod tests {
     struct Bay {
         state: State,
         rack: RackState,
+        lib: LocalLibrary,
         motion: Motion,
         pending: HashMap<(u32, u32), f64>,
         fx_pending: HashMap<(u32, u32, u32), f64>,
@@ -1148,6 +1666,7 @@ mod tests {
         let bay = Bay {
             state,
             rack: RackState::default(),
+            lib: LocalLibrary::default(),
             motion: Motion::default(),
             pending: HashMap::new(),
             fx_pending: HashMap::new(),
@@ -1185,6 +1704,7 @@ mod tests {
                     &views,
                     &GearSkin::preset(Finish::Graphite),
                     &mut b.rack,
+                    &mut b.lib,
                     &mut b.motion,
                 ));
                 b.motion.end_frame(ui.ctx());
@@ -1201,9 +1721,9 @@ mod tests {
             match split(w) {
                 Some((browser, rack)) => {
                     assert!((browser + rack - w).abs() < 0.01);
-                    assert!(rack >= RACK_MIN && (BROWSER_W.0..=BROWSER_W.1).contains(&browser), "{w}");
+                    assert!(rack >= RACK_MIN && (SHELF_W.0..=SHELF_W.1).contains(&browser), "{w}");
                 }
-                None => assert!(w < BROWSER_W.1 + RACK_MIN, "{w} has room for both"),
+                None => assert!(w < SHELF_W.1 + RACK_MIN, "{w} has room for both"),
             }
         }
         assert!(split(720.0).is_some(), "the smallest window with the inspector shut shows both");
@@ -1219,24 +1739,6 @@ mod tests {
             (Some(2), Some(1), Some(1))
         );
         assert_eq!(shown_bus(Some(1), &[]), None);
-    }
-
-    #[test]
-    fn every_built_in_effect_stands_on_one_shelf() {
-        let s = state(&[]);
-        let all: Vec<String> = shelves(&s, true, Shelf::All, "")
-            .into_iter()
-            .flat_map(|(_, e)| e.into_iter().map(|e| e.name.to_string()))
-            .collect();
-        assert_eq!(all.len(), confluence_builtin::effects().len());
-        for e in confluence_builtin::effects() {
-            assert_eq!(all.iter().filter(|n| *n == e.display).count(), 1, "{}", e.name);
-        }
-        let by_shelf: usize =
-            Category::ALL.iter().flat_map(|c| shelves(&s, true, Shelf::Built(*c), "")).map(|(_, e)| e.len()).sum();
-        assert_eq!(by_shelf, all.len());
-        assert!(shelves(&s, false, Shelf::All, "").is_empty(), "an engine without them offers none");
-        assert!(shelves(&s, true, Shelf::All, "no such thing").is_empty());
     }
 
     #[test]
@@ -1275,11 +1777,13 @@ mod tests {
         h.run_steps(3);
         let load = RackAction::Edit(Edit::LoadBuiltin { bus: 2, name: "tuner".into() });
         assert_eq!(h.state().done, [RackAction::Select(2), load]);
+        assert_eq!(h.state().lib.recent(), ["tuner"], "it is remembered");
     }
 
     #[test]
     fn an_effect_is_dragged_into_the_rack() {
         let mut h = harness(state(&["A"]), Vec2::new(1_100.0, 700.0));
+        shelf(&mut h, "Dynamics");
         let from = h.get_by_label("Load Noise Gate").rect().center();
         let to = h.get_by_label("This rack is empty").rect().center();
         h.drag_at(from);
@@ -1320,15 +1824,15 @@ mod tests {
     }
 
     #[test]
-    fn a_narrow_window_turns_between_the_browser_and_the_rack() {
+    fn a_narrow_window_has_the_gallery_over_the_rack() {
         let mut h = harness(state(&["A"]), Vec2::new(480.0, 420.0));
         assert!(h.query_by_label("This rack is empty").is_some() && h.query_by_label("Load Tuner").is_none());
         h.get_by_label("Browse effects").click();
+        h.run_steps(20);
+        assert!(h.query_by_label("Close the gallery").is_some());
+        h.key_press(egui::Key::Escape);
         h.run_steps(3);
-        assert!(h.query_by_label("This rack is empty").is_none());
-        h.get_by_label("Back to the rack").click();
-        h.run_steps(3);
-        assert!(h.query_by_label("This rack is empty").is_some());
+        assert!(h.query_by_label("Close the gallery").is_none() && h.query_by_label("This rack is empty").is_some());
     }
 
     #[test]
@@ -1369,6 +1873,27 @@ mod tests {
 
     fn fx(c: Command) -> RackAction {
         RackAction::Edit(Edit::Fx(c))
+    }
+
+    /// Shows the docked shelf of this name.
+    fn shelf(h: &mut Harness<'static, Bay>, name: &str) {
+        h.get_by_label(&format!("Show {name}")).click();
+        h.run_steps(4);
+    }
+
+    fn insert(name: &str, position: u32) -> RackAction {
+        let source = EffectSource::Builtin { name: name.into() };
+        fx(Command::InsertEffect { bus: BusRef::Id(1), position, source, key: None })
+    }
+
+    /// Presses the keys one after the other and returns what they did.
+    fn press(h: &mut Harness<'static, Bay>, keys: &[(egui::Modifiers, egui::Key)]) -> Vec<RackAction> {
+        h.state_mut().done.clear();
+        for (m, k) in keys {
+            h.key_press_modifiers(*m, *k);
+            h.run_steps(3);
+        }
+        std::mem::take(&mut h.state_mut().done)
     }
 
     fn drag_to(h: &mut Harness<'static, Bay>, from: Pos2, to: Pos2) {
@@ -1414,6 +1939,7 @@ mod tests {
     #[test]
     fn an_effect_is_dropped_between_two_and_a_full_rack_takes_none() {
         let mut h = chain_harness(&["tuner", "limiter"], Vec2::new(1_100.0, 1_000.0));
+        shelf(&mut h, "Dynamics");
         let from = h.get_by_label("Load Noise Gate").rect().center();
         let above_limiter = h.get_by_label("Limiter faceplate").rect().center();
         drag_to(&mut h, from, above_limiter);
@@ -1577,5 +2103,167 @@ mod tests {
                 assert!(r.left() > 0.0 && r.right() < w, "{w}: {name} at {r:?}");
             }
         }
+    }
+
+    use egui::{Key, Modifiers};
+    const NONE: Modifiers = Modifiers::NONE;
+
+    #[test]
+    fn the_arrows_choose_a_unit_and_the_keys_act_on_it() {
+        let mut h = chain_harness(&["tuner", "limiter", "chorus"], Vec2::new(1_100.0, 1_000.0));
+        assert_eq!(press(&mut h, &[(NONE, Key::Delete)]), [], "nothing is chosen");
+        press(&mut h, &[(NONE, Key::ArrowDown), (NONE, Key::ArrowDown)]);
+        assert_eq!(h.state().rack.chosen, Some(10));
+        let bus = BusRef::IdFx(1, 10);
+        let bypass = fx(Command::SetEffectBypass { bus, bypass: true });
+        assert_eq!(press(&mut h, &[(NONE, Key::B)]), std::slice::from_ref(&bypass));
+        assert_eq!(press(&mut h, &[(NONE, Key::Num0)]), [bypass]);
+        let moved = |position| fx(Command::MoveEffect { bus, position });
+        assert_eq!(press(&mut h, &[(Modifiers::ALT, Key::ArrowUp)]), [moved(0)]);
+        assert_eq!(press(&mut h, &[(Modifiers::ALT, Key::ArrowDown)]), [moved(2)]);
+        let copy = |to, position| fx(Command::CopyEffect { from: bus, to: BusRef::Id(to), position });
+        assert_eq!(press(&mut h, &[(Modifiers::COMMAND, Key::D)]), [copy(1, 2)]);
+        press(&mut h, &[(NONE, Key::Enter)]);
+        assert!(h.state().rack.memories[&(1, 10)].folded);
+        assert_eq!(press(&mut h, &[(NONE, Key::Delete)]), [fx(Command::UnloadPlugin { bus })]);
+        assert_eq!(h.state().rack.chosen, Some(20), "the next one is in hand");
+        press(&mut h, &[(NONE, Key::Escape)]);
+        assert_eq!(h.state().rack.chosen, None);
+    }
+
+    #[test]
+    fn a_unit_is_copied_to_another_bus_with_the_keyboard() {
+        let mut h = chain_harness(&["tuner", "limiter"], Vec2::new(1_100.0, 1_000.0));
+        press(&mut h, &[(NONE, Key::ArrowDown)]);
+        h.event(egui::Event::Copy);
+        h.run_steps(2);
+        let right = press(&mut h, &[(Modifiers::COMMAND, Key::ArrowRight)]);
+        assert_eq!(right, [RackAction::Select(2)]);
+        h.event(egui::Event::Paste("Tuner".into()));
+        h.run_steps(2);
+        let copy = Command::CopyEffect { from: BusRef::IdFx(1, 0), to: BusRef::Id(2), position: 0 };
+        assert_eq!(std::mem::take(&mut h.state_mut().done), [fx(copy)]);
+        // Its unit is gone by then: the same effect afresh.
+        h.state_mut().state.bus_chains[0].effects.remove(0);
+        h.event(egui::Event::Paste("Tuner".into()));
+        h.run_steps(2);
+        let source = EffectSource::Builtin { name: "tuner".into() };
+        let afresh = Command::InsertEffect { bus: BusRef::Id(2), position: 0, source, key: None };
+        assert_eq!(h.state().done, [fx(afresh)]);
+        assert_eq!(press(&mut h, &[(Modifiers::COMMAND, Key::ArrowLeft)]), [RackAction::Select(1)]);
+    }
+
+    #[test]
+    fn a_text_field_keeps_its_keys() {
+        let mut h = chain_harness(&["tuner", "limiter"], Vec2::new(1_100.0, 1_000.0));
+        press(&mut h, &[(NONE, Key::ArrowDown)]);
+        h.get_by(|n| n.placeholder() == Some("Search effects")).click();
+        h.run_steps(3);
+        let done = press(&mut h, &[(NONE, Key::Delete), (NONE, Key::B), (NONE, Key::Backspace), (NONE, Key::Slash)]);
+        assert_eq!(done, []);
+        assert!(h.state().rack.gallery.wall.is_none());
+    }
+
+    #[test]
+    fn the_gallery_is_searched_and_enter_adds_what_was_found() {
+        let mut h = chain_harness(&["tuner", "limiter"], Vec2::new(1_200.0, 800.0));
+        press(&mut h, &[(NONE, Key::Slash)]);
+        assert!(h.state().rack.gallery.wall.is_some());
+        h.event(egui::Event::Text("chorus".into()));
+        h.run_steps(4);
+        assert!(h.query_by_label("Jump to A").is_none());
+        // It goes at the end, and the gallery shuts.
+        assert_eq!(press(&mut h, &[(NONE, Key::Enter)]), [insert("chorus", 2)]);
+        assert!(h.state().rack.gallery.wall.is_none());
+        assert_eq!(h.state().lib.recent(), ["chorus"]);
+        // Tab opens it too; with Shift it stays open for the next one.
+        press(&mut h, &[(NONE, Key::Tab)]);
+        let first = press(&mut h, &[(Modifiers::SHIFT, Key::Enter)]);
+        let wall = h.state().rack.gallery.wall.as_ref();
+        assert!(first.len() == 1 && wall.is_some(), "{first:?}");
+        // The arrows choose, a digit adds one of the first nine.
+        press(&mut h, &[(NONE, Key::ArrowRight)]);
+        assert_eq!(h.state().rack.gallery.wall.as_ref().map(|w| w.at), Some(1));
+        press(&mut h, &[(NONE, Key::F)]);
+        assert_eq!(h.state().lib.favourites.len(), 1);
+        let third = press(&mut h, &[(NONE, Key::Num3)]);
+        assert!(third.len() == 1 && h.state().rack.gallery.wall.is_none(), "{third:?}");
+    }
+
+    #[test]
+    fn an_effect_is_put_between_two_units() {
+        let mut h = chain_harness(&["tuner", "limiter"], Vec2::new(1_100.0, 1_000.0));
+        h.get_by_label("Insert an effect above Limiter").click();
+        h.run_steps(20);
+        assert_eq!(h.state().rack.gallery.wall.as_ref().map(|w| w.goal.clone()), Some(Goal::Add(Some(1))));
+        press(&mut h, &[(NONE, Key::Slash)]);
+        h.event(egui::Event::Text("noise gate".into()));
+        h.run_steps(4);
+        // Those that follow go under it.
+        assert_eq!(press(&mut h, &[(Modifiers::SHIFT, Key::Enter)]), [insert("noise-gate", 1)]);
+        assert_eq!(press(&mut h, &[(NONE, Key::Enter)]), [insert("noise-gate", 2)]);
+    }
+
+    #[test]
+    fn a_replaced_effect_goes_once_the_new_one_is_there() {
+        let mut h = chain_harness(&["tuner", "limiter"], Vec2::new(1_100.0, 1_000.0));
+        press(&mut h, &[(NONE, Key::ArrowDown), (NONE, Key::R), (NONE, Key::Slash)]);
+        h.event(egui::Event::Text("chorus".into()));
+        h.run_steps(4);
+        assert_eq!(press(&mut h, &[(NONE, Key::Enter)]), [insert("chorus", 0)]);
+        h.run_steps(10);
+        assert_eq!(h.state().done, [], "the old one plays until then");
+        let new = confluence_api::ChainEffect { key: 77, bypassed: false, plugin: loaded(1, "chorus") };
+        h.state_mut().state.bus_chains[0].effects.insert(0, new);
+        h.run_steps(5);
+        assert_eq!(h.state().done, [fx(Command::UnloadPlugin { bus: BusRef::IdFx(1, 0) })]);
+        // In a full rack there is no room for both.
+        let mut h = chain_harness(&["tuner"; MAX_CHAIN], Vec2::new(1_100.0, 1_000.0));
+        press(&mut h, &[(NONE, Key::ArrowDown), (NONE, Key::R), (NONE, Key::Slash)]);
+        h.event(egui::Event::Text("chorus".into()));
+        h.run_steps(4);
+        let gone = fx(Command::UnloadPlugin { bus: BusRef::IdFx(1, 0) });
+        assert_eq!(press(&mut h, &[(NONE, Key::Enter)]), [gone, insert("chorus", 0)]);
+    }
+
+    #[test]
+    fn a_full_rack_says_so_and_keeps_the_gallery_open() {
+        let mut h = chain_harness(&["tuner"; MAX_CHAIN], Vec2::new(1_100.0, 1_000.0));
+        assert_eq!(press(&mut h, &[(NONE, Key::Tab), (NONE, Key::Enter)]), []);
+        assert!(h.state().rack.gallery.wall.is_some());
+        assert_eq!(h.state().lib.recent(), [""; 0]);
+    }
+
+    #[test]
+    fn folded_units_are_a_strip_each_and_eight_fit() {
+        let mut h = chain_harness(&["tuner"; MAX_CHAIN], Vec2::new(1_100.0, 760.0));
+        h.get_by_label("Fold every unit").click();
+        h.run_steps(90);
+        let all: Vec<Rect> = h.get_all_by_label("Tuner faceplate").map(|n| n.rect()).collect();
+        assert_eq!(all.len(), MAX_CHAIN, "each is drawn");
+        assert!(all.iter().all(|r| r.bottom() < 760.0), "{all:?}");
+        assert_eq!(h.query_all_by_label("Tuner on").count(), MAX_CHAIN, "with its switch");
+        h.get_by_label("Unfold every unit").click();
+        h.run_steps(90);
+        assert!(h.get_by_label("Fold every unit").rect().width() > 0.0);
+    }
+
+    #[test]
+    fn a_question_mark_shows_the_keys() {
+        let mut h = chain_harness(&["tuner"], Vec2::new(1_100.0, 760.0));
+        press(&mut h, &[(Modifiers::SHIFT, Key::Questionmark)]);
+        assert!(h.query_by_label("Keys on the Rack screen").is_some());
+        press(&mut h, &[(NONE, Key::Escape)]);
+        assert!(h.query_by_label("Keys on the Rack screen").is_none());
+    }
+
+    #[test]
+    fn a_silent_rack_left_alone_comes_to_rest() {
+        let mut h = chain_harness(&["tuner", "chorus", "limiter"], Vec2::new(1_200.0, 900.0));
+        h.run_steps(240);
+        assert!(!h.state().motion.active(), "something still moves");
+        press(&mut h, &[(NONE, Key::Tab)]);
+        h.run_steps(240);
+        assert!(!h.state().motion.active(), "the gallery still moves");
     }
 }

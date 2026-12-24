@@ -18,8 +18,9 @@ use super::pen::{self, Mood, Pen};
 use super::Views;
 use crate::commands::Edit;
 use crate::faces::glass::{Pulse, HISTORY};
+use crate::faces::picture::Portrait;
 use crate::faces::plan::Size;
-use crate::faces::{self, travel, Bench, Grip, Levels, Memory, Unit, CARRIED};
+use crate::faces::{self, travel, Bench, Grip, Levels, Memory, Unit};
 use crate::gear::lit::{Batch, Material};
 use crate::gear::motion::Motion;
 use crate::gear::paint;
@@ -704,7 +705,11 @@ impl Stage<'_> {
         }
         if resp.drag_started_by(egui::PointerButton::Primary) && h.key.is_some() {
             resp.dnd_set_drag_payload(Grip(bus, key));
-            ui.ctx().data_mut(|d| d.insert_temp(Id::new(CARRIED), (info.name.clone(), accent)));
+            let who = match effect {
+                Some(e) => Portrait::effect(e),
+                None => Portrait::plugin(&info.path, &info.name, &info.vendor),
+            };
+            faces::Carried { name: info.name.clone(), who, key: String::new(), from: resp.rect }.put(ui.ctx());
         }
         let carried = DragAndDrop::payload::<Grip>(ui.ctx()).is_some_and(|g| *g == Grip(bus, key));
         self.tile_menu(&resp, bus, key, h);
@@ -780,6 +785,7 @@ impl Stage<'_> {
             key: (bus, key),
             name: &info.name,
             vendor: &info.vendor,
+            path: &info.path,
             effect,
             params,
             status: &h.plugin.status,

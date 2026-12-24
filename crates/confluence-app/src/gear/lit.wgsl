@@ -350,7 +350,7 @@ fn shape_fs(i: Out) -> @location(0) vec4<f32> {
         // A gleam that crosses it once: `more.y` is how far it has come.
         let at_ = (p.x + p.y * 0.6) / (half_.x + half_.y * 0.6);
         let gleam = i.more.y * 2.8 - 1.4;
-        c += (vec3(0.5) + s.albedo) * exp(-pow((at_ - gleam) * 5.0, 2.0)) * 0.42 * step(0.001, i.more.y) * step(i.more.y, 0.999);
+        c += (vec3(0.5) + s.albedo) * exp(-pow((at_ - gleam) * 5.0, 2.0)) * 0.26 * step(0.001, i.more.y) * step(i.more.y, 0.999);
         // Light in its edge.
         c += glow * (exp(d / 1.6) * 0.95 + exp(d / 7.0) * 0.30);
         let count = u32(g.n.x);
@@ -360,7 +360,7 @@ fn shape_fs(i: Out) -> @location(0) vec4<f32> {
             let reach = 1.0 - dot(q.xy, q.xy) / (l.at.w * l.at.w);
             if (reach > 0.0) {
                 let fall = reach * reach;
-                c += l.colour.rgb * fall * (ggx(n, v, normalize(q), 0.24) * 0.08 + 0.014 + 0.30 * e * e * max(dot(n, normalize(q)), 0.0));
+                c += l.colour.rgb * fall * (ggx(n, v, normalize(q), 0.42) * 0.06 + 0.014 + 0.30 * e * e * max(dot(n, normalize(q)), 0.0));
             }
         }
         let a = opacity * cover;
@@ -419,7 +419,7 @@ fn shape_fs(i: Out) -> @location(0) vec4<f32> {
             let l = g.lights[j];
             let q = vec3(l.at.xy - i.at, max(l.at.z, 1.0));
             let reach = 1.0 - dot(q.xy, q.xy) / (l.at.w * l.at.w);
-            if (reach > 0.0) { c += l.colour.rgb * reach * reach * ggx(n, v, normalize(q), 0.2) * 0.05; }
+            if (reach > 0.0) { c += l.colour.rgb * reach * reach * ggx(n, v, normalize(q), 0.62) * 0.03; }
         }
         return vec4(gamma(clamp(c * opacity, vec3(0.0), vec3(1.0))) * cover, 0.0);
     }

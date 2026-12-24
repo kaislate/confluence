@@ -57,7 +57,6 @@ pub fn line(e: &MidiMonitorEntry) -> String {
 /// Draws the monitor; returns the edits asked for (clearing the log).
 pub fn show(ui: &mut egui::Ui, state: &State, f: &mut MonitorUi, editable: bool) -> Vec<Edit> {
     let mut edits = Vec::new();
-    desk::section(ui, "MIDI monitor");
     let entries: &[MidiMonitorEntry] = if f.paused { &f.frozen } else { &state.midi_monitor };
     let devices: BTreeSet<String> = entries.iter().map(|e| e.device.clone()).collect();
     let channels: BTreeSet<u8> = entries.iter().map(|e| e.channel).filter(|c| *c > 0).collect();
@@ -71,7 +70,9 @@ pub fn show(ui: &mut egui::Ui, state: &State, f: &mut MonitorUi, editable: bool)
     let filter = |ui: &mut egui::Ui, width: f32, id: &str, text: String, choices: &mut dyn FnMut(&mut egui::Ui)| {
         ui.allocate_ui(egui::vec2(width, height), |ui| {
             ui.spacing_mut().combo_width = 0.0;
-            ComboBox::from_id_salt(id).width(width).truncate().selected_text(text).show_ui(ui, choices);
+            desk::combo(ui, |ui| {
+                ComboBox::from_id_salt(id).width(width).truncate().selected_text(text).show_ui(ui, choices).response
+            });
         });
     };
     let all = "All devices";
@@ -104,7 +105,7 @@ pub fn show(ui: &mut egui::Ui, state: &State, f: &mut MonitorUi, editable: bool)
         if pause.clicked() {
             toggle_pause = true;
         }
-        let clear = ui.add_enabled(editable, egui::Button::new("Clear"));
+        let clear = ui.add_enabled(editable, desk::key("Clear"));
         clear.widget_info(|| WidgetInfo::labeled(WidgetType::Button, editable, "Clear the MIDI monitor"));
         if clear.clicked() {
             edits.push(Edit::ClearMidiMonitor);
@@ -186,6 +187,7 @@ mod tests {
             bus_controls: Vec::new(),
             control_bindings: Vec::new(),
             control_learning: None,
+            library: Default::default(),
         }
     }
 

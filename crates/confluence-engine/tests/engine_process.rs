@@ -663,6 +663,54 @@ fn a_plugin_on_a_bus_keeps_its_settings_across_restarts() {
     shutdown(child, &mut c);
 }
 
+/// Resting a plugin hides it, and takes nothing out of the mix: it is loaded
+/// again when the engine starts.
+#[test]
+fn a_resting_plugin_stays_in_the_mix() {
+    use confluence_api::{BusRef, Keep, PluginStatus};
+    let dir = tempfile::tempdir().unwrap();
+    let journal = dir.path().join("journal.bin");
+    let clap_dir = dir.path().join("clap");
+    std::fs::create_dir(&clap_dir).unwrap();
+    let file = clap_dir.join("Test.clap");
+    std::fs::copy(test_plugin_dll(), &file).unwrap();
+    let path = file.display().to_string();
+    let pipe = format!("confluence-plugin-resting-{}", std::process::id());
+
+    let child = spawn_with_plugins(&pipe, &journal, &clap_dir);
+    let mut c = Client::connect(&pipe, Duration::from_secs(10)).unwrap();
+    let add = Command::AddBus { name: "FX".into(), channels: 2, first_input: None, first_output: None };
+    let Response::Added { ids, .. } = c.call(add).unwrap() else { panic!() };
+    let load = Command::LoadPlugin { bus: BusRef::Id(ids[0]), path, plugin_id: "dev.confluence.test.gain".into() };
+    let r = c.call(load).unwrap();
+    assert!(matches!(r, Response::Applied { .. }), "{r:?}");
+    // The library has the path in its own spelling.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let listed = loop {
+        let Response::Library(l) = c.call(Command::GetLibrary).unwrap() else { panic!() };
+        if let Some(p) = l.plugins.first() {
+            break p.clone();
+        }
+        assert!(std::time::Instant::now() < deadline, "the file is not in the library");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(listed.in_use, ["FX"]);
+    let r = c.call(Command::ChoosePlugins { choices: vec![(listed.path, Keep::Resting)] }).unwrap();
+    assert!(!matches!(r, Response::Error(_)), "{r:?}");
+    assert_eq!(bus_plugins(&pipe)[0].status, PluginStatus::Running, "resting stopped it");
+    shutdown(child, &mut c);
+
+    let child = spawn_with_plugins(&pipe, &journal, &clap_dir);
+    let mut c = Client::connect(&pipe, Duration::from_secs(10)).unwrap();
+    assert_eq!(bus_plugins(&pipe)[0].status, PluginStatus::Running, "resting kept it from loading");
+    std::thread::sleep(Duration::from_millis(500));
+    let Response::Plugins(found) = c.call(Command::ListPlugins).unwrap() else { panic!() };
+    assert!(found.is_empty(), "a resting file is offered: {found:?}");
+    let Response::Library(l) = c.call(Command::GetLibrary).unwrap() else { panic!() };
+    assert_eq!((l.plugins[0].keep, l.plugins[0].in_use.as_slice()), (Keep::Resting, &["FX".to_string()][..]));
+    shutdown(child, &mut c);
+}
+
 /// A setting made, then the engine killed twice (the second time right after
 /// it started and rewrote its journal): the setting survives both.
 #[test]

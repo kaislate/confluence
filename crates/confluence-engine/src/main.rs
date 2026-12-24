@@ -421,6 +421,7 @@ mod app {
     /// Adds what `published_state` does not know about: plugins.
     fn with_plugins(mut st: confluence_api::State, engine: &mut Engine, scanner: &Scanner) -> confluence_api::State {
         (st.plugins, st.bad_plugins) = scanner.list();
+        st.library = scanner.status();
         st.bus_chains = engine.bus_chains();
         // Clients from before chains see each bus's first effect.
         st.bus_plugins = st.bus_chains.iter().filter_map(|c| c.effects.first()).map(|e| e.plugin.clone()).collect();
@@ -564,6 +565,41 @@ mod app {
         let mut now = with_plugins(now, &mut s.engine, &s.scanner);
         (now.undo, now.redo) = (s.history.undo_label(), s.history.redo_label());
         s.publisher.publish(now)
+    }
+
+    /// Changes the plugin library, then publishes it.
+    fn library(state: &Mutex<State>, change: impl FnOnce(&Scanner) -> Result<(), String>) -> Response {
+        let mut s = lock(state);
+        match change(&s.scanner) {
+            Ok(()) => Response::Applied { version: publish(&mut s) },
+            Err(e) => Response::Error(e),
+        }
+    }
+
+    /// Where the mix and the presets use each plugin file.
+    fn plugins_in_use(
+        chains: &[confluence_api::BusChain],
+        slots: &[confluence_api::SlotState],
+        presets: &confluence_engine::presets::Presets,
+    ) -> std::collections::HashMap<String, Vec<String>> {
+        let mut out: std::collections::HashMap<String, Vec<String>> = Default::default();
+        let mut put = |path: String, place: String| {
+            let at = out.entry(path).or_default();
+            if !at.contains(&place) {
+                at.push(place);
+            }
+        };
+        for c in chains {
+            let slot = slots.iter().find(|s| s.id == c.bus);
+            let name = slot.map_or_else(|| format!("bus {}", c.bus), |s| s.name.clone());
+            for e in &c.effects {
+                put(e.plugin.info.path.clone(), name.clone());
+            }
+        }
+        for (path, name) in presets.plugin_files() {
+            put(path, format!("Preset {name}"));
+        }
+        out
     }
 
     /// The Control API: commands, and subscriptions to the published state.
@@ -744,6 +780,29 @@ mod app {
             // engine keeps ticking and other clients keep being answered.
             match cmd {
                 Command::ListPlugins => return Response::Plugins(lock(state).scanner.list().0),
+                Command::GetLibrary => {
+                    let s = &mut *lock(state);
+                    let in_use = plugins_in_use(&s.engine.bus_chains(), &s.publisher.state().slots, &s.presets);
+                    return Response::Library(Box::new(s.scanner.library(&in_use)));
+                }
+                Command::ChoosePlugins { choices } => return library(state, |l| l.choose_plugins(choices)),
+                Command::StarPlugins { paths, on } => return library(state, |l| l.star(paths, *on)),
+                Command::SetNewPlugins { policy } => return library(state, |l| l.set_new_plugins(*policy)),
+                Command::PutShelf { name, paths } => return library(state, |l| l.put_shelf(name, paths)),
+                Command::DeleteShelf { name } => return library(state, |l| l.delete_shelf(name)),
+                Command::RescanPlugins { paths } => {
+                    return library(state, |l| {
+                        l.rescan(paths);
+                        Ok(())
+                    })
+                }
+                Command::LearnFromProjects { folders } => return library(state, |l| l.learn(folders)),
+                Command::StopLearning => {
+                    return library(state, |l| {
+                        l.stop_learning();
+                        Ok(())
+                    })
+                }
                 Command::GetEngineSettings => {
                     let s = lock(state);
                     let (saved, _) = confluence_engine::settings::load(&s.settings_file);
@@ -1137,7 +1196,9 @@ mod app {
             Some(dirs) => std::env::split_paths(dirs).collect(),
             None => plugins::default_dirs(),
         };
-        let scanner = Scanner::start(exe.clone(), plugin_dirs);
+        let store = devices_file.parent().map(std::path::Path::to_path_buf);
+        let (scanner, warning) = Scanner::open(exe.clone(), plugin_dirs, store);
+        warnings.extend(warning);
         journal.compact(&state_commands(&mut engine))?;
         // A version-1 device setup was migrated: colours move to positions.
         let rekeys = devices.take_color_rekeys();

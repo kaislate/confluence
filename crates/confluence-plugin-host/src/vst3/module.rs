@@ -20,6 +20,7 @@ use vst3::{ComPtr, Interface};
 
 use super::host::{c_string, wide_string};
 use super::uid;
+use crate::Described;
 
 /// The factory category of an audio effect or instrument.
 const AUDIO_MODULE_CLASS: &str = "Audio Module Class";
@@ -61,9 +62,9 @@ pub(crate) fn module_for(path: &Path) -> Result<Rc<Module>, String> {
 }
 
 /// The classes in the bundle at `path`, as the scanner lists them.
-pub(crate) fn describe(path: &Path) -> Result<Vec<PluginInfo>, String> {
+pub(crate) fn describe(path: &Path) -> Result<Vec<Described>, String> {
     let module = module_for(path)?;
-    let classes = module.classes();
+    let classes = module.described();
     if classes.is_empty() {
         return Err(format!("{} has no VST3 audio plugins", path.display()));
     }
@@ -130,9 +131,10 @@ impl Module {
         self.factory.as_ref().ok_or_else(|| format!("{} was unloaded", self.bundle.display()))
     }
 
-    /// The audio module classes (effects and instruments) in this module.
-    pub(crate) fn classes(&self) -> Vec<PluginInfo> {
-        self.audio_classes().into_iter().map(|(_, info)| info).collect()
+    /// The audio module classes (effects and instruments) in this module,
+    /// and their sub categories (`Fx`, `Reverb`).
+    fn described(&self) -> Vec<Described> {
+        self.all_audio_classes().into_iter().map(|(_, d)| d).collect()
     }
 
     /// The class `id` (canonical 32-digit hex) and its description.
@@ -145,6 +147,10 @@ impl Module {
     }
 
     fn audio_classes(&self) -> Vec<(TUID, PluginInfo)> {
+        self.all_audio_classes().into_iter().map(|(cid, d)| (cid, d.info)).collect()
+    }
+
+    fn all_audio_classes(&self) -> Vec<(TUID, Described)> {
         let Ok(factory) = self.factory() else { return Vec::new() };
         let mut factory_info: PFactoryInfo = unsafe { std::mem::zeroed() };
         // SAFETY: the factory is alive, and the out-parameter is a local.
@@ -162,12 +168,15 @@ impl Module {
             let vendor = if class.vendor.is_empty() { factory_vendor.clone() } else { class.vendor };
             classes.push((
                 class.cid,
-                PluginInfo {
-                    path: self.bundle.display().to_string(),
-                    id: uid::to_string(&class.cid),
-                    name,
-                    vendor,
-                    version: class.version,
+                Described {
+                    info: PluginInfo {
+                        path: self.bundle.display().to_string(),
+                        id: uid::to_string(&class.cid),
+                        name,
+                        vendor,
+                        version: class.version,
+                    },
+                    kinds: class.kinds.split('|').map(str::trim).filter(|k| !k.is_empty()).map(Into::into).collect(),
                 },
             ));
         }
@@ -188,6 +197,7 @@ impl Module {
                     name: wide_string(&info.name),
                     vendor: wide_string(&info.vendor),
                     version: wide_string(&info.version),
+                    kinds: c_string(&info.subCategories),
                 });
             }
         }
@@ -201,6 +211,7 @@ impl Module {
                     name: c_string(&info.name),
                     vendor: c_string(&info.vendor),
                     version: c_string(&info.version),
+                    kinds: c_string(&info.subCategories),
                 });
             }
         }
@@ -212,6 +223,7 @@ impl Module {
             name: c_string(&info.name),
             vendor: String::new(),
             version: String::new(),
+            kinds: String::new(),
         })
     }
 }
@@ -223,6 +235,8 @@ struct ClassInfo {
     name: String,
     vendor: String,
     version: String,
+    /// `Fx|Reverb`; empty when the factory does not say.
+    kinds: String,
 }
 
 impl Drop for Module {
