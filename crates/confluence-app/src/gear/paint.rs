@@ -893,27 +893,65 @@ pub fn knob(
     }
     // The shown value follows the real one on a spring, so wheel steps feel geared.
     let shown = ui.ctx().animate_value_with_time(resp.id.with("value"), *value, 0.12);
-    let p = ui.painter();
-    let ppp = ui.ctx().pixels_per_point();
+    let look = KnobLook { at: shown, from: 0.0, arc: arc_color, cap, panel, grabbed: resp.dragged(), notches: 0 };
+    let cap_r = knob_face(ui.painter(), r, &look, s);
+    let cap_dark = super::skins::luminance(cap) < 0.4;
+    let f = font(ui.ctx(), "label-bold", (cap_r * 0.42).clamp(9.0, 22.0));
+    let ink = if cap_dark { Color32::from_rgb(0xf0, 0xf0, 0xf4) } else { Color32::from_rgb(0x30, 0x32, 0x36) };
+    ui.painter().text(r.center(), Align2::CENTER_CENTER, label, f, ink);
+    resp
+}
+
+/// How a knob stands and what it is made of (see [`knob_face`]).
+#[derive(Clone, Copy, Debug)]
+pub struct KnobLook {
+    /// Where the pointer is along its travel, 0..1.
+    pub at: f32,
+    /// Where the value arc starts: 0 at the left stop, 0.5 for a knob whose
+    /// zero is in the middle.
+    pub from: f32,
+    pub arc: Color32,
+    pub cap: Color32,
+    /// The panel it rises from.
+    pub panel: Color32,
+    /// Held: the arc glows wider.
+    pub grabbed: bool,
+    /// How many stops it clicks into, drawn as ticks (0: it turns freely).
+    pub notches: usize,
+}
+
+/// Paints the knob in the square `r`, its cast shadow included, and returns
+/// its cap's radius. It takes no input: [`knob`] and the rack's faceplates do.
+pub fn knob_face(p: &Painter, r: Rect, k: &KnobLook, s: &GearSkin) -> f32 {
+    let (c, size, cap) = (r.center(), r.width(), k.cap);
+    let ppp = p.ctx().pixels_per_point();
     let px = ((size * ppp * 2.0).round() as usize).clamp(32, 768);
-    let [shade, light, cap_tex] = knob_textures(ui.ctx(), px, panel, s);
+    let [shade, light, cap_tex] = knob_textures(p.ctx(), px, k.panel, s);
     let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
     p.image(shade.id(), r, uv, Color32::WHITE);
     p.image(light.id(), r, uv, Color32::WHITE);
     p.image(cap_tex.id(), r, uv, cap);
-    let c = r.center();
     let cap_r = size * CAP_FRACTION / 2.0;
     if s.band {
         p.circle_stroke(c, cap_r - 1.5, Stroke::new(1.0, alpha(Color32::WHITE, 0.10)));
     }
     let arc_r = cap_r * 1.62;
-    let dragging = resp.dragged();
-    arc(p, c, arc_r, 0.0, 1.0, Stroke::new(3.0, alpha(s.ink, 0.10)));
-    arc(p, c, arc_r, 0.0, shown, Stroke::new(if dragging { 9.0 } else { 7.0 }, alpha(arc_color, 0.28)));
-    arc(p, c, arc_r, 0.0, shown, Stroke::new(3.0, arc_color));
+    // The arc keeps its weight against the cap on a small knob.
+    let w = (cap_r * 0.12).clamp(1.8, 3.0);
+    let (from, to) = (k.from.min(k.at), k.from.max(k.at));
+    arc(p, c, arc_r, 0.0, 1.0, Stroke::new(w, alpha(s.ink, 0.10)));
+    arc(p, c, arc_r, from, to, Stroke::new(w * if k.grabbed { 3.0 } else { 2.3 }, alpha(k.arc, 0.28)));
+    arc(p, c, arc_r, from, to, Stroke::new(w, k.arc));
+    if k.notches > 1 {
+        for i in 0..k.notches {
+            let v = i as f32 / (k.notches - 1) as f32;
+            let tick = [arc_point(c, arc_r + w + 0.5, v), arc_point(c, arc_r + w + 3.0, v)];
+            p.line_segment(tick, Stroke::new(1.2, alpha(s.ink, 0.45)));
+        }
+    }
     // The pointer: an etched line from 55 % to 85 % of the cap radius.
     let cap_dark = super::skins::luminance(cap) < 0.4;
-    let (a, b) = (arc_point(c, cap_r * 0.55, shown), arc_point(c, cap_r * 0.85, shown));
+    let (a, b) = (arc_point(c, cap_r * 0.55, k.at), arc_point(c, cap_r * 0.85, k.at));
     p.line_segment(
         [a + Vec2::new(0.0, 1.0), b + Vec2::new(0.0, 1.0)],
         Stroke::new(2.0, if cap_dark { Color32::from_black_alpha(120) } else { Color32::from_white_alpha(160) }),
@@ -922,10 +960,7 @@ pub fn knob(
         [a, b],
         Stroke::new(2.0, if cap_dark { Color32::from_white_alpha(140) } else { Color32::from_black_alpha(140) }),
     );
-    let f = font(ui.ctx(), "label-bold", (cap_r * 0.42).clamp(9.0, 22.0));
-    let ink = if cap_dark { Color32::from_rgb(0xf0, 0xf0, 0xf4) } else { Color32::from_rgb(0x30, 0x32, 0x36) };
-    p.text(c, Align2::CENTER_CENTER, label, f, ink);
-    resp
+    cap_r
 }
 
 const METER_GREEN: Color32 = Color32::from_rgb(0x4c, 0xd9, 0x64);

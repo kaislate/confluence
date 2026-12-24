@@ -363,6 +363,11 @@ pub fn grain_place(v: &[f64], n: u64) -> (f32, f32) {
     grain_constellation::pattern_pos(at(v, 4).max(0.0) as usize, p)
 }
 
+/// The figure the grains walk, at `p` (0..1) along it: pan and spectral lean.
+pub fn grain_figure(v: &[f64], p: f32) -> (f32, f32) {
+    grain_constellation::pattern_pos(at(v, 4).max(0.0) as usize, p)
+}
+
 /// How long a frozen bin rings (seconds to fall to a third), `position` 0 at
 /// the bottom of the spectrum and 1 at the top.
 pub fn memory_seconds(v: &[f64], position: f32) -> f32 {
