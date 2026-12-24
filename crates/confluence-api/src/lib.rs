@@ -5,14 +5,16 @@ use std::io::{self, Read, Write};
 
 use serde::{Deserialize, Serialize};
 
+pub mod chain;
 pub mod positions;
 mod state;
 pub mod taper;
+pub use chain::*;
 pub use positions::*;
 pub use state::diff;
 
 /// Protocol version. Bump the major part for incompatible changes.
-pub const API_VERSION: u16 = 29;
+pub const API_VERSION: u16 = 30;
 
 /// The oldest protocol this build speaks. The pipe serves any client in
 /// `MIN_API_VERSION..=API_VERSION` (a newer engine for an older client) and
@@ -49,6 +51,8 @@ pub enum Capability {
     BuiltinEffects,
     /// Start-up settings (rate, block, network reach) kept by the engine.
     EngineSettings,
+    /// Chains of effects on insert buses, per-effect bypass, and presets.
+    EffectChains,
 }
 
 impl Capability {
@@ -69,6 +73,7 @@ impl Capability {
             Capability::Soundboard => 27,
             Capability::BuiltinEffects => 28,
             Capability::EngineSettings => 29,
+            Capability::EffectChains => 30,
         }
     }
 }
@@ -93,6 +98,12 @@ pub fn shape(resp: Response, version: u16) -> Response {
             changes.retain(|c| c.since() <= version);
             Response::Event(Event::Changed { version: v, changes })
         }
+        // An older client ignores the chains at the end of the state, but they
+        // count towards the frame size it accepts: do not send them.
+        Response::Snapshot(mut st) if version < Capability::EffectChains.since() => {
+            st.bus_chains.clear();
+            Response::Snapshot(st)
+        }
         other => other,
     }
 }
@@ -110,7 +121,9 @@ pub struct Welcome {
 }
 
 /// Largest accepted frame, guarding against corrupt or hostile length prefixes.
-pub const MAX_FRAME_BYTES: u32 = 1 << 20;
+/// Roomy enough for a snapshot with chains of plugins that have thousands of
+/// parameters each.
+pub const MAX_FRAME_BYTES: u32 = 4 << 20;
 
 /// Exit code of an engine that stopped because it was asked to restart
 /// ([`Command::RestartEngine`]): its state was saved first, and a supervisor
@@ -516,6 +529,84 @@ pub enum Command {
     /// journal. Replies [`Response::EngineSettings`].
     SetEngineSettings {
         settings: EngineSettings,
+    },
+    /// Puts an effect into a bus's chain so that it ends up at `position`
+    /// (0-based; past the end: last). At most [`MAX_CHAIN`] effects. `bus`
+    /// names the bus; an effect key in it is ignored. Clients leave `key`
+    /// `None` and the engine picks one; the journal records the key picked.
+    /// Replies [`Response::EffectAdded`].
+    InsertEffect {
+        bus: BusRef,
+        position: u32,
+        source: EffectSource,
+        key: Option<u32>,
+    },
+    /// Moves the effect `bus` names to `position` in its chain (past the end:
+    /// last). Its key, values and editor stay as they are.
+    MoveEffect {
+        bus: BusRef,
+        position: u32,
+    },
+    /// Bypasses the effect `bus` names, or brings it back. The effect keeps
+    /// running and its latency is kept, so nothing shifts in time.
+    SetEffectBypass {
+        bus: BusRef,
+        bypass: bool,
+    },
+    /// Copies the effect `from` names, with its settings and bypass, into the
+    /// chain of the bus `to` (the same one or another) at `position`. Replies
+    /// [`Response::EffectAdded`].
+    CopyEffect {
+        from: BusRef,
+        to: BusRef,
+        position: u32,
+    },
+    /// Takes every effect off a bus.
+    ClearChain {
+        bus: BusRef,
+    },
+    /// Stores the values a scene has for effects [`SceneParam`] cannot name
+    /// (the journal's form; it follows the scene's `PutScene`).
+    PutSceneEffects {
+        name: String,
+        params: Vec<SceneEffectParam>,
+    },
+    /// Lists effect presets: those of `effect` (see
+    /// [`EffectPresetInfo::effect`]), or all. Replies [`Response::EffectPresets`].
+    ListEffectPresets {
+        effect: Option<String>,
+    },
+    /// Saves the settings of the effect `bus` names as a preset of its type,
+    /// replacing the user's preset of that name. Presets are files next to
+    /// the journal, not part of the engine's state.
+    SaveEffectPreset {
+        bus: BusRef,
+        name: String,
+    },
+    /// Gives the effect `bus` names the settings of a preset of its type.
+    LoadEffectPreset {
+        bus: BusRef,
+        name: String,
+    },
+    /// Deletes a user's preset (a factory preset cannot be deleted).
+    DeleteEffectPreset {
+        effect: String,
+        name: String,
+    },
+    /// Lists chain presets. Replies [`Response::ChainPresets`].
+    ListChainPresets,
+    /// Saves a bus's whole chain: its effects, their settings and bypass.
+    SaveChainPreset {
+        bus: BusRef,
+        name: String,
+    },
+    /// Replaces a bus's whole chain with a chain preset.
+    LoadChainPreset {
+        bus: BusRef,
+        name: String,
+    },
+    DeleteChainPreset {
+        name: String,
     },
 }
 
@@ -965,13 +1056,44 @@ pub const MIDI_MONITOR_CAPACITY: usize = 256;
 /// at a character boundary (the engine stores entries in a fixed-size ring).
 pub const MIDI_MONITOR_DEVICE_MAX: usize = 48;
 
-/// Which insert bus a command means.
+/// Which insert bus, or which effect of its chain, a command means. For a
+/// command about an effect, `Id` and `At` mean the first one in the chain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BusRef {
     /// By slot id (what clients use; ids change between engine runs).
     Id(u32),
     /// By its first send column (stable across runs; what the journal uses).
     At(u32),
+    /// The effect with this key on the bus with this slot id: `(bus, key)`.
+    IdFx(u32, u32),
+    /// The effect with this key on the bus with this first send column.
+    AtFx(u32, u32),
+}
+
+impl BusRef {
+    /// The effect key, when one is named.
+    pub fn key(self) -> Option<u32> {
+        match self {
+            BusRef::Id(_) | BusRef::At(_) => None,
+            BusRef::IdFx(_, key) | BusRef::AtFx(_, key) => Some(key),
+        }
+    }
+
+    /// The same bus without an effect key.
+    pub fn bus(self) -> BusRef {
+        match self {
+            BusRef::Id(id) | BusRef::IdFx(id, _) => BusRef::Id(id),
+            BusRef::At(at) | BusRef::AtFx(at, _) => BusRef::At(at),
+        }
+    }
+
+    /// The effect `key` on the same bus.
+    pub fn effect(self, key: u32) -> BusRef {
+        match self {
+            BusRef::Id(id) | BusRef::IdFx(id, _) => BusRef::IdFx(id, key),
+            BusRef::At(at) | BusRef::AtFx(at, _) => BusRef::AtFx(at, key),
+        }
+    }
 }
 
 impl Command {
@@ -1018,6 +1140,14 @@ impl Command {
                 | Command::RemoveSoundClip { .. }
                 | Command::SetDucking { .. }
                 | Command::LoadBuiltin { .. }
+                | Command::InsertEffect { .. }
+                | Command::MoveEffect { .. }
+                | Command::SetEffectBypass { .. }
+                | Command::CopyEffect { .. }
+                | Command::ClearChain { .. }
+                | Command::PutSceneEffects { .. }
+                | Command::LoadEffectPreset { .. }
+                | Command::LoadChainPreset { .. }
         )
     }
 }
@@ -1343,6 +1473,17 @@ pub enum Response {
         saved: EngineSettings,
         running: EngineSettings,
     },
+    /// An effect joined a chain (the reply to [`Command::InsertEffect`] and
+    /// [`Command::CopyEffect`]): its key, and the state version after it.
+    EffectAdded {
+        key: u32,
+        version: u64,
+    },
+    /// The reply to [`Command::ListEffectPresets`]: per effect, factory
+    /// presets first, then by name.
+    EffectPresets(Vec<EffectPresetInfo>),
+    /// The reply to [`Command::ListChainPresets`]: factory presets first.
+    ChainPresets(Vec<ChainPresetInfo>),
 }
 
 /// Live engine numbers: in snapshots and in every telemetry event.
@@ -1583,7 +1724,8 @@ pub struct State {
     pub plugins: Vec<PluginInfo>,
     /// Plugin files that failed the load check: (path, why).
     pub bad_plugins: Vec<(String, String)>,
-    /// The plugin on each insert bus that has one, sorted by bus id.
+    /// The first effect on each insert bus that has one, sorted by bus id
+    /// (`bus_chains` has them all).
     pub bus_plugins: Vec<LoadedPlugin>,
     /// Scenes, in the order they were made.
     pub scenes: Vec<SceneInfo>,
@@ -1638,6 +1780,9 @@ pub struct State {
     /// The soundboard's pads, what plays, and its ducking.
     #[serde(default)]
     pub soundboard: SoundboardState,
+    /// The chain of each insert bus that has effects, sorted by bus id.
+    #[serde(default)]
+    pub bus_chains: Vec<BusChain>,
 }
 
 /// One difference between two published states.
@@ -1661,7 +1806,8 @@ pub enum Change {
     NoticesChanged(Vec<String>),
     /// The discovered plugins and the files that failed the load check.
     PluginsChanged(Vec<PluginInfo>, Vec<(String, String)>),
-    /// A bus's plugin was loaded, replaced, or changed other than by values.
+    /// A bus's first effect was loaded, replaced, or changed other than by
+    /// values, or another one became the first.
     BusPluginSet(LoadedPlugin),
     BusPluginRemoved {
         bus: u32,
@@ -1672,7 +1818,7 @@ pub enum Change {
     MidiChanged(Vec<String>, Vec<MidiBinding>, Option<(u32, u32)>),
     ScriptsChanged(Vec<ScriptInfo>),
     PeersChanged(Vec<Peer>),
-    /// Only a parameter's value (and its text) changed.
+    /// Only a parameter's value (and its text) changed, on a bus's first effect.
     ParamChanged {
         bus: u32,
         id: u32,
@@ -1700,6 +1846,21 @@ pub enum Change {
     SoundPlayingChanged(Vec<u32>),
     /// The ducking settings changed.
     DuckingChanged(DuckSettings),
+    /// A bus's chain changed other than by values: an effect joined, left,
+    /// moved, was bypassed, faulted, and so on (sent whole).
+    BusChainSet(BusChain),
+    /// A bus has no effects any more.
+    BusChainRemoved {
+        bus: u32,
+    },
+    /// Only a parameter's value (and its text) changed, on any effect.
+    EffectParamChanged {
+        bus: u32,
+        key: u32,
+        id: u32,
+        value: f64,
+        text: String,
+    },
 }
 
 impl Change {
@@ -1714,6 +1875,7 @@ impl Change {
             Change::ScriptletsChanged(..) => 25,
             Change::TailChanged(..) => 26,
             Change::SoundPadsChanged(..) | Change::SoundPlayingChanged(..) | Change::DuckingChanged(..) => 27,
+            Change::BusChainSet(..) | Change::BusChainRemoved { .. } | Change::EffectParamChanged { .. } => 30,
             // Every other change is in the oldest supported client's enum.
             _ => 13,
         }
@@ -2050,7 +2212,7 @@ mod tests {
         assert!(!c.is_mutation(), "positions persist in devices.json");
         let s = PositionStatus::Disabled;
         assert_eq!(postcard::from_bytes::<PositionStatus>(&postcard::to_allocvec(&s).unwrap()).unwrap(), s);
-        assert_eq!(API_VERSION, 29, "bump once per batch of appended API");
+        assert_eq!(API_VERSION, 30, "bump once per batch of appended API");
         assert_eq!(MIN_API_VERSION, 13, "a change filtered by shape() keeps the window open");
     }
 
@@ -2501,6 +2663,7 @@ mod tests {
             scriptlet_chain: Vec::new(),
             tail: TailState::default(),
             soundboard: SoundboardState::default(),
+            bus_chains: Vec::new(),
         };
         let mut b = a.clone();
         b.rigs = vec![RigInfo { name: "Main".into(), bindings: 2, curves: 1, groups: 0 }];
@@ -2552,6 +2715,7 @@ mod tests {
             scriptlet_chain: Vec::new(),
             tail: TailState::default(),
             soundboard: SoundboardState::default(),
+            bus_chains: Vec::new(),
         };
         let mut b = a.clone();
         let control = MidiControl { device: "Pad".into(), channel: 1, cc: 7 };
@@ -2869,5 +3033,90 @@ b", "", 0
         assert!(EngineSettings { rate: 12_345, ..EngineSettings::default() }.check().is_err());
         assert!(EngineSettings { block: 100, ..EngineSettings::default() }.check().is_err());
         assert_eq!(Capability::EngineSettings.since(), 29);
+    }
+
+    #[test]
+    fn effect_refs_are_appended_and_name_an_effect() {
+        let byte = |r: BusRef| postcard::to_allocvec(&r).unwrap()[0];
+        let refs = [BusRef::Id(7), BusRef::At(7), BusRef::IdFx(7, 2), BusRef::AtFx(7, 2)];
+        assert_eq!(refs.map(byte), [0, 1, 2, 3], "older journals still name the same bus");
+        assert_eq!(refs.map(BusRef::key), [None, None, Some(2), Some(2)]);
+        assert_eq!(BusRef::IdFx(7, 2).bus(), BusRef::Id(7));
+        assert_eq!(BusRef::At(7).effect(3), BusRef::AtFx(7, 3));
+    }
+
+    #[test]
+    fn chain_commands_are_appended_in_order_and_round_trip() {
+        let last =
+            postcard::to_allocvec(&Command::SetEngineSettings { settings: EngineSettings::default() }).unwrap()[0];
+        let bus = BusRef::IdFx(3, 1);
+        let builtin = EffectSource::Builtin { name: "equalizer".into() };
+        // Each with whether it is part of the saved state.
+        let all = [
+            (Command::InsertEffect { bus, position: 2, source: builtin, key: Some(4) }, true),
+            (Command::MoveEffect { bus, position: 0 }, true),
+            (Command::SetEffectBypass { bus, bypass: true }, true),
+            (Command::CopyEffect { from: bus, to: BusRef::At(8), position: 1 }, true),
+            (Command::ClearChain { bus }, true),
+            (
+                Command::PutSceneEffects {
+                    name: "Verse".into(),
+                    params: vec![SceneEffectParam { bus_at: 8, key: 1, param: 2, value: 0.5 }],
+                },
+                true,
+            ),
+            (Command::ListEffectPresets { effect: None }, false),
+            (Command::SaveEffectPreset { bus, name: "Mine".into() }, false),
+            (Command::LoadEffectPreset { bus, name: "Mine".into() }, true),
+            (Command::DeleteEffectPreset { effect: "equalizer".into(), name: "Mine".into() }, false),
+            (Command::ListChainPresets, false),
+            (Command::SaveChainPreset { bus, name: "Mine".into() }, false),
+            (Command::LoadChainPreset { bus, name: "Mine".into() }, true),
+            (Command::DeleteChainPreset { name: "Mine".into() }, false),
+        ];
+        for (i, (c, saved)) in all.iter().enumerate() {
+            let b = postcard::to_allocvec(c).unwrap();
+            assert_eq!(b[0], last + 1 + i as u8, "appended in order: {c:?}");
+            assert_eq!(&postcard::from_bytes::<Command>(&b).unwrap(), c);
+            assert_eq!(c.is_mutation(), *saved, "{c:?}");
+        }
+    }
+
+    #[test]
+    fn chain_replies_changes_and_the_capability_are_appended() {
+        let settings = EngineSettings::default();
+        let last = postcard::to_allocvec(&Response::EngineSettings { saved: settings, running: settings }).unwrap()[0];
+        let replies = [
+            Response::EffectAdded { key: 3, version: 9 },
+            Response::EffectPresets(vec![EffectPresetInfo {
+                effect: "limiter".into(),
+                name: "Loud".into(),
+                factory: true,
+            }]),
+            Response::ChainPresets(vec![ChainPresetInfo {
+                name: "Voice".into(),
+                factory: true,
+                effects: vec!["Limiter".into()],
+            }]),
+        ];
+        for (i, r) in replies.iter().enumerate() {
+            let b = postcard::to_allocvec(r).unwrap();
+            assert_eq!(b[0], last + 1 + i as u8);
+            assert_eq!(&postcard::from_bytes::<Response>(&b).unwrap(), r);
+        }
+        let last = postcard::to_allocvec(&Change::DuckingChanged(DuckSettings::default())).unwrap()[0];
+        let changes = [
+            Change::BusChainSet(BusChain { bus: 1, latency: 0, effects: Vec::new() }),
+            Change::BusChainRemoved { bus: 1 },
+            Change::EffectParamChanged { bus: 1, key: 0, id: 0, value: 0.0, text: String::new() },
+        ];
+        for (i, c) in changes.iter().enumerate() {
+            assert_eq!(postcard::to_allocvec(c).unwrap()[0], last + 1 + i as u8);
+            assert_eq!(c.since(), 30);
+        }
+        let event = |changes| Response::Event(Event::Changed { version: 7, changes });
+        assert_eq!(shape(event(changes.to_vec()), 29), event(Vec::new()), "a v29 client cannot decode them");
+        assert_eq!(shape(event(changes.to_vec()), 30), event(changes.to_vec()));
+        assert_eq!(Capability::EffectChains.since(), 30);
     }
 }

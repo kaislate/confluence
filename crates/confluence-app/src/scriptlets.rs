@@ -196,6 +196,7 @@ mod tests {
             scriptlet_chain: chain.into_iter().map(String::from).collect(),
             tail: Default::default(),
             soundboard: Default::default(),
+            bus_chains: Vec::new(),
         }
     }
 
