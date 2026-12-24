@@ -99,6 +99,8 @@ pub struct LayoutPrefs {
     pub section_sizes: BTreeMap<String, crate::rack::SectionSize>,
     /// Devices sections not shown (by title), from Settings.
     pub hidden_sections: BTreeSet<String>,
+    /// Where the Flow screen's modules stand (by band key and side: `win-in:3/in`).
+    pub flow: BTreeMap<String, [f32; 2]>,
 }
 
 impl ViewPrefs {

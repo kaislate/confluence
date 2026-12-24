@@ -406,6 +406,8 @@ fn loads_plugins(c: &Command) -> bool {
     matches!(
         c,
         Command::InsertEffect { source: EffectSource::Plugin { .. }, .. }
+            | Command::SpliceEffect { source: EffectSource::Plugin { .. }, .. }
+            | Command::CloneBus { .. }
             | Command::CopyEffect { .. }
             | Command::LoadChainPreset { .. }
     )

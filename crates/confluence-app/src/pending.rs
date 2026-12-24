@@ -84,6 +84,16 @@ impl Pending {
         self.map.contains_key(&p)
     }
 
+    /// The points with their pending values: what to show for all of them.
+    pub fn shown(&self, points: &[PointState]) -> Vec<PointState> {
+        let mut out: Vec<PointState> =
+            points.iter().filter_map(|p| self.effective((p.input, p.output), Some(p))).collect();
+        let new = self.map.iter().filter(|(p, _)| !points.iter().any(|x| (x.input, x.output) == **p));
+        out.extend(new.filter_map(|(_, e)| e.value.clone()));
+        out.sort_by_key(|p| (p.input, p.output));
+        out
+    }
+
     /// What to show for a point: its pending value, or else the engine's.
     pub fn effective(&self, p: (u32, u32), actual: Option<&PointState>) -> Option<PointState> {
         match self.map.get(&p) {
