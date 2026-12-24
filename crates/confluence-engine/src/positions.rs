@@ -28,7 +28,30 @@ pub fn vaio_enabled() -> bool {
     std::env::var(VAIO_VAR).is_ok_and(|v| v == "1")
 }
 
-const VAIO_SHAPE: (u32, u32) = (2, 0);
+/// VAIO's shape unless asked otherwise: stereo from apps, stereo to them.
+const VAIO_SHAPE: (u32, u32) = (2, 2);
+
+/// The channel counts either VAIO endpoint may have (its driver's formats).
+pub const VAIO_CHANNELS: [u32; 4] = [2, 4, 6, 8];
+
+/// Whether a VAIO shape (playback, recording channels) is one the driver has.
+pub fn valid_vaio_shape(s: (u32, u32)) -> bool {
+    VAIO_CHANNELS.contains(&s.0) && VAIO_CHANNELS.contains(&s.1)
+}
+
+pub fn vaio_shape_error(s: (u32, u32)) -> String {
+    format!("a VAIO shape is 2, 4, 6 or 8 channels each way, not {}×{}", s.0, s.1)
+}
+
+/// VAIO's device name for an engine-side shape. Plain stereo keeps the name it
+/// always had.
+pub fn vaio_device_name(shape: (u32, u32)) -> String {
+    if shape == VAIO_SHAPE {
+        "1".to_string()
+    } else {
+        format!("1:{}x{}", shape.0, shape.1)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VirtualState {
@@ -63,7 +86,17 @@ impl PositionTable {
         let cur =
             self.virtuals.get(&pos).copied().ok_or_else(|| format!("{} is not a virtual position", pos.label()))?;
         let shape = match pos.group {
-            PosGroup::Vaio => VAIO_SHAPE,
+            PosGroup::Vaio => {
+                let s = match shape.unwrap_or(cur.shape) {
+                    // Saved before VAIO had a recording side.
+                    (p, 0) => (p, VAIO_SHAPE.1),
+                    s => s,
+                };
+                if !valid_vaio_shape(s) {
+                    return Err(vaio_shape_error(s));
+                }
+                s
+            }
             _ => {
                 let s = shape.unwrap_or(cur.shape);
                 if !valid_vasio_shape(s) {
@@ -127,7 +160,7 @@ mod tests {
             assert!(!t.virtual_state(p(&format!("vasio:{l}"))).unwrap().on);
         }
         // VAIO is hidden until its kernel driver can be signed.
-        assert_eq!(t.virtual_state(p("vaio:A")), vaio_enabled().then_some(VirtualState { on: false, shape: (2, 0) }));
+        assert_eq!(t.virtual_state(p("vaio:A")), vaio_enabled().then_some(VirtualState { on: false, shape: (2, 2) }));
         assert_eq!(t.virtual_state(p("asio:1")), None);
     }
 
@@ -145,7 +178,10 @@ mod tests {
         assert!(t.set_virtual(p("vasio:B"), true, Some((8, 129))).is_err(), "129 is above its ceiling");
         assert!(t.set_virtual(p("asio:1"), true, None).is_err(), "not virtual");
         if vaio_enabled() {
-            assert_eq!(t.set_virtual(p("vaio:A"), true, Some((8, 8))).unwrap().shape, (2, 0), "VAIO's shape is fixed");
+            assert_eq!(t.set_virtual(p("vaio:A"), true, Some((8, 2))).unwrap().shape, (8, 2));
+            assert_eq!(t.set_virtual(p("vaio:A"), true, None).unwrap().shape, (8, 2), "kept");
+            assert!(t.set_virtual(p("vaio:A"), true, Some((3, 2))).is_err(), "not one of the driver's formats");
+            assert_eq!(t.set_virtual(p("vaio:A"), true, Some((2, 0))).unwrap().shape, (2, 2), "an older file");
         } else {
             assert!(t.set_virtual(p("vaio:A"), true, None).is_err(), "VAIO is off until its driver is signed");
         }
@@ -160,6 +196,7 @@ mod tests {
         let all_app: Vec<PosId> = (0..4).map(|i| PosId { group: PosGroup::App, index: i }).collect();
         assert_eq!(next_free(PosGroup::App, &all_app), None);
         assert_eq!(vasio_device_name(p("vasio:C"), (8, 2)), "3:2x8");
+        assert_eq!((vaio_device_name((2, 2)), vaio_device_name((8, 2))), ("1".to_string(), "1:8x2".to_string()));
         assert_eq!(is_own_vasio_driver("Confluence VASIO 1"), Some(0));
         assert_eq!(is_own_vasio_driver("Confluence VASIO H"), Some(7));
         assert_eq!(is_own_vasio_driver("Confluence VASIO 9"), None);

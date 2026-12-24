@@ -27,7 +27,9 @@ use crate::audio::StrictSide;
 use crate::engine::{
     ChannelMove, Engine, MasterChannels, MasterSlotSpec, OfflineSlotSpec, SoftSlotSpec, StrictSlotSpec, StrictStats,
 };
-use crate::positions::{is_own_vasio_driver, next_free, vasio_device_name, PositionTable, VirtualState};
+use crate::positions::{
+    is_own_vasio_driver, next_free, vaio_device_name, vasio_device_name, PositionTable, VirtualState,
+};
 use confluence_core::buffer::PlanarBuffer;
 use confluence_provider_vaio::{VaioSlot, VaioStats};
 use confluence_provider_vasio::config::InstanceConfig;
@@ -193,7 +195,7 @@ fn loaded_shape(kind: DeviceKind, name: &str, loaded: &Loaded) -> Option<(u32, u
         Loaded::Net(n, _) => {
             n.channels.map(|c| if kind == DeviceKind::NetSend { (0, c as u32) } else { (c as u32, 0) })
         }
-        Loaded::Vaio => None,
+        Loaded::Vaio => parse_vaio(name).ok().map(|(_, playback, recording)| (playback as u32, recording as u32)),
     }
 }
 
@@ -217,7 +219,7 @@ fn handle_client(h: &Handle) -> Option<String> {
 fn handle_connected(h: &Handle) -> bool {
     match h {
         Handle::Vasio(s) => s.connected.load(Ordering::Relaxed),
-        Handle::Vaio(s) => s.streaming.load(Ordering::Relaxed),
+        Handle::Vaio(s) => s.streaming.load(Ordering::Relaxed) || s.recording.load(Ordering::Relaxed),
         _ => false,
     }
 }
@@ -808,8 +810,11 @@ impl DeviceManager {
                 self.set_virtual(engine, pos, true, Some((daw_out as u32, daw_in as u32)))
             }
             DeviceKind::Vaio => {
-                parse_vaio(name)?;
-                self.set_virtual(engine, PosId { group: PosGroup::Vaio, index: 0 }, true, None)
+                let (_, playback, recording) = parse_vaio(name)?;
+                let pos = PosId { group: PosGroup::Vaio, index: 0 };
+                // A bare "1" keeps the shape it has.
+                let shape = name.contains(':').then_some((playback as u32, recording as u32));
+                self.set_virtual(engine, pos, true, shape)
             }
             _ => {
                 let loaded = self.begin_fill(None, kind, name)?.load();
@@ -1125,7 +1130,10 @@ impl DeviceManager {
     /// offline slot. Returns one warning per offline device.
     pub fn restore(&mut self, engine: &mut Engine) -> Vec<String> {
         self.saved.devices.clear();
-        let bindings = std::mem::take(&mut self.restore_list);
+        let mut bindings = std::mem::take(&mut self.restore_list);
+        // A VAIO saved before it had outputs takes new ones: only after every
+        // other device is back on the channels it had.
+        bindings.sort_by_key(|(_, b)| b.kind == DeviceKind::Vaio && b.outputs == 0);
         let mut warnings = Vec::new();
         let mut kept = Vec::new();
         for (pos, b) in bindings {
@@ -1268,10 +1276,7 @@ impl DeviceManager {
     /// Opens virtual position `pos` (switched on) with `shape`: at its last
     /// placement if that still fits, else wherever there is room.
     fn open_virtual(&mut self, engine: &mut Engine, pos: PosId, shape: (u32, u32)) -> Result<Vec<u32>, String> {
-        let (kind, name) = match pos.group {
-            PosGroup::Vasio => (DeviceKind::Vasio, vasio_device_name(pos, shape)),
-            _ => (DeviceKind::Vaio, "1".to_string()),
-        };
+        let (kind, name) = virtual_device(pos, shape);
         let at = self.virtual_at.get(&pos).cloned();
         let loaded = load(&self.asio_open, kind, &name, None, None)?;
         let attached = match self.attach(engine, kind, &name, at.as_ref(), loaded) {
@@ -1305,16 +1310,20 @@ impl DeviceManager {
         let v = self.table.set_virtual(pos, on, shape)?;
         if let Some(i) = self.bound.iter().position(|b| b.pos == Some(pos)) {
             let b = &self.bound[i];
-            let same = (b.binding.inputs, b.binding.outputs) == v.shape || pos.group == PosGroup::Vaio;
+            // By name for VAIO: an older driver gives fewer channels than asked for.
+            let same = match pos.group {
+                PosGroup::Vaio => parse_vaio(&b.binding.name).ok() == parse_vaio(&vaio_device_name(v.shape)).ok(),
+                _ => (b.binding.inputs, b.binding.outputs) == v.shape,
+            };
             if on && same && !b.handles.is_empty() {
                 self.save()?;
                 return Ok(b.slots.clone());
             }
             if on && !b.handles.is_empty() {
                 // A reshape: the routes on the channels that remain are kept.
-                let name = vasio_device_name(pos, v.shape);
-                let swapped = load(&self.asio_open, DeviceKind::Vasio, &name, None, None)
-                    .and_then(|l| self.swap(engine, i, DeviceKind::Vasio, &name, l));
+                let (kind, name) = virtual_device(pos, v.shape);
+                let swapped =
+                    load(&self.asio_open, kind, &name, None, None).and_then(|l| self.swap(engine, i, kind, &name, l));
                 return match swapped {
                     Ok(bound) => {
                         let ids = bound.slots.clone();
@@ -2086,27 +2095,26 @@ impl DeviceManager {
         device: String,
         at: Option<&Binding>,
     ) -> Result<Bound, String> {
-        let instance = parse_vaio(name)?;
+        let (instance, playback, recording) = parse_vaio(name)?;
         let (rate, block) = (engine.config().sample_rate, engine.config().block);
-        // Before any channel is taken or the driver touched.
-        confluence_provider_vaio::check_rate(rate).map_err(|e| e.to_string())?;
-        confluence_provider_vaio::ring_shape(block).map_err(|e| e.to_string())?;
+        // Attached before any channel is taken: a driver from before the
+        // recording side has fewer channels than asked for.
+        let slot = VaioSlot::open(rate, block, playback, recording).map_err(|e| e.to_string())?;
+        let (inputs, outputs) = (slot.playback_channels(), slot.recording_channels());
         let spec = StrictSlotSpec {
             name: format!("VAIO {}", instance_letter(instance)),
             device,
-            inputs: confluence_provider_vaio::CHANNELS,
-            outputs: 0,
+            inputs,
+            outputs,
             first_input: at.map(|b| b.first_input),
-            first_output: None,
+            // Saved before VAIO had outputs: it has no place for them yet.
+            first_output: at.filter(|b| b.outputs > 0).map(|b| b.first_output),
         };
-        let mut stats = None;
+        let stats = slot.stats();
         let (id, ch) = engine
             .add_strict_slot(&spec, |ch| {
-                let slot = VaioSlot::open(rate, block).map_err(|e| e.to_string())?;
-                let s = slot.stats();
-                stats = Some(s.clone());
-                let side = VaioSide { slot, first_input: ch.first_input };
-                Ok((Box::new(side) as Box<dyn StrictSide>, s as Arc<dyn StrictStats>))
+                let side = VaioSide { slot, first_input: ch.first_input, first_output: ch.first_output };
+                Ok((Box::new(side) as Box<dyn StrictSide>, stats.clone() as Arc<dyn StrictStats>))
             })
             .map_err(|e| e.to_string())?;
         let binding = Binding {
@@ -2114,14 +2122,13 @@ impl DeviceManager {
             name: name.trim().to_string(),
             first_input: ch.first_input as u32,
             inputs: ch.inputs as u32,
-            first_output: 0,
-            outputs: 0,
+            first_output: ch.first_output as u32,
+            outputs: ch.outputs as u32,
             endpoint_id: None,
             rate: None,
         };
-        let handles = stats.map(Handle::Vaio).into_iter().collect();
-        engine.set_channel_names(id, vec!["App L".into(), "App R".into()], Vec::new());
-        Ok(Bound { binding, slots: vec![id], handles, pos: None })
+        engine.set_channel_names(id, vaio_names("App", inputs), vaio_names("Rec", outputs));
+        Ok(Bound { binding, slots: vec![id], handles: vec![Handle::Vaio(stats)], pos: None })
     }
 
     fn open_asio(
@@ -2285,10 +2292,11 @@ impl StrictStats for VasioStats {
     }
 }
 
-/// The VAIO endpoint as a strict slot on the audio thread (inputs only).
+/// The VAIO endpoints as a strict slot on the audio thread.
 struct VaioSide {
     slot: VaioSlot,
     first_input: usize,
+    first_output: usize,
 }
 
 impl StrictSide for VaioSide {
@@ -2296,21 +2304,23 @@ impl StrictSide for VaioSide {
         self.slot.receive(inputs, self.first_input);
     }
 
-    fn send(&mut self, _outputs: &PlanarBuffer) {}
+    fn send(&mut self, outputs: &PlanarBuffer) {
+        self.slot.send(outputs, self.first_output);
+    }
 }
 
 impl StrictStats for VaioStats {
     fn xruns(&self) -> (u64, u64) {
-        (self.underruns.load(Ordering::Relaxed), 0)
+        (self.underruns.load(Ordering::Relaxed), self.overruns.load(Ordering::Relaxed))
     }
 
-    /// Whether an app is playing to the endpoint.
+    /// Whether an app is playing to VAIO or recording from it.
     fn attached(&self) -> Option<bool> {
-        Some(self.streaming.load(Ordering::Relaxed))
+        Some(self.streaming.load(Ordering::Relaxed) || self.recording.load(Ordering::Relaxed))
     }
 
     fn idle_note(&self) -> Option<&'static str> {
-        Some("no app playing")
+        Some("no app playing or recording")
     }
 }
 
@@ -2376,7 +2386,10 @@ fn same_device(binding: &Binding, kind: DeviceKind, name: &str) -> bool {
             (Ok(a), Ok(b)) => a.0 == b.0,
             _ => binding.name == name,
         },
-        DeviceKind::Vaio => binding.name.trim() == name.trim(),
+        DeviceKind::Vaio => match (parse_vaio(&binding.name), parse_vaio(name)) {
+            (Ok(a), Ok(b)) => a.0 == b.0,
+            _ => binding.name.trim() == name.trim(),
+        },
         DeviceKind::NetSend | DeviceKind::NetReceive => match (parse_net(&binding.name), parse_net(name)) {
             (Ok(a), Ok(b)) => a.peer.eq_ignore_ascii_case(&b.peer) && a.port == b.port && a.stream == b.stream,
             _ => binding.name == name,
@@ -2401,7 +2414,9 @@ fn offline_slot_name(b: &Binding) -> String {
         DeviceKind::Vasio => {
             parse_vasio(&b.name).map_or(b.name.clone(), |(n, _, _)| format!("VASIO {}", instance_letter(n)))
         }
-        DeviceKind::Vaio => parse_vaio(&b.name).map_or(b.name.clone(), |n| format!("VAIO {}", instance_letter(n))),
+        DeviceKind::Vaio => {
+            parse_vaio(&b.name).map_or(b.name.clone(), |(n, _, _)| format!("VAIO {}", instance_letter(n)))
+        }
         _ => b.name.clone(),
     }
 }
@@ -2522,19 +2537,42 @@ impl StrictStats for NetSendStats {
     }
 }
 
-/// Milestone 0 has one VAIO endpoint, "1" - and it is hidden until its kernel
-/// driver can be signed.
-pub fn parse_vaio(name: &str) -> Result<u32, String> {
+/// Parses a VAIO device name: `1` or `1:PxR` (playback x recording channels, 2
+/// each by default). There is one VAIO device, and it is hidden until its
+/// kernel driver can be signed.
+pub fn parse_vaio(name: &str) -> Result<(u32, usize, usize), String> {
     if !crate::positions::vaio_enabled() {
         return Err(format!(
             "VAIO is off: its kernel driver is not signed yet (set {}=1 with a test-signed driver)",
             crate::positions::VAIO_VAR
         ));
     }
-    match name.trim() {
-        "1" => Ok(1),
-        other => Err(format!("'{other}' is not a VAIO device: only VAIO 1 exists")),
+    let bad = || format!("'{name}' is not a VAIO device: use 1 or 1:PLAYBACKxRECORDING (e.g. 1:8x2)");
+    let (n, shape) = name.trim().split_once(':').unwrap_or((name.trim(), "2x2"));
+    let n: u32 = n.parse().map_err(|_| bad())?;
+    let (p, r) = shape.split_once(['x', 'X']).ok_or_else(bad)?;
+    let shape = (p.parse().map_err(|_| bad())?, r.parse().map_err(|_| bad())?);
+    if n != 1 {
+        return Err(format!("'{name}' is not a VAIO device: only VAIO 1 exists"));
     }
+    if !crate::positions::valid_vaio_shape(shape) {
+        return Err(crate::positions::vaio_shape_error(shape));
+    }
+    Ok((n, shape.0 as usize, shape.1 as usize))
+}
+
+/// The kind and device name of virtual position `pos` with `shape`.
+fn virtual_device(pos: PosId, shape: (u32, u32)) -> (DeviceKind, String) {
+    match pos.group {
+        PosGroup::Vasio => (DeviceKind::Vasio, vasio_device_name(pos, shape)),
+        _ => (DeviceKind::Vaio, vaio_device_name(shape)),
+    }
+}
+
+/// Channel names for one side of VAIO: L and R for stereo, else the speakers.
+fn vaio_names(prefix: &str, channels: usize) -> Vec<String> {
+    let names: Vec<String> = if channels == 2 { vec!["L".into(), "R".into()] } else { speaker_names(channels) };
+    names.into_iter().map(|n| format!("{prefix} {n}")).collect()
 }
 
 /// Parses a VASIO device name: `N`, `N:C` or `N:IxO` (DAW inputs x outputs).
@@ -2600,6 +2638,7 @@ mod tests {
         if crate::positions::vaio_enabled() {
             let v = binding_of(DeviceKind::Vaio, "1");
             assert_eq!(offline_slot_name(&v), "VAIO A");
+            assert!(same_device(&v, DeviceKind::Vaio, "1:8x2"), "whatever its shape");
         }
         let n = Binding { kind: DeviceKind::NetSend, ..binding_of(DeviceKind::NetSend, "x/y:2") };
         assert_eq!(offline_slot_name(&n), "x/y:2");
@@ -2656,7 +2695,10 @@ mod tests {
     #[test]
     fn idle_strict_slots_say_why_in_their_own_terms() {
         let vaio = VaioStats::default();
-        assert_eq!(StrictStats::idle_note(&vaio), Some("no app playing"));
+        assert_eq!(StrictStats::idle_note(&vaio), Some("no app playing or recording"));
+        assert_eq!(StrictStats::attached(&vaio), Some(false));
+        vaio.recording.store(true, Ordering::Relaxed);
+        assert_eq!(StrictStats::attached(&vaio), Some(true), "an app that only records counts too");
         let vasio = VasioStats::default();
         assert!(StrictStats::idle_note(&vasio).is_some_and(|n| n.contains("no DAW attached")));
     }
@@ -2667,10 +2709,21 @@ mod tests {
             assert!(parse_vaio("1").is_err(), "VAIO is off until its driver is signed");
             return;
         }
-        assert_eq!(parse_vaio("1"), Ok(1));
-        assert_eq!(parse_vaio(" 1 "), Ok(1));
+        assert_eq!(parse_vaio("1"), Ok((1, 2, 2)));
+        assert_eq!(parse_vaio(" 1 "), Ok((1, 2, 2)));
+        assert_eq!(parse_vaio("1:8x2"), Ok((1, 8, 2)));
         assert!(parse_vaio("2").unwrap_err().contains("only VAIO 1"));
+        for bad in ["1:", "1:8", "1:0x2", "1:2x0", "1:3x2", "1:16x2", "1:8x2x2", "1:-2x2"] {
+            assert!(parse_vaio(bad).is_err(), "{bad}");
+        }
         assert!(parse_vaio("speakers").is_err());
+    }
+
+    #[test]
+    fn vaio_channels_are_named_for_their_side() {
+        assert_eq!(vaio_names("Rec", 2), ["Rec L", "Rec R"]);
+        assert_eq!(vaio_names("App", 6)[3], "App LFE");
+        assert!(vaio_names("Rec", 0).is_empty());
     }
 
     #[test]

@@ -20,8 +20,12 @@ windows = { version = "0.62", features = [
     "Win32_System_Threading",
 ] }
 
+[dev-dependencies]
+assert_no_alloc.workspace = true
+
 [target.'cfg(windows)'.dev-dependencies]
 confluence-provider-wasapi = { path = "../confluence-provider-wasapi" }
+windows = { version = "0.62", features = ["Win32_Devices_DeviceAndDriverInstallation", "Win32_Media_KernelStreaming"] }
 
 [lints]
 workspace = true

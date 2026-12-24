@@ -1291,6 +1291,7 @@ dependencies = [
 name = "confluence-provider-vaio"
 version = "0.1.0"
 dependencies = [
+ "assert_no_alloc",
  "confluence-core",
  "confluence-provider-wasapi",
  "thiserror 2.0.21",
