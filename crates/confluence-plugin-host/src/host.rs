@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use clack_extensions::gui::{GuiSize, HostGui, HostGuiImpl};
 use clack_extensions::log::{HostLog, HostLogImpl, LogSeverity};
+use clack_extensions::note_ports::{HostNotePorts, HostNotePortsImpl, NoteDialects, NotePortRescanFlags};
 use clack_extensions::params::{
     HostParams, HostParamsImplMainThread, HostParamsImplShared, ParamClearFlags, ParamRescanFlags,
 };
@@ -19,7 +20,7 @@ impl HostHandlers for Host {
     type AudioProcessor<'a> = ();
 
     fn declare_extensions(builder: &mut HostExtensions<Self>, _shared: &Self::Shared<'_>) {
-        builder.register::<HostLog>().register::<HostParams>().register::<HostGui>();
+        builder.register::<HostLog>().register::<HostParams>().register::<HostGui>().register::<HostNotePorts>();
     }
 }
 
@@ -105,6 +106,16 @@ impl HostParamsImplMainThread for Main {
     }
 
     fn clear(&self, _param_id: ClapId, _flags: ParamClearFlags) {}
+}
+
+impl HostNotePortsImpl for Main {
+    fn supported_dialects(&self) -> NoteDialects {
+        NoteDialects::CLAP | NoteDialects::MIDI
+    }
+
+    fn rescan(&self, _flags: NotePortRescanFlags) {
+        // As above: read the next time the plugin is loaded.
+    }
 }
 
 pub(crate) fn host_info() -> Result<HostInfo, String> {

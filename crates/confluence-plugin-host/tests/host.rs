@@ -7,7 +7,10 @@ use std::time::{Duration, Instant};
 use confluence_core::buffer::PlanarBuffer;
 use confluence_core::processor::{BusIo, Processor};
 use confluence_plugin_host::{PluginLink, PluginThread, Source};
-use confluence_test_plugin::{DEACTIVATIONS, GAIN_ID, PARAM_FAIL, PARAM_GAIN, PARAM_PEAK};
+use confluence_test_plugin::synth::{
+    PARAM_BEND, PARAM_KEY, PARAM_LEVEL, PARAM_PRESSURE, PARAM_PROGRAM, PARAM_VOICES, PARAM_WHEEL, RAW_LATENCY,
+};
+use confluence_test_plugin::{DEACTIVATIONS, GAIN_ID, PARAM_FAIL, PARAM_GAIN, PARAM_PEAK, RAW_SYNTH_ID, SYNTH_ID};
 
 const RATE: f64 = 48_000.0;
 const BLOCK: u32 = 64;
@@ -234,4 +237,109 @@ fn echoes_of_the_hosts_own_changes_are_not_edits() {
     link.poll();
     assert_eq!(link.params()[0].value, -2.0);
     assert!(link.take_edited().is_empty(), "echoes are not edits: {:?}", link.take_edited());
+}
+
+fn value(link: &mut PluginLink, id: u32) -> f64 {
+    link.poll();
+    link.params().iter().find(|p| p.id == id).unwrap().value
+}
+
+fn near(a: f32, b: f32) -> bool {
+    (a - b).abs() < 1e-4
+}
+
+#[test]
+fn an_instrument_loads_and_plays_on_top_of_what_comes_in() {
+    let t = PluginThread::start().unwrap();
+    let (link, mut p) = t.load(source(), SYNTH_ID, RATE, BLOCK, 2).unwrap();
+    assert!(link.is_instrument());
+    assert_eq!(run(p.as_mut(), 2, 0.5), [0.5, 0.5], "silent, it lets everything through");
+    p.midi(&[0x90, 60, 127]);
+    p.midi(&[0x90, 64, 127]);
+    let out = run(p.as_mut(), 2, 0.5);
+    assert!(out.iter().all(|x| near(*x, 0.7)), "two notes on top: {out:?}");
+    p.midi(&[0x80, 60, 0]);
+    p.midi(&[0x90, 64, 0]);
+    assert_eq!(run(p.as_mut(), 2, 0.5), [0.5, 0.5]);
+    let (link, _p) = load(&t, 2);
+    assert!(!link.is_instrument());
+}
+
+#[test]
+fn an_instrument_on_a_wide_bus_lets_the_other_channels_through() {
+    let t = PluginThread::start().unwrap();
+    let (_link, mut p) = t.load(source(), SYNTH_ID, RATE, BLOCK, 4).unwrap();
+    p.midi(&[0x90, 60, 127]);
+    let out = run(p.as_mut(), 4, 0.5);
+    assert!(near(out[0], 0.6) && near(out[1], 0.6) && out[2..] == [0.5, 0.5], "{out:?}");
+}
+
+#[test]
+fn an_instrument_hears_the_pedal_the_wheels_and_the_pressure() {
+    for id in [SYNTH_ID, RAW_SYNTH_ID] {
+        let t = PluginThread::start().unwrap();
+        let (mut link, mut p) = t.load(source(), id, RATE, BLOCK, 2).unwrap();
+        p.midi(&[0xB0, 64, 127]);
+        p.midi(&[0x90, 60, 127]);
+        run(p.as_mut(), 2, 0.0);
+        p.midi(&[0x80, 60, 0]);
+        assert!(near(run(p.as_mut(), 2, 0.0)[0], 0.1), "{id}: the pedal holds it");
+        p.midi(&[0xE0, 127, 127]);
+        p.midi(&[0xB0, 1, 90]);
+        p.midi(&[0xD0, 33]);
+        p.midi(&[0xC0, 5]);
+        run(p.as_mut(), 2, 0.0);
+        assert!(value(&mut link, PARAM_BEND) > 0.99);
+        assert_eq!(value(&mut link, PARAM_WHEEL), 90.0);
+        assert_eq!(value(&mut link, PARAM_PRESSURE), 33.0);
+        assert_eq!(value(&mut link, PARAM_PROGRAM), 5.0);
+        p.midi(&[0xA0, 60, 44]);
+        p.midi(&[0xB0, 64, 0]);
+        assert_eq!(run(p.as_mut(), 2, 0.0), [0.0, 0.0], "{id}: the pedal is up");
+        assert_eq!(value(&mut link, PARAM_PRESSURE), 44.0);
+        assert_eq!((value(&mut link, PARAM_KEY), value(&mut link, PARAM_VOICES)), (60.0, 0.0));
+    }
+}
+
+#[test]
+fn an_instrument_that_runs_late_keeps_what_comes_in_beside_it() {
+    let t = PluginThread::start().unwrap();
+    let (mut link, mut p) = t.load(source(), RAW_SYNTH_ID, RATE, BLOCK, 1).unwrap();
+    assert!(link.is_instrument(), "a side input does not make it an effect");
+    assert_eq!(link.latency(), RAW_LATENCY);
+    link.set_param(PARAM_LEVEL, 0.0).unwrap();
+    let mut sends = PlanarBuffer::new(1, BLOCK as usize);
+    let mut returns = PlanarBuffer::new(1, BLOCK as usize);
+    sends.channel_mut(0)[0] = 1.0;
+    p.process(BusIo::new(&sends, 0, &mut returns, 0, 1)).unwrap();
+    let at = returns.channel(0).iter().position(|x| *x == 1.0);
+    assert_eq!(at, Some(RAW_LATENCY as usize));
+}
+
+#[test]
+fn a_flood_of_controllers_never_loses_a_note_off() {
+    for id in [SYNTH_ID, RAW_SYNTH_ID] {
+        let t = PluginThread::start().unwrap();
+        let (_link, mut p) = t.load(source(), id, RATE, BLOCK, 2).unwrap();
+        p.midi(&[0x90, 60, 127]);
+        run(p.as_mut(), 2, 0.0);
+        for n in 0..1000u32 {
+            p.midi(&[0xB0, 1, (n % 128) as u8]);
+        }
+        for key in 0..127 {
+            p.midi(&[0x90, key, 0]);
+        }
+        assert_eq!(run(p.as_mut(), 2, 0.0), [0.0, 0.0], "{id}");
+    }
+}
+
+#[test]
+fn an_effect_is_told_of_notes_only() {
+    let t = PluginThread::start().unwrap();
+    let (_link, mut p) = load(&t, 2);
+    for n in 0..1000u32 {
+        p.midi(&[0xB0, 1, (n % 128) as u8]);
+        p.midi(&[0xE0, 0, 0]);
+    }
+    assert_eq!(run(p.as_mut(), 2, 1.0), [1.0, 1.0]);
 }

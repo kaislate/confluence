@@ -68,6 +68,28 @@ impl Midi {
         self.places_gone(|t| t.place().bus() == BusRef::Id(bus));
     }
 
+    /// An effect is on another bus now, by bus id and key; `macros` are those
+    /// of its old bus that went along, with their new indices.
+    pub(super) fn effect_renamed(&mut self, from: (u32, u32), to: (u32, u32), macros: &[(u8, u8)]) {
+        let effect = BusRef::IdFx(to.0, to.1);
+        let here = |r: &BusRef| *r == BusRef::IdFx(from.0, from.1);
+        let rename = |t: ControlTarget| match t {
+            ControlTarget::Param { effect: e, param } if here(&e) => ControlTarget::Param { effect, param },
+            ControlTarget::Bypass { effect: e } if here(&e) => ControlTarget::Bypass { effect },
+            ControlTarget::Macro { bus, index } if bus == BusRef::Id(from.0) => {
+                match macros.iter().find(|(old, _)| *old == index) {
+                    Some((_, new)) => ControlTarget::Macro { bus: BusRef::Id(to.0), index: *new },
+                    None => t,
+                }
+            }
+            _ => t,
+        };
+        for b in &mut self.controls {
+            b.target = rename(b.target);
+        }
+        self.learning_control = self.learning_control.map(rename);
+    }
+
     fn places_gone(&mut self, gone: impl Fn(&ControlTarget) -> bool) {
         self.controls.retain(|b| !gone(&b.target));
         self.learning_control = self.learning_control.filter(|t| !gone(t));
@@ -82,6 +104,7 @@ impl Engine {
         }
         self.midi.stop_learning();
         self.soundboard.cancel_learn();
+        self.cancel_trigger_learn();
         self.midi.learning = Some((input, output));
         Ok(())
     }
@@ -158,6 +181,7 @@ impl Engine {
         if target.is_some() {
             self.midi.stop_learning();
             self.soundboard.cancel_learn();
+            self.cancel_trigger_learn();
         }
         self.midi.learning_control = target;
         Ok(())
@@ -276,7 +300,7 @@ impl Engine {
         // A closed input sends no more note-offs: let its held notes go now.
         let closed: Vec<String> = self.midi.inputs.iter().filter(|n| !inputs.contains(n)).cloned().collect();
         for device in &closed {
-            self.release_held(Some(device), None);
+            self.keyboard_gone(device);
         }
         self.midi.inputs = inputs;
         self.midi.inputs_known = true;
@@ -300,45 +324,91 @@ impl Engine {
     /// Handles a message from a MIDI input; returns what to journal. The
     /// scriptlet chain processes it first; then each event it returns can
     /// bind (while learning: the first control change binds and goes no
-    /// further), drive the bindings of its control (mute and phase kept; a
-    /// route that is gone is left alone) and run the scripts. Learning after
-    /// the chain means a learned control is one the chain lets through.
+    /// further), start action lists, drive the bindings of its control (mute
+    /// and phase kept; a route that is gone is left alone), be played by the
+    /// instruments and run the scripts. Learning after the chain means a
+    /// learned control is one the chain lets through.
     pub fn midi_event(&mut self, ev: &MidiEvent) -> Vec<Command> {
         self.monitor.record(ev, std::time::Instant::now());
         let mut out = Vec::new();
         for ev in self.scriptlets_on_midi(ev) {
-            if let [status, number, value] = ev.bytes[..] {
-                let channel = (status & 0x0F) + 1;
-                match status & 0xF0 {
-                    // Notes reach the racks; a held note stays with its rack across
-                    // a scene recall (patch persist).
-                    0x90 if value > 0 => self.note_on(&ev.device, channel, number, value),
-                    0x80 | 0x90 => self.note_off(&ev.device, channel, number),
-                    0xB0 => {
-                        // All notes off / all sound off: nothing may stay held,
-                        // even while a control is being learned.
-                        if number == 123 || number == 120 {
-                            self.release_held(Some(&ev.device), Some(channel));
-                        }
-                        let control: Control = (ev.device.clone(), channel, number);
-                        if let Some(learned) = self.midi_learned(&control) {
-                            return vec![learned];
-                        }
-                        // The soundboard's learn and triggers come before routes
-                        // are moved: a pad's control is not a fader, so a
-                        // control it takes does not move routes too.
-                        let mc = MidiControl { device: control.0.clone(), channel: control.1, cc: control.2 };
-                        match self.soundboard.midi(&mc, value & 0x7F, &mut self.to_audio) {
-                            Some(cmds) => out.extend(cmds),
-                            None => out.extend(self.midi_control(control, value & 0x7F)),
-                        }
-                    }
-                    _ => {}
-                }
+            if self.midi_message(&ev, &mut out) {
+                return out;
             }
             out.extend(self.scripts_on_midi(&ev));
         }
         out
+    }
+
+    /// One message that came through the scriptlets; true if a learn took it.
+    fn midi_message(&mut self, ev: &MidiEvent, out: &mut Vec<Command>) -> bool {
+        let (status, number, value) = match ev.bytes[..] {
+            [s, n, v] if (0x80..0xF0).contains(&s) => (s, n & 0x7F, v & 0x7F),
+            [s, n] if (0xC0..0xE0).contains(&s) => (s, n & 0x7F, 0),
+            _ => return false,
+        };
+        let (kind, channel) = (status & 0xF0, (status & 0x0F) + 1);
+        // All notes off / all sound off: nothing may stay held, even while a
+        // control is being learned.
+        if kind == 0xB0 && (number == 123 || number == 120) {
+            self.release_held(Some(&ev.device), Some(channel));
+        }
+        let learning = self.trigger_learning().is_some();
+        let taken = self.trigger_midi(&ev.device, channel, [kind, number, value], out);
+        if learning && taken && self.trigger_learning().is_none() {
+            return true;
+        }
+        match kind {
+            // Notes reach the racks; a held note stays with its rack across a
+            // scene recall (patch persist).
+            0x90 if value > 0 => {
+                if !taken {
+                    self.note_on(&ev.device, channel, number, value);
+                }
+            }
+            0x80 | 0x90 => self.note_off(&ev.device, channel, number),
+            0xA0 => self.key_pressure(&ev.device, channel, number, value),
+            0xB0 => {
+                let control: Control = (ev.device.clone(), channel, number);
+                if let Some(learned) = self.midi_learned(&control) {
+                    out.push(learned);
+                    return true;
+                }
+                // The soundboard's learn and triggers come before routes are
+                // moved: a pad's control is not a fader, so a control it takes
+                // does not move routes too.
+                let mc = MidiControl { device: control.0.clone(), channel: control.1, cc: control.2 };
+                let bound = match self.soundboard.midi(&mc, value, &mut self.to_audio) {
+                    Some(cmds) => {
+                        out.extend(cmds);
+                        true
+                    }
+                    None => {
+                        let bound = self.is_bound(&mc);
+                        out.extend(self.midi_control(control, value));
+                        bound
+                    }
+                };
+                // What it moves here it does not move in an instrument too,
+                // but the sustain pedal is always the sustain pedal.
+                if !taken && (!bound || number == 64) {
+                    self.play_control(&ev.device, [status, number, value]);
+                }
+            }
+            _ => {
+                if !taken {
+                    self.play_control(&ev.device, [status, number, value]);
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether a control moves anything here.
+    fn is_bound(&self, control: &MidiControl) -> bool {
+        self.control_target(control).is_some()
+            || !self.control_routes(control).is_empty()
+            || self.widgets.leads(control)
     }
 
     /// While learning: binds `control` and returns the binding to journal.

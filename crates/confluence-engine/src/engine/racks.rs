@@ -7,7 +7,7 @@
 //! its timeout cuts it), then stays instantiated but suspended.
 //!
 //! Held MIDI notes persist (patch persist): a note-off goes to the rack that
-//! received its note-on, even when a recall happened in between.
+//! received its note-on, even when a recall happened in between (see `notes`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -16,10 +16,6 @@ use confluence_api::{Command, Response, Scene, TailState, MAX_TAIL_MS};
 
 use super::{Engine, EngineError, RackState, SlotStats};
 use crate::audio::AudioMsg;
-
-/// Most held notes remembered for patch persist. Past it the oldest is let go
-/// (a lost note-off is worse than a note that never comes back).
-const MAX_HELD_NOTES: usize = 4096;
 
 impl Engine {
     /// How scene and rack changes treat an outgoing path's tail.
@@ -78,8 +74,11 @@ impl Engine {
     }
 
     /// The buses the given points use, audibly. A bus is used when a route
-    /// feeds its sends, or - for an instrument, a bus nothing is routed into -
-    /// when a route takes its returns.
+    /// feeds its sends, or - for one that sounds by itself: it holds an
+    /// instrument, or nothing is routed into it - when a route takes its
+    /// returns. An instrument with no routes at all runs too, so it can be
+    /// heard on its meters before it is connected, unless a scene has routes
+    /// for it: then it is out of the mix because it belongs to that scene.
     fn fed_by(&self, points: impl Iterator<Item = (u32, u32, f32, bool)>) -> BTreeSet<u32> {
         let points: Vec<(u32, u32, f32, bool)> = points.collect();
         let spans: Vec<(u32, u32, u32, u32, u32)> = self
@@ -92,17 +91,20 @@ impl Engine {
         for &(id, send_first, send_count, ret_first, ret_count) in &spans {
             // An effect's return route is always there, so it must not keep
             // the rack alive on its own; an instrument has no send route.
-            let instrument =
-                !points.iter().any(|&(_, output, _, _)| output >= send_first && output < send_first + send_count);
+            let sends = send_first..send_first + send_count;
+            let returns = ret_first..ret_first + ret_count;
+            let instrument = self.has_instrument(id);
+            let by_itself = instrument || !points.iter().any(|(_, output, ..)| sends.contains(output));
             let used = points.iter().any(|&(input, output, gain_db, mute)| {
                 if mute || gain_db <= SILENT_DB {
                     return false;
                 }
-                let feeds = output >= send_first && output < send_first + send_count;
-                let takes = instrument && input >= ret_first && input < ret_first + ret_count;
-                feeds || takes
+                sends.contains(&output) || (by_itself && returns.contains(&input))
             });
-            if used {
+            let alone = instrument
+                && !points.iter().any(|(i, o, ..)| returns.contains(i) || sends.contains(o))
+                && !self.scenes.routes_any(&returns, &sends);
+            if used || alone {
                 fed.insert(id);
             }
         }
@@ -157,46 +159,6 @@ impl Engine {
         }
     }
 
-    /// The racks a new note reaches.
-    fn active_racks(&self) -> Vec<u32> {
-        self.racks.iter().filter(|(_, s)| **s == RackState::Active).map(|(b, _)| *b).collect()
-    }
-
-    /// A note-on: to every active rack, and remembered for its note-off.
-    pub(super) fn note_on(&mut self, device: &str, channel: u8, note: u8, velocity: u8) {
-        let targets = self.active_racks();
-        if targets.is_empty() {
-            return;
-        }
-        let bytes = [0x90 | (channel.clamp(1, 16) - 1), note & 0x7F, velocity & 0x7F];
-        for &bus in &targets {
-            let _ = self.to_audio.try_send(AudioMsg::Midi { bus, bytes });
-        }
-        let key = (device.to_string(), channel, note);
-        if !self.held_notes.contains_key(&key) && self.held_notes.len() >= MAX_HELD_NOTES {
-            // Full: let the oldest go, so its rack gets its offs.
-            if let Some(old) = self.held_notes.keys().next().cloned() {
-                self.note_off(&old.0, old.1, old.2);
-            }
-        }
-        let held = self.held_notes.entry(key).or_default();
-        for bus in targets {
-            if !held.contains(&bus) {
-                held.push(bus);
-            }
-        }
-    }
-
-    /// A note-off: to the racks that got its note-on (patch persist), even
-    /// ones draining or suspended now.
-    pub(super) fn note_off(&mut self, device: &str, channel: u8, note: u8) {
-        let Some(targets) = self.held_notes.remove(&(device.to_string(), channel, note)) else { return };
-        let bytes = [0x80 | (channel.clamp(1, 16) - 1), note & 0x7F, 0];
-        for bus in targets {
-            let _ = self.to_audio.try_send(AudioMsg::Midi { bus, bytes });
-        }
-    }
-
     /// Forgets everything about the rack on `bus`: its state, its drain
     /// generation and the held notes that would go to it. Nothing can release
     /// a note on a rack that is gone.
@@ -210,24 +172,7 @@ impl Engine {
     /// a processor may come back on it.
     pub(super) fn clear_rack(&mut self, bus: u32) {
         self.racks.remove(&bus);
-        for held in self.held_notes.values_mut() {
-            held.retain(|b| *b != bus);
-        }
-        self.held_notes.retain(|_, held| !held.is_empty());
-    }
-
-    /// Lets go of held notes (all notes off): all, or those of a device and/or
-    /// channel.
-    pub(super) fn release_held(&mut self, device: Option<&str>, channel: Option<u8>) {
-        let keys: Vec<(String, u8, u8)> = self
-            .held_notes
-            .keys()
-            .filter(|(d, c, _)| device.is_none_or(|x| x == d) && channel.is_none_or(|x| x == *c))
-            .cloned()
-            .collect();
-        for (d, c, n) in keys {
-            self.note_off(&d, c, n);
-        }
+        self.notes.clear_bus(bus);
     }
 
     pub(super) fn rack_command(&mut self, cmd: &Command) -> Response {

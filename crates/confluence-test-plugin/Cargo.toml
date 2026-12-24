@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish = false
-description = "CLAP plugins for Confluence's tests: a gain, and one that crashes when created"
+description = "CLAP plugins for Confluence's tests: a gain, an instrument, and one that crashes when created"
 
 [lib]
 # cdylib: the .clap file the engine loads. rlib: in-process tests.

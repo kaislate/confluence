@@ -98,6 +98,7 @@ pub(crate) fn state(slots: Vec<SlotState>, points: Vec<PointState>, positions: V
         undo: Default::default(),
         redo: Default::default(),
         library: Default::default(),
+        playing: Default::default(),
         bus_chains: Vec::new(),
         bus_controls: Vec::new(),
         control_bindings: Vec::new(),

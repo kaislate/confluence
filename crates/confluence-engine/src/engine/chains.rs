@@ -43,9 +43,9 @@ pub(super) enum EffectPlugin {
 
 pub(super) struct EffectSlot {
     pub key: u32,
-    bypassed: bool,
+    pub(super) bypassed: bool,
     /// Its faults since it was loaded, and its level.
-    watch: Arc<Watch>,
+    pub(super) watch: Arc<Watch>,
     pub plugin: EffectPlugin,
 }
 
@@ -54,7 +54,7 @@ pub(super) struct EffectSlot {
 pub(super) struct BusEffects {
     pub effects: Vec<EffectSlot>,
     /// No effect of this chain has had this key, nor any after it.
-    next_key: u32,
+    pub(super) next_key: u32,
 }
 
 /// An effect as it can be saved and made again: a copy, a preset, a journal
@@ -124,19 +124,15 @@ impl Engine {
         latency: u32,
     ) -> (Box<Effect>, Arc<Watch>) {
         let watch = Arc::new(Watch::default());
-        let longest = (self.cfg.sample_rate * MAX_DRY_DELAY_S) as usize;
+        let latency = (latency as usize).min(self.longest_dry());
         let channels = self.bus_place(bus).map_or(0, |(_, n)| n as usize);
-        (
-            Box::new(Effect::new(
-                key,
-                processor,
-                watch.clone(),
-                (latency as usize).min(longest),
-                channels,
-                self.cfg.sample_rate,
-            )),
-            watch,
-        )
+        let rate = self.cfg.sample_rate;
+        (Box::new(Effect::new(key, processor, watch.clone(), latency, channels, rate)), watch)
+    }
+
+    /// The longest the dry signal of an effect is delayed, in frames.
+    pub(super) fn longest_dry(&self) -> usize {
+        (self.cfg.sample_rate * MAX_DRY_DELAY_S) as usize
     }
 
     fn send_chain(&mut self, bus: u32, op: ChainOp, at_once: bool) -> Result<(), EngineError> {
@@ -144,7 +140,7 @@ impl Engine {
     }
 
     /// A bus with effects is a rack; one without is a plain sum.
-    fn rack_changed(&mut self, bus: u32, has_effects: bool) {
+    pub(super) fn rack_changed(&mut self, bus: u32, has_effects: bool) {
         if has_effects {
             self.racks.insert(bus, RackState::Active);
         } else {
@@ -279,7 +275,7 @@ impl Engine {
     }
 
     /// How many effects a bus has, if one more fits.
-    fn chain_room(&self, bus: u32) -> Result<usize, EngineError> {
+    pub(super) fn chain_room(&self, bus: u32) -> Result<usize, EngineError> {
         match self.chains.get(&bus).map_or(0, |c| c.effects.len()) {
             len if len < MAX_CHAIN => Ok(len),
             _ => Err(EngineError::ChainFull),
@@ -288,13 +284,13 @@ impl Engine {
 
     /// A key for a new effect: 0 on an empty bus, else one no effect of this
     /// chain had and no scene has values for (they would be applied to it).
-    fn free_key(&self, bus: u32) -> u32 {
+    pub(super) fn free_key(&self, bus: u32) -> u32 {
         let Some(c) = self.chains.get(&bus) else { return 0 };
         let saved = self.bus_place(bus).and_then(|(at, _)| self.scenes.last_key(at)).map_or(0, |k| k.saturating_add(1));
         c.next_key.max(saved)
     }
 
-    fn remove_effect(&mut self, bus: u32, key: u32, at_once: bool) -> Result<(), EngineError> {
+    pub(super) fn remove_effect(&mut self, bus: u32, key: u32, at_once: bool) -> Result<(), EngineError> {
         let i = self.effect_index(bus, key).ok_or(EngineError::NoEffect(bus, key))?;
         self.send_chain(bus, ChainOp::Remove { key }, at_once)?;
         let mut left = false;
@@ -411,7 +407,7 @@ impl Engine {
         self.chains.get(&bus)?.effects.first().map(|e| e.key)
     }
 
-    fn effect_index(&self, bus: u32, key: u32) -> Option<usize> {
+    pub(super) fn effect_index(&self, bus: u32, key: u32) -> Option<usize> {
         self.chains.get(&bus)?.effects.iter().position(|e| e.key == key)
     }
 
@@ -544,7 +540,7 @@ impl Engine {
         Ok(self.effect_keys(bus).into_iter().filter_map(|key| self.setup_of(bus, key)).collect())
     }
 
-    fn setup_of(&mut self, bus: u32, key: u32) -> Option<EffectSetup> {
+    pub(super) fn setup_of(&mut self, bus: u32, key: u32) -> Option<EffectSetup> {
         let e = self.chains.get_mut(&bus)?.effects.iter_mut().find(|e| e.key == key)?;
         let scenes = &self.scenes;
         Some(match &mut e.plugin {

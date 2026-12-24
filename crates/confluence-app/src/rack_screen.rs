@@ -1652,6 +1652,7 @@ mod tests {
             control_bindings: Vec::new(),
             control_learning: None,
             library: Default::default(),
+            playing: Default::default(),
         }
     }
 

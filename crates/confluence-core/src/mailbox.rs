@@ -51,6 +51,12 @@ impl<T> Sender<T> {
         s.tail.store(tail.wrapping_add(1), Ordering::Release);
         Ok(())
     }
+
+    /// How many more values fit now, at least.
+    pub fn free(&self) -> usize {
+        let s = &*self.shared;
+        s.slots.len() - s.tail.load(Ordering::Relaxed).wrapping_sub(s.head.load(Ordering::Acquire))
+    }
 }
 
 impl<T> Receiver<T> {

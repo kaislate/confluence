@@ -21,7 +21,7 @@ use vst3::Steinberg::Vst::{
     IComponentHandler2Trait, IComponentHandlerTrait, IEventList, IEventListTrait, IHostApplication,
     IHostApplicationTrait, IMessage, IMessageTrait, IParamValueQueue, IParamValueQueueTrait, IParameterChanges,
     IParameterChangesTrait, IPlugInterfaceSupport, IPlugInterfaceSupportTrait, NoteOffEvent, NoteOnEvent, ParamID,
-    ParamValue, RestartFlags_, String128, TChar,
+    ParamValue, PolyPressureEvent, RestartFlags_, String128, TChar,
 };
 use vst3::Steinberg::{
     int32, int64, kInvalidArgument, kResultFalse, kResultOk, tresult, FIDString, IBStream, IBStreamTrait, IBStream_,
@@ -72,13 +72,14 @@ impl Class for HostApplication {
 /// before relying on it.
 fn calls_interface(iid: &[u8; 16]) -> bool {
     use vst3::Steinberg::Vst::{
-        IAudioProcessor, IComponent, IConnectionPoint, IEditController, IProcessContextRequirements,
+        IAudioProcessor, IComponent, IConnectionPoint, IEditController, IMidiMapping, IProcessContextRequirements,
     };
     [
         IComponent::IID,
         IAudioProcessor::IID,
         IEditController::IID,
         IConnectionPoint::IID,
+        IMidiMapping::IID,
         IProcessContextRequirements::IID,
     ]
     .contains(iid)
@@ -483,9 +484,29 @@ impl EventList {
         self.count.store(0, Ordering::Relaxed);
     }
 
+    pub(crate) fn len(&self) -> usize {
+        self.count.load(Ordering::Relaxed)
+    }
+
+    /// Queues the pressure on one key. Fixed storage only, as for a note.
+    pub(crate) fn push_pressure(&self, channel: u8, key: u8, pressure: u8) {
+        // SAFETY: Event is plain C data.
+        let mut event: Event = unsafe { std::mem::zeroed() };
+        event.r#type = Event_::EventTypes_::kPolyPressureEvent as u16;
+        event.__field0 = Event__type0 {
+            polyPressure: PolyPressureEvent {
+                channel: i16::from(channel),
+                pitch: i16::from(key),
+                pressure: f32::from(pressure) / 127.0,
+                noteId: -1,
+            },
+        };
+        // SAFETY: as for a note.
+        let _ = unsafe { self.addEvent(std::ptr::from_mut(&mut event)) };
+    }
+
     /// Queues a note as a VST3 note event (the form a plugin's MIDI input
-    /// takes here). Fixed storage only: no allocation, no lock. Other MIDI
-    /// messages have no VST3 event to carry them and are dropped.
+    /// takes here). Fixed storage only: no allocation, no lock.
     pub(crate) fn push_note(&self, on: bool, channel: u8, key: u8, velocity: u8) {
         let mut event: Event = unsafe { std::mem::zeroed() };
         event.busIndex = 0;
@@ -700,6 +721,20 @@ impl ParameterChanges {
         pushed
     }
 
+    /// Adds a point for `id` one sample after its last one, so that several in
+    /// one block arrive in turn. When there is no more room the last point
+    /// takes the value: where it ends up matters most.
+    pub(crate) fn push_next(&self, id: u32, value: f64, frames: usize) -> bool {
+        let used = self.used.load(Ordering::Relaxed);
+        let Some(queue) = self.queues[..used].iter().find(|q| q.id() == id) else { return self.push(id, 0, value) };
+        let last = queue.count.load(Ordering::Relaxed).saturating_sub(1);
+        let next = queue.point(last).map_or(0, |(offset, _)| offset + 1);
+        if (next as usize) >= frames || !queue.push(next, value) {
+            queue.values[last].store(value.to_bits(), Ordering::Relaxed);
+        }
+        true
+    }
+
     /// Every point written by the plugin this block: (id, offset, value).
     pub(crate) fn drain(&self, out: &mut Vec<(u32, i32, f64)>) {
         out.clear();
@@ -753,6 +788,48 @@ impl IParameterChangesTrait for ParameterChanges {
         // SAFETY: checked above.
         unsafe { *index = used as int32 };
         ParamValueQueue::as_ptr(&self.queues[used])
+    }
+}
+
+/// Controllers a VST3 plugin can map to parameters: the 128 of MIDI, then the
+/// pressure of a channel, then the pitch wheel.
+const CONTROLLERS: usize = 130;
+const PRESSURE: usize = 128;
+const BEND: usize = 129;
+/// No parameter.
+const UNMAPPED: u32 = u32::MAX;
+
+/// Which parameter each controller of each MIDI channel moves. The plugin
+/// thread fills it from the plugin; the audio thread reads it.
+pub(crate) struct ControllerMap(Box<[AtomicU32]>);
+
+impl ControllerMap {
+    pub(crate) fn new() -> ControllerMap {
+        ControllerMap((0..16 * CONTROLLERS).map(|_| AtomicU32::new(UNMAPPED)).collect())
+    }
+
+    /// Asks `assigned` for every channel and controller.
+    pub(crate) fn fill(&self, assigned: impl Fn(i16, i16) -> Option<u32>) {
+        for (i, id) in self.0.iter().enumerate() {
+            let param = assigned((i / CONTROLLERS) as i16, (i % CONTROLLERS) as i16);
+            id.store(param.unwrap_or(UNMAPPED), Ordering::Relaxed);
+        }
+    }
+
+    /// The parameter a MIDI message moves, and to where (0 to 1).
+    pub(crate) fn change(&self, status: u8, a: u8, b: u8) -> Option<(u32, f64)> {
+        let (controller, value) = match status & 0xF0 {
+            0xB0 => (usize::from(a & 127), f64::from(b & 127) / 127.0),
+            0xD0 => (PRESSURE, f64::from(a & 127) / 127.0),
+            0xE0 => {
+                // The wheel's middle (8192) is exactly a half.
+                let at = f64::from(u16::from(b & 127) << 7 | u16::from(a & 127)) - 8192.0;
+                (BEND, 0.5 + at / if at < 0.0 { 16384.0 } else { 16382.0 })
+            }
+            _ => return None,
+        };
+        let id = self.0[usize::from(status & 0x0F) * CONTROLLERS + controller].load(Ordering::Relaxed);
+        (id != UNMAPPED).then_some((id, value))
     }
 }
 
@@ -1022,5 +1099,60 @@ mod tests {
             list.push_note(false, 0, 60, 0);
         });
         assert_eq!(unsafe { list.getEventCount() }, 2);
+    }
+
+    #[test]
+    fn controllers_find_their_parameters_without_allocating() {
+        let map = ControllerMap::new();
+        assert_eq!(map.change(0xB0, 64, 127), None, "nothing is mapped yet");
+        map.fill(|channel, controller| match (channel, controller) {
+            (0, 64) => Some(7),
+            (3, 1) => Some(8),
+            (_, 128) => Some(9),
+            (_, 129) => Some(10),
+            _ => None,
+        });
+        assert_no_alloc(|| {
+            assert_eq!(map.change(0xB0, 64, 127), Some((7, 1.0)));
+            assert_eq!(map.change(0xB0, 64, 0), Some((7, 0.0)));
+            assert_eq!(map.change(0xB1, 64, 127), None, "another channel");
+            assert_eq!(map.change(0xB3, 1, 127), Some((8, 1.0)));
+            assert_eq!(map.change(0xD5, 127, 0), Some((9, 1.0)), "pressure is in the second byte");
+            assert_eq!(map.change(0xE0, 0, 64), Some((10, 0.5)), "the wheel at rest");
+            assert_eq!(map.change(0xE0, 0, 0), Some((10, 0.0)));
+            assert_eq!(map.change(0xE0, 127, 127), Some((10, 1.0)));
+            assert_eq!(map.change(0x90, 60, 100), None, "a note is not a controller");
+        });
+        map.fill(|_, _| None);
+        assert_eq!(map.change(0xB0, 64, 127), None, "the plugin took it back");
+    }
+
+    #[test]
+    fn several_moves_of_a_controller_arrive_in_turn() {
+        let changes = ParameterChanges::new(2, 3);
+        let mut out = Vec::with_capacity(8);
+        assert_no_alloc(|| {
+            for v in [0.1, 0.2, 0.3, 0.4] {
+                assert!(changes.push_next(5, v, 64));
+            }
+            changes.drain(&mut out);
+        });
+        assert_eq!(out, [(5, 0, 0.1), (5, 1, 0.2), (5, 2, 0.4)], "the last always lands");
+        changes.clear();
+        changes.push_next(5, 0.1, 1);
+        changes.push_next(5, 0.9, 1);
+        changes.drain(&mut out);
+        assert_eq!(out, [(5, 0, 0.9)], "never past the block");
+    }
+
+    #[test]
+    fn a_key_pressed_harder_is_an_event() {
+        let list = EventList::new(2);
+        assert_no_alloc(|| list.push_pressure(2, 60, 127));
+        let mut e: Event = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { list.getEvent(0, &mut e) }, kResultOk);
+        assert_eq!(e.r#type, Event_::EventTypes_::kPolyPressureEvent as u16);
+        let p = unsafe { e.__field0.polyPressure };
+        assert_eq!((p.channel, p.pitch, p.pressure), (2, 60, 1.0));
     }
 }

@@ -39,11 +39,13 @@ mod labels;
 pub(crate) mod macros;
 mod midi_map;
 mod monitor;
+mod notes;
 mod patching;
 mod racks;
 mod rigs;
 mod scenes;
 mod scripts;
+mod transfer;
 mod widgets;
 use crate::audio::{
     AudioEngine, AudioMsg, BusEntry, Delay, DelayBank, InputEntry, LoadMeter, MeterRanges, Metering, OutputEntry,
@@ -197,6 +199,8 @@ pub enum EngineError {
     SoundMemory,
     #[error("no sound pad with id {0}")]
     NoSoundPad(u32),
+    #[error("a MIDI trigger: {0}")]
+    MidiTrigger(String),
     #[error("ducking: depth -60 to 0 dB, attack and release 0 to 5 s, 1 to 64 channels inside the input space")]
     SoundDucking,
 }
@@ -288,6 +292,11 @@ pub trait PluginControl: Send {
     /// plugin: the journal saves it as `LoadBuiltin`, not `LoadPlugin`.
     fn builtin(&self) -> Option<&'static str> {
         None
+    }
+    /// It makes sound of its own from notes, and has no main audio input: what
+    /// comes into it goes on with its sound on top.
+    fn is_instrument(&self) -> bool {
+        false
     }
 }
 
@@ -498,6 +507,9 @@ pub struct Engine {
     returned_processors: Vec<Box<dyn Processor>>,
     /// The effects on insert buses, by bus id (a bus without any is not here).
     chains: std::collections::BTreeMap<u32, chains::BusEffects>,
+    /// Effects still on their way to their new bus on the audio side, by bus
+    /// id and key.
+    arriving: std::collections::BTreeSet<(u32, u32)>,
     /// Plugin trouble the user should know about, by bus id and effect key.
     plugin_notices: std::collections::BTreeMap<(u32, u32), String>,
     /// Scenes and the running morph.
@@ -545,10 +557,8 @@ pub struct Engine {
     /// The drain generation of each rack: a `RackDrained` for an older one is
     /// stale (the rack was recalled back and out again since).
     rack_drains: std::collections::BTreeMap<u32, u64>,
-    /// Held notes, by (device, channel 1-16, note): the buses that received
-    /// the note-on. A note-off goes to them even after a scene recall moved
-    /// new notes elsewhere (patch persist).
-    held_notes: std::collections::HashMap<(String, u8, u8), Vec<u32>>,
+    /// Which notes each bus plays, and what is held.
+    notes: notes::Notes,
     /// Clip pads, what plays, ducking and MIDI learn (see [`crate::soundboard`]).
     soundboard: crate::soundboard::Soundboard,
 }
@@ -594,6 +604,7 @@ impl Engine {
             soft_outputs: Vec::with_capacity(MAX_SLOTS),
             strict: Vec::with_capacity(MAX_SLOTS),
             buses: Vec::with_capacity(MAX_BUSES),
+            moving: Vec::with_capacity(crate::audio::MAX_MOVING),
             taps: Vec::with_capacity(tap::MAX_TAPS),
             soundboard: crate::soundboard::SoundboardAudio::new(
                 sound_first as usize,
@@ -644,6 +655,7 @@ impl Engine {
             plan_dirty: false,
             returned_processors: Vec::new(),
             chains: std::collections::BTreeMap::new(),
+            arriving: std::collections::BTreeSet::new(),
             plugin_notices: std::collections::BTreeMap::new(),
             edits_held: std::collections::BTreeMap::new(),
             scenes: scenes::Scenes::default(),
@@ -670,7 +682,7 @@ impl Engine {
             tail: confluence_api::TailState::default(),
             racks: std::collections::BTreeMap::new(),
             rack_drains: std::collections::BTreeMap::new(),
-            held_notes: std::collections::HashMap::new(),
+            notes: notes::Notes::default(),
             soundboard,
         };
         (engine, audio)
@@ -1175,6 +1187,7 @@ impl Engine {
             self.plan_dirty = true;
             self.forget_chain(id);
             self.forget_rack(id);
+            self.notes.forget_bus(id);
             // Pads that sent to it forget it: its send column is gone, and a
             // compacted journal must not bring a phantom route back.
             self.soundboard.clear_send(column);
@@ -1211,6 +1224,7 @@ impl Engine {
             self.plan_dirty = false;
         }
         self.plan.tick();
+        self.send_owed();
         let now = std::time::Instant::now();
         self.advance_morph(now);
         self.advance_actions(now);
@@ -1340,7 +1354,12 @@ impl Engine {
                 Returned::Output(entry) => drop(entry),
                 Returned::Strict(entry) => drop(entry),
                 Returned::Bus(mut entry) => self.returned_processors.extend(entry.chain.take_processors()),
-                Returned::Effect(e) => self.returned_processors.extend(e.processor),
+                Returned::Effect(e) => {
+                    if let Some(place) = e.bound_for {
+                        self.arriving.remove(&place);
+                    }
+                    self.returned_processors.extend(e.processor);
+                }
                 Returned::MeterRanges(r) => drop(r),
                 Returned::Tap(t) => drop(t),
                 Returned::Delays(d) => drop(d),
@@ -1758,6 +1777,7 @@ impl Engine {
                 Response::Ok
             }
             Command::SetTail { .. } => self.rack_command(cmd),
+            Command::SetNoteInput { .. } | Command::Panic => self.note_command(cmd),
             Command::LoadSoundClip { .. } | Command::PutSoundPad { .. } | Command::EditSoundPad { .. } => {
                 self.handle_decoded(cmd, None)
             }
@@ -1785,6 +1805,7 @@ impl Engine {
                 Ok(()) => {
                     // One thing learns at a time.
                     self.midi.stop_learning();
+                    self.cancel_trigger_learn();
                     Response::Ok
                 }
                 Err(e) => Response::Error(e.to_string()),
@@ -1832,6 +1853,7 @@ impl Engine {
             | Command::SetRecallSafe { .. }
             | Command::ListScenes => self.scene_command(cmd),
             Command::PutActionList { .. }
+            | Command::LearnTrigger { .. }
             | Command::DeleteActionList { .. }
             | Command::PutSetlist { .. }
             | Command::SetSongPart { .. }
@@ -1860,9 +1882,11 @@ impl Engine {
             | Command::SaveChainPreset { .. }
             | Command::LoadChainPreset { .. }
             | Command::DeleteChainPreset { .. } => self.chain_command(cmd),
-            Command::SpliceEffect { .. } | Command::HealBus { .. } | Command::CloneBus { .. } => {
-                self.patch_command(cmd)
-            }
+            Command::SpliceEffect { .. }
+            | Command::HealBus { .. }
+            | Command::CloneBus { .. }
+            | Command::ExtractEffect { .. }
+            | Command::MoveEffectTo { .. } => self.patch_command(cmd),
             Command::AddBus { ref name, channels, first_input, first_output } => {
                 let spec = BusSpec { name: name.clone(), channels, first_input, first_output };
                 match self.add_bus(&spec) {
@@ -2044,6 +2068,8 @@ mod tests {
 
     mod chains;
     mod macros;
+    mod notes;
+    mod transfer;
 
     fn small() -> (Engine, AudioEngine) {
         let mut cfg = EngineConfig::new(48_000.0, 64);
@@ -4960,9 +4986,9 @@ mod tests {
         let b = e.add_bus_with(&bus_at("A", 1, 8), Some(Box::new(NoteSink { notes }))).unwrap();
         route(&mut e, 0, 8);
         e.midi_event(&crate::midi::MidiEvent { device: "Keys".into(), bytes: vec![0x90, 60, 100] });
-        assert_eq!(e.held_notes.len(), 1);
+        assert_eq!(e.notes.held.len(), 1);
         e.remove_slot(b).unwrap();
-        assert!(e.held_notes.is_empty(), "nothing can release a note on a rack that is gone");
+        assert!(e.notes.held.is_empty(), "nothing can release a note on a rack that is gone");
     }
 
     #[test]
@@ -4976,6 +5002,6 @@ mod tests {
             let bytes = vec![0x90, (i % 128) as u8, 100];
             e.midi_event(&crate::midi::MidiEvent { device, bytes });
         }
-        assert!(e.held_notes.len() <= 4096, "capped: {}", e.held_notes.len());
+        assert!(e.notes.held.len() <= 4096, "capped: {}", e.notes.held.len());
     }
 }
