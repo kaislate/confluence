@@ -297,6 +297,23 @@ fn load(
     })
 }
 
+/// A Windows device that is not there now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Missing {
+    pub pos: PosId,
+    kind: DeviceKind,
+    name: String,
+    endpoint_id: Option<String>,
+}
+
+impl Missing {
+    /// Whether it is there again. Asks Windows: call it without the engine lock.
+    pub fn is_back(&self) -> bool {
+        let direction = if self.kind == DeviceKind::WasapiCapture { Direction::Capture } else { Direction::Render };
+        find_saved_endpoint(direction, &self.name, self.endpoint_id.as_deref()).is_ok()
+    }
+}
+
 /// A device being added, between [`DeviceManager::begin_add`] and
 /// [`DeviceManager::finish_add`]. Its [`load`](Self::load) is the slow part:
 /// run it without holding the engine's lock.
@@ -1811,6 +1828,29 @@ impl DeviceManager {
         out
     }
 
+    /// The Windows devices that are offline though nobody switched them off.
+    pub fn missing_endpoints(&self) -> Vec<Missing> {
+        self.bound
+            .iter()
+            .filter(|b| b.handles.is_empty())
+            .filter(|b| {
+                matches!(
+                    b.binding.kind,
+                    DeviceKind::WasapiRender | DeviceKind::WasapiCapture | DeviceKind::WasapiLoopback
+                )
+            })
+            .filter_map(|b| {
+                let pos = b.pos.filter(|p| !self.off.contains(p) && !self.reserved.iter().any(|(_, _, r)| r == p))?;
+                Some(Missing {
+                    pos,
+                    kind: b.binding.kind,
+                    name: b.binding.name.clone(),
+                    endpoint_id: b.binding.endpoint_id.clone(),
+                })
+            })
+            .collect()
+    }
+
     /// Adds each open device's own health (loss, faults, driver requests) to
     /// the engine's `Health` response for that device's slots.
     pub fn annotate(&self, resp: &mut Response) {
@@ -3028,6 +3068,41 @@ mod tests {
             DeviceManager::new(Some(path)).with_net(NetCtx::new(host, Box::new(FakeDiscovery::default())));
         assert!(devices.restore_paired().is_empty());
         assert_eq!(devices.net_host().unwrap().paired_peers(), [PairedPeer { key, addr }]);
+    }
+
+    #[test]
+    fn a_missing_windows_device_is_looked_for_until_it_is_switched_off() {
+        let (mut engine, _audio) = Engine::new(EngineConfig::new(48_000.0, 256));
+        let mut devices = DeviceManager::new(None);
+        let pos: PosId = "win-out:3".parse().unwrap();
+        for (i, (kind, name, pos)) in [
+            (DeviceKind::WasapiRender, "No such speakers", Some(pos)),
+            // Apps are followed by themselves.
+            (DeviceKind::AppCapture, "no-such-app.exe", Some("app:1".parse().unwrap())),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let b = Binding {
+                kind,
+                name: name.into(),
+                first_input: 0,
+                inputs: 0,
+                first_output: 2 * i as u32,
+                outputs: 2,
+                rate: None,
+                endpoint_id: Some("{gone}".into()),
+            };
+            let mut parked = DeviceManager::park_offline(&mut engine, b).unwrap();
+            parked.pos = pos;
+            devices.bound.push(parked);
+        }
+        let missing = devices.missing_endpoints();
+        assert_eq!(missing.iter().map(|m| m.pos).collect::<Vec<_>>(), [pos]);
+        assert!(!missing[0].is_back());
+        // Switched off by hand it stays off.
+        devices.set_enabled(&mut engine, pos, false).unwrap();
+        assert!(devices.missing_endpoints().is_empty());
     }
 
     #[test]

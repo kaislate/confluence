@@ -105,6 +105,8 @@ pub struct Glass<'a> {
     pub glow: f32,
     pub pulse: &'a Pulse,
     pub curves: &'a mut Curves,
+    /// Too small for lettering: the picture only.
+    pub plain: bool,
 }
 
 /// `hz` along a 20 Hz to 20 kHz scale, 0..1.
@@ -186,11 +188,17 @@ impl Glass<'_> {
 
     /// A small caption in the plate's own lettering.
     pub fn small(&self, at: Pos2, align: Align2, text: &str, color: Color32) -> Rect {
+        if self.plain {
+            return Rect::from_min_size(at, Vec2::ZERO);
+        }
         self.p.text(at, align, text, paint::font(self.p.ctx(), "label-bold", 9.5), color)
     }
 
     /// Text in the display's pixel face.
     pub fn text(&self, at: Pos2, align: Align2, text: &str, size: f32, color: Color32) -> Rect {
+        if self.plain {
+            return Rect::from_min_size(at, Vec2::ZERO);
+        }
         let f = paint::font(self.p.ctx(), "oled", size);
         let at = at.round();
         for d in [Vec2::new(-1.0, 0.0), Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0)] {
@@ -201,6 +209,9 @@ impl Glass<'_> {
 
     /// Text on a dark patch, for where the picture runs under it.
     pub fn patch(&self, at: Pos2, align: Align2, text: &str, size: f32, color: Color32) -> Rect {
+        if self.plain {
+            return Rect::from_min_size(at, Vec2::ZERO);
+        }
         let f = paint::font(self.p.ctx(), "oled", size);
         let g = self.p.layout_no_wrap(text.to_string(), f, color);
         let under = align.anchor_size(at.round(), g.size()).expand2(Vec2::new(6.0, 1.0));

@@ -832,7 +832,7 @@ impl Engine {
         }
     }
 
-    fn make_builtin(&self, bus: &BusRef, name: &str) -> Result<PluginParts, String> {
+    pub(super) fn make_builtin(&self, bus: &BusRef, name: &str) -> Result<PluginParts, String> {
         let bus = self.resolve_bus(bus).map_err(|e| e.to_string())?;
         let channels = self.bus_place(bus).map_or(0, |(_, n)| n as usize);
         load_builtin(name, self.cfg.sample_rate, self.cfg.block, channels)

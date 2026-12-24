@@ -723,6 +723,9 @@ impl ConfluenceApp {
             }
         }
         if let Edit::Fx(c) = edit {
+            if let (Command::SpliceEffect { .. } | Command::CloneBus { .. }, Some(id)) = (c, ids.first()) {
+                self.selection = Selection::Slot(*id);
+            }
             let said = match c {
                 Command::SaveEffectPreset { name, .. } => Some(format!("Saved preset {name}")),
                 Command::SaveChainPreset { name, .. } => Some(format!("Saved rack preset {name}")),
@@ -1745,21 +1748,43 @@ impl ConfluenceApp {
                 // Levels from an engine that has gone quiet are old: nothing
                 // may seem to flow.
                 let heard = editable && view.last_event.is_some_and(|t| t.elapsed() < QUIET);
+                let shown = self.pending.shown(&state.points);
+                let pads = if self.soundboard_open { &state.soundboard.pads[..] } else { &[] };
+                let of = |p: &confluence_api::SoundPad| p.shortcut.as_deref().and_then(crate::soundboard::shortcut_key);
+                let taken: Vec<Key> = pads.iter().filter_map(of).collect();
                 let views = crate::flow::Views {
                     state,
+                    points: &shown,
                     health: &view.health,
                     meters: view.meters.as_ref().filter(|_| heard),
+                    effect_levels: if heard { &view.effect_levels } else { &[] },
+                    pending: &self.param_pending,
+                    fx_pending: &self.fx_pending,
                     palette: &palette,
                     selection,
+                    editable,
+                    patching: view.capabilities.contains(&Capability::Patching),
+                    builtins: view.capabilities.contains(&Capability::BuiltinEffects),
+                    places: &self.prefs.layout.flow,
+                    taken: &taken,
+                    silent: self.palette.is_some(),
                 };
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect()));
-                crate::flow::show(&mut child, &views, &skin, &mut self.flow_state, &mut self.motion, editable)
+                crate::flow::show(&mut child, &views, &skin, &mut self.flow_state, &mut self.motion)
             })
             .inner;
         for a in actions {
             match a {
                 crate::flow::FlowAction::Edit(e) => self.send(e),
+                crate::flow::FlowAction::Together { label, edits } => self.send_together(label, edits),
                 crate::flow::FlowAction::Select(s) => self.selection = s,
+                crate::flow::FlowAction::Rack(bus) => {
+                    self.selection = Selection::Slot(bus);
+                    self.rack_state.bus = Some(bus);
+                    self.screen = Screen::Rack;
+                }
+                crate::flow::FlowAction::Devices => self.screen = Screen::Devices,
+                crate::flow::FlowAction::Places(p) => self.prefs.layout.flow = p,
             }
         }
     }
