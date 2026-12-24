@@ -146,6 +146,8 @@ fn the_desk_in_pictures() {
     let mut pad = state.soundboard.pads[0].clone();
     pad.mode = confluence_api::PlayMode::Loop;
     let _ = c.call(Command::EditSoundPad { pad: Box::new(pad.clone()) });
+    // Playing a looped pad that still sounds stops it: let the first play end.
+    std::thread::sleep(std::time::Duration::from_secs(2));
     let _ = c.call(Command::PlaySoundClip { id: pad.id });
     for (finish, tag) in [
         (Finish::Graphite, "graphite"),
