@@ -13,6 +13,7 @@ use eframe::egui::{
 
 use super::plan::{Kind, Size, KEY_H, LABEL_H};
 use super::{plan, travel, Change};
+use crate::gear::lit::{self, Batch, Material};
 use crate::gear::motion::{Motion, SETTLE};
 use crate::gear::paint::{self, KnobLook};
 use crate::gear::skins::{self, Finish, GearSkin};
@@ -286,8 +287,25 @@ impl Desk<'_> {
             grabbed: resp.dragged(),
             notches: travel::notches(p),
         };
+        let t = paint::touch(ui.ctx(), &resp);
         if ui.is_rect_visible(cell) {
+            let near = t.hover.max(if resp.dragged() { 1.0 } else { 0.0 });
+            if near > 0.01 {
+                // The ring of light comes up under the pointer.
+                let mut b = Batch::new();
+                let ring = Rect::from_center_size(c, Vec2::splat(arc_r * 1.8));
+                b.glow(ring, arc_r, arc_r * 0.95, look.arc, 0.55 * near);
+                b.paint(ui.painter());
+                lit::light(ui.ctx(), c, 60.0, look.arc, 0.18 * near, arc_r * 4.0);
+            }
             paint::knob_face(ui.painter(), face, &look, self.skin);
+            if near > 0.01 {
+                let (from, to) = (look.from.min(at), look.from.max(at));
+                let r = if lit::on(ui.ctx()) { cap_r * 1.42 } else { arc_r };
+                let hot = paint::mix(look.arc, Color32::WHITE, 0.45);
+                paint::arc(ui.painter(), c, r, from, to, Stroke::new(3.2, paint::alpha(hot, near)));
+                paint::arc(ui.painter(), c, r, 0.0, 1.0, Stroke::new(1.4, paint::alpha(look.arc, 0.45 * near)));
+            }
             if resp.has_focus() {
                 let ring = Stroke::new(1.5, on_plate(self.skin.accent, self.skin));
                 ui.painter().circle_stroke(c, cap_r + 2.5, ring);
@@ -306,15 +324,16 @@ impl Desk<'_> {
             let side = arc_r * 0.82 + 3.0;
             self.mark(ui, c + Vec2::new(-side, -side), c + Vec2::new(side, -side), marks);
         }
-        let y = c.y + arc_r * 0.78 + 9.0;
+        let y = c.y + arc_r * 0.78 + if lit::on(ui.ctx()) { 11.0 } else { 9.0 };
         self.label(ui, cell, y, label);
         let value = Rect::from_min_max(Pos2::new(cell.left(), y + 7.0), Pos2::new(cell.right(), y + 22.0));
-        self.figure(ui, value, p, spec);
+        self.figure(ui, value, p, spec, t.hover);
         resp
     }
 
-    /// The value as text: click it to type another.
-    fn figure(&mut self, ui: &mut Ui, r: Rect, p: &ParamState, spec: Option<&ParamSpec>) {
+    /// The value as text: click it to type another. `near`: how close the
+    /// pointer is to its knob; the figure stands out for it.
+    fn figure(&mut self, ui: &mut Ui, r: Rect, p: &ParamState, spec: Option<&ParamSpec>, near: f32) {
         if self.hands.typing.as_ref().is_some_and(|t| t.0 == p.id) {
             self.typed(ui, r, p, spec);
             return;
@@ -335,9 +354,19 @@ impl Desk<'_> {
                 paint::alpha(self.skin.ink, 0.10),
             );
         }
-        let f = paint::font(ui.ctx(), "label-bold", 11.5);
-        let ink = self.skin.text(self.skin.ink, 1.0);
-        paint::truncated(ui.painter(), r.center(), Align2::CENTER_CENTER, &p.text, f, ink, r.width() - 2.0);
+        // In half points, so that growing makes few sizes of glyphs.
+        let f = paint::font(ui.ctx(), "label-bold", 11.5 + (near * 5.0).round() * 0.5);
+        let ink = paint::mix(self.skin.text(self.skin.ink, 1.0), on_plate(self.accent, self.skin), near * 0.8);
+        if near > 0.01 && lit::on(ui.ctx()) {
+            let g = ui.painter().layout_no_wrap(p.text.clone(), f.clone(), ink);
+            let w = (g.size().x + 14.0).min(r.width() + 8.0);
+            let tag = Rect::from_center_size(r.center(), Vec2::new(w, 17.0));
+            let mut b = Batch::new();
+            let dark = if self.skin.light() { self.skin.p1 } else { Color32::from_rgb(0x08, 0x09, 0x0e) };
+            b.fade(near).pane(tag, 6.0, dark, 0.95, self.accent, 0.30, 0.0);
+            b.paint(ui.painter());
+        }
+        paint::truncated(ui.painter(), r.center(), Align2::CENTER_CENTER, &p.text, f, ink, r.width() + 4.0);
     }
 
     fn typed(&mut self, ui: &mut Ui, r: Rect, p: &ParamState, spec: Option<&ParamSpec>) {
@@ -399,8 +428,24 @@ impl Desk<'_> {
             let key = r.shrink2(Vec2::new(2.0, 1.0));
             let glow = self.motion.phosphor(self.id(p, "lit").with(i), if on { 1.0 } else { 0.0 }, 0.09);
             let s = self.skin;
-            let face = if resp.hovered() { s.p1 } else { paint::mix(s.p1, s.p2, 0.6) };
             let painter = ui.painter();
+            let f = paint::font(ui.ctx(), "label-bold", 11.0);
+            if lit::on(ui.ctx()) {
+                let near = paint::touch(ui.ctx(), &resp).hover;
+                let mut b = Batch::new();
+                let body = paint::mix(paint::mix(s.p1, s.p2, 0.7), lit, 0.12 * near);
+                b.pane(key, 4.0, body, 0.95, lit, 0.6 * near, near);
+                if glow > 0.01 {
+                    let deep = Material::plastic(paint::mix(lit, Color32::BLACK, 0.50));
+                    b.fade(glow).lamp(key, 4.0, 2.0, 1.6, deep, lit, 0.30 + 0.2 * near, 1.0);
+                    b.glow(key, 4.0, 9.0, lit, 0.35);
+                }
+                b.paint(painter);
+                let ink = paint::mix(s.text(s.ink, 0.62 + 0.38 * near), Color32::WHITE, glow);
+                paint::truncated(painter, key.center(), Align2::CENTER_CENTER, name, f, ink, key.width() - 6.0);
+                continue;
+            }
+            let face = if resp.hovered() { s.p1 } else { paint::mix(s.p1, s.p2, 0.6) };
             painter.rect_filled(key, CornerRadius::same(4), paint::mix(face, s.p3, 0.55 * glow));
             let edge = [key.left_top() + Vec2::new(4.0, 0.5), key.right_top() + Vec2::new(-4.0, 0.5)];
             painter.line_segment(edge, Stroke::new(1.0, Color32::from_white_alpha((20.0 + 90.0 * s.hl) as u8)));
@@ -410,7 +455,6 @@ impl Desk<'_> {
                 painter.rect_filled(lamp.expand(2.5), CornerRadius::same(4), paint::alpha(lit, 0.25 * glow));
                 painter.rect_filled(lamp, CornerRadius::same(2), paint::alpha(lit, glow));
             }
-            let f = paint::font(ui.ctx(), "label-bold", 11.0);
             let ink = s.text(s.ink, if on { 1.0 } else { 0.62 });
             let at = Pos2::new(key.left() + 16.0, key.center().y);
             paint::truncated(painter, at, Align2::LEFT_CENTER, name, f, ink, key.right() - at.x - 3.0);
@@ -440,6 +484,18 @@ impl Desk<'_> {
         paint::tray(painter, r, s);
         let down = if resp.is_pointer_button_down_on() || on { 1.0 } else { 0.0 };
         let key = r.shrink(3.0).translate(Vec2::new(0.0, down));
+        let lit = lit::on(ui.ctx());
+        if lit {
+            let mut b = Batch::new();
+            paint::glass_key(&mut b, key, 7.0, s, paint::touch(ui.ctx(), &resp), None);
+            if glow > 0.01 {
+                b.fade(glow).lamp(key, 7.0, 4.0, 2.6, Material::plastic(self.accent), self.accent, 0.30, 1.0);
+                b.glow(key, 7.0, 13.0, self.accent, 0.35).glass(key, 7.0, 0.8);
+            }
+            b.paint(painter);
+            lit::light(ui.ctx(), key.center(), 20.0, self.accent, 0.4 * glow, 100.0);
+        }
+        let painter = if lit { &painter.with_clip_rect(Rect::NOTHING) } else { painter };
         paint::rounded_shade(painter, key, 6.0, |q, _, _| {
             let k = ((q.y - key.top()) / key.height()).clamp(0.0, 1.0);
             let plain = paint::mix(paint::mix(s.p1, Color32::WHITE, 0.10 * s.hl), s.p3, k);
@@ -451,6 +507,7 @@ impl Desk<'_> {
             Stroke::new(1.0, Color32::from_black_alpha(70)),
             StrokeKind::Inside,
         );
+        let painter = ui.painter();
         let ink = if on { skins::ink_on(self.accent) } else { s.text(s.ink, 0.6) };
         let f = paint::font(ui.ctx(), "label-bold", 11.0);
         painter.text(key.center(), Align2::CENTER_CENTER, if on { "ON" } else { "OFF" }, f, ink);

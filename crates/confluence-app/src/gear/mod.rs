@@ -58,10 +58,8 @@ pub fn skin(ctx: &egui::Context) -> GearSkin {
     ctx.data(|d| d.get_temp(skin_id())).unwrap_or_else(|| GearSkin::preset(skins::Finish::Graphite))
 }
 
-/// egui's own widgets (text fields, sliders, menus, the Scripts window) take
-/// the finish's ground and ink, so nothing on screen is stock grey.
-pub fn apply_visuals(ctx: &egui::Context, s: &GearSkin) {
-    ctx.data_mut(|d| d.insert_temp(skin_id(), *s));
+/// The visuals of egui's own widgets in the finish `s`.
+pub fn visuals(s: &GearSkin) -> egui::Visuals {
     let light = s.light();
     let mut v = if light { egui::Visuals::light() } else { egui::Visuals::dark() };
     v.override_text_color = Some(s.ground_ink);
@@ -120,6 +118,13 @@ pub fn apply_visuals(ctx: &egui::Context, s: &GearSkin) {
         color: Color32::from_black_alpha((s.sh * 255.0) as u8),
     };
     v.popup_shadow = v.window_shadow;
+    v
+}
+
+/// egui's own widgets (text fields, sliders, menus, the Scripts window) take
+/// the finish's ground and ink, so nothing on screen is stock grey.
+pub fn apply_visuals(ctx: &egui::Context, s: &GearSkin) {
+    let (light, v) = (s.light(), visuals(s));
     let theme = if light { egui::Theme::Light } else { egui::Theme::Dark };
     ctx.set_theme(if light { egui::ThemePreference::Light } else { egui::ThemePreference::Dark });
     ctx.set_visuals_of(theme, v);

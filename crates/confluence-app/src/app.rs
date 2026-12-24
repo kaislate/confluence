@@ -1636,10 +1636,11 @@ impl ConfluenceApp {
         let Some(state) = view.state.as_ref().filter(|_| known) else { return };
         // Fewer wait than were told of: the next one is news again.
         self.library_told = self.library_told.min(state.library.undecided);
-        if self.screen != Screen::Library {
-            return;
+        match self.screen {
+            Screen::Library => self.library_told = state.library.undecided,
+            Screen::Rack => {}
+            _ => return,
         }
-        self.library_told = state.library.undecided;
         match self.library.wants(state.library.revision, now) {
             Ok(()) => self.worker.send(Edit::Library(Command::GetLibrary)),
             Err(Some(wait)) => ctx.request_repaint_after(wait),
@@ -1678,6 +1679,7 @@ impl ConfluenceApp {
                 self.rack_state.bus = Some(id);
             }
         }
+        let mut told = Vec::new();
         let actions = egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
@@ -1702,9 +1704,21 @@ impl ConfluenceApp {
                     editable: matches!(self.view.conn, ConnState::Live),
                 };
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect()));
-                crate::rack_screen::show(&mut child, &views, &skin, &mut self.rack_state, &mut self.motion)
+                let known = view.capabilities.contains(&Capability::PluginLibrary);
+                let mut stock =
+                    crate::rack_screen::stock::Stock::new(&mut self.prefs.rack, self.library.library(), known);
+                let (rack, lib) = (&mut self.rack_state, &mut stock);
+                let actions = crate::rack_screen::show(&mut child, &views, &skin, rack, lib, &mut self.motion);
+                told = stock.commands;
+                actions
             })
             .inner;
+        for c in told {
+            if let Command::StarPlugins { paths, on } = &c {
+                self.library.starred(paths, *on);
+            }
+            self.send(Edit::Library(c));
+        }
         for a in actions {
             match a {
                 crate::rack_screen::RackAction::Edit(e) => self.send(e),

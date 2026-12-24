@@ -31,6 +31,8 @@ pub struct ViewPrefs {
     /// Global hotkeys, each chord once.
     #[serde(deserialize_with = "crate::hotkeys::lenient")]
     pub hotkeys: Vec<crate::hotkeys::Binding>,
+    /// The rack gallery's favourites and what was used.
+    pub rack: crate::rack_screen::stock::LocalLibrary,
     /// Surfaces are lit on the GPU ("Full"), or plain ("Simple").
     pub lighting: bool,
     /// Sections of the inspector folded or unfolded by hand, by title.
@@ -48,6 +50,7 @@ impl Default for ViewPrefs {
             layout: LayoutPrefs::default(),
             close_to_tray: false,
             hotkeys: Vec::new(),
+            rack: Default::default(),
             lighting: true,
             sections: BTreeMap::new(),
         }
@@ -144,6 +147,8 @@ mod tests {
         p.only_custom_names = true;
         p.bridge.hidden_devices.insert("pos:asio:1".into());
         p.bridge.pinned = true;
+        p.rack.favourites.insert("tuner".into());
+        p.rack.recents.push("limiter".into());
         let text = p.to_storage();
         assert_eq!(ViewPrefs::from_storage(Some(&text)), p);
         assert_eq!(ViewPrefs::from_storage(None), ViewPrefs::default());

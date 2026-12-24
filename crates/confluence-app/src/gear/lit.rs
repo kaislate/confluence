@@ -584,6 +584,16 @@ pub fn begin(ctx: &egui::Context, sheen: f32) {
     }
 }
 
+/// Puts out what shines so far in this frame but the pointer's own light:
+/// for something that covers it.
+pub fn douse(ctx: &egui::Context) {
+    if let Some(f) = frame(ctx) {
+        if let Ok(mut all) = f.lights.lock() {
+            all.truncate(usize::from(f.pointer.is_some()));
+        }
+    }
+}
+
 fn frame(ctx: &egui::Context) -> Option<Arc<Frame>> {
     let id = frame_id(ctx);
     if let Some(f) = ctx.data(|d| d.get_temp::<Arc<Frame>>(id)) {
