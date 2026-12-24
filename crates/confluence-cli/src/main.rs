@@ -1602,6 +1602,7 @@ v7  slot #3 removed"
             bus_controls: Vec::new(),
             control_bindings: Vec::new(),
             control_learning: None,
+            library: Default::default(),
         };
         let text = render_midi(&st);
         assert!(text.contains("nanoKONTROL2"), "{text}");

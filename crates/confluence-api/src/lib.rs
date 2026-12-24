@@ -6,12 +6,14 @@ use std::io::{self, Read, Write};
 use serde::{Deserialize, Serialize};
 
 pub mod chain;
+pub mod library;
 pub mod macros;
 pub mod positions;
 mod state;
 pub mod taper;
 pub mod travel;
 pub use chain::*;
+pub use library::*;
 pub use macros::*;
 pub use positions::*;
 pub use state::diff;
@@ -65,6 +67,8 @@ pub enum Capability {
     Macros,
     /// Engines found on the LAN with their fingerprints, and VBAN streams.
     NetworkReach,
+    /// The plugin library: choosing which plugin files are scanned and offered.
+    PluginLibrary,
 }
 
 impl Capability {
@@ -89,6 +93,7 @@ impl Capability {
             Capability::EffectChains => 31,
             Capability::Macros => 32,
             Capability::NetworkReach => 32,
+            Capability::PluginLibrary => 32,
         }
     }
 }
@@ -136,6 +141,7 @@ pub fn shape(resp: Response, version: u16) -> Response {
             st.bus_controls.clear();
             st.control_bindings.clear();
             st.control_learning = None;
+            st.library = LibraryStatus::default();
             Response::Snapshot(st)
         }
         other => other,
@@ -732,6 +738,43 @@ pub enum Command {
     /// Lists the engines found on the LAN with their key fingerprints (not
     /// saved). Replies [`Response::FoundPeers`].
     ListFoundPeers,
+    /// Every plugin file on this PC and what was chosen for it. Replies
+    /// [`Response::Library`]. Like the other library commands, not journaled:
+    /// the library has files of its own.
+    GetLibrary,
+    /// Keeps, rests or sets back to undecided the named files, together. Files
+    /// that are not in the library are left out.
+    ChoosePlugins {
+        choices: Vec<(String, Keep)>,
+    },
+    /// Puts stars on plugin files, or takes them off.
+    StarPlugins {
+        paths: Vec<String>,
+        on: bool,
+    },
+    /// What becomes of plugins installed from now on.
+    SetNewPlugins {
+        policy: NewPlugins,
+    },
+    /// Makes shelf `name`, or replaces what is on it.
+    PutShelf {
+        name: String,
+        paths: Vec<String>,
+    },
+    DeleteShelf {
+        name: String,
+    },
+    /// Scans the named kept files again; none: looks at the plugin folders now.
+    RescanPlugins {
+        paths: Vec<String>,
+    },
+    /// Reads the music project files in `folders` (on this computer, and only
+    /// reads) to learn which plugins they use. Replaces what was learnt before.
+    LearnFromProjects {
+        folders: Vec<String>,
+    },
+    /// Stops reading project files; what was known before stays.
+    StopLearning,
 }
 
 /// Channels a scene recall leaves alone: their routes keep their values, and
@@ -1694,6 +1737,8 @@ pub enum Response {
     ChainPresets(Vec<ChainPresetInfo>),
     /// The reply to [`Command::ListFoundPeers`], sorted by name.
     FoundPeers(Vec<FoundPeer>),
+    /// The reply to [`Command::GetLibrary`].
+    Library(Box<Library>),
 }
 
 /// Live engine numbers: in snapshots and in every telemetry event.
@@ -2016,6 +2061,9 @@ pub struct State {
     /// What [`Command::LearnControl`] waits to bind.
     #[serde(default)]
     pub control_learning: Option<ControlTarget>,
+    /// The plugin library in short; `plugins` holds what is kept and scanned.
+    #[serde(default)]
+    pub library: LibraryStatus,
 }
 
 /// One difference between two published states.
@@ -2114,6 +2162,8 @@ pub enum Change {
     /// The controls bound to parameters, macros and bypass, and what waits to
     /// be bound.
     ControlBindingsChanged(Vec<ControlBinding>, Option<ControlTarget>),
+    /// The library changed, or its work moved on.
+    LibraryChanged(LibraryStatus),
 }
 
 impl Change {
@@ -2133,7 +2183,8 @@ impl Change {
             Change::BusControlsSet(..)
             | Change::BusControlsRemoved { .. }
             | Change::MacroMoved { .. }
-            | Change::ControlBindingsChanged(..) => 32,
+            | Change::ControlBindingsChanged(..)
+            | Change::LibraryChanged(..) => 32,
             // Every other change is in the oldest supported client's enum.
             _ => 13,
         }
@@ -2967,6 +3018,7 @@ mod tests {
             bus_controls: Vec::new(),
             control_bindings: Vec::new(),
             control_learning: None,
+            library: Default::default(),
         };
         let mut b = a.clone();
         b.rigs = vec![RigInfo { name: "Main".into(), bindings: 2, curves: 1, groups: 0 }];
@@ -3026,6 +3078,7 @@ mod tests {
             bus_controls: Vec::new(),
             control_bindings: Vec::new(),
             control_learning: None,
+            library: Default::default(),
         };
         let mut b = a.clone();
         let control = MidiControl { device: "Pad".into(), channel: 1, cc: 7 };
@@ -3563,5 +3616,96 @@ b", "", 0
             assert_eq!(shape(new.clone(), 32), new);
             assert_eq!(shape(new, 31), old, "one unknown name would fail the whole frame");
         }
+    }
+
+    #[test]
+    fn the_library_is_appended_and_kept_from_older_clients() {
+        let first = |b: Vec<u8>| b[0];
+        let last = first(postcard::to_allocvec(&Command::ListFoundPeers).unwrap());
+        let path = || "C:/VST3/Verb.vst3".to_string();
+        let all = [
+            Command::GetLibrary,
+            Command::ChoosePlugins { choices: vec![(path(), Keep::Resting)] },
+            Command::StarPlugins { paths: vec![path()], on: true },
+            Command::SetNewPlugins { policy: NewPlugins::KeepKnownMakers },
+            Command::PutShelf { name: "Vocals".into(), paths: vec![path()] },
+            Command::DeleteShelf { name: "Vocals".into() },
+            Command::RescanPlugins { paths: Vec::new() },
+            Command::LearnFromProjects { folders: vec!["C:/Music".into()] },
+            Command::StopLearning,
+        ];
+        for (i, c) in all.iter().enumerate() {
+            let b = postcard::to_allocvec(c).unwrap();
+            assert_eq!(b[0], last + 1 + i as u8, "appended in order: {c:?}");
+            assert_eq!(&postcard::from_bytes::<Command>(&b).unwrap(), c);
+            assert!(!c.is_mutation() && !c.fits_batch(), "the library is not in the journal: {c:?}");
+        }
+        let library = Library {
+            revision: 3,
+            chosen: true,
+            plugins: vec![LibraryPlugin {
+                path: path(),
+                kinds: vec!["Fx".into(), "Reverb".into()],
+                scan: FileScan::Failed("crashed".into()),
+                in_use: vec!["FX 1".into()],
+                ..Default::default()
+            }],
+            shelves: vec![LibraryShelf { name: "Vocals".into(), plugins: vec![0] }],
+            ..Default::default()
+        };
+        let reply = Response::Library(Box::new(library));
+        let b = postcard::to_allocvec(&reply).unwrap();
+        assert_eq!(b[0], first(postcard::to_allocvec(&Response::FoundPeers(Vec::new())).unwrap()) + 1);
+        assert_eq!(postcard::from_bytes::<Response>(&b).unwrap(), reply);
+
+        let work = LibraryWork { done: 12, total: 43, name: "Verb".into() };
+        let status = LibraryStatus { revision: 3, kept: 43, scanning: Some(work), ..Default::default() };
+        let change = Change::LibraryChanged(status);
+        let bindings = Change::ControlBindingsChanged(Vec::new(), None);
+        assert_eq!(
+            first(postcard::to_allocvec(&change).unwrap()),
+            first(postcard::to_allocvec(&bindings).unwrap()) + 1
+        );
+        let event = |changes| Response::Event(Event::Changed { version: 7, changes });
+        assert_eq!(shape(event(vec![change.clone()]), 31), event(Vec::new()));
+        assert_eq!(shape(event(vec![change.clone()]), 32), event(vec![change]));
+        assert_eq!(
+            first(postcard::to_allocvec(&Capability::PluginLibrary).unwrap()),
+            first(postcard::to_allocvec(&Capability::NetworkReach).unwrap()) + 1
+        );
+        assert_eq!(Capability::PluginLibrary.since(), 32);
+        // The numbers stored on disk by name, and sent by place.
+        assert_eq!([Keep::Kept, Keep::Resting, Keep::Undecided].map(|k| k as u8), [0, 1, 2]);
+    }
+
+    #[test]
+    fn a_shelfs_name_is_plain_and_short() {
+        assert_eq!(shelf_name("  Vocals "), Ok("Vocals".into()));
+        for bad in ["", "   ", "a\nb"] {
+            assert!(shelf_name(bad).is_err(), "{bad:?}");
+        }
+        assert!(shelf_name(&"x".repeat(MAX_SHELF_NAME + 1)).is_err());
+    }
+
+    #[test]
+    fn a_full_library_fits_a_frame() {
+        let plugin = LibraryPlugin {
+            path: format!("C:/Program Files/Common Files/VST3/{}.vst3", "x".repeat(60)),
+            name: "x".repeat(40),
+            maker: "y".repeat(30),
+            version: "1.2.3.4".into(),
+            folder: "z".repeat(30),
+            bytes: u64::MAX,
+            modified: 1 << 40,
+            kinds: vec!["Fx".into(), "Reverb".into(), "Delay".into()],
+            added: 1 << 40,
+            last_used: 1 << 40,
+            projects: 9999,
+            ..Default::default()
+        };
+        let library = Library { plugins: vec![plugin; MAX_LIBRARY], ..Default::default() };
+        let mut out = Vec::new();
+        write_frame(&mut out, &Response::Library(Box::new(library))).unwrap();
+        assert!(out.len() < MAX_FRAME_BYTES as usize, "{}", out.len());
     }
 }

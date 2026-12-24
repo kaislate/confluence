@@ -51,6 +51,10 @@ impl Publisher {
         self.version
     }
 
+    pub fn state(&self) -> &State {
+        &self.last
+    }
+
     /// The current state and a queue that receives every event after it
     /// (with meter frames if `meters`).
     pub fn subscribe(&mut self, meters: bool) -> (State, Receiver<Event>) {
@@ -145,6 +149,7 @@ pub fn published_state(
         bus_controls: Vec::new(),
         control_bindings: Vec::new(),
         control_learning: None,
+        library: Default::default(),
     }
 }
 
@@ -206,6 +211,7 @@ mod tests {
             bus_controls: Vec::new(),
             control_bindings: Vec::new(),
             control_learning: None,
+            library: Default::default(),
         }
     }
 
