@@ -28,7 +28,8 @@ Status: Milestone 0 in progress. Done so far:
 - click a cell to select it; Space or a double-click routes or unroutes it;
 - drag up or down (or use the wheel) on a route to change its gain, holding Shift for fine steps;
 - right-click a cell for mute, invert and remove;
-- a routed cell fills with the level passing through it;
+- a routed cell fills with the level passing through it, and light runs along the fibres from its input's port to its output's; pointing at a route shows its whole path, signal or not;
+- cells open as large as the window lets them; Ctrl and the wheel zooms;
 - drag from an empty cell (or hold Ctrl and drag from any), or hold Shift and click or use the arrows, to select a zone. Ctrl+C, Ctrl+X and Ctrl+V copy, cut and paste its routes, Space patches it one to one, and its menu has more patterns; each is one step to undo;
 - Ctrl+K finds anything by name and makes routes: type `mic to stream`, `mic to stream -6`, `mute mic to stream` or `remove mic to stream`;
 - Ctrl+Z takes back the last change (routes, effects, buses, names, scenes, a recall) and Ctrl+Y makes it again; opening and closing devices is not undone, and clears the list;
