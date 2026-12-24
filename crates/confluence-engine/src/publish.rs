@@ -348,7 +348,13 @@ mod tests {
     #[test]
     fn plugins_left_out_because_they_are_the_same_stay_published() {
         let mut p = Publisher::new(state(vec![]));
-        let plugin = PluginInfo { name: "Echo".into(), ..Default::default() };
+        let plugin = PluginInfo {
+            path: "Echo.clap".into(),
+            id: "echo".into(),
+            name: "Echo".into(),
+            vendor: String::new(),
+            version: String::new(),
+        };
         p.publish(State { plugins: vec![plugin.clone()], ..state(vec![]) });
         let (_, rx) = p.subscribe(false);
         assert_eq!(p.publish_same_plugins(state(vec![])), 1, "nothing changed");
