@@ -19,6 +19,7 @@ serde.workspace = true
 serde_json.workspace = true
 toml = "1"
 image = { version = "0.25", default-features = false, features = ["png"] }
+rfd = { version = "0.18", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [

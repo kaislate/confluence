@@ -9,7 +9,9 @@ Status: Milestone 0 in progress. Done so far:
 - ASIO (several drivers in one process), WASAPI and per-application capture;
 - VASIO, a virtual ASIO driver that connects DAWs to the engine;
 - VAIO, a virtual Windows playback device whose audio goes to the engine (test-signed for now);
-- a desktop window (matrix, devices, clock health), with skins.
+- a desktop window (matrix, devices, signal flow, pairing, settings), with four finishes;
+- insert buses that host CLAP and VST3 plugins and built-in effects, with delay compensation;
+- scenes, MIDI control, Luau scripts, a soundboard, and encrypted network audio between paired engines.
 
 ## Build and test
 
@@ -23,13 +25,12 @@ Status: Milestone 0 in progress. Done so far:
     cargo run -p confluence-app --bin confluence
 
 `confluence.exe` shows the matrix of a running engine:
-- click a cell to route or unroute it;
+- click a cell to select it; Space or a double-click routes or unroutes it;
 - drag up or down (or use the wheel) on a route to change its gain, holding Shift for fine steps;
-- double-click a cell for a plain 0 dB route;
 - right-click a cell for mute, invert and remove.
-- with a cell selected: arrows move, Space routes or unroutes, `+`/`-` change gain by 1 dB (hold Alt for 0.1 dB), `M` mutes, `I` inverts, Delete removes.
+- with a cell selected: arrows move, `+`/`-` change gain by 1 dB (hold Alt for 0.1 dB), `M` mutes, `I` inverts, Delete removes.
 
-Click a slot's header to see its clock health. **Devices…** adds devices. If no engine is running, **Start engine** starts the one next to the window's executable. Closing the window never stops the audio.
+Click a slot's header to see its clock health. The **Devices** screen fills and switches devices, **Flow** draws the whole signal path and lists problems, and **Tools** opens the soundboard, actions and scripts. Ctrl+1 to Ctrl+5 switch screens. **Settings > Engine** sets the internal clock's sample rate and buffer; they apply when the engine restarts. If no engine is running, **Start engine** starts the one next to the window's executable. Closing the window never stops the audio.
 
 `--skin <folder>` loads a skin: a `skin.toml` (colours, slot colours, sizes) plus PNG images for the background, panels, cells and slot bands. Anything a skin leaves out uses the built-in look, and problems show as warnings rather than errors.
 
@@ -88,11 +89,11 @@ The client connects to the `name` in the reply, sets the stream's `client_active
 
 ### Network audio
 
-Engines on this machine can stream to each other out of the box (`net-out` / `net-in` devices, and `peers` lists what is found). Listening is bound to `127.0.0.1` by default. To reach another machine, start the engine with `--net-bind 0.0.0.0`: traffic is unauthenticated and unencrypted until pairing lands, so do that only on a network you trust.
+Engines on this machine can stream to each other out of the box (`net-out` / `net-in` devices, and `peers` lists what is found). Listening is bound to `127.0.0.1` by default. To reach another computer, turn on **Settings > Engine > Reach other computers** and restart the engine (or start it with `--net-bind 0.0.0.0`), on both. Then pair the two on the **Pairing** screen: audio between paired engines is encrypted. A stream added by address to an engine that is not paired is neither encrypted nor authenticated, so use those only on a network you trust.
 
 ## VASIO (virtual ASIO for DAWs)
 
-`confluence_vasio.dll` gives DAWs eight ASIO drivers, "Confluence VASIO 1" to "8". Register it once from an **administrator** terminal (`regsvr32 /u` removes it):
+`confluence_vasio.dll` gives DAWs eight ASIO drivers, "Confluence VASIO A" to "H" (1 to 8 on the command line). Register it once from an **administrator** terminal (`regsvr32 /u` removes it):
 
     cargo build --release -p confluence-vasio
     regsvr32 "<full path>\confluence_vasio.dll"

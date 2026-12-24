@@ -271,7 +271,7 @@ enter the right COM apartment - all of that lives in `confluence-rt`
 index, and the journal still replays records written by older engines
 (`crates/confluence-api/src/lib.rs:14-22, 149-150`). New commands go at the end of the enum.
 
-`API_VERSION` is 28 and `MIN_API_VERSION` is 13. The pipe serves any client in that window and
+`API_VERSION` is 29 and `MIN_API_VERSION` is 13. The pipe serves any client in that window and
 replies at the client's own version; `shape` trims a reply to what an older client can decode
 (`crates/confluence-api/src/lib.rs:73-95`). A `Capability` is only sent to a client whose version
 introduced it, and `Capability::since` is exhaustive on purpose so a new one must say when it
@@ -401,7 +401,7 @@ before anything else (`.github/workflows/ci.yml:14`).
    `crates/confluence-app/src/lib.rs:5-39`.
 2. Add the variant to `Screen` (`crates/confluence-app/src/app.rs:209-217`), the match in the
    central panel (`:599-610`), the rail's screen list (`crates/confluence-app/src/shell.rs:237-241`),
-   and a Ctrl+number shortcut if it deserves one (`app.rs:630-660`).
+   and a Ctrl+number shortcut if it deserves one (`shell::TABS` sets both).
 3. Per-screen state is a field on `ConfluenceApp` (`app.rs:252-255`) or a small state struct in the
    screen's own module (as `devices_screen`, `flow` and `pairing_screen` do).
 4. The screen reads the live `StoreView` copy and sends edits through a worker thread - the window

@@ -62,28 +62,43 @@ pub fn show(ui: &mut egui::Ui, state: &State, f: &mut MonitorUi, editable: bool)
     let devices: BTreeSet<String> = entries.iter().map(|e| e.device.clone()).collect();
     let channels: BTreeSet<u8> = entries.iter().map(|e| e.channel).filter(|c| *c > 0).collect();
     let mut toggle_pause = false;
-    ui.horizontal_wrapped(|ui| {
-        let all = "All devices";
-        ComboBox::from_id_salt("monitor-device").selected_text(f.device.as_deref().unwrap_or(all)).show_ui(ui, |ui| {
-            ui.selectable_value(&mut f.device, None, all);
-            for d in devices {
-                ui.selectable_value(&mut f.device, Some(d.clone()), d);
-            }
+    // The device on a row of its own (its name is long), channel and type
+    // sharing the next. A combo box neither wraps nor gives way, so each is
+    // given its width and shortens its text to it.
+    let full = ui.available_width().max(80.0);
+    let half = ((full - ui.spacing().item_spacing.x) / 2.0).max(40.0);
+    let height = ui.spacing().interact_size.y;
+    let filter = |ui: &mut egui::Ui, width: f32, id: &str, text: String, choices: &mut dyn FnMut(&mut egui::Ui)| {
+        ui.allocate_ui(egui::vec2(width, height), |ui| {
+            ui.spacing_mut().combo_width = 0.0;
+            ComboBox::from_id_salt(id).width(width).truncate().selected_text(text).show_ui(ui, choices);
         });
+    };
+    let all = "All devices";
+    let text = f.device.clone().unwrap_or_else(|| all.into());
+    filter(ui, full, "monitor-device", text, &mut |ui| {
+        ui.selectable_value(&mut f.device, None, all);
+        for d in &devices {
+            ui.selectable_value(&mut f.device, Some(d.clone()), d);
+        }
+    });
+    ui.horizontal(|ui| {
         let ch = f.channel.map_or("All channels".to_string(), |c| format!("Channel {c}"));
-        ComboBox::from_id_salt("monitor-channel").selected_text(ch).show_ui(ui, |ui| {
+        filter(ui, half, "monitor-channel", ch, &mut |ui| {
             ui.selectable_value(&mut f.channel, None, "All channels");
-            for c in channels {
-                ui.selectable_value(&mut f.channel, Some(c), format!("Channel {c}"));
+            for c in &channels {
+                ui.selectable_value(&mut f.channel, Some(*c), format!("Channel {c}"));
             }
         });
         let kind = f.kind.map_or("All types".to_string(), |k| k.name().to_string());
-        ComboBox::from_id_salt("monitor-kind").selected_text(kind).show_ui(ui, |ui| {
+        filter(ui, half, "monitor-kind", kind, &mut |ui| {
             ui.selectable_value(&mut f.kind, None, "All types");
             for k in KINDS {
                 ui.selectable_value(&mut f.kind, Some(k), k.name());
             }
         });
+    });
+    ui.horizontal(|ui| {
         let pause = ui.selectable_label(f.paused, "Pause");
         pause.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, f.paused, "Pause the MIDI monitor"));
         if pause.clicked() {

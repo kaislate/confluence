@@ -253,6 +253,8 @@ pub struct ConfluenceApp {
     screen_state: crate::devices_screen::ScreenState,
     flow_state: crate::flow::ScreenState,
     pairing_state: crate::pairing_screen::ScreenState,
+    /// The engine's start-up settings, for the Settings screen.
+    engine_settings: crate::settings::EngineView,
     /// The plugin picker, while open.
     picker: Option<crate::plugins::Picker>,
     /// Parameter values sent and not yet confirmed: (bus, param) → value.
@@ -354,6 +356,7 @@ impl ConfluenceApp {
             screen_state: crate::devices_screen::ScreenState::default(),
             flow_state: crate::flow::ScreenState::default(),
             pairing_state: crate::pairing_screen::ScreenState::default(),
+            engine_settings: crate::settings::EngineView::default(),
             picker: None,
             param_pending: HashMap::new(),
             plugin_loading: None,
@@ -401,7 +404,7 @@ impl ConfluenceApp {
             Edit::SetParam { bus, param, value } => {
                 self.param_pending.insert((bus, param), value);
             }
-            Edit::LoadPlugin { bus, .. } => self.plugin_loading = Some(bus),
+            Edit::LoadPlugin { bus, .. } | Edit::LoadBuiltin { bus, .. } => self.plugin_loading = Some(bus),
             Edit::ShowEditor { .. } => allow_engine_to_the_front(),
             _ => {}
         }
@@ -426,11 +429,11 @@ impl ConfluenceApp {
                     self.notes.error(reason, now);
                 }
             }
-            Outcome::Reply { edit, response } => {
-                if let Edit::Pairing(_) = edit {
-                    self.pairing_state.reply(*response);
-                }
-            }
+            Outcome::Reply { edit, response } => match edit {
+                Edit::Pairing(_) => self.pairing_state.reply(*response),
+                Edit::EngineSettings(_) => self.engine_settings.reply(*response),
+                _ => {}
+            },
         }
     }
 
@@ -442,7 +445,7 @@ impl ConfluenceApp {
                 self.param_pending.remove(&(*bus, *param));
             }
         }
-        if let Edit::LoadPlugin { bus, .. } = edit {
+        if let Edit::LoadPlugin { bus, .. } | Edit::LoadBuiltin { bus, .. } = edit {
             if self.plugin_loading == Some(*bus) {
                 self.plugin_loading = None;
             }
@@ -544,6 +547,17 @@ impl ConfluenceApp {
             }
             None => {}
         }
+        // An engine this window did not start (it was already running) has no
+        // one watching it: once it has stopped for a restart, start it here.
+        if let Some(t) = self.restart_at {
+            let gone = !self.live() && now.saturating_duration_since(t) >= Duration::from_secs(1);
+            if gone && self.launcher.pid().is_none() && self.launcher.ready(now) {
+                if let Err(e) = self.launcher.start(now) {
+                    self.notes.error(e, now);
+                }
+            }
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
         // An engine live well after a restart was asked for is back (or never
         // left): stop saying it is restarting.
         if let Some(t) = self.restart_at {
@@ -556,6 +570,8 @@ impl ConfluenceApp {
             // The snapshot is the truth now; edits pending against an older
             // connection got their outcome there or never will.
             self.pending.clear();
+            // Another engine, or the same one restarted: ask it again.
+            self.engine_settings = crate::settings::EngineView::default();
         }
         if let Some(state) = &view.state {
             self.pending.reconcile(state);
@@ -627,7 +643,8 @@ impl ConfluenceApp {
         self.motion.end_frame(&ctx);
     }
 
-    /// Ctrl+1 / Ctrl+2 / Ctrl+3 / Ctrl+4 / Ctrl+5 switch screens; Ctrl+0 fits the matrix.
+    /// Ctrl+1 to Ctrl+5 switch screens in the order of their tabs; Ctrl+0 fits
+    /// the matrix.
     fn shortcuts(&mut self, ui: &egui::Ui) {
         if ui.ctx().memory(|m| m.focused().is_some()) {
             return;
@@ -643,20 +660,10 @@ impl ConfluenceApp {
                 c && i.key_pressed(Key::Num0),
             )
         });
-        if three {
-            self.screen = Screen::Settings;
-        }
-        if one {
-            self.screen = Screen::Matrix;
-        }
-        if two {
-            self.screen = Screen::Devices;
-        }
-        if four {
-            self.screen = Screen::Pairing;
-        }
-        if five {
-            self.screen = Screen::Flow;
+        for (pressed, (screen, _)) in [one, two, three, four, five].into_iter().zip(shell::TABS) {
+            if pressed {
+                self.screen = screen;
+            }
         }
         if zero {
             if let Some(state) = &self.view.state {
@@ -758,19 +765,11 @@ impl ConfluenceApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
                 }
                 let inner = Rect::from_min_max(r.min + Vec2::new(10.0, 6.0), r.max - Vec2::new(10.0, 8.0));
-                let mut row =
-                    ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)));
-                row.spacing_mut().item_spacing.x = 6.0;
-                shell::wordmark(&mut row, &skin);
-                let tabs_from = row.cursor().min.x;
-                shell::segmented(&mut row, &skin, screen);
-                let tabs = Rect::from_min_max(
-                    Pos2::new(tabs_from, inner.top()),
-                    Pos2::new(row.cursor().min.x, inner.bottom()),
-                );
-                row.add_space(14.0);
-                shell::engine_cluster(&mut row, &skin, motion, &text, status.as_ref(), flashing, dsp_warn);
-                let controls = row.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                // The right end first: what it leaves decides what the left can show.
+                let mut end =
+                    ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::right_to_left(Align::Center)));
+                {
+                    let ui = &mut end;
                     ui.spacing_mut().item_spacing.x = 2.0;
                     match shell::window_buttons(ui, &skin, maximized) {
                         Some(shell::WindowAction::Minimize) => {
@@ -786,24 +785,39 @@ impl ConfluenceApp {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     // Latching toggles, not tabs: the lit accent stays with the
                     // current screen, the one primary thing on the rail.
-                    let mut toggles: Vec<(&mut bool, &str)> = vec![(actions_open, "Actions…"), (scripts, "Scripts…")];
+                    if paint::pill_latched(ui, "Inspector", "Inspector", *inspector, &skin).clicked() {
+                        *inspector = !*inspector;
+                    }
+                    let mut tools: Vec<(&mut bool, &str)> = Vec::new();
                     // Only offer what this engine can do: an old one cannot
                     // decode the scriptlet commands.
-                    if view.capabilities.contains(&Capability::Scriptlets) {
-                        toggles.push((scriptlets, "Scriptlets…"));
-                    }
                     if view.capabilities.contains(&Capability::Soundboard) {
-                        toggles.push((soundboard, "Soundboard…"));
+                        tools.push((soundboard, "Soundboard…"));
                     }
-                    toggles.push((inspector, "Inspector"));
-                    for (open, label) in toggles {
-                        let resp = paint::pill_latched(ui, label, label, *open, &skin);
-                        if resp.clicked() {
-                            *open = !*open;
-                        }
+                    tools.push((actions_open, "Actions…"));
+                    tools.push((scripts, "Scripts…"));
+                    if view.capabilities.contains(&Capability::Scriptlets) {
+                        tools.push((scriptlets, "Scriptlets…"));
                     }
-                });
-                let right = controls.response.rect;
+                    shell::tools_menu(ui, &skin, tools);
+                }
+                let right = Rect::from_min_max(Pos2::new(end.min_rect().left(), inner.top()), inner.max);
+                let left = Rect::from_min_max(inner.min, Pos2::new(right.left() - 8.0, inner.bottom()));
+                let mut row =
+                    ui.new_child(egui::UiBuilder::new().max_rect(left).layout(Layout::left_to_right(Align::Center)));
+                row.spacing_mut().item_spacing.x = 6.0;
+                let fit = shell::rail_fit(left.width(), shell::tabs_width(&row, &skin));
+                if fit.wordmark {
+                    shell::wordmark(&mut row, &skin);
+                }
+                let tabs_from = row.cursor().min.x;
+                shell::segmented(&mut row, &skin, screen);
+                let tabs = Rect::from_min_max(
+                    Pos2::new(tabs_from, inner.top()),
+                    Pos2::new(row.cursor().min.x, inner.bottom()),
+                );
+                row.add_space(14.0);
+                shell::engine_cluster(&mut row, &skin, motion, &text, status.as_ref(), flashing, dsp_warn, fit);
                 ctx.data_mut(|d| d.insert_temp(egui::Id::new("title-blocked"), vec![tabs, right]));
             },
         );
@@ -947,12 +961,19 @@ impl ConfluenceApp {
         let skin = self.skin();
         let (mut finish, mut reduce) = (self.finish, self.motion.reduce);
         let tail = self.view.state.as_ref().map(|s| s.tail).unwrap_or_default();
+        let known = self.view.capabilities.contains(&Capability::EngineSettings);
+        if known && self.live() && !self.engine_settings.asked {
+            self.engine_settings.asked = true;
+            self.worker.send(Edit::EngineSettings(Command::GetEngineSettings));
+        }
+        let engine = (known && self.live()).then_some(&self.engine_settings);
+        let master = self.view.status.as_ref().map(|s| s.master.clone()).unwrap_or_default();
         let (prefs, motion) = (&mut self.prefs, &mut self.motion);
-        let edits = egui::CentralPanel::default()
-            .frame(egui::Frame::NONE)
-            .show(ui, |ui| crate::settings::screen(ui, &skin, &mut finish, &mut reduce, prefs, motion, tail));
+        let edits = egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+            crate::settings::screen(ui, &skin, &mut finish, &mut reduce, prefs, motion, tail, engine, &master)
+        });
         for e in edits.inner {
-            self.worker.send(e);
+            self.send(e);
         }
         self.finish = finish;
         self.motion.reduce = reduce;
@@ -1212,7 +1233,9 @@ impl ConfluenceApp {
             let sb = &mut self.soundboard;
             let edits = egui::Window::new("Soundboard")
                 .open(&mut self.soundboard_open)
-                .default_width(560.0)
+                .default_size([820.0, 520.0])
+                // It scrolls inside: never taller than the window it floats in.
+                .max_height(ctx.content_rect().height() - 120.0)
                 .show(ctx, |ui| crate::soundboard::show(ui, state, sb, &skin, editable))
                 .and_then(|r| r.inner)
                 .unwrap_or_default();

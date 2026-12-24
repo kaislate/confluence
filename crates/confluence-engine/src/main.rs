@@ -68,11 +68,13 @@ mod app {
         #[arg(long)]
         master: Option<String>,
         /// Engine sample rate in Hz (internal clock; an ASIO master uses its own).
-        #[arg(long, default_value_t = 48_000.0)]
-        rate: f64,
+        /// Default: the saved setting, else 48000.
+        #[arg(long)]
+        rate: Option<f64>,
         /// Engine block size in frames (internal clock; an ASIO master uses its preferred size).
-        #[arg(long, default_value_t = 256)]
-        block: usize,
+        /// Default: the saved setting, else 256.
+        #[arg(long)]
+        block: Option<usize>,
         /// Folders searched for CLAP and VST3 plugins, `;`-separated (default:
         /// the standard folders and `CLAP_PATH`/`VST3_PATH`).
         #[arg(long)]
@@ -86,11 +88,12 @@ mod app {
         /// Do not open MIDI devices (tests; MIDI can still be injected over the pipe).
         #[arg(long)]
         no_midi: bool,
-        /// Address network audio listens on. The default is this machine only;
-        /// pass 0.0.0.0 to reach other machines (traffic is unauthenticated and
-        /// unencrypted until pairing lands, so only on a network you trust).
-        #[arg(long, default_value = "127.0.0.1")]
-        net_bind: std::net::IpAddr,
+        /// Address network audio listens on: 127.0.0.1 for this machine only,
+        /// 0.0.0.0 to reach other machines. Default: the saved setting, else this
+        /// machine only. Audio to a paired engine is encrypted; a stream added by
+        /// address to an engine that is not paired is not.
+        #[arg(long)]
+        net_bind: Option<std::net::IpAddr>,
         /// UDP port for network audio (0: any free port).
         #[arg(long, default_value_t = confluence_net::DEFAULT_PORT)]
         net_port: u16,
@@ -122,9 +125,9 @@ mod app {
     }
 
     /// Starts network audio; on failure (e.g. the port is taken) the engine runs without it.
-    fn start_net(args: &Args, devices_file: &std::path::Path) -> Option<NetCtx> {
+    fn start_net(args: &Args, bind: std::net::IpAddr, devices_file: &std::path::Path) -> Option<NetCtx> {
         let id = engine_id(&devices_file.with_file_name("engine-id"));
-        let host = match NetHost::start(std::net::SocketAddr::new(args.net_bind, args.net_port), id) {
+        let host = match NetHost::start(std::net::SocketAddr::new(bind, args.net_port), id) {
             Ok(h) => h,
             Err(e) => {
                 eprintln!(
@@ -138,7 +141,7 @@ mod app {
             args.net_name.clone().or_else(|| std::env::var("COMPUTERNAME").ok()).unwrap_or_else(|| "Confluence".into());
         // A loopback-only engine is unreachable from the network: advertising it
         // would only leak that it exists and send peers to an address they cannot use.
-        let discovery: Box<dyn Discovery> = if args.no_net_discovery || args.net_bind.is_loopback() {
+        let discovery: Box<dyn Discovery> = if args.no_net_discovery || bind.is_loopback() {
             Box::new(FakeDiscovery::default())
         } else {
             match DnsSd::start(&name, host.port(), id) {
@@ -149,12 +152,12 @@ mod app {
                 }
             }
         };
-        if args.net_bind.is_loopback() {
+        if bind.is_loopback() {
             eprintln!("confluence-engine: network audio on UDP port {} as {name} (this machine only)", host.port());
         } else {
             eprintln!(
-                "confluence-engine: warning: network audio is unauthenticated and unencrypted; \
-                 anyone who can reach UDP port {} can send audio or listen in",
+                "confluence-engine: warning: UDP port {} is open to the network; audio is encrypted \
+                 only to and from paired engines",
                 host.port()
             );
             eprintln!("confluence-engine: network audio on UDP port {} as {name}", host.port());
@@ -169,8 +172,10 @@ mod app {
         use confluence_engine::plugins::{CHECK_PASSED, SCAN_FAILED};
         let Some(file) = args.scan.as_deref() else { return std::process::ExitCode::FAILURE };
         let result = match &args.plugin {
-            Some(id) => confluence_plugin_host::check(file, id, args.rate, args.block as u32)
-                .map(|()| format!("{CHECK_PASSED} {id}")),
+            Some(id) => {
+                confluence_plugin_host::check(file, id, args.rate.unwrap_or(48_000.0), args.block.unwrap_or(256) as u32)
+                    .map(|()| format!("{CHECK_PASSED} {id}"))
+            }
             None => confluence_plugin_host::describe(file)
                 .and_then(|list| serde_json::to_string(&list).map_err(|e| e.to_string())),
         };
@@ -191,6 +196,10 @@ mod app {
         journal: Journal,
         devices: DeviceManager,
         publisher: Publisher,
+        /// Where the start-up settings are kept.
+        settings_file: PathBuf,
+        /// What this run started with.
+        running: confluence_api::EngineSettings,
         /// The device list, refreshed without the lock (enumeration is slow).
         device_list: Arc<Mutex<Vec<DeviceInfo>>>,
         /// The master clock's binding, for status.
@@ -608,6 +617,18 @@ mod app {
             // engine keeps ticking and other clients keep being answered.
             match cmd {
                 Command::ListPlugins => return Response::Plugins(lock(state).scanner.list().0),
+                Command::GetEngineSettings => {
+                    let s = lock(state);
+                    let (saved, _) = confluence_engine::settings::load(&s.settings_file);
+                    return Response::EngineSettings { saved, running: s.running };
+                }
+                Command::SetEngineSettings { settings } => {
+                    let s = lock(state);
+                    return match confluence_engine::settings::save(&s.settings_file, settings) {
+                        Ok(()) => Response::EngineSettings { saved: *settings, running: s.running },
+                        Err(e) => Response::Error(e),
+                    };
+                }
                 Command::InjectMidi { device, bytes } if (1..=3).contains(&bytes.len()) => {
                     let mut s = lock(state);
                     let ev = MidiEvent { device: device.clone(), bytes: bytes.clone() };
@@ -883,6 +904,15 @@ mod app {
         // The saved devices name the master, if no --master does.
         let devices_file = args.devices.clone().unwrap_or_else(|| data_dir().join("devices.json"));
         let (mut devices, mut warnings) = DeviceManager::open_file(devices_file.clone());
+        // Start-up settings live next to the devices; a flag wins over them.
+        let settings_file = devices_file.with_file_name(confluence_engine::settings::FILE);
+        let (saved, problem) = confluence_engine::settings::load(&settings_file);
+        warnings.extend(problem);
+        let bind = args.net_bind.unwrap_or(if saved.lan {
+            std::net::Ipv4Addr::UNSPECIFIED.into()
+        } else {
+            std::net::Ipv4Addr::LOCALHOST.into()
+        });
         let mut master_arg = args
             .master
             .clone()
@@ -910,7 +940,7 @@ mod app {
         };
         let (rate, block) = match &asio_master {
             Some((_, dev)) => (dev.info().sample_rate, dev.info().preferred_block.max(1) as usize),
-            None => (args.rate, args.block),
+            None => (args.rate.unwrap_or(saved.rate as f64), args.block.unwrap_or(saved.block as usize)),
         };
         let (mut engine, mut audio) = Engine::new(EngineConfig::new(rate, block));
         // Scriptlets live next to the journal; the chain itself is in it.
@@ -968,8 +998,8 @@ mod app {
         }
 
         let mut net_addr = None;
-        if let Some(net) = start_net(&args, &devices_file) {
-            net_addr = Some(std::net::SocketAddr::new(args.net_bind, net.host.port()).to_string());
+        if let Some(net) = start_net(&args, bind, &devices_file) {
+            net_addr = Some(std::net::SocketAddr::new(bind, net.host.port()).to_string());
             let identity_path = args.identity.clone().unwrap_or_else(|| data_dir().join("identity.key"));
             match Identity::load_or_create(&identity_path) {
                 Ok(id) => net.host.set_identity(id),
@@ -1022,6 +1052,12 @@ mod app {
             journal,
             devices,
             publisher,
+            settings_file,
+            running: confluence_api::EngineSettings {
+                rate: rate as u32,
+                block: block as u32,
+                lan: !bind.is_loopback(),
+            },
             device_list: device_list.clone(),
             master: master_arg.clone(),
             net_addr,

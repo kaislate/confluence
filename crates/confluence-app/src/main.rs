@@ -21,7 +21,7 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("Confluence")
             .with_inner_size([1100.0, 700.0])
-            .with_min_inner_size([640.0, 420.0])
+            .with_min_inner_size([720.0, 420.0])
             .with_decorations(false),
         ..Default::default()
     };

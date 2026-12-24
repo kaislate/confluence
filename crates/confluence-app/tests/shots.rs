@@ -47,9 +47,33 @@ fn the_desk_in_pictures() {
         h.get_by_label("Settings").click();
         settle(&mut h);
         h.snapshot(format!("settings-{tag}"));
+        h.get_by_label("Flow").click();
+        settle(&mut h);
+        h.snapshot(format!("flow-{tag}"));
         // A record, not a gate: mismatches (live meters, motion) are expected,
         // so the collected errors are drained, never asserted.
         let _errors = h.take_snapshot_results().into_inner();
     }
+    // The window as it first opens, with the soundboard up.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("horn.wav");
+    write_wav(&path, 48_000, 96_000);
+    for name in ["Airhorn", "Applause", "Intro"] {
+        let mut pad = confluence_api::SoundPad::new(name, path.to_str().unwrap());
+        (pad.start_frame, pad.end_frame) = (9_600, Some(76_800));
+        (pad.fade_in_ms, pad.fade_out_ms) = (300, 500);
+        let _ = c.call(Command::LoadSoundClip { pad: Box::new(pad) });
+    }
+    let mut h = harness_sized(app_for(&d), 1100.0, 700.0);
+    pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+    settle(&mut h);
+    h.snapshot("matrix-small");
+    open_tool(&mut h, "Soundboard…");
+    pump_until(&mut h, "the pads", LONG, |h| h.query_by_label("Pad Airhorn").is_some());
+    h.get_by_label("Pad Airhorn").click();
+    settle(&mut h);
+    settle(&mut h);
+    h.snapshot("soundboard");
+    let _errors = h.take_snapshot_results().into_inner();
     let _ = c.call(Command::Shutdown);
 }

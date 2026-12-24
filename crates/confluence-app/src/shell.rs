@@ -230,23 +230,89 @@ pub fn may_drag_window(press: Pos2, blocked: &[Rect], at_edge: bool) -> bool {
 /// How close to the window's edge a press resizes it.
 pub const RESIZE_BAND: f32 = 6.0;
 
+/// The screens' tabs, in order (Ctrl+1 opens the first).
+pub const TABS: [(Screen, &str); 5] = [
+    (Screen::Matrix, "Matrix"),
+    (Screen::Devices, "Devices"),
+    (Screen::Flow, "Flow"),
+    (Screen::Pairing, "Pairing"),
+    (Screen::Settings, "Settings"),
+];
+
+fn tab_widths(ui: &egui::Ui, s: &GearSkin) -> Vec<f32> {
+    let width = |l: &str| {
+        ui.painter().layout_no_wrap(l.to_string(), paint::font(ui.ctx(), "label-bold", 12.0), s.ink).size().x + 18.0
+    };
+    TABS.iter().map(|(_, l)| width(l)).collect()
+}
+
+/// How wide [`segmented`] is.
+pub fn tabs_width(ui: &egui::Ui, s: &GearSkin) -> f32 {
+    tab_widths(ui, s).iter().sum::<f32>() + 6.0 * (TABS.len() as f32 + 1.0)
+}
+
+/// The engine readout's width, and with the rate and block alone.
+const READOUT_W: f32 = 236.0;
+const READOUT_SHORT_W: f32 = 104.0;
+
+/// What of the rail's left end fits beside its right end.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RailFit {
+    pub wordmark: bool,
+    /// The readout's width; 0 leaves it out.
+    pub readout: f32,
+    /// The DSP meter and the xrun counter.
+    pub meters: bool,
+    /// The status word beside its LED.
+    pub word: bool,
+}
+
+/// Fits the rail's left end into `room`, given the tabs' width: the tabs and
+/// the status LED always show, the rest goes least useful first.
+pub fn rail_fit(room: f32, tabs: f32) -> RailFit {
+    // Each part with its spacing, as `engine_cluster` lays it out.
+    const WORDMARK: f32 = 124.0;
+    const LED: f32 = 14.0 + 12.0 + 18.0;
+    const WORD: f32 = 96.0;
+    const METERS: f32 = 8.0 + 72.0 + 8.0 + 56.0;
+    let readout = |w: f32| if w > 0.0 { 12.0 + w } else { 0.0 };
+    let order = [
+        RailFit { wordmark: true, readout: READOUT_W, meters: true, word: true },
+        RailFit { wordmark: false, readout: READOUT_W, meters: true, word: true },
+        RailFit { wordmark: false, readout: READOUT_SHORT_W, meters: true, word: true },
+        RailFit { wordmark: false, readout: READOUT_SHORT_W, meters: true, word: false },
+        RailFit { wordmark: false, readout: 0.0, meters: true, word: false },
+    ];
+    let width = |f: &RailFit| {
+        tabs + LED
+            + if f.wordmark { WORDMARK } else { 0.0 }
+            + readout(f.readout)
+            + if f.meters { METERS } else { 0.0 }
+            + if f.word { WORD } else { 0.0 }
+    };
+    let least = RailFit { wordmark: false, readout: 0.0, meters: false, word: false };
+    order.into_iter().find(|f| width(f) <= room).unwrap_or(least)
+}
+
+/// The Tools pill and its menu: a window each, ticked while open. The pip
+/// lights while any of them is.
+pub fn tools_menu(ui: &mut egui::Ui, s: &GearSkin, tools: Vec<(&mut bool, &str)>) {
+    let any = tools.iter().any(|(open, _)| **open);
+    let pill = paint::pill_latched(ui, "Tools", "Tools", any, s);
+    egui::Popup::menu(&pill).show(|ui| {
+        ui.set_min_width(150.0);
+        for (open, label) in tools {
+            if ui.selectable_label(*open, label).clicked() {
+                *open = !*open;
+            }
+        }
+    });
+}
+
 /// The Matrix | Devices | Settings toggle: pills in one recessed housing.
 pub fn segmented(ui: &mut egui::Ui, s: &GearSkin, screen: &mut Screen) {
     let (housing, _) = ui.allocate_exact_size(Vec2::new(4.0, paint::PILL_H + 8.0), Sense::hover());
-    let labels = [
-        (Screen::Matrix, "Matrix"),
-        (Screen::Devices, "Devices"),
-        (Screen::Flow, "Flow"),
-        (Screen::Pairing, "Pairing"),
-        (Screen::Settings, "Settings"),
-    ];
-    let widths: Vec<f32> = labels
-        .iter()
-        .map(|(_, l)| {
-            ui.painter().layout_no_wrap(l.to_string(), paint::font(ui.ctx(), "label-bold", 12.0), s.ink).size().x + 18.0
-        })
-        .collect();
-    let total: f32 = widths.iter().sum::<f32>() + 6.0 * (labels.len() as f32 + 1.0);
+    let total = tabs_width(ui, s);
     let r = Rect::from_min_size(housing.min, Vec2::new(total, housing.height()));
     ui.allocate_rect(r, Sense::hover());
     paint::recess(ui.painter(), r, s, 16);
@@ -256,7 +322,7 @@ pub fn segmented(ui: &mut egui::Ui, s: &GearSkin, screen: &mut Screen) {
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
     inner.spacing_mut().item_spacing.x = 6.0;
-    for (which, label) in labels {
+    for (which, label) in TABS {
         let lit = *screen == which;
         let resp = paint::pill_lit(&mut inner, label, label, lit, s);
         resp.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, lit, label));
@@ -266,28 +332,8 @@ pub fn segmented(ui: &mut egui::Ui, s: &GearSkin, screen: &mut Screen) {
     }
 }
 
-/// The engine cluster: a status LED with its word, the readout OLED, a DSP
-/// meter and the xrun counter.
-#[allow(clippy::too_many_arguments)]
-pub fn engine_cluster(
-    ui: &mut egui::Ui,
-    s: &GearSkin,
-    motion: &mut Motion,
-    badge: &str,
-    status: Option<&EngineStatus>,
-    xrun_flash: bool,
-    dsp_warn: Option<Color32>,
-) {
-    let light = light_for(badge);
-    let (colour, on) = match light {
-        Light::Live => (GREEN, true),
-        Light::Connecting => (AMBER, motion.blink(1.0)),
-        Light::NotResponding => (RED, motion.blink(2.0)),
-    };
-    let glow = motion.phosphor(Id::new("rail-led"), if on { 1.0 } else { 0.0 }, PHOSPHOR_TAU);
-    let (led_r, led) = ui.allocate_exact_size(Vec2::new(18.0, 18.0), Sense::hover());
-    paint::led_glow(ui.painter(), led_r.center(), s, colour, glow);
-    led.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, badge));
+/// The engine's status in a word, beside its light.
+fn status_word(ui: &mut egui::Ui, s: &GearSkin, badge: &str) {
     let text_w =
         ui.painter().layout_no_wrap(badge.to_string(), paint::font(ui.ctx(), "label-bold", 11.0), s.ink).size().x + 4.0;
     let (tr, _) = ui.allocate_exact_size(Vec2::new(text_w.max(30.0), 18.0), Sense::hover());
@@ -303,10 +349,58 @@ pub fn engine_cluster(
         0.06,
         0.85,
     );
+}
+
+/// The engine cluster: a status LED with its word, the readout OLED, a DSP
+/// meter and the xrun counter.
+#[allow(clippy::too_many_arguments)]
+pub fn engine_cluster(
+    ui: &mut egui::Ui,
+    s: &GearSkin,
+    motion: &mut Motion,
+    badge: &str,
+    status: Option<&EngineStatus>,
+    xrun_flash: bool,
+    dsp_warn: Option<Color32>,
+    fit: RailFit,
+) {
+    let light = light_for(badge);
+    let (colour, on) = match light {
+        Light::Live => (GREEN, true),
+        Light::Connecting => (AMBER, motion.blink(1.0)),
+        Light::NotResponding => (RED, motion.blink(2.0)),
+    };
+    let glow = motion.phosphor(Id::new("rail-led"), if on { 1.0 } else { 0.0 }, PHOSPHOR_TAU);
+    let (led_r, led) = ui.allocate_exact_size(Vec2::new(18.0, 18.0), Sense::hover());
+    paint::led_glow(ui.painter(), led_r.center(), s, colour, glow);
+    led.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, badge));
+    // What does not fit is still there to read, over the light.
+    let led = match status {
+        Some(st) if !fit.meters || !fit.word || fit.readout < READOUT_W => led.on_hover_text(format!(
+            "{badge} \u{b7} {}\nDSP {:.0}% \u{b7} Xruns {}",
+            readout(st),
+            st.dsp_load * 100.0,
+            st.xruns
+        )),
+        _ => led,
+    };
+    drop(led);
+    if fit.word {
+        status_word(ui, s, badge);
+    }
     let Some(st) = status else { return };
     ui.add_space(6.0);
-    let (oled, _) = ui.allocate_exact_size(Vec2::new(236.0, 26.0), Sense::hover());
-    paint::oled_line(ui.painter(), oled.shrink2(Vec2::new(0.0, 1.0)), s, &readout(st), 20.0, s.oled);
+    if fit.readout > 0.0 {
+        let (oled, _) = ui.allocate_exact_size(Vec2::new(fit.readout, 26.0), Sense::hover());
+        let text = readout(st);
+        // Narrow, it says the rate and the block and leaves the clock out.
+        let text =
+            if fit.readout < READOUT_W { text.rsplit_once(" \u{b7} ").map_or(&*text, |(a, _)| a) } else { &text };
+        paint::oled_line(ui.painter(), oled.shrink2(Vec2::new(0.0, 1.0)), s, text, 20.0, s.oled);
+    }
+    if !fit.meters {
+        return;
+    }
     ui.add_space(8.0);
     // DSP: a small horizontal meter.
     let (dr, dsp) = ui.allocate_exact_size(Vec2::new(66.0, 18.0), Sense::hover());
@@ -479,6 +573,22 @@ pub fn reveal(motion: &mut Motion, id: Id) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_rail_gives_up_the_least_useful_part_first() {
+        let tabs = 360.0;
+        assert_eq!(rail_fit(2000.0, tabs).readout, READOUT_W);
+        assert!(rail_fit(2000.0, tabs).wordmark);
+        // From wide to narrow nothing that went comes back.
+        let shown = |f: RailFit| [f.wordmark, f.readout == READOUT_W, f.word, f.readout > 0.0, f.meters];
+        let mut last = shown(rail_fit(2000.0, tabs));
+        for room in (300..2000).rev() {
+            let now = shown(rail_fit(room as f32, tabs));
+            assert!(now.iter().zip(last).all(|(n, l)| !n || l), "{room}: {last:?} then {now:?}");
+            last = now;
+        }
+        assert_eq!(last, [false; 5], "only the tabs and the light are left");
+    }
 
     #[test]
     fn the_window_drags_only_from_empty_rail() {

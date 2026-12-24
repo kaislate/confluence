@@ -12,7 +12,7 @@ use crate::gear::oled_meter::{self, Chan, Geom, Group, MeterLook, MeterStyle};
 use crate::gear::paint;
 use crate::gear::skins::{Finish, GearSkin};
 use crate::prefs::ViewPrefs;
-use confluence_api::{TailState, MAX_TAIL_MS};
+use confluence_api::{Command, EngineSettings, Response, TailState, ENGINE_BLOCKS, ENGINE_RATES, MAX_TAIL_MS};
 
 /// Where the chosen finish is stored (eframe storage).
 pub const FINISH_KEY: &str = "skin_finish";
@@ -20,7 +20,7 @@ pub const FINISH_KEY: &str = "skin_finish";
 pub const REDUCE_MOTION_KEY: &str = "reduce_motion";
 
 /// The screen's sections, in order.
-const SECTIONS: [&str; 6] = ["Appearance", "Meters", "Names", "Motion", "Devices", "Advanced"];
+const SECTIONS: [&str; 7] = ["Appearance", "Meters", "Names", "Motion", "Devices", "Engine", "Advanced"];
 /// The section list's width.
 const NAV_W: f32 = 180.0;
 /// Panes sit side by side from this content width.
@@ -29,11 +29,44 @@ const PANE_PAD: f32 = 16.0;
 /// The Names pane's height (two switches and a preview).
 const NAMES_H: f32 = 222.0;
 
+/// The engine's start-up settings as last heard.
+#[derive(Default)]
+pub struct EngineView {
+    /// They were asked for on this connection.
+    pub asked: bool,
+    /// (kept for the next start, running now)
+    pub settings: Option<(EngineSettings, EngineSettings)>,
+}
+
+impl EngineView {
+    pub fn reply(&mut self, response: Response) {
+        if let Response::EngineSettings { saved, running } = response {
+            self.settings = Some((saved, running));
+        }
+    }
+}
+
+/// `n` tiles across `room`: how many per row, and how wide each is (at most
+/// `max`; more rows rather than narrower than `min`).
+fn tiles_across(room: f32, n: usize, min: f32, max: f32) -> (usize, f32) {
+    let per_row = (((room + TILE_GAP) / (min + TILE_GAP)) as usize).clamp(1, n.max(1));
+    (per_row, ((room + TILE_GAP) / per_row as f32 - TILE_GAP).min(max))
+}
+const TILE_GAP: f32 = 14.0;
+
+/// Tile `i`'s rect in a pane, `per_row` tiles of `size` a row.
+fn tile_rect(pane: Rect, i: usize, per_row: usize, size: Vec2) -> Rect {
+    let at = Vec2::new((i % per_row) as f32 * (size.x + TILE_GAP), (i / per_row) as f32 * (size.y + TILE_GAP));
+    Rect::from_min_size(pane.min + Vec2::new(PANE_PAD, 52.0) + at, size)
+}
+
 fn section_id() -> Id {
     Id::new("settings-section")
 }
 
-/// Draws the Settings screen in `ui`; returns the edits it asks for.
+/// Draws the Settings screen in `ui`; returns the edits it asks for. `engine`
+/// is `None` while there is no engine to ask; `master` is its running clock.
+#[allow(clippy::too_many_arguments)]
 pub fn screen(
     ui: &mut egui::Ui,
     skin: &GearSkin,
@@ -42,6 +75,8 @@ pub fn screen(
     prefs: &mut ViewPrefs,
     _motion: &mut Motion,
     tail: TailState,
+    engine: Option<&EngineView>,
+    master: &str,
 ) -> Vec<Edit> {
     let mut edits = Vec::new();
     let area = ui.max_rect();
@@ -90,13 +125,22 @@ pub fn screen(
         };
         let two = width >= TWO_COLUMNS;
         // Appearance: the finishes.
-        let r = pane(ui, width, 196.0, "FINISH", "The look of the whole app.", skin);
+        let room = width - 2.0 * PANE_PAD;
+        let (per_row, w) = tiles_across(room, Finish::all().len(), 150.0, 200.0);
+        let size = Vec2::new(w, 130.0);
+        let rows = Finish::all().len().div_ceil(per_row) as f32;
+        let h = 52.0 + rows * (size.y + TILE_GAP);
+        let r = pane(ui, width, h, "FINISH", "The look of the whole app.", skin);
         section(ui, 0, r);
-        finish_tiles(ui, r, finish, skin);
+        finish_tiles(ui, r, per_row, size, finish, skin);
         // Meters: the styles, peak line and clip.
-        let r = pane(ui, width, 262.0, "METERS", "Click a style. The peak line and clip show on the meters.", skin);
+        let (per_row, w) = tiles_across(room, MeterStyle::all().len(), 160.0, 210.0);
+        let size = Vec2::new(w, 160.0);
+        let rows = MeterStyle::all().len().div_ceil(per_row) as f32;
+        let h = 52.0 + rows * (size.y + TILE_GAP) + 36.0;
+        let r = pane(ui, width, h, "METERS", "Click a style. The peak line and clip show on the meters.", skin);
         section(ui, 1, r);
-        meter_tiles(ui, r, &mut prefs.meter, skin);
+        meter_tiles(ui, r, per_row, size, &mut prefs.meter, skin);
         // Names and Motion: side by side on wide screens.
         let half = if two { (width - 16.0) / 2.0 } else { width };
         let (names, motion_r) = if two {
@@ -137,9 +181,13 @@ pub fn screen(
                 }
             }
         }
+        // Engine: what it starts with.
+        let r = pane(ui, width, 236.0, "ENGINE", "Applied when the engine restarts.", skin);
+        section(ui, 5, r);
+        engine_pane(ui, r, engine, master, skin, &mut edits);
         // Advanced.
         let r = pane(ui, width, 200.0, "ADVANCED", "Options most people never need.", skin);
-        section(ui, 5, r);
+        section(ui, 6, r);
         let sw = Rect::from_min_size(r.min + Vec2::new(PANE_PAD, 58.0), Vec2::new(r.width() - 2.0 * PANE_PAD, 44.0));
         paint::switch(
             ui,
@@ -248,10 +296,9 @@ fn tile(ui: &mut egui::Ui, r: Rect, id: Id, label: &str, selected: bool, skin: &
     resp
 }
 
-fn finish_tiles(ui: &mut egui::Ui, pane: Rect, finish: &mut Finish, skin: &GearSkin) {
-    let size = Vec2::new(200.0, 130.0);
+fn finish_tiles(ui: &mut egui::Ui, pane: Rect, per_row: usize, size: Vec2, finish: &mut Finish, skin: &GearSkin) {
     for (i, f) in Finish::all().into_iter().enumerate() {
-        let r = Rect::from_min_size(pane.min + Vec2::new(PANE_PAD + i as f32 * (size.x + 14.0), 52.0), size);
+        let r = tile_rect(pane, i, per_row, size);
         if tile(ui, r, Id::new(("finish-tile", i)), f.name(), *finish == f, skin).clicked() {
             *finish = f;
         }
@@ -297,14 +344,13 @@ fn demo_groups() -> Vec<Group> {
     vec![Group { label: "IN 4".into(), channels: chans("In") }, Group { label: "OUT 4".into(), channels: chans("Out") }]
 }
 
-fn meter_tiles(ui: &mut egui::Ui, pane: Rect, look: &mut MeterLook, skin: &GearSkin) {
-    let size = Vec2::new(210.0, 160.0);
+fn meter_tiles(ui: &mut egui::Ui, pane: Rect, per_row: usize, size: Vec2, look: &mut MeterLook, skin: &GearSkin) {
     let t = ui.input(|i| i.time);
     let groups = demo_groups();
     let levels = demo_levels(t);
     let ppp = ui.ctx().pixels_per_point();
     for (i, style) in MeterStyle::all().into_iter().enumerate() {
-        let r = Rect::from_min_size(pane.min + Vec2::new(PANE_PAD + i as f32 * (size.x + 14.0), 52.0), size);
+        let r = tile_rect(pane, i, per_row, size);
         if tile(ui, r, Id::new(("meter-tile", i)), style.name(), look.style == style, skin).clicked() {
             look.style = style;
         }
@@ -322,8 +368,10 @@ fn meter_tiles(ui: &mut egui::Ui, pane: Rect, look: &mut MeterLook, skin: &GearS
         oled_meter::paint_meter(&p, &layout, &groups, &levels, MeterLook { style, ..*look });
     }
     // Peak line and clip, under the tiles.
-    let row =
-        Rect::from_min_size(pane.min + Vec2::new(PANE_PAD, 52.0 + size.y + 14.0), Vec2::new(640.0, paint::PILL_H));
+    let row = Rect::from_min_size(
+        Pos2::new(pane.left() + PANE_PAD, pane.bottom() - 36.0),
+        Vec2::new(pane.width() - 2.0 * PANE_PAD, paint::PILL_H),
+    );
     let mut child =
         ui.new_child(egui::UiBuilder::new().max_rect(row).layout(egui::Layout::left_to_right(egui::Align::Center)));
     child.spacing_mut().item_spacing.x = 6.0;
@@ -344,6 +392,94 @@ fn meter_tiles(ui: &mut egui::Ui, pane: Rect, look: &mut MeterLook, skin: &GearS
     }
     if paint::pill_lit(&mut child, "Red", "Red", look.clip_red, skin).clicked() {
         look.clip_red = true;
+    }
+}
+
+/// The engine's rate, block and network reach, and the restart that applies them.
+fn engine_pane(
+    ui: &mut egui::Ui,
+    r: Rect,
+    engine: Option<&EngineView>,
+    master: &str,
+    skin: &GearSkin,
+    edits: &mut Vec<Edit>,
+) {
+    let body = Rect::from_min_max(r.min + Vec2::new(PANE_PAD, 54.0), r.max - Vec2::new(PANE_PAD, 10.0));
+    let ink = skin.text(skin.ground_ink, 0.7);
+    let Some((saved, running)) = engine.and_then(|e| e.settings) else {
+        let text = if engine.is_some() { "Asking the engine\u{2026}" } else { "Start the engine to change these." };
+        ui.painter().text(body.min, Align2::LEFT_TOP, text, paint::font(ui.ctx(), "label", 12.5), ink);
+        return;
+    };
+    let mut next = saved;
+    // An ASIO master brings its own rate and block: these wait for the
+    // internal clock.
+    let asio = master.starts_with("asio:");
+    let mut row = |y: f32, label: &str, choices: Vec<(u32, String)>, value: &mut u32| {
+        let at = Rect::from_min_size(body.min + Vec2::new(0.0, y), Vec2::new(body.width(), paint::PILL_H));
+        let mut child =
+            ui.new_child(egui::UiBuilder::new().max_rect(at).layout(egui::Layout::left_to_right(Align::Center)));
+        child.spacing_mut().item_spacing.x = 5.0;
+        let (lr, _) = child.allocate_exact_size(Vec2::new(86.0, paint::PILL_H), Sense::hover());
+        child.painter().text(
+            lr.left_center(),
+            Align2::LEFT_CENTER,
+            label,
+            paint::font(child.ctx(), "label", 12.5),
+            ink,
+        );
+        for (v, text) in choices {
+            if paint::pill_lit(&mut child, &text, &format!("{label} {text}"), *value == v, skin).clicked() {
+                *value = v;
+            }
+        }
+    };
+    let khz = |r: u32| {
+        let k = r as f32 / 1000.0;
+        if k.fract() == 0.0 {
+            format!("{k:.0}k")
+        } else {
+            format!("{k:.1}k")
+        }
+    };
+    row(0.0, "Sample rate", ENGINE_RATES.iter().map(|r| (*r, khz(*r))).collect(), &mut next.rate);
+    row(36.0, "Buffer", ENGINE_BLOCKS.iter().map(|b| (*b, b.to_string())).collect(), &mut next.block);
+    let note = if asio {
+        "The ASIO master sets its own rate and buffer: these apply on the internal clock.".to_string()
+    } else {
+        format!(
+            "{:.1} ms per buffer. Smaller answers faster and works the PC harder.",
+            next.block as f32 / next.rate as f32 * 1000.0
+        )
+    };
+    ui.painter().text(
+        body.min + Vec2::new(0.0, 82.0),
+        Align2::LEFT_CENTER,
+        note,
+        paint::font(ui.ctx(), "label", 12.0),
+        skin.text(skin.ground_ink, 0.6),
+    );
+    let sw = Rect::from_min_size(body.min + Vec2::new(0.0, 96.0), Vec2::new(body.width(), 44.0));
+    paint::switch(
+        ui,
+        sw,
+        &mut next.lan,
+        "Reach other computers",
+        "Pairing and network audio on your LAN. Audio is encrypted only between paired engines.",
+        skin,
+    );
+    if next != saved {
+        edits.push(Edit::EngineSettings(Command::SetEngineSettings { settings: next }));
+    }
+    let waiting = saved.lan != running.lan || (!asio && (saved.rate, saved.block) != (running.rate, running.block));
+    if waiting {
+        let at = Rect::from_min_size(body.min + Vec2::new(0.0, 146.0), Vec2::new(body.width(), paint::PILL_H));
+        let mut child =
+            ui.new_child(egui::UiBuilder::new().max_rect(at).layout(egui::Layout::left_to_right(Align::Center)));
+        if paint::pill_lit(&mut child, "Restart engine", "Restart the engine to apply", true, skin).clicked() {
+            edits.push(Edit::RestartEngine);
+        }
+        child.label(egui::RichText::new("Audio stops for a few seconds.").color(ink));
     }
 }
 
@@ -409,4 +545,20 @@ fn motion_pane(ui: &mut egui::Ui, r: Rect, reduce: &mut bool, skin: &GearSkin) {
     let c = Pos2::new(track.left() + 18.0 + x, track.center().y);
     p.circle_filled(c, 9.0, paint::alpha(skin.accent, 0.25));
     p.circle_filled(c, 7.0, skin.accent);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tiles_wrap_before_they_are_cut() {
+        for room in [260.0_f32, 480.0, 700.0, 960.0, 1200.0] {
+            let (per_row, w) = tiles_across(room, 4, 150.0, 200.0);
+            assert!((1..=4).contains(&per_row));
+            assert!(per_row as f32 * (w + TILE_GAP) - TILE_GAP <= room + 0.01, "{room}: {per_row} of {w}");
+        }
+        assert_eq!(tiles_across(960.0, 4, 150.0, 200.0).0, 4);
+        assert_eq!(tiles_across(400.0, 4, 150.0, 200.0).0, 2);
+    }
 }

@@ -597,9 +597,9 @@ fn a_script_is_written_in_the_window_and_runs_in_the_engine() {
     let _engine = Engine::spawn(&d);
     let mut c = client(&d);
     let mut h = harness(app_for(&d));
-    pump_until(&mut h, "the Scripts button", LONG, |h| h.query_by_label("Scripts…").is_some());
+    pump_until(&mut h, "the Scripts button", LONG, |h| h.query_by_label("Tools").is_some());
     settle(&mut h);
-    h.get_by_label("Scripts…").click();
+    open_tool(&mut h, "Scripts…");
     pump_until(&mut h, "the scripts window", LONG, |h| h.query_by_label("New script").is_some());
     h.get_by_label("New script").click();
     pump_until(&mut h, "the editor", LONG, |h| h.query_by_label("Save script").is_some());
@@ -968,13 +968,13 @@ fn a_sixteen_channel_vasio_gets_a_double_card() {
 }
 
 #[test]
-fn ctrl_3_opens_settings_and_advanced_options_start_off() {
+fn ctrl_5_opens_settings_and_advanced_options_start_off() {
     let d = EngineDir::new("settings-screen");
     let _engine = Engine::spawn(&d);
     let mut h = harness_sized(app_for(&d), 1400.0, 900.0);
     pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
     assert!(h.query_by_label("Settings…").is_none(), "no Settings window button any more");
-    h.key_press_modifiers(eframe::egui::Modifiers::COMMAND, eframe::egui::Key::Num3);
+    h.key_press_modifiers(eframe::egui::Modifiers::COMMAND, eframe::egui::Key::Num5);
     pump_until(&mut h, "the Settings screen", LONG, |h| h.query_by_label("Enable advanced options").is_some());
     assert_eq!(h.state().screen(), confluence_app::app::Screen::Settings);
     assert!(!h.state().prefs().advanced);
@@ -1205,23 +1205,23 @@ fn the_minimap_rebuilds_its_dots_only_when_the_routes_change() {
 }
 
 #[test]
-fn the_window_buttons_sit_by_scripts_and_work() {
+fn the_window_buttons_sit_by_the_tools_and_work() {
     let d = EngineDir::new("chrome");
     let _engine = Engine::spawn(&d);
     let mut h = harness_sized(app_for(&d), 1400.0, 900.0);
     pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
-    let (scripts, min, max, close) = (
-        h.get_by_label("Scripts\u{2026}").rect(),
+    let (tools, min, max, close) = (
+        h.get_by_label("Tools").rect(),
         h.get_by_label("Minimize").rect(),
         h.get_by_label("Maximize").rect(),
         h.get_by_label("Close").rect(),
     );
-    assert!(scripts.right() < min.left() && min.right() <= max.left() && max.right() <= close.left(), "in order");
+    assert!(tools.right() < min.left() && min.right() <= max.left() && max.right() <= close.left(), "in order");
     // Only the rail's controls block a window drag; the empty rail between them moves it.
     let blocked: Vec<eframe::egui::Rect> =
         h.ctx.data(|d| d.get_temp(eframe::egui::Id::new("title-blocked"))).unwrap_or_default();
     let inspector = h.get_by_label("Inspector").rect();
-    let gap = eframe::egui::pos2(inspector.left() - 60.0, inspector.center().y);
+    let gap = eframe::egui::pos2(tools.left() - 30.0, tools.center().y);
     assert!(blocked.iter().any(|r| r.contains(inspector.center())), "{blocked:?}");
     assert!(!blocked.iter().any(|r| r.contains(gap)), "empty rail stays draggable: {blocked:?}");
     h.get_by_label("Maximize").click();
@@ -1636,7 +1636,7 @@ fn the_rails_toggles_latch_and_the_current_screen_is_the_selected_tab() {
     assert_eq!(toggled(&h, "Matrix"), Some(Toggled::True), "the current screen");
     assert_eq!(toggled(&h, "Devices"), Some(Toggled::False));
     assert_eq!(toggled(&h, "Inspector"), Some(Toggled::True), "open by default");
-    assert_eq!(toggled(&h, "Scripts\u{2026}"), Some(Toggled::False));
+    assert_eq!(toggled(&h, "Tools"), Some(Toggled::False));
     h.get_by_label("Inspector").click();
     settle(&mut h);
     assert!(!h.state().inspector_open);
@@ -1800,28 +1800,6 @@ fn the_inspectors_fader_and_latches_edit_the_route() {
     });
     c.call(Command::Shutdown).unwrap();
 }
-/// A minimal 16-bit PCM WAV file.
-fn write_wav(path: &std::path::Path, rate: u32, frames: usize) {
-    let samples: Vec<i16> = (0..frames).map(|i| (i as f32 / frames as f32 * 12_000.0) as i16).collect();
-    let data = (samples.len() * 2) as u32;
-    let mut b: Vec<u8> = Vec::new();
-    b.extend_from_slice(b"RIFF");
-    b.extend_from_slice(&(36 + data).to_le_bytes());
-    b.extend_from_slice(b"WAVEfmt ");
-    b.extend_from_slice(&16u32.to_le_bytes());
-    b.extend_from_slice(&1u16.to_le_bytes());
-    b.extend_from_slice(&1u16.to_le_bytes());
-    b.extend_from_slice(&rate.to_le_bytes());
-    b.extend_from_slice(&(rate * 2).to_le_bytes());
-    b.extend_from_slice(&2u16.to_le_bytes());
-    b.extend_from_slice(&16u16.to_le_bytes());
-    b.extend_from_slice(b"data");
-    b.extend_from_slice(&data.to_le_bytes());
-    for s in &samples {
-        b.extend_from_slice(&s.to_le_bytes());
-    }
-    std::fs::write(path, b).unwrap();
-}
 
 #[test]
 fn a_soundboard_pad_shows_on_the_grid_and_opens_in_the_editor() {
@@ -1836,7 +1814,7 @@ fn a_soundboard_pad_shows_on_the_grid_and_opens_in_the_editor() {
     assert!(matches!(r, Response::Applied { .. }), "{r:?}");
     let mut h = harness_fast(app_for(&d));
     pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
-    h.get_by_label("Soundboard…").click();
+    open_tool(&mut h, "Soundboard…");
     pump_until(&mut h, "the pad", LONG, |h| h.query_by_label("Pad Air horn").is_some());
     h.get_by_label("Pad Air horn").click();
     pump_until(&mut h, "the editor", LONG, |h| h.query_by_label("Play pad").is_some());
@@ -1851,4 +1829,125 @@ fn a_soundboard_pad_shows_on_the_grid_and_opens_in_the_editor() {
     };
     pump_until(&mut h, "the pad gone from the engine", LONG, |_| pads(&mut c).is_empty());
     c.call(Command::Shutdown).unwrap();
+}
+
+/// Rows that share a column stand under each other, inside the window.
+fn assert_stacked(rects: &[eframe::egui::Rect], size: (f32, f32)) {
+    for r in rects {
+        assert!(r.left() >= 0.0 && r.right() <= size.0 && r.width() > 100.0, "{r:?} is off the window");
+    }
+    for w in rects.windows(2) {
+        assert!(w[1].top() >= w[0].bottom() - 1.0, "{:?} is beside {:?}, not under it", w[1], w[0]);
+    }
+}
+
+#[test]
+fn the_flow_lists_are_columns_of_readable_rows() {
+    let d = EngineDir::new("flow-rows");
+    let _engine = Engine::spawn(&d);
+    let mut c = client(&d);
+    for n in 1..=3 {
+        add_vasio(&mut c, n);
+    }
+    for name in ["Verb", "Echo"] {
+        let add = Command::AddBus { name: name.into(), channels: 2, first_input: None, first_output: None };
+        assert!(matches!(c.call(add).unwrap(), Response::Added { .. }));
+    }
+    let mut h = harness_sized(app_for(&d), 1600.0, 1000.0);
+    pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+    h.get_by_label("Flow").click();
+    pump_until(&mut h, "the bus issues", LONG, |h| h.query_all_by_label_contains("nothing sends to it").count() >= 4);
+    settle(&mut h);
+    let issues: Vec<_> = h
+        .query_all_by_label_contains("nothing sends to it")
+        .filter(|n| n.accesskit_node().role() == Role::Label)
+        .map(|n| n.rect())
+        .collect();
+    assert_eq!(issues.len(), 2);
+    assert_stacked(&issues, (1600.0, 1000.0));
+    let ranked: Vec<_> = h.query_all_by_label_contains("Ranked output").map(|n| n.rect()).collect();
+    assert!(ranked.len() >= 2);
+    assert_stacked(&ranked, (1600.0, 1000.0));
+    c.call(Command::Shutdown).unwrap();
+}
+
+#[test]
+fn the_rail_never_prints_over_itself() {
+    let d = EngineDir::new("rail-fit");
+    let _engine = Engine::spawn(&d);
+    for width in [720.0, 800.0, 1100.0, 1440.0, 1920.0] {
+        let mut h = harness_sized(app_for(&d), width, 700.0);
+        pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+        settle(&mut h);
+        let mut parts: Vec<eframe::egui::Rect> = ["Matrix", "Settings", "Live", "Tools", "Inspector", "Close"]
+            .iter()
+            .map(|l| h.get_by_role_and_label(if *l == "Live" { Role::Label } else { Role::Button }, l).rect())
+            .collect();
+        parts.extend(h.query_all_by_label_contains("DSP ").map(|n| n.rect()));
+        parts.extend(h.query_all_by_label_contains("Xruns ").map(|n| n.rect()));
+        parts.sort_by(|a, b| a.left().total_cmp(&b.left()));
+        for w in parts.windows(2) {
+            assert!(w[1].left() >= w[0].right() - 0.5, "{width}: {:?} over {:?}", w[1], w[0]);
+        }
+        assert!(parts.last().unwrap().right() <= width, "{width}: the last part is cut");
+    }
+    client(&d).call(Command::Shutdown).unwrap();
+}
+
+#[test]
+fn the_trimmer_is_on_screen_in_the_window_the_app_opens_with() {
+    let d = EngineDir::new("sound-small");
+    let _engine = Engine::spawn(&d);
+    let mut c = client(&d);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("horn.wav");
+    write_wav(&path, 48_000, 48_000);
+    c.call(Command::LoadSoundClip { pad: Box::new(SoundPad::new("Horn", path.to_str().unwrap())) }).unwrap();
+    let mut h = harness_sized(app_for(&d), 1100.0, 700.0);
+    pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+    open_tool(&mut h, "Soundboard…");
+    pump_until(&mut h, "the pad", LONG, |h| h.query_by_label("Pad Horn").is_some());
+    h.get_by_label("Pad Horn").click();
+    pump_until(&mut h, "the waveform", LONG, |h| h.query_by_label("Clip waveform").is_some());
+    settle(&mut h);
+    let r = h.get_by_label("Clip waveform").rect();
+    assert!(r.bottom() <= 700.0 && r.right() <= 1100.0 && r.width() > 200.0, "{r:?}");
+    // The window keeps its size: nothing in it asks for more room each frame.
+    for _ in 0..20 {
+        h.step();
+    }
+    assert_eq!(h.get_by_label("Clip waveform").rect(), r);
+    // Dragging its left end trims the clip's start in the engine.
+    let y = r.center().y;
+    let (a, b) = (eframe::egui::pos2(r.left() + 3.0, y), eframe::egui::pos2(r.left() + r.width() * 0.25, y));
+    drag(&mut h, a, b);
+    let start = |c: &mut confluence_client::Client| match c.call(Command::ListSoundPads).unwrap() {
+        Response::SoundPads(p) => p[0].start_frame,
+        other => panic!("{other:?}"),
+    };
+    pump_until(&mut h, "the trim in the engine", LONG, |_| (10_000..14_000).contains(&start(&mut c)));
+    c.call(Command::Shutdown).unwrap();
+}
+
+#[test]
+fn engine_settings_are_kept_and_offer_the_restart_that_applies_them() {
+    let d = EngineDir::new("engine-settings");
+    let _engine = Engine::spawn(&d);
+    let mut h = harness_sized(app_for(&d), 1300.0, 1900.0);
+    pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+    h.get_by_label("Settings").click();
+    pump_until(&mut h, "the buffer choices", LONG, |h| h.query_by_label("Buffer 128").is_some());
+    settle(&mut h);
+    h.get_by_label("Buffer 128").click();
+    pump_until(&mut h, "the restart", LONG, |h| h.query_by_label("Restart the engine to apply").is_some());
+    let saved = std::fs::read_to_string(d.dir.path().join("engine.json")).unwrap();
+    assert!(saved.contains("128"), "{saved}");
+    settle(&mut h);
+    // This engine was not started by the window: it is brought back all the same.
+    let _stop = ShutdownOnDrop(d.pipe.clone());
+    h.get_by_label("Restart the engine to apply").click();
+    pump_until(&mut h, "the engine back at 128", Duration::from_secs(30), |_| {
+        let Ok(mut c) = confluence_client::Client::connect(&d.pipe, Duration::from_millis(200)) else { return false };
+        matches!(c.call(Command::Status), Ok(Response::Status(s)) if s.block == 128)
+    });
 }

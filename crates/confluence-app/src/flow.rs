@@ -810,6 +810,9 @@ pub fn show(
     motion: &mut Motion,
     editable: bool,
 ) -> Vec<FlowAction> {
+    // Clear of the window's edge and the inspector.
+    let area = ui.max_rect().shrink2(Vec2::new(14.0, 6.0));
+    let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(area));
     let mut actions = Vec::new();
     let reveal = motion.tween_from(Id::new("flow-reveal"), 0.0, 1.0, Curve::Enter, ENTER * 0.7);
     ui.set_opacity(reveal);
@@ -826,8 +829,14 @@ pub fn show(
     let w = ui.available_width();
     let gap = 14.0;
     let issues_w = ((w - gap) * 0.58).max(260.0);
+    let spacing = ui.spacing().item_spacing;
     ui.horizontal_top(|ui| {
-        ui.allocate_ui(Vec2::new(issues_w, lists_h), |ui| {
+        ui.spacing_mut().item_spacing.x = 0.0; // `gap` is all there is between them
+                                               // Top-down: a plain `allocate_ui` keeps this row's own layout, and every
+                                               // list row would land to the right of the last one.
+        let column = egui::Layout::top_down(egui::Align::Min);
+        ui.allocate_ui_with_layout(Vec2::new(issues_w, lists_h), column, |ui| {
+            ui.spacing_mut().item_spacing = spacing;
             egui::ScrollArea::vertical()
                 .id_salt("flow-issues")
                 .max_height(lists_h)
@@ -835,7 +844,8 @@ pub fn show(
                 .show(ui, |ui| issues_panel(ui, v, skin, &mut actions));
         });
         ui.add_space(gap);
-        ui.allocate_ui(Vec2::new((w - issues_w - gap).max(220.0), lists_h), |ui| {
+        ui.allocate_ui_with_layout(Vec2::new((w - issues_w - gap).max(220.0), lists_h), column, |ui| {
+            ui.spacing_mut().item_spacing = spacing;
             egui::ScrollArea::vertical()
                 .id_salt("flow-ranked")
                 .max_height(lists_h)

@@ -115,6 +115,16 @@ enum Cmd {
     },
     /// Show the engine's master clock, rate, block, DSP load and xruns.
     Status,
+    /// Show the settings the engine starts with, and those it runs with now.
+    EngineSettings,
+    /// Set the internal clock's rate and block for the next start; with --lan,
+    /// network audio and pairing reach other computers.
+    SetEngineSettings {
+        rate: u32,
+        block: u32,
+        #[arg(long)]
+        lan: bool,
+    },
     /// Show the plugin delay compensation now applied, in frames.
     Latency,
     /// Follow every change to routes, slots and devices live, with a status line each second.
@@ -402,6 +412,10 @@ impl Cmd {
             Cmd::HideEditor { bus } => Command::HideEditor { bus: BusRef::Id(bus) },
             Cmd::SetParam { bus, param, value } => Command::SetParam { bus: BusRef::Id(bus), param, value },
             Cmd::Status => Command::Status,
+            Cmd::EngineSettings => Command::GetEngineSettings,
+            Cmd::SetEngineSettings { rate, block, lan } => {
+                Command::SetEngineSettings { settings: confluence_api::EngineSettings { rate, block, lan } }
+            }
             Cmd::Latency => Command::Latency,
             Cmd::Watch | Cmd::Positions => Command::Subscribe,
             Cmd::Fill { pos, kind, ref name } => Command::FillPosition { pos, kind: kind.into(), name: name.clone() },
@@ -720,6 +734,17 @@ fn render(resp: &Response) -> String {
         }
         Response::Event(e) => format!("{e:?}"),
         Response::Status(s) => render_status(s),
+        Response::EngineSettings { saved, running } => {
+            let line = |s: &confluence_api::EngineSettings| {
+                let reach = if s.lan { "other computers" } else { "this computer only" };
+                format!("{} Hz  {} frames  {reach}", s.rate, s.block)
+            };
+            if saved == running {
+                line(saved)
+            } else {
+                format!("running     {}\nnext start  {}", line(running), line(saved))
+            }
+        }
         Response::Welcome(w) => format!(
             "engine API {} (speaks {}..{})  capabilities: {}",
             w.version,
@@ -1203,6 +1228,17 @@ v7  slot #3 removed"
         assert!(matches!(cli.command, Cmd::Watch));
         let cli = Cli::try_parse_from(["confluence-cli", "status"]).unwrap();
         assert_eq!(cli.command.to_command(), Command::Status);
+        let cli = Cli::try_parse_from(["confluence-cli", "engine-settings"]).unwrap();
+        assert_eq!(cli.command.to_command(), Command::GetEngineSettings);
+        let cli = Cli::try_parse_from(["confluence-cli", "set-engine-settings", "96000", "128", "--lan"]).unwrap();
+        let saved = confluence_api::EngineSettings { rate: 96_000, block: 128, lan: true };
+        assert_eq!(cli.command.to_command(), Command::SetEngineSettings { settings: saved });
+        let running = confluence_api::EngineSettings::default();
+        assert_eq!(
+            render(&Response::EngineSettings { saved, running }),
+            "running     48000 Hz  256 frames  this computer only\n\
+             next start  96000 Hz  128 frames  other computers"
+        );
         let cli = Cli::try_parse_from(["confluence-cli", "latency"]).unwrap();
         assert_eq!(cli.command.to_command(), Command::Latency);
         assert_eq!(render(&Response::Latency { frames: 512 }), "512 frames");

@@ -173,6 +173,9 @@ pub enum Edit {
     },
     /// A pairing query or action: its answer comes back as `Outcome::Reply`.
     Pairing(confluence_api::Command),
+    /// A question about, or a change to, the engine's start-up settings: its
+    /// answer comes back as `Outcome::Reply`.
+    EngineSettings(confluence_api::Command),
     PutActionList {
         list: confluence_api::ActionList,
     },
@@ -296,7 +299,7 @@ impl Edit {
             Edit::SetSlotLabel { id, channel, name } => {
                 Command::SetSlotLabel { id: *id, channel: *channel, name: name.clone() }
             }
-            Edit::Pairing(c) => c.clone(),
+            Edit::Pairing(c) | Edit::EngineSettings(c) => c.clone(),
             Edit::PutActionList { list } => Command::PutActionList { list: list.clone() },
             Edit::DeleteActionList { name } => Command::DeleteActionList { name: name.clone() },
             Edit::PutSetlist { setlist } => Command::PutSetlist { setlist: setlist.clone() },
@@ -604,7 +607,9 @@ fn send(caller: &mut Option<Caller>, pipe: &str, edit: Edit, timeout: Duration) 
         }
         Ok(Response::Error(reason)) => Outcome::Failed { edit, reason },
         // Pairing queries bring data back rather than a state change.
-        Ok(response) if matches!(edit, Edit::Pairing(_)) => Outcome::Reply { edit, response: Box::new(response) },
+        Ok(response) if matches!(edit, Edit::Pairing(_) | Edit::EngineSettings(_)) => {
+            Outcome::Reply { edit, response: Box::new(response) }
+        }
         Ok(_) => Outcome::Done { edit, version: None, ids: Vec::new() },
         Err(Failure::Lost(reason)) => Outcome::Failed { edit, reason },
         Err(Failure::Hung) => return (Outcome::Failed { edit, reason: NOT_RESPONDING.into() }, true),
