@@ -402,9 +402,11 @@ impl Motion {
         phase < 0.5
     }
 
-    /// A smooth pulse at `hz` (0..1, a raised cosine).
+    /// A smooth pulse at `hz` (0..1, a raised cosine). It is slow light, drawn
+    /// 24 times per cycle and at most at the full rate: one that waits for an
+    /// engine all night must not keep the PC busy.
     pub fn pulse(&mut self, hz: f32) -> f32 {
-        self.ask(FRAME);
+        self.ask(Duration::from_secs_f32(1.0 / (24.0 * hz.max(0.1))).max(FRAME));
         let phase = (self.now * hz as f64).fract() as f32;
         0.5 - 0.5 * (phase * std::f32::consts::TAU).cos()
     }
@@ -590,6 +592,17 @@ mod tests {
         assert_eq!(m.spring(Id::new("b"), 1.0, SETTLE), 1.0);
         assert_eq!(m.tween_from(Id::new("c"), 0.0, 1.0, Curve::Enter, ENTER), 1.0);
         assert_eq!(m.end(), None);
+    }
+
+    #[test]
+    fn a_slow_pulse_does_not_draw_at_the_full_rate() {
+        let mut m = Motion::default();
+        m.begin(0.0, 0.016);
+        m.pulse(0.5);
+        assert!(m.end().unwrap() > Duration::from_millis(80));
+        m.begin(0.1, 0.016);
+        m.pulse(50.0);
+        assert_eq!(m.end(), Some(FRAME));
     }
 
     #[test]

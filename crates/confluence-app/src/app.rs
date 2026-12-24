@@ -244,6 +244,8 @@ pub struct ConfluenceApp {
     xruns: (u64, Option<Instant>),
     /// When a restart was asked for: its controls wait while it happens.
     restart_at: Option<Instant>,
+    /// The snapshot count then: a later one comes from the engine that is back.
+    restart_snapshots: u64,
     /// The store's snapshot count last handled (see `fresh_snapshot`).
     snapshots_seen: u64,
     /// Whether live health graphs are on screen (telemetry repaints at full rate).
@@ -405,6 +407,7 @@ impl ConfluenceApp {
             inspector_open: true,
             xruns: (0, None),
             restart_at: None,
+            restart_snapshots: 0,
             snapshots_seen: 0,
             graphs_live,
             meters_live,
@@ -708,6 +711,7 @@ impl ConfluenceApp {
         }
         if let Edit::RestartEngine = edit {
             self.restart_at = Some(now);
+            self.restart_snapshots = self.view.snapshots;
             self.notes.info("Restarting the engine…".to_string(), now);
         }
         if let Edit::StopEngine = edit {
@@ -884,10 +888,11 @@ impl ConfluenceApp {
             }
             ctx.request_repaint_after(Duration::from_millis(250));
         }
-        // An engine live well after a restart was asked for is back (or never
-        // left): stop saying it is restarting.
+        // The engine that answers now is the new one, not the old one taking
+        // its time to stop; or it never stopped: no longer restarting.
         if let Some(t) = self.restart_at {
-            if self.live() && now.saturating_duration_since(t) >= Duration::from_secs(2) {
+            let back = self.view.snapshots > self.restart_snapshots;
+            if self.live() && (back || now.saturating_duration_since(t) >= RESTART_WAIT) {
                 self.restart_at = None;
             }
         }

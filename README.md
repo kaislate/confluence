@@ -65,13 +65,13 @@ A saved device that is missing at startup keeps its channels as an OFFLINE slot,
 
 ### Backup and restore
 
-The whole setup - devices, routes, buses, plugins, scenes, scripts, MIDI bindings - is two files in `%LOCALAPPDATA%\Confluence`. A backup puts both in one versioned JSON bundle:
+The whole setup - devices, routes, buses, plugins, scenes, scripts, MIDI bindings - is two files in `%LOCALAPPDATA%\Confluence`, and your effect and chain presets a folder next to them. A backup puts it all in one versioned JSON bundle:
 
     cargo run -p confluence-cli -- backup my-setup.json
     cargo run -p confluence-cli -- restore my-setup.json --dry-run   # the diff, nothing written
     cargo run -p confluence-cli -- restore my-setup.json             # stop the engine first
 
-A restore refuses while the engine runs, keeps the replaced files as `.previous`, and never leaves a half-written setup (both files are staged first, and a failure rolls back). `--data-dir` points either command at another data directory. The pairing identity and paired peers are not in the bundle: they belong to the machine.
+A restore refuses while the engine runs, keeps the replaced files as `.previous`, and never leaves a half-written setup (everything is staged first, and a failure rolls back). `--data-dir` points either command at another data directory. The pairing identity and paired peers are not in the bundle: they belong to the machine.
 
 ### Watching the engine
 
