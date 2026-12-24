@@ -317,7 +317,7 @@ fn a_store_says_what_kind_of_update_it_made() {
 /// Two seconds that get steadily louder, from −80 dB to full.
 fn write_rise(path: &std::path::Path) {
     let level = |i: u32| 10f32.powf((f64::from(i) / 48_000.0 * 40.0 - 80.0) as f32 / 20.0);
-    let sample = |i: u32| (level(i) * 32_000.0) as i16 * if i / 50 % 2 == 0 { 1 } else { -1 };
+    let sample = |i: u32| (level(i) * 32_000.0) as i16 * if (i / 50).is_multiple_of(2) { 1 } else { -1 };
     let data: Vec<u8> = (0..96_000).flat_map(|i| sample(i).to_le_bytes()).collect();
     let mut b = b"RIFF".to_vec();
     b.extend((36 + data.len() as u32).to_le_bytes());
