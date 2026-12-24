@@ -166,23 +166,26 @@ pub fn summary(a: &Action) -> String {
 }
 
 fn number(ui: &mut egui::Ui, text: &mut String, hint: &str, width: f32) -> egui::Response {
-    ui.add(TextEdit::singleline(text).hint_text(hint).desired_width(width))
+    desk::text(ui, TextEdit::singleline(text).margin(desk::FIELD).hint_text(hint).desired_width(width))
 }
 
 fn trigger_form(ui: &mut egui::Ui, w: &mut ActionsUi) {
     ui.horizontal(|ui| {
         ui.label("When");
-        ComboBox::from_id_salt("trigger-kind")
-            .selected_text(match w.trigger {
-                TriggerKind::Scene => "a scene is recalled",
-                TriggerKind::SongPart => "a song part changes",
-                TriggerKind::Marker => "a marker fires",
-            })
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut w.trigger, TriggerKind::Scene, "a scene is recalled");
-                ui.selectable_value(&mut w.trigger, TriggerKind::SongPart, "a song part changes");
-                ui.selectable_value(&mut w.trigger, TriggerKind::Marker, "a marker fires");
-            });
+        desk::combo(ui, |ui| {
+            ComboBox::from_id_salt("trigger-kind")
+                .selected_text(match w.trigger {
+                    TriggerKind::Scene => "a scene is recalled",
+                    TriggerKind::SongPart => "a song part changes",
+                    TriggerKind::Marker => "a marker fires",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut w.trigger, TriggerKind::Scene, "a scene is recalled");
+                    ui.selectable_value(&mut w.trigger, TriggerKind::SongPart, "a song part changes");
+                    ui.selectable_value(&mut w.trigger, TriggerKind::Marker, "a marker fires");
+                })
+                .response
+        });
         match w.trigger {
             TriggerKind::Scene => {
                 number(ui, &mut w.scene, "Scene", 120.0);
@@ -200,16 +203,21 @@ fn trigger_form(ui: &mut egui::Ui, w: &mut ActionsUi) {
 
 fn action_form(ui: &mut egui::Ui, w: &mut ActionsUi) {
     ui.horizontal_wrapped(|ui| {
-        ComboBox::from_id_salt("action-kind").selected_text(w.new_kind.name()).show_ui(ui, |ui| {
-            for k in [
-                ActionKind::RecallScene,
-                ActionKind::Midi,
-                ActionKind::SetParam,
-                ActionKind::RouteGain,
-                ActionKind::Wait,
-            ] {
-                ui.selectable_value(&mut w.new_kind, k, k.name());
-            }
+        desk::combo(ui, |ui| {
+            ComboBox::from_id_salt("action-kind")
+                .selected_text(w.new_kind.name())
+                .show_ui(ui, |ui| {
+                    for k in [
+                        ActionKind::RecallScene,
+                        ActionKind::Midi,
+                        ActionKind::SetParam,
+                        ActionKind::RouteGain,
+                        ActionKind::Wait,
+                    ] {
+                        ui.selectable_value(&mut w.new_kind, k, k.name());
+                    }
+                })
+                .response
         });
         match w.new_kind {
             ActionKind::RecallScene => {
@@ -233,7 +241,7 @@ fn action_form(ui: &mut egui::Ui, w: &mut ActionsUi) {
                 number(ui, &mut w.wait_ms, "ms", 65.0);
             }
         }
-        let add = ui.add_enabled(w.added_action().is_some(), egui::Button::new("Add"));
+        let add = ui.add_enabled(w.added_action().is_some(), desk::key("Add"));
         add.widget_info(|| WidgetInfo::labeled(WidgetType::Button, w.added_action().is_some(), "Add action"));
         if add.clicked() {
             if let Some(a) = w.added_action() {
@@ -253,13 +261,13 @@ fn setlist_section(ui: &mut egui::Ui, state: &State, w: &mut ActionsUi, edits: &
                 let current =
                     now.song.as_deref() == Some(song.name.as_str()) && now.part.as_deref() == Some(part.as_str());
                 let label = format!("Go {} {}", song.name, part);
-                let r = ui.selectable_label(current, part);
+                let r = desk::choice(ui, current, part);
                 r.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, current, &label));
                 if r.clicked() {
                     edits.push(Edit::SetSongPart { song: song.name.clone(), part: part.clone() });
                 }
             }
-            if ui.small_button("Remove song").clicked() {
+            if ui.add(desk::small("Remove song")).clicked() {
                 let mut setlist = now.clone();
                 setlist.songs.retain(|s| s.name != song.name);
                 edits.push(Edit::PutSetlist { setlist: Setlist { songs: setlist.songs } });
@@ -272,7 +280,7 @@ fn setlist_section(ui: &mut egui::Ui, state: &State, w: &mut ActionsUi, edits: &
     ui.horizontal(|ui| {
         number(ui, &mut w.song_name, "Song", 110.0);
         number(ui, &mut w.song_parts, "Verse, Chorus", 150.0);
-        let add = ui.button("Add song");
+        let add = ui.add(desk::key("Add song"));
         add.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Add song"));
         if add.clicked() {
             let name = w.song_name.trim().to_string();
@@ -289,7 +297,7 @@ fn setlist_section(ui: &mut egui::Ui, state: &State, w: &mut ActionsUi, edits: &
     });
     ui.horizontal(|ui| {
         number(ui, &mut w.fire, "Marker", 120.0);
-        let fire = ui.button("Fire marker");
+        let fire = ui.add(desk::key("Fire marker"));
         fire.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Fire marker"));
         if fire.clicked() && !w.fire.trim().is_empty() {
             edits.push(Edit::FireMarker { name: w.fire.trim().to_string() });
@@ -305,13 +313,13 @@ pub fn show(ui: &mut egui::Ui, state: &State, w: &mut ActionsUi, skin: &GearSkin
         for list in &state.action_lists {
             ui.horizontal(|ui| {
                 let open = w.opened.as_deref() == Some(list.name.as_str());
-                let r = ui.selectable_label(open, &list.name);
+                let r = desk::choice(ui, open, &list.name);
                 r.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, open, format!("Open {}", list.name)));
                 if r.clicked() {
                     w.open(list);
                 }
                 ui.label(RichText::new(format!("{} actions", list.actions.len())).weak());
-                if ui.small_button("Delete").clicked() {
+                if ui.add(desk::small("Delete")).clicked() {
                     edits.push(Edit::DeleteActionList { name: list.name.clone() });
                 }
             });
@@ -330,7 +338,7 @@ pub fn show(ui: &mut egui::Ui, state: &State, w: &mut ActionsUi, skin: &GearSkin
         for (i, a) in w.actions.iter().enumerate() {
             ui.horizontal(|ui| {
                 ui.label(format!("{}. {}", i + 1, summary(a)));
-                let r = ui.small_button("Remove");
+                let r = ui.add(desk::small("Remove"));
                 r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, format!("Remove action {}", i + 1)));
                 if r.clicked() {
                     remove = Some(i);
@@ -348,7 +356,7 @@ pub fn show(ui: &mut egui::Ui, state: &State, w: &mut ActionsUi, skin: &GearSkin
         };
         let ok = !list.name.is_empty() && trigger_ok;
         ui.horizontal(|ui| {
-            let save = ui.add_enabled(ok, egui::Button::new("Save list"));
+            let save = ui.add_enabled(ok, desk::key("Save list"));
             save.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ok, "Save list"));
             if save.clicked() && ok {
                 edits.push(Edit::PutActionList { list: list.clone() });

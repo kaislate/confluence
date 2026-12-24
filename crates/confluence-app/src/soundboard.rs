@@ -8,13 +8,17 @@ use std::collections::HashMap;
 
 use confluence_api::{MidiControl, PlayMode, SoundPad, State, MAX_SOUND_CATEGORY, MAX_SOUND_NAME, SOUNDBOARD_CHANNELS};
 use eframe::egui::{
-    self, Align2, Color32, ComboBox, DragValue, Key, RichText, Sense, Stroke, TextEdit, TextureHandle, Vec2,
-    WidgetInfo, WidgetType,
+    self, Align2, Color32, ComboBox, DragValue, Key, Pos2, Rect, RichText, Sense, Stroke, TextEdit, TextureHandle,
+    Vec2, WidgetInfo, WidgetType,
 };
 
 use crate::commands::Edit;
 use crate::file_dialog::{Ask, FileDialog};
-use crate::gear::skins::{palette_color, GearSkin, DEVICE_PALETTE};
+use crate::gear::icons::{self, Icon};
+use crate::gear::lit::{self, Batch, Material};
+use crate::gear::paint::{self, mix};
+use crate::gear::skins::{self, palette_color, GearSkin, DEVICE_PALETTE};
+use crate::gear::{desk, motion};
 
 /// The longest name an editor accepts, in characters.
 pub const NAME_LIMIT: usize = MAX_SOUND_NAME;
@@ -254,6 +258,62 @@ fn load_edit(path: &std::path::Path) -> Edit {
     Edit::LoadSoundClip { pad: Box::new(SoundPad::new(name, path.to_string_lossy())) }
 }
 
+/// A pad: rubber over a lamp of its colour, dim at rest and full while it
+/// plays, ringed while it is the one being edited.
+fn pad_key(ui: &mut egui::Ui, pad: &SoundPad, playing: bool, selected: bool, s: &GearSkin) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(116.0, 72.0), Sense::click());
+    if !ui.is_rect_visible(r) {
+        return resp;
+    }
+    let p = ui.painter();
+    let c = pad_color(pad);
+    let on = motion::spring(ui.ctx(), resp.id.with("on"), if playing { 1.0 } else { 0.0 }, motion::SETTLE);
+    let on = on.clamp(0.0, 1.0);
+    let paint::Touch { hover, press } = paint::touch(ui.ctx(), &resp);
+    let r = r.shrink(5.0).translate(Vec2::new(0.0, 2.5 * press - 2.0 * hover));
+    let k = 0.16 + 0.30 * hover + 0.75 * on;
+    // Dark enough at rest for white lettering on any colour.
+    let face = mix(mix(c, Color32::BLACK, 0.55), c, 0.35 * on.max(0.6 * hover));
+    if lit::on(ui.ctx()) {
+        let mut b = Batch::new();
+        b.recess(r.expand(3.0), 13.0, 3.5, Material::coat(skins::shift(s.ground, -0.45)));
+        b.glow(r, 10.0, 18.0, c, 0.12 + 0.35 * hover + 0.6 * on);
+        let up = 1.0 + 0.6 * hover - 0.7 * press;
+        b.shadow(r, 10.0, 7.0 * up, Vec2::new(2.0, 4.0) * up, 0.8);
+        b.lamp(
+            r,
+            10.0,
+            7.0,
+            6.0 * (1.0 - 0.7 * press),
+            Material { rough: 0.6, ..Material::plastic(face) },
+            c,
+            k * 0.5,
+            1.0,
+        );
+        // Glass over the lamp, its edge in the pad's colour.
+        b.pane(r, 10.0, c, 0.10, c, 0.45 + 0.5 * hover.max(on), hover);
+        b.paint(p);
+        lit::light(ui.ctx(), r.center(), 30.0, c, 0.20 + 0.35 * hover + 0.7 * on, 170.0);
+    } else {
+        p.rect_filled(r, 10.0, face);
+    }
+    if selected || resp.has_focus() {
+        p.rect_stroke(r.expand(1.5), 11.5, Stroke::new(2.0, s.accent), egui::StrokeKind::Outside);
+    }
+    let name = paint::font(ui.ctx(), "label-bold", 12.5);
+    let ink = Color32::WHITE;
+    if pad.emoji.is_empty() {
+        let icon = Rect::from_center_size(r.center() - Vec2::new(0.0, 9.0), Vec2::splat(17.0));
+        icons::draw(p, icon, if playing { Icon::Speaker } else { Icon::Play }, paint::alpha(ink, 0.6 + 0.4 * on));
+    } else {
+        let f = egui::FontId::proportional(22.0);
+        p.text(r.center() - Vec2::new(0.0, 10.0), Align2::CENTER_CENTER, &pad.emoji, f, ink);
+    }
+    let at = Pos2::new(r.center().x, r.bottom() - 14.0);
+    paint::truncated(p, at, Align2::CENTER_CENTER, &pad.name, name, ink, r.width() - 14.0);
+    resp
+}
+
 /// The filters, the pads, and the way to add one, in `height`.
 fn pads(
     ui: &mut egui::Ui,
@@ -273,22 +333,25 @@ fn pads(
         if add.inner.clicked() {
             sb.dialog.open(Ask::Clips, ui.ctx());
         }
-        ui.add(TextEdit::singleline(&mut sb.filter).hint_text("Filter").desired_width(110.0));
+        desk::text(
+            ui,
+            TextEdit::singleline(&mut sb.filter).margin(desk::FIELD).hint_text("Filter").desired_width(110.0),
+        );
         let cats = categories(&board.pads);
         if !cats.is_empty() {
-            if ui.selectable_label(sb.category.is_none(), "All").clicked() {
+            if desk::choice(ui, sb.category.is_none(), "All").clicked() {
                 sb.category = None;
             }
             for c in cats {
                 let on = sb.category.as_deref() == Some(c.as_str());
-                if ui.selectable_label(on, &c).clicked() {
+                if desk::choice(ui, on, &c).clicked() {
                     sb.category = if on { None } else { Some(c) };
                 }
             }
         }
         if !board.playing.is_empty() {
             ui.label(RichText::new(format!("{} playing", board.playing.len())).weak());
-            if editable && ui.button("Stop all").clicked() {
+            if editable && ui.add(crate::gear::desk::key("Stop all")).clicked() {
                 edits.push(Edit::StopAllClips);
             }
         }
@@ -306,25 +369,7 @@ fn pads(
         ui.horizontal_wrapped(|ui| {
             for pad in list {
                 let playing = board.playing.contains(&pad.id);
-                let mut text = String::new();
-                if playing {
-                    text.push_str("▶ ");
-                }
-                if !pad.emoji.is_empty() {
-                    text.push_str(&pad.emoji);
-                    text.push(' ');
-                }
-                text.push_str(&pad.name);
-                let colour = pad_color(pad);
-                let button = egui::Button::new(RichText::new(text).color(Color32::WHITE))
-                    .fill(colour.gamma_multiply(0.75))
-                    .min_size(Vec2::new(96.0, 52.0))
-                    .stroke(if sb.selected == Some(pad.id) {
-                        Stroke::new(2.0, skin.accent)
-                    } else {
-                        Stroke::new(1.0, Color32::from_black_alpha(120))
-                    });
-                let r = ui.add(button);
+                let r = pad_key(ui, pad, playing, sb.selected == Some(pad.id), skin);
                 r.widget_info(|| {
                     WidgetInfo::selected(
                         WidgetType::Button,
@@ -370,8 +415,7 @@ fn editor(
     let mut removed = false;
     ui.horizontal(|ui| {
         ui.heading(draft.name.as_str());
-        let play = ui
-            .add_enabled(editable, egui::Button::new(if board.playing.contains(&draft.id) { "Stop" } else { "Play" }));
+        let play = ui.add_enabled(editable, desk::key(if board.playing.contains(&draft.id) { "Stop" } else { "Play" }));
         play.widget_info(|| WidgetInfo::labeled(WidgetType::Button, editable, "Play pad"));
         if play.clicked() {
             if board.playing.contains(&draft.id) {
@@ -380,7 +424,7 @@ fn editor(
                 edits.push(Edit::PlaySoundClip { id: draft.id });
             }
         }
-        let remove = ui.add_enabled(editable, egui::Button::new("Remove"));
+        let remove = ui.add_enabled(editable, desk::key("Remove"));
         remove.widget_info(|| WidgetInfo::labeled(WidgetType::Button, editable, "Remove pad"));
         if remove.clicked() {
             edits.push(Edit::RemoveSoundClip { id: draft.id });
@@ -407,7 +451,7 @@ fn editor(
                 .weak(),
             );
             let trimmed = draft.start_frame > 0 || draft.end_frame.is_some();
-            if trimmed && ui.button("Reset").on_hover_text("Play the whole clip").clicked() {
+            if trimmed && ui.add(crate::gear::desk::key("Reset")).on_hover_text("Play the whole clip").clicked() {
                 draft.start_frame = 0;
                 draft.end_frame = None;
                 changed = true;
@@ -415,61 +459,74 @@ fn editor(
         });
         egui::Grid::new("pad-fields").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
             ui.label("Gain");
-            changed |= ui.add(DragValue::new(&mut draft.gain_db).range(-60.0..=24.0).suffix(" dB")).changed();
+            changed |= desk::drag(ui, DragValue::new(&mut draft.gain_db).range(-60.0..=24.0).suffix(" dB")).changed();
             ui.end_row();
             ui.label("Pan");
-            changed |= ui.add(DragValue::new(&mut draft.pan).range(-1.0..=1.0).speed(0.01)).changed();
+            changed |= desk::drag(ui, DragValue::new(&mut draft.pan).range(-1.0..=1.0).speed(0.01)).changed();
             ui.end_row();
             ui.label("Fade in");
-            changed |= ui.add(DragValue::new(&mut draft.fade_in_ms).range(0..=10_000).suffix(" ms")).changed();
+            changed |= desk::drag(ui, DragValue::new(&mut draft.fade_in_ms).range(0..=10_000).suffix(" ms")).changed();
             ui.end_row();
             ui.label("Fade out");
-            changed |= ui.add(DragValue::new(&mut draft.fade_out_ms).range(0..=10_000).suffix(" ms")).changed();
+            changed |= desk::drag(ui, DragValue::new(&mut draft.fade_out_ms).range(0..=10_000).suffix(" ms")).changed();
             ui.end_row();
             ui.label("Speed");
-            changed |= ui.add(DragValue::new(&mut draft.speed).range(0.5..=2.0).speed(0.01)).changed();
+            changed |= desk::drag(ui, DragValue::new(&mut draft.speed).range(0.5..=2.0).speed(0.01)).changed();
             ui.end_row();
             ui.label("Mode");
-            ComboBox::from_id_salt("pad-mode").selected_text(draft.mode.label()).show_ui(ui, |ui| {
-                for m in PlayMode::ALL {
-                    changed |= ui.selectable_value(&mut draft.mode, m, m.label()).changed();
-                }
+            desk::combo(ui, |ui| {
+                ComboBox::from_id_salt("pad-mode")
+                    .selected_text(draft.mode.label())
+                    .show_ui(ui, |ui| {
+                        for m in PlayMode::ALL {
+                            changed |= ui.selectable_value(&mut draft.mode, m, m.label()).changed();
+                        }
+                    })
+                    .response
             });
             ui.end_row();
             ui.label("Routing");
-            ComboBox::from_id_salt("pad-target").selected_text(target_label(draft.channel, first_input)).show_ui(
-                ui,
-                |ui| {
-                    for pair in 0..SOUNDBOARD_CHANNELS / 2 {
-                        changed |=
-                            ui.selectable_value(&mut draft.channel, pair, target_label(pair, first_input)).changed();
-                    }
-                },
-            );
+            desk::combo(ui, |ui| {
+                ComboBox::from_id_salt("pad-target")
+                    .selected_text(target_label(draft.channel, first_input))
+                    .show_ui(ui, |ui| {
+                        for pair in 0..SOUNDBOARD_CHANNELS / 2 {
+                            changed |= ui
+                                .selectable_value(&mut draft.channel, pair, target_label(pair, first_input))
+                                .changed();
+                        }
+                    })
+                    .response
+            });
             ui.end_row();
             ui.label("Send to bus");
-            ComboBox::from_id_salt("pad-send")
-                .selected_text(match draft.send_bus {
-                    Some(at) => buses
-                        .iter()
-                        .find(|(b, _)| *b == at)
-                        .map(|(_, n)| n.clone())
-                        .unwrap_or_else(|| "a bus that is gone".into()),
-                    None => "None".into(),
-                })
-                .show_ui(ui, |ui| {
-                    changed |= ui.selectable_value(&mut draft.send_bus, None, "None").changed();
-                    for (at, name) in &buses {
-                        changed |= ui.selectable_value(&mut draft.send_bus, Some(*at), name).changed();
-                    }
-                });
+            desk::combo(ui, |ui| {
+                ComboBox::from_id_salt("pad-send")
+                    .selected_text(match draft.send_bus {
+                        Some(at) => buses
+                            .iter()
+                            .find(|(b, _)| *b == at)
+                            .map(|(_, n)| n.clone())
+                            .unwrap_or_else(|| "a bus that is gone".into()),
+                        None => "None".into(),
+                    })
+                    .show_ui(ui, |ui| {
+                        changed |= ui.selectable_value(&mut draft.send_bus, None, "None").changed();
+                        for (at, name) in &buses {
+                            changed |= ui.selectable_value(&mut draft.send_bus, Some(*at), name).changed();
+                        }
+                    })
+                    .response
+            });
             ui.end_row();
             ui.label("Send level");
-            changed |= ui.add(DragValue::new(&mut draft.send_db).range(-60.0..=24.0).suffix(" dB")).changed();
+            changed |= desk::drag(ui, DragValue::new(&mut draft.send_db).range(-60.0..=24.0).suffix(" dB")).changed();
             ui.end_row();
             ui.label("Shortcut");
             let mut sc = draft.shortcut.clone().unwrap_or_default();
-            if ui.add(TextEdit::singleline(&mut sc).desired_width(64.0).hint_text("key")).changed() {
+            if desk::text(ui, TextEdit::singleline(&mut sc).margin(desk::FIELD).desired_width(64.0).hint_text("key"))
+                .changed()
+            {
                 draft.shortcut = (!sc.trim().is_empty()).then(|| sc.trim().to_string());
                 changed = true;
             }
@@ -482,30 +539,36 @@ fn editor(
                         .as_ref()
                         .map_or("none".to_string(), |m| format!("CC {} ch {} {}", m.cc, m.channel, m.device)),
                 );
-                if ui.button("Learn").clicked() {
+                if ui.add(crate::gear::desk::key("Learn")).clicked() {
                     edits.push(Edit::LearnSoundMidi { id: draft.id });
                 }
-                if draft.midi.is_some() && ui.button("Clear").clicked() {
+                if draft.midi.is_some() && ui.add(crate::gear::desk::key("Clear")).clicked() {
                     draft.midi = None;
                     changed = true;
                 }
             });
             ui.end_row();
             ui.label("Name");
-            changed |= ui.add(TextEdit::singleline(&mut draft.name).char_limit(NAME_LIMIT)).changed();
+            changed |= desk::text(ui, TextEdit::singleline(&mut draft.name).margin(desk::FIELD).char_limit(NAME_LIMIT))
+                .changed();
             ui.end_row();
             ui.label("Category");
-            changed |= ui.add(TextEdit::singleline(&mut draft.category).char_limit(MAX_SOUND_CATEGORY)).changed();
+            changed |= ui
+                .add(TextEdit::singleline(&mut draft.category).margin(desk::FIELD).char_limit(MAX_SOUND_CATEGORY))
+                .changed();
             ui.end_row();
             ui.label("Emoji");
-            changed |= ui.add(TextEdit::singleline(&mut draft.emoji).desired_width(48.0)).changed();
+            changed |= desk::text(ui, TextEdit::singleline(&mut draft.emoji).margin(desk::FIELD).desired_width(48.0))
+                .changed();
             ui.end_row();
             ui.label("Image");
             ui.horizontal(|ui| {
                 if ui.add_enabled(!dialog.is_open(), egui::Button::new("Choose image")).clicked() {
                     dialog.open(Ask::Image, ui.ctx());
                 }
-                if draft.image.as_deref().is_some_and(|p| !p.is_empty()) && ui.button("Clear image").clicked() {
+                if draft.image.as_deref().is_some_and(|p| !p.is_empty())
+                    && ui.add(crate::gear::desk::key("Clear image")).clicked()
+                {
                     draft.image = None;
                     changed = true;
                 }
@@ -525,7 +588,7 @@ fn editor(
                     changed = true;
                 }
             }
-            if ui.button("None").clicked() {
+            if ui.add(crate::gear::desk::key("None")).clicked() {
                 draft.color = None;
                 changed = true;
             }
@@ -533,7 +596,7 @@ fn editor(
 
         ui.separator();
         changed |=
-            ui.checkbox(&mut draft.duck, "Duck").on_hover_text("Turn other audio down while this plays").changed();
+            desk::check(ui, &mut draft.duck, "Duck").on_hover_text("Turn other audio down while this plays").changed();
         let mut duck = board.ducking;
         ducking(ui, state, &mut duck);
         if duck != board.ducking {
@@ -557,7 +620,7 @@ fn editor(
 
 /// What ducking pads turn down, and by how much (one setting for every pad).
 fn ducking(ui: &mut egui::Ui, state: &State, duck: &mut confluence_api::DuckSettings) {
-    ui.checkbox(&mut duck.enabled, "Ducking on").on_hover_text("For every pad that ducks");
+    desk::check(ui, &mut duck.enabled, "Ducking on").on_hover_text("For every pad that ducks");
     egui::Grid::new("duck-fields").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
         ui.label("Turns down");
         let targets: Vec<(&str, u32, u32)> = state
@@ -571,22 +634,29 @@ fn ducking(ui: &mut egui::Ui, state: &State, duck: &mut confluence_api::DuckSett
             Some((name, ..)) => name.to_string(),
             None => format!("Inputs {} to {}", duck.first_input + 1, duck.first_input + duck.channels),
         };
-        ComboBox::from_id_salt("duck-target").width(180.0).truncate().selected_text(text).show_ui(ui, |ui| {
-            for (name, first, n) in targets {
-                if ui.selectable_label((first, n) == (duck.first_input, duck.channels), name).clicked() {
-                    (duck.first_input, duck.channels) = (first, n);
-                }
-            }
+        desk::combo(ui, |ui| {
+            ComboBox::from_id_salt("duck-target")
+                .width(180.0)
+                .truncate()
+                .selected_text(text)
+                .show_ui(ui, |ui| {
+                    for (name, first, n) in targets {
+                        if desk::choice(ui, (first, n) == (duck.first_input, duck.channels), name).clicked() {
+                            (duck.first_input, duck.channels) = (first, n);
+                        }
+                    }
+                })
+                .response
         });
         ui.end_row();
         ui.label("Depth");
-        ui.add(DragValue::new(&mut duck.depth_db).range(-60.0..=0.0).suffix(" dB"));
+        desk::drag(ui, DragValue::new(&mut duck.depth_db).range(-60.0..=0.0).suffix(" dB"));
         ui.end_row();
         ui.label("Attack");
-        ui.add(DragValue::new(&mut duck.attack_ms).range(0..=5_000).suffix(" ms"));
+        desk::drag(ui, DragValue::new(&mut duck.attack_ms).range(0..=5_000).suffix(" ms"));
         ui.end_row();
         ui.label("Release");
-        ui.add(DragValue::new(&mut duck.release_ms).range(0..=5_000).suffix(" ms"));
+        desk::drag(ui, DragValue::new(&mut duck.release_ms).range(0..=5_000).suffix(" ms"));
         ui.end_row();
     });
 }

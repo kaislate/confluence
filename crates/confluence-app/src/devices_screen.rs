@@ -13,6 +13,8 @@ use eframe::egui::{self, Align, Align2, Color32, Id, Key, Pos2, Rect, Sense, Tex
 
 use crate::commands::Edit;
 use crate::gear::desk;
+use crate::gear::icons;
+use crate::gear::lit::{self, Batch};
 use crate::gear::motion::{Curve, Motion, ENTER};
 use crate::gear::oled_meter::{Chan, Group};
 use crate::gear::paint;
@@ -82,12 +84,12 @@ fn vban_form(ui: &mut egui::Ui, form: &mut VbanForm, send: bool, skin: &GearSkin
     let quiet = |text: &str| egui::RichText::new(text).size(11.5).color(skin.text(skin.ink, 0.7));
     ui.horizontal(|ui| {
         desk::field(ui, &mut form.stream, "Stream name", 150.0);
-        ui.add(egui::DragValue::new(&mut form.channels).range(1..=8).suffix(" ch"));
+        desk::drag(ui, egui::DragValue::new(&mut form.channels).range(1..=8).suffix(" ch"));
     });
     ui.horizontal(|ui| {
         desk::field(ui, &mut form.address, if send { "Send to (IP address)" } else { "From (IP address)" }, 150.0);
         ui.label(quiet("port"));
-        ui.add(egui::DragValue::new(&mut form.port).range(1..=u16::MAX));
+        desk::drag(ui, egui::DragValue::new(&mut form.port).range(1..=u16::MAX));
     });
     if send {
         ui.horizontal(|ui| {
@@ -611,7 +613,8 @@ fn channel_editor(
                                     // Untouched fields follow the engine (a name set elsewhere).
                                     draft.clone_from(&current);
                                 }
-                                let field = ui.add(
+                                let field = desk::text(
+                                    ui,
                                     TextEdit::singleline(draft)
                                         .hint_text(device_name)
                                         .char_limit(confluence_api::MAX_LABEL)
@@ -687,7 +690,7 @@ fn bus_tray(
     let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 72.0), Sense::hover());
     let r = Rect::from_min_size(Pos2::new(left, row.min.y + 4.0), Vec2::new(card_w * 2.0 + GAP, 60.0));
     let p = ui.painter_at(r.expand(10.0));
-    paint::recess(&p, r, skin, 12);
+    paint::panel(&p, r, skin, None);
     let oled = Rect::from_min_size(r.min + Vec2::new(14.0, 14.0), Vec2::new(card_w - 60.0, 32.0));
     paint::oled_well(&p, oled, skin);
     let mut inner = ui.new_child(
@@ -704,7 +707,7 @@ fn bus_tray(
         .margin(egui::Margin::symmetric(8, 4))
         .desired_width(oled.width() - 16.0);
     inner.add(field);
-    inner.add(egui::DragValue::new(&mut st.bus_channels).range(1..=64).suffix(" ch"));
+    desk::drag(&mut inner, egui::DragValue::new(&mut st.bus_channels).range(1..=64).suffix(" ch"));
     let name = st.bus_name.trim().to_string();
     if st.adding_bus {
         inner.add(egui::Spinner::new());
@@ -727,7 +730,7 @@ fn held_elsewhere(d: &DeviceInfo, pos: PosId, positions: &[PositionState]) -> Op
 }
 
 /// The picker popover's width, and the most it can grow to.
-pub const POPOVER_W: f32 = 340.0;
+pub const POPOVER_W: f32 = 400.0;
 pub const POPOVER_MAX_H: f32 = 520.0;
 
 /// Where a popover anchored to `anchor` goes, kept inside `screen`: its
@@ -870,9 +873,11 @@ fn app_row(
     resp.clicked()
 }
 
-/// A device row in the picker; `disabled` rows say why.
+/// A device in the picker: its picture, its name and what it is. `disabled`
+/// ones say why.
 fn device_row(
     ui: &mut egui::Ui,
+    key: &str,
     name: &str,
     sub: &str,
     accessible: &str,
@@ -880,38 +885,41 @@ fn device_row(
     skin: &GearSkin,
 ) -> bool {
     let w = ui.available_width();
-    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 36.0), Sense::click());
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 56.0), Sense::click());
     let enabled = disabled.is_none();
     resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, accessible));
-    let p = ui.painter();
-    if resp.hovered() && enabled {
-        p.rect_filled(
-            r,
-            egui::CornerRadius::same(8),
-            if skin.light() { Color32::from_black_alpha(14) } else { Color32::from_white_alpha(14) },
-        );
+    if !ui.is_rect_visible(r) {
+        return resp.clicked() && enabled;
     }
-    let ink = if enabled { skin.ink } else { paint::alpha(skin.ink, 0.4) };
+    let p = ui.painter();
+    let t = if enabled { paint::touch(ui.ctx(), &resp) } else { paint::Touch::default() };
+    let plate = r.shrink2(Vec2::new(3.0, 2.0)).translate(Vec2::new(2.0 * t.hover, -0.6 * t.lift()));
+    let mut b = Batch::new();
+    b.shadow(plate, 9.0, 5.0 + 4.0 * t.hover, Vec2::new(1.0, 3.0), 0.55);
+    b.glow(plate, 9.0, 12.0, skin.accent, 0.35 * t.hover);
+    b.pane(
+        plate,
+        9.0,
+        paint::mix(skin.p2, skin.accent, 0.10 * t.hover),
+        0.8,
+        skin.accent,
+        0.08 + 0.8 * t.hover,
+        t.hover,
+    );
+    b.paint(p);
+    lit::light(ui.ctx(), plate.left_center(), 24.0, skin.accent, 0.4 * t.hover, 180.0);
+    let pic = Rect::from_min_size(plate.min + Vec2::splat(6.0), Vec2::new(64.0, plate.height() - 12.0));
+    crate::picture::window(p, pic, 5.0, key, skin.accent, if enabled { 0.45 + 0.55 * t.hover } else { 0.0 });
+    let ink = if enabled { skin.ink } else { paint::alpha(skin.ink, 0.45) };
     let ctx = ui.ctx().clone();
-    paint::truncated(
-        p,
-        r.min + Vec2::new(10.0, 5.0),
-        Align2::LEFT_TOP,
-        name,
-        paint::font(&ctx, "label-bold", 13.0),
-        ink,
-        w - 20.0,
-    );
+    let (left, room) = (pic.right() + 12.0, plate.right() - pic.right() - 22.0);
+    let f = paint::font(&ctx, "label-bold", 13.5);
+    let y = plate.center().y;
+    paint::truncated(p, Pos2::new(left, y - 8.0), Align2::LEFT_CENTER, name, f, ink, room);
     let sub = disabled.unwrap_or_else(|| sub.to_string());
-    paint::truncated(
-        p,
-        r.min + Vec2::new(10.0, 22.0),
-        Align2::LEFT_TOP,
-        &sub,
-        paint::font(&ctx, "label", 10.5),
-        skin.text(skin.ink, 0.6),
-        w - 20.0,
-    );
+    let f = paint::font(&ctx, "label", 11.0);
+    let quiet = skin.text(skin.ink, 0.62);
+    paint::truncated(p, Pos2::new(left, y + 9.0), Align2::LEFT_CENTER, &sub, f, quiet, room);
     let resp = if enabled { resp } else { resp.on_hover_text("in use by another position") };
     resp.clicked() && enabled
 }
@@ -963,9 +971,12 @@ fn picker(
             let outer = egui::Frame::NONE.inner_margin(egui::Margin::same(14)).show(ui, |ui| {
                 ui.set_width(width - 28.0);
                 ui.spacing_mut().item_spacing.y = 6.0;
+                let mark = Rect::from_min_size(ui.cursor().min - Vec2::new(0.0, 1.0), Vec2::splat(14.0));
+                let icon = crate::picture::icon_of(crate::picture::key_of(pos.group, None));
+                icons::draw(ui.painter(), mark, icon, skin.text(skin.ink, 0.85));
                 paint::etched_text(
                     ui.painter(),
-                    ui.cursor().min + Vec2::new(0.0, 6.0),
+                    ui.cursor().min + Vec2::new(22.0, 6.0),
                     Align2::LEFT_CENTER,
                     &title.to_uppercase(),
                     skin,
@@ -997,7 +1008,8 @@ fn picker(
                                 st.pid_entry_open = !st.pid_entry_open;
                             }
                             if open {
-                                ui.add(
+                                desk::text(
+                                    ui,
                                     TextEdit::singleline(&mut st.app_name)
                                         .hint_text("process name or PID")
                                         .desired_width(f32::INFINITY),
@@ -1020,12 +1032,13 @@ fn picker(
                     PosGroup::NetOut => {
                         ui.horizontal(|ui| {
                             desk::field(ui, &mut st.net_stream, "stream name", 120.0);
-                            ui.add(egui::DragValue::new(&mut st.net_channels).range(1..=64).suffix(" ch"));
+                            desk::drag(ui, egui::DragValue::new(&mut st.net_channels).range(1..=64).suffix(" ch"));
                         });
                         let stream = st.net_stream.trim().to_string();
                         for d in devices.iter().filter(|d| d.kind == DeviceKind::NetSend) {
                             if device_row(
                                 ui,
+                                "device-net",
                                 &format!("Send to {}", d.name),
                                 "another Confluence engine",
                                 &format!("Send to {}", d.name),
@@ -1055,7 +1068,7 @@ fn picker(
                     }
                     g => {
                         let all: Vec<&DeviceInfo> = devices.iter().filter(|d| kinds(g).contains(&d.kind)).collect();
-                        if all.len() > 6 {
+                        if all.len() > 3 {
                             let search = desk::field(ui, &mut st.search, "Search", f32::INFINITY);
                             if st.picker_opened == st.frame {
                                 search.request_focus();
@@ -1090,7 +1103,7 @@ fn picker(
                             ui.add_space(20.0);
                         }
                         let enter = ui.input(|i| i.key_pressed(Key::Enter));
-                        egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                        egui::ScrollArea::vertical().max_height(372.0).show(ui, |ui| {
                             for (k, d) in list.iter().enumerate() {
                                 let elsewhere = held_elsewhere(d, pos, positions);
                                 let accessible =
@@ -1098,7 +1111,15 @@ fn picker(
                                 let (name, sub) = split_name(d.kind, &d.name);
                                 let sub = join(&[sub, channels_text(d)]);
                                 let why = elsewhere.map(|p| format!("in use by {}", p.label()));
-                                let hit = device_row(ui, &name, &sub, &accessible, why, skin);
+                                let hit = device_row(
+                                    ui,
+                                    crate::picture::key_of(g, Some(d.kind)),
+                                    &name,
+                                    &sub,
+                                    &accessible,
+                                    why,
+                                    skin,
+                                );
                                 if hit || (enter && k == 0 && elsewhere.is_none() && !needle.is_empty()) {
                                     chosen = Some((d.kind, d.name.clone()));
                                 }

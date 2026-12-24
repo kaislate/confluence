@@ -30,6 +30,7 @@ pub mod notify;
 pub mod pairing_screen;
 pub mod palette;
 pub mod pending;
+pub mod picture;
 pub mod plugins;
 pub mod prefs;
 pub mod presets_menu;
