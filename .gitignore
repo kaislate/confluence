@@ -29,3 +29,8 @@ drivers/vaio/out/
 drivers/vaio/Source/**/x64/
 drivers/vaio/test/*.exe
 drivers/vaio/test/*.obj
+
+# egui_kittest leftovers
+*.old.png
+*.diff.png
+*.new.png
