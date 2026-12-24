@@ -41,26 +41,27 @@ impl Portrait {
     }
 
     pub fn plugin(path: &str, id: &str, name: &str, maker: &str) -> Portrait {
+        let key = confluence_api::photo_key(path, id);
         Portrait {
-            art: stand_in(kind_by_name(name), path),
+            art: stand_in(kind_by_name(name), path, key),
             accent: maker_color(maker),
             letters: Some(monogram(name)),
-            photo: Some(confluence_api::photo_key(path, id)),
+            photo: Some(key),
         }
     }
 
     /// As the plugin library shows it, in its own colour for the maker.
     pub fn listed(one: &confluence_api::LibraryPlugin, accent: Color32) -> Portrait {
         let letters = Some(monogram(&one.name));
-        Portrait { art: stand_in(kind_of(one), &one.path), accent, letters, photo: Some(photos::key_of(one)) }
+        let key = photos::key_of(one);
+        Portrait { art: stand_in(kind_of(one), &one.path, key), accent, letters, photo: Some(key) }
     }
 
     /// What multiplies the picture.
     fn tint(&self) -> Color32 {
         if self.letters.is_some() {
-            // The full colour: what is bright in the picture stays coloured.
-            let c = Hsva::from(self.accent);
-            Hsva { s: (c.s * 1.35).min(1.0), v: c.v * 0.94, ..c }.into()
+            // Its own colours, with a breath of the maker's.
+            mix(Color32::WHITE, self.accent, 0.18)
         } else {
             Color32::WHITE
         }
@@ -69,12 +70,12 @@ impl Portrait {
 
 /// The picture of its kind; one that says only the format when that is all
 /// there is to say.
-fn stand_in(kind: Kind, path: &str) -> &'static str {
+fn stand_in(kind: Kind, path: &str, key: u128) -> &'static str {
     let path = path.to_ascii_lowercase();
     match kind {
         Kind::Other if path.ends_with(".clap") => "plugin-clap",
         Kind::Other if path.contains(".vst3") => "plugin-vst3",
-        kind => kind.art(),
+        kind => kind.art_of(key),
     }
 }
 
@@ -293,7 +294,7 @@ pub fn paint(p: &Painter, r: Rect, radius: f32, lean: &Lean, who: &Portrait, l: 
     let covered = photo.map_or(0.0, |(_, s)| s.k);
     if covered < 1.0 {
         let art = who.photo.and_then(|key| photos::kind(p.ctx(), key)).filter(|k| *k != Kind::Other);
-        let who = Portrait { art: art.map_or(who.art, Kind::art), ..who.clone() };
+        let who = Portrait { art: art.map_or(who.art, |k| k.art_of(who.photo.unwrap_or(0))), ..who.clone() };
         // Its letters go before the photo is all there.
         stand(p, r, radius, lean, &who, l, (1.0 - covered * 2.0).max(0.0));
     }
@@ -381,7 +382,7 @@ fn stand(p: &Painter, r: Rect, radius: f32, lean: &Lean, who: &Portrait, l: Ligh
     // The picture lies behind the glass: it slides against the lean.
     let slide = lean.turn * -0.22;
     let k = l.power.clamp(0.0, 1.0);
-    if let Some(t) = load(p.ctx(), who.art, h * 1.6, who.letters.is_some()) {
+    if let Some(t) = load(p.ctx(), who.art, h * 1.6, false) {
         let tint = mix(mix(Color32::from_gray(0x2a), who.tint(), k), Color32::WHITE, (l.power - 1.0).clamp(0.0, 0.4));
         let uv = |q: Pos2| {
             let u = (q - seen.min) / seen.size() + slide;
@@ -397,20 +398,21 @@ fn stand(p: &Painter, r: Rect, radius: f32, lean: &Lean, who: &Portrait, l: Ligh
         pane(p, r, radius, lean, Some((t, &uv)), shade);
     }
     if let Some(text) = who.letters.as_ref().filter(|_| letters > 0.0) {
-        let fade = l.fade * letters;
-        let c = lean.at(Pos2::new(r.center().x, r.top() + r.height() * l.zoom * 0.47), 16.0);
-        let size = (r.height() * l.zoom * 0.25).min(r.width() * 0.30).clamp(8.0, 120.0).round();
-        let f = paint::font(p.ctx(), "label-bold", size);
-        let ink = mix(who.accent, Color32::WHITE, 0.60);
-        for (d, a) in [(size * 0.05, 0.55), (size * 0.09, 0.25)] {
-            p.text(
-                c + Vec2::splat(d),
-                Align2::CENTER_CENTER,
-                text,
-                f.clone(),
-                Color32::from_black_alpha((a * fade * 255.0) as u8),
-            );
+        // A small plate in the corner: the picture is what is looked at.
+        let size = (r.height() * l.zoom * 0.13).min(r.width() * 0.10).min(18.0).round();
+        if size < 8.0 {
+            return;
         }
+        let fade = l.fade * letters;
+        let f = paint::font(p.ctx(), "label-bold", size);
+        let plate = Vec2::new(size * (0.9 + 0.62 * text.chars().count() as f32), size * 1.5);
+        let gap = size * 0.55;
+        let c = Pos2::new(r.right() - gap - plate.x / 2.0, r.top() + gap + plate.y / 2.0);
+        let on = Rect::from_center_size(c, plate);
+        pane(p, on, size * 0.35, lean, None, |_| alpha(mix(NIGHT, who.accent, 0.16), 0.82 * fade));
+        rim(p, on, size * 0.35, lean, Stroke::new(1.0, alpha(who.accent, 0.7 * fade)));
+        let c = lean.at(c, 0.0);
+        let ink = mix(who.accent, Color32::WHITE, 0.60);
         p.text(c, Align2::CENTER_CENTER, text, f, alpha(ink, fade * (0.35 + 0.65 * k)));
     }
 }

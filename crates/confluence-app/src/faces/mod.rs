@@ -321,6 +321,7 @@ pub fn show(
                     glow,
                     pulse,
                     curves,
+                    plain: false,
                 };
                 screen(plan.name, ui, &mut glass, &mut desk);
                 glare(ui.painter(), well, &skin);
@@ -348,6 +349,45 @@ pub fn show(
     let left = r.left() + EAR + PAD + column.max(HEAD_ART.x + 10.0);
     header(ui, r, left, unit, (input, output, glow), meters, touched, (naming, folded), &skin, &mut out);
     out
+}
+
+/// A unit's live screen by itself, in `r`: what the effect is doing, without
+/// its controls. Nothing on it can be moved. False for an effect that has
+/// no screen of its own.
+pub fn miniature(ui: &mut Ui, r: Rect, unit: &Unit, levels: Levels, memory: &mut Memory, bench: &mut Bench) -> bool {
+    let id = Id::new(("miniature", unit.key));
+    let v: Vec<f64> = unit.params.iter().map(|p| p.value).collect();
+    let (input, _) = bench.motion.ppm(id.with("in"), levels.input);
+    let (output, _) = bench.motion.ppm(id.with("out"), levels.output);
+    let rate = unit.effect.map_or(0.0, |e| everyday::lfo_rate(e.name, &v));
+    memory.pulse.step(bench.motion.now(), (levels.input, levels.output), rate, bench.motion.reduce);
+    let present = glass::present((levels.input, levels.output)) && !unit.bypassed();
+    let glow = bench.motion.phosphor(id.with("glow"), if present { 1.0 } else { 0.0 }, 0.25);
+    let Some(plan) = unit.plan().filter(|_| !unit.params.is_empty()) else { return false };
+    let Memory { pulse, curves, hands, .. } = memory;
+    let p = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
+    let mut glass = Glass {
+        p,
+        r: r.shrink2(r.size() * 0.05),
+        accent: unit.accent(),
+        params: &unit.params,
+        v: &v,
+        sample_rate: bench.sample_rate.max(8_000.0),
+        input,
+        output,
+        glow,
+        pulse,
+        curves,
+        // The tuner is only its letters.
+        plain: plan.name != "tuner",
+    };
+    let mut out = Vec::new();
+    let accent = unit.accent();
+    let mut desk = Desk { skin: bench.skin, accent, motion: bench.motion, hands, out: &mut out, id, wires: None };
+    let mut still = ui.new_child(egui::UiBuilder::new().max_rect(r).id_salt(id));
+    still.disable();
+    screen(plan.name, &mut still, &mut glass, &mut desk);
+    true
 }
 
 /// The picture in a header.

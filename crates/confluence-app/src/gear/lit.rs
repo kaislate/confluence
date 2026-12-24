@@ -372,6 +372,12 @@ impl Batch {
         self.shapes.is_empty() && self.cables.is_empty()
     }
 
+    /// Makes room for `points` of cable, for who knows that many will come.
+    pub fn room(&mut self, points: usize) -> &mut Self {
+        self.cables.reserve(points * 6);
+        self
+    }
+
     /// Draws it, clipped as `p` is.
     pub fn paint(self, p: &Painter) {
         if self.is_empty() || !p.clip_rect().intersects(self.bounds) {
@@ -628,6 +634,17 @@ pub fn light(ctx: &egui::Context, at: Pos2, height: f32, color: Color32, k: f32,
     };
     if let Ok(mut all) = f.lights.lock() {
         all.push(l);
+    };
+}
+
+/// Dims the lights this frame already has within `area` to `k`, for what
+/// covers them.
+pub fn dim(ctx: &egui::Context, area: Rect, k: f32) {
+    let Some(f) = frame(ctx) else { return };
+    if let Ok(mut all) = f.lights.lock() {
+        for l in all.iter_mut().filter(|l| area.contains(Pos2::new(l.at[0], l.at[1]))) {
+            l.color.iter_mut().for_each(|c| *c *= k);
+        }
     };
 }
 

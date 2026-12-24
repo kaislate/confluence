@@ -29,6 +29,7 @@ use crate::alloc::ChannelAllocator;
 use crate::chain::{Chain, Effect};
 use crate::tap;
 pub use chains::{load_builtin, EffectSetup};
+pub use patching::Ends;
 
 mod actions;
 mod builtin;
@@ -38,6 +39,7 @@ mod labels;
 pub(crate) mod macros;
 mod midi_map;
 mod monitor;
+mod patching;
 mod racks;
 mod rigs;
 mod scenes;
@@ -1857,6 +1859,9 @@ impl Engine {
             | Command::SaveChainPreset { .. }
             | Command::LoadChainPreset { .. }
             | Command::DeleteChainPreset { .. } => self.chain_command(cmd),
+            Command::SpliceEffect { .. } | Command::HealBus { .. } | Command::CloneBus { .. } => {
+                self.patch_command(cmd)
+            }
             Command::AddBus { ref name, channels, first_input, first_output } => {
                 let spec = BusSpec { name: name.clone(), channels, first_input, first_output };
                 match self.add_bus(&spec) {

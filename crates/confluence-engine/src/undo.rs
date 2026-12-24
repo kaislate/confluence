@@ -70,6 +70,9 @@ pub enum Reach {
     Desk,
     /// One bus and its effects, by first send column.
     Bus(u32),
+    /// A bus made by the command, with its effects: it has this slot id or a
+    /// later one.
+    Made(u32),
 }
 
 /// True for commands whose effect can be taken back.
@@ -80,6 +83,7 @@ pub fn undoable(cmd: &Command) -> bool {
         Command::AddBus { .. } | Command::Batch { .. } => true,
         // A bus only (a device's channels are gone with it): see `forgets`.
         Command::RemoveSlot { .. } => true,
+        Command::SpliceEffect { .. } | Command::HealBus { .. } | Command::CloneBus { .. } => true,
         c => c.is_mutation(),
     }
 }
@@ -108,7 +112,9 @@ pub fn reach(engine: &Engine, cmd: &Command) -> Reach {
         | Command::CopyEffect { to: bus, .. }
         | Command::ClearChain { bus }
         | Command::LoadEffectPreset { bus, .. }
+        | Command::HealBus { bus }
         | Command::LoadChainPreset { bus, .. } => *bus,
+        Command::SpliceEffect { .. } | Command::CloneBus { .. } => return Reach::Made(engine.next_slot_id()),
         Command::RemoveSlot { id } => BusRef::Id(*id),
         _ => return Reach::Desk,
     };
@@ -141,6 +147,15 @@ pub fn capture(engine: &mut Engine, reach: Reach) -> Desk {
         Reach::Bus(at) => {
             for c in engine.plugin_commands_of(Some(at)) {
                 put(Item::Chain(at), c);
+            }
+        }
+        Reach::Made(from) => {
+            let made: Vec<u32> =
+                engine.slots().iter().filter(|s| s.is_bus() && s.id >= from).map(|s| s.first_output).collect();
+            for at in made {
+                for c in engine.plugin_commands_of(Some(at)) {
+                    put(Item::Chain(at), c);
+                }
             }
         }
         Reach::Desk => {
@@ -357,6 +372,37 @@ impl Step {
             before.retain(|i, _| own(i));
             after.retain(|i, _| own(i));
         }
+        // The same for a bus that was made: what is its own is on it, and the
+        // routes that went are the ones that moved through it.
+        if let Reach::Made(_) = reach {
+            let made = |i: &Item| match i {
+                Item::Bus(b) => !before.contains_key(&Item::Bus(*b)),
+                _ => false,
+            };
+            // Each bus made: its send column, its first return and its width.
+            let buses: Vec<(u32, u32, u32)> = after
+                .iter()
+                .filter(|(i, _)| made(i))
+                .filter_map(|(_, records)| match records.first()? {
+                    Command::AddBus { channels, first_input: Some(i), first_output: Some(o), .. } => {
+                        Some((*o, *i, *channels))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let on = |at: &u32| buses.iter().any(|(o, ..)| o == at);
+            let touches = |i: &u32, o: &u32| {
+                buses.iter().any(|(at, ret, n)| (*at..at + n).contains(o) || (*ret..ret + n).contains(i))
+            };
+            let gone: Vec<Item> = before.keys().filter(|i| !after.contains_key(i)).cloned().collect();
+            let own = |item: &Item| match item {
+                Item::Bus(b) | Item::Chain(b) | Item::Macro(b, _) | Item::Modulator(b, _) => on(b),
+                Item::Point(i, o) => touches(i, o) || gone.contains(item),
+                _ => false,
+            };
+            before.retain(|i, _| own(i));
+            after.retain(|i, _| own(i));
+        }
         let mut moves = BTreeMap::new();
         for (item, b) in before {
             let a = after.remove(&item);
@@ -485,7 +531,9 @@ pub fn label(cmd: &Command) -> String {
         Command::SetPoint { .. } => "route change".into(),
         Command::RemovePoint { .. } => "route removal".into(),
         Command::AddBus { name, .. } => named("new bus", name),
-        Command::RemoveSlot { .. } => "bus removal".into(),
+        Command::RemoveSlot { .. } | Command::HealBus { .. } => "bus removal".into(),
+        Command::SpliceEffect { name, .. } => named("splice of", name),
+        Command::CloneBus { name, .. } => named("new bus", name),
         Command::LoadPlugin { .. } | Command::LoadBuiltin { .. } => "effect load".into(),
         Command::UnloadPlugin { .. } => "effect removal".into(),
         Command::SetParam { .. } => "effect setting".into(),
@@ -771,6 +819,131 @@ mod tests {
         assert_eq!(b.desk(), before);
         b.step(false);
         assert_eq!(b.desk(), after);
+    }
+
+    #[test]
+    fn splicing_healing_and_cloning_go_back_and_forth_exactly() {
+        let mut b = Bench::new();
+        let source = || EffectSource::Builtin { name: "equalizer".into() };
+        let splice = |routes: &[(u32, u32)], name: &str| Command::SpliceEffect {
+            routes: routes.to_vec(),
+            from: vec![],
+            to: vec![],
+            source: source(),
+            name: name.into(),
+        };
+        b.run(point(20, 100, -6.0, false));
+        b.run(Command::SetPoint { input: 21, output: 101, gain_db: 2.0, mute: true, invert: true });
+        b.run(point(25, 105, 0.0, false));
+        let mut desks = vec![b.desk()];
+        let mut go = |b: &mut Bench, c: Command| {
+            b.run(c);
+            desks.push(b.desk());
+        };
+        go(&mut b, splice(&[(20, 100), (21, 101)], "EQ"));
+        let eq = b.engine.slots().iter().find(|s| s.name == "EQ").unwrap().clone();
+        assert_eq!(eq.inputs, 2);
+        let (send, ret) = (eq.first_output, eq.first_input);
+        let points = |b: &Bench| {
+            let mut v: Vec<_> =
+                b.engine.settled_points().iter().map(|p| (p.input, p.output, p.gain_db, p.mute, p.invert)).collect();
+            v.sort_by_key(|p| (p.0, p.1));
+            v
+        };
+        let mut want = vec![
+            (20, send, -6.0, false, false),
+            (21, send + 1, 2.0, true, true),
+            (25, 105, 0.0, false, false),
+            (ret, 100, 0.0, false, false),
+            (ret + 1, 101, 0.0, false, false),
+        ];
+        want.sort_by_key(|p| (p.0, p.1));
+        assert_eq!(points(&b), want);
+        let on_eq = BusRef::At(send);
+        go(&mut b, Command::SetParam { bus: on_eq, param: 0, value: 200.0 });
+        go(&mut b, Command::CloneBus { bus: on_eq, name: "EQ 2".into() });
+        go(&mut b, point(ret, 100, -3.0, false));
+        // The clone returns nowhere: it goes without a trace.
+        let clone = b.engine.slots().iter().find(|s| s.name == "EQ 2").unwrap().id;
+        go(&mut b, Command::HealBus { bus: BusRef::Id(clone) });
+        go(&mut b, Command::HealBus { bus: BusRef::Id(eq.id) });
+        assert_eq!(
+            points(&b),
+            [(20, 100, -9.0, false, false), (21, 101, 2.0, true, true), (25, 105, 0.0, false, false)],
+            "gains added, mutes and inverts kept"
+        );
+        for _ in 0..2 {
+            for (i, want) in desks.iter().enumerate().rev().skip(1) {
+                assert!(b.step(true));
+                assert_eq!(&b.desk(), want, "back to {i}");
+            }
+            for (i, want) in desks.iter().enumerate().skip(1) {
+                assert!(b.step(false));
+                assert_eq!(&b.desk(), want, "forth to {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_splice_connects_what_it_is_given_and_goes_back_without_a_trace() {
+        let mut b = Bench::new();
+        b.run(point(20, 100, -6.0, false));
+        let was = b.desk();
+        let splice = |from: &[u32], to: &[u32], name: &str| Command::SpliceEffect {
+            routes: vec![],
+            from: from.to_vec(),
+            to: to.to_vec(),
+            source: EffectSource::Builtin { name: "tremolo".into() },
+            name: name.into(),
+        };
+        for (from, to, wide) in [(&[][..], &[][..], 2), (&[24, 25], &[], 2), (&[24], &[108, 109], 2), (&[24], &[], 1)] {
+            b.run(splice(from, to, "T"));
+            let bus = b.engine.slots().iter().find(|s| s.name == "T").unwrap().clone();
+            assert_eq!(bus.inputs, wide, "{from:?} {to:?}");
+            let mut ways: Vec<_> = b.engine.settled_points().iter().map(|p| (p.input, p.output)).collect();
+            ways.sort_unstable();
+            let mut want = vec![(20, 100)];
+            for k in 0..wide {
+                want.extend(from.get(k as usize).or(from.first()).map(|i| (*i, bus.first_output + k)));
+                want.extend(to.get(k as usize).map(|o| (bus.first_input + k, *o)));
+            }
+            want.sort_unstable();
+            assert_eq!(ways, want);
+            assert!(b.step(true));
+            assert_eq!(b.desk(), was);
+        }
+    }
+
+    #[test]
+    fn a_splice_leaves_what_moved_meanwhile_alone_and_a_refused_one_changes_nothing() {
+        let mut b = Bench::new();
+        b.run(point(0, 1, 0.0, false));
+        let source = EffectSource::Builtin { name: "tremolo".into() };
+        let splice = |routes: Vec<(u32, u32)>, source: &EffectSource| Command::SpliceEffect {
+            routes,
+            from: vec![],
+            to: vec![],
+            source: source.clone(),
+            name: "T".into(),
+        };
+        let was = b.desk();
+        let none = EffectSource::Builtin { name: "nothing".into() };
+        for bad in [splice(vec![(0, 2)], &source), splice(vec![(0, 1)], &none)] {
+            assert!(matches!(b.engine.handle(&bad), Response::Error(_)));
+        }
+        assert_eq!(b.desk(), was);
+        let cmd = splice(vec![(0, 1)], &source);
+        let r = reach(&b.engine, &cmd);
+        let before = capture(&mut b.engine, r);
+        // A controller moves a fader while the effect loads.
+        b.engine.handle(&point(3, 4, -9.0, false));
+        b.engine.handle(&cmd);
+        let after = capture(&mut b.engine, r);
+        b.history.record(label(&cmd), before, after, r, b.now);
+        assert_eq!(b.history.undo_label().as_deref(), Some("splice of T"));
+        b.step(true);
+        let left: Vec<_> = b.engine.settled_points().iter().map(|p| (p.input, p.output)).collect();
+        assert_eq!(left, [(0, 1), (3, 4)]);
     }
 
     #[test]

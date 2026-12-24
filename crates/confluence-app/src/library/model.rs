@@ -49,6 +49,32 @@ impl Kind {
         }
     }
 
+    /// The picture of one plugin of this kind: `seed` picks among those that
+    /// suit it, so that neighbours do not all look the same.
+    pub fn art_of(self, seed: u128) -> &'static str {
+        let more: &[&'static str] = match self {
+            Kind::Instrument => &["grain-constellation", "infinity-comb", "mimic"],
+            Kind::Dynamics => &["limiter", "noise-gate"],
+            Kind::Eq => &["morphing-ladder"],
+            Kind::Filter => &["phaser", "infinity-comb"],
+            Kind::Reverb => &["spectral-memory", "infinity-comb"],
+            Kind::Delay => &["variable-tape", "grain-constellation"],
+            Kind::Distortion => &["amp", "impact", "shards"],
+            Kind::Modulation => &["phaser", "tremolo"],
+            Kind::Pitch => &["mimic", "choir-of-one"],
+            Kind::Spatial => &["membrane-reverb"],
+            Kind::Channel => &["compressor", "equalizer"],
+            Kind::Meter => &["matrix-mutator"],
+            Kind::Restoration => &["spectral-memory"],
+            Kind::Utility => &["bus", "tuner"],
+            Kind::Other => return self.art(),
+        };
+        match (seed % (more.len() as u128 + 1)) as usize {
+            0 => self.art(),
+            n => more[n - 1],
+        }
+    }
+
     pub const ALL: [Kind; 15] = [
         Kind::Instrument,
         Kind::Dynamics,

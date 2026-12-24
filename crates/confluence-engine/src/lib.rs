@@ -35,6 +35,6 @@ pub use confluence_rt as rt;
 
 pub use audio::{AudioEngine, StrictSide, MAX_BUSES};
 pub use engine::{
-    load_builtin, BusSpec, EffectSetup, Engine, EngineConfig, EngineError, MasterChannels, MasterSlotSpec,
+    load_builtin, BusSpec, EffectSetup, Ends, Engine, EngineConfig, EngineError, MasterChannels, MasterSlotSpec,
     OfflineSlotSpec, ParamRange, PluginControl, PluginParts, SoftSlotSpec, StrictSlotSpec, StrictStats,
 };

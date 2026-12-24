@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 
 use confluence_api::{BusRef, Command, EffectSource, PluginInfo, Response};
-use confluence_engine::{load_builtin, EffectSetup, Engine, PluginParts};
+use confluence_engine::{load_builtin, EffectSetup, Ends, Engine, PluginParts};
 use confluence_plugin_host::PluginThread;
 
 use super::{bus_place, lock, open_plugin, publish, State};
@@ -26,9 +26,14 @@ impl Loader {
     fn new(s: &State, bus: &BusRef) -> Result<Loader, String> {
         let b = s.engine.resolve_bus(bus).map_err(|e| e.to_string())?;
         let (at, channels) = bus_place(&s.engine, b).ok_or_else(|| format!("no slot with id {b}"))?;
+        Ok(Loader { at, ..Loader::sized(s, channels) })
+    }
+
+    /// For a bus of `channels` that is not there yet.
+    fn sized(s: &State, channels: u32) -> Loader {
         let cfg = s.engine.config();
         let (exe, thread) = (s.exe.clone(), s.plugin_thread.clone());
-        Ok(Loader { exe, thread, rate: cfg.sample_rate, block: cfg.block, at, channels })
+        Loader { exe, thread, rate: cfg.sample_rate, block: cfg.block, at: u32::MAX, channels }
     }
 
     fn open(&self, source: &EffectSource) -> Result<PluginParts, String> {
@@ -163,6 +168,93 @@ pub fn command(state: &Mutex<State>, cmd: &Command) -> Option<Response> {
         Command::DeleteChainPreset { name } => done(presets().delete_chain(name)),
         _ => return None,
     })
+}
+
+/// The commands that put a bus in between, take one out or copy one; `None`
+/// for any other. Effects are loaded before anything is changed, so the desk
+/// is never seen half way.
+pub fn patch(state: &Mutex<State>, cmd: &Command) -> Option<Response> {
+    let done = match cmd {
+        Command::HealBus { bus } => heal(state, bus),
+        Command::SpliceEffect { routes, from, to, source, name } => {
+            splice(state, Ends { routes, from, to }, source, name)
+        }
+        Command::CloneBus { bus, name } => clone_bus(state, bus, name),
+        _ => return None,
+    };
+    let (mut s, made) = match done {
+        Ok(done) => done,
+        Err(e) => return Some(Response::Error(e)),
+    };
+    // The routes that went must not come back: the journal is written anew.
+    let State { engine, journal, .. } = &mut *s;
+    let saved = journal.compact(&super::state_commands(engine));
+    let version = publish(&mut s);
+    Some(match (saved, made) {
+        (Err(e), _) => Response::Error(format!("applied but not saved: {e}")),
+        (Ok(()), Some(id)) => Response::Added { ids: vec![id], version },
+        (Ok(()), None) => Response::Applied { version },
+    })
+}
+
+/// The lock a change was made under, and the bus it made.
+type Patched<'a> = Result<(MutexGuard<'a, State>, Option<u32>), String>;
+
+fn heal<'a>(state: &'a Mutex<State>, bus: &BusRef) -> Patched<'a> {
+    let mut s = lock(state);
+    s.engine.heal_bus(bus)?;
+    Ok((s, None))
+}
+
+fn splice<'a>(state: &'a Mutex<State>, ends: Ends, source: &EffectSource, name: &str) -> Patched<'a> {
+    let loader = {
+        let s = lock(state);
+        Loader::sized(&s, s.engine.splice_plan(ends)?.channels)
+    };
+    let parts = loader.open(source)?;
+    let mut s = lock(state);
+    let fits = s.engine.splice_plan(ends).and_then(|p| match p.channels == loader.channels {
+        true => Ok(()),
+        false => Err("the routes changed while the effect was loading".into()),
+    });
+    let ((), parts) = loader.keep(parts, fits)?;
+    let id = s.engine.splice(ends, name, parts)?;
+    Ok((s, Some(id)))
+}
+
+fn clone_bus<'a>(state: &'a Mutex<State>, bus: &BusRef, name: &str) -> Patched<'a> {
+    let (loader, setups, controls) = {
+        let mut s = lock(state);
+        (Loader::new(&s, bus)?, s.engine.chain_setup(bus)?, s.engine.chain_controls(bus)?)
+    };
+    let mut effects = Vec::new();
+    let give_back = |effects: Vec<(EffectSetup, PluginParts)>| {
+        effects.into_iter().for_each(|(_, (_, p))| loader.thread.reclaim(p));
+    };
+    for setup in setups {
+        match loader.open(&setup.source()) {
+            Ok(parts) => effects.push((setup, parts)),
+            Err(e) => {
+                give_back(effects);
+                return Err(format!("{}: {e}", setup.info.name));
+            }
+        }
+    }
+    let mut s = lock(state);
+    let made = loader.bus(&s.engine).and_then(|bus| s.engine.clone_bus_shell(&bus, name));
+    let id = match made {
+        Ok(id) => id,
+        Err(e) => {
+            give_back(effects);
+            return Err(e);
+        }
+    };
+    let to = BusRef::Id(id);
+    for (setup, parts) in effects {
+        insert(&mut s.engine, to, u32::MAX, parts, &setup)?;
+    }
+    s.engine.apply_chain_controls(&to, &controls)?;
+    Ok((s, Some(id)))
 }
 
 /// What a change did, with the lock it was made under: nothing else may be

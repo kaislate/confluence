@@ -93,11 +93,15 @@ impl Pick {
 
     /// The edit that puts it into `bus`'s chain, `position` effects down.
     pub fn insert(&self, bus: u32, position: usize) -> Edit {
-        let source = match self {
+        let source = self.source();
+        Edit::Fx(Command::InsertEffect { bus: BusRef::Id(bus), position: position as u32, source, key: None })
+    }
+
+    pub fn source(&self) -> EffectSource {
+        match self {
             Pick::Builtin(name) => EffectSource::Builtin { name: (*name).to_string() },
             Pick::Plugin { path, id } => EffectSource::Plugin { path: path.clone(), plugin_id: id.clone() },
-        };
-        Edit::Fx(Command::InsertEffect { bus: BusRef::Id(bus), position: position as u32, source, key: None })
+        }
     }
 
     /// Into the end of a chain, or in place of what an older engine's bus has.
@@ -241,7 +245,7 @@ pub fn builtin_of(info: &PluginInfo) -> Option<&'static EffectInfo> {
 }
 
 /// The loudest channel into a bus (its sends) and out of it (its returns).
-fn levels(meters: Option<&confluence_api::MeterFrame>, slot: &SlotState) -> Levels {
+pub(crate) fn levels(meters: Option<&confluence_api::MeterFrame>, slot: &SlotState) -> Levels {
     let peak = |input: bool, first: u32, n: u32| {
         (first..first + n).filter_map(|c| peak_db(meters, input, c)).fold(Levels::SILENT.input, f32::max)
     };
@@ -250,7 +254,7 @@ fn levels(meters: Option<&confluence_api::MeterFrame>, slot: &SlotState) -> Leve
 
 /// The parameters with the edits still on their way on top, so that a knob
 /// stays where it was put.
-fn with_pending<'a>(
+pub(crate) fn with_pending<'a>(
     p: &'a LoadedPlugin,
     effect: Option<&'static EffectInfo>,
     pending: impl Fn(u32) -> Option<f64>,

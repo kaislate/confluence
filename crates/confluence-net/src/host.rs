@@ -1114,10 +1114,6 @@ fn pairing_receive(g: &mut Inner, pattern: noise::Pattern, msg: &[u8], from: Soc
 }
 
 fn send(socket: &UdpSocket, s: &mut SendEntry, paired: &mut HashMap<[u8; 32], PairedEntry>) {
-    static ONCE: AtomicBool = AtomicBool::new(true);
-    if ONCE.swap(false, Ordering::Relaxed) {
-        eprintln!("DBG send called: stream={} slots={} need={}", s.spec.stream, s.audio.slots(), s.block.len());
-    }
     let c = s.spec.channels.max(1);
     let frames = s.block.len() / c;
     while s.audio.slots() >= s.block.len() {

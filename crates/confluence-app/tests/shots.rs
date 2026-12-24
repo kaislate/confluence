@@ -14,7 +14,7 @@ mod support;
 
 use confluence_api::{BusRef, Command, DeviceKind, Response};
 use confluence_app::gear::skins::Finish;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use support::*;
 
 const LONG: std::time::Duration = std::time::Duration::from_secs(15);
@@ -146,6 +146,8 @@ fn the_desk_in_pictures() {
     let mut pad = state.soundboard.pads[0].clone();
     pad.mode = confluence_api::PlayMode::Loop;
     let _ = c.call(Command::EditSoundPad { pad: Box::new(pad.clone()) });
+    // Playing a looped pad that still sounds stops it: let the first play end.
+    std::thread::sleep(std::time::Duration::from_secs(2));
     let _ = c.call(Command::PlaySoundClip { id: pad.id });
     for (finish, tag) in [
         (Finish::Graphite, "graphite"),
@@ -190,6 +192,238 @@ fn the_desk_in_pictures() {
     h.snapshot("palette");
     let _errors = h.take_snapshot_results().into_inner();
     let _ = c.call(Command::Shutdown);
+}
+
+/// The Flow screen: a desk in use in every finish, a cable and a bus at hand,
+/// what slides over it, the smallest and a large window, and forty modules.
+#[test]
+#[ignore = "renders with the GPU; run on a workstation"]
+fn the_flow_in_pictures() {
+    use eframe::egui::{Event, Key, Modifiers, PointerButton, Pos2, Vec2};
+    let only = std::env::var("FLOW_SHOTS").unwrap_or_default();
+    let wanted = |tag: &str| only.is_empty() || only.split(',').any(|t| tag.starts_with(t));
+    let d = EngineDir::new("flow-shots");
+    let _engine = Engine::spawn(&d);
+    let mut c = client(&d);
+    for name in ["1:8x8", "2:4x4"] {
+        c.call(Command::AddDevice { kind: DeviceKind::Vasio, name: name.into() }).unwrap();
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("loop.wav");
+    write_wav(&path, 48_000, 96_000);
+    let mut pad = confluence_api::SoundPad::new("Loop", path.to_str().unwrap());
+    pad.mode = confluence_api::PlayMode::Loop;
+    let _ = c.call(Command::LoadSoundClip { pad: Box::new(pad) });
+    let bus = |c: &mut confluence_client::Client, name: &str, effects: &[&str]| {
+        let add = Command::AddBus { name: name.into(), channels: 2, first_input: None, first_output: None };
+        let Response::Added { ids, .. } = c.call(add).unwrap() else { panic!("{name}") };
+        for effect in effects {
+            let source = confluence_api::EffectSource::Builtin { name: (*effect).into() };
+            let to = BusRef::Id(ids[0]);
+            let r = c.call(Command::InsertEffect { bus: to, position: 9, source, key: None }).unwrap();
+            assert!(matches!(r, Response::EffectAdded { .. }), "{r:?}");
+        }
+    };
+    bus(&mut c, "Voice", &["noise-gate", "equalizer", "compressor"]);
+    bus(&mut c, "Echoes", &["tesseract-delay", "membrane-reverb"]);
+    let all = slots(&mut c);
+    let named = |n: &str| all.iter().find(|x| x.name == n).unwrap_or_else(|| panic!("{n}")).clone();
+    let (a, b, voice, echoes) = (named("VASIO A"), named("VASIO B"), named("Voice"), named("Echoes"));
+    let left = named("Soundboard").first_input;
+    let mut route = |input: u32, output: u32, gain_db: f32, mute: bool, invert: bool| {
+        let _ = c.call(Command::SetPoint { input, output, gain_db, mute, invert });
+    };
+    for k in 0..2 {
+        route(left + k, voice.first_output + k, 0.0, false, false);
+        route(voice.first_input + k, a.first_output + k, -3.0, false, false);
+        route(voice.first_input + k, echoes.first_output + k, -9.0, false, false);
+        route(echoes.first_input + k, b.first_output + k, 0.0, false, false);
+        route(a.first_input + k, b.first_output + 2 + k, 0.0, true, false);
+        route(left + k, b.first_output + 2 + k, -12.0, false, false);
+    }
+    route(a.first_input + 4, a.first_output + 5, 0.0, false, true);
+    let id = c_state(&d).soundboard.pads[0].id;
+    let _ = c.call(Command::PlaySoundClip { id });
+    let open = |finish: Finish, w: f32, h_: f32| {
+        let mut app = app_for(&d);
+        app.set_finish(finish);
+        app.inspector_open = false;
+        let mut h = harness_sized(app, w, h_);
+        pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+        h.get_by_label("Flow").click();
+        settle(&mut h);
+        for _ in 0..40 {
+            h.step();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        h
+    };
+    for (finish, tag) in [
+        (Finish::Graphite, "graphite"),
+        (Finish::Silver, "silver"),
+        (Finish::Candy, "candy"),
+        (Finish::Broadcast, "broadcast"),
+    ] {
+        if wanted(tag) {
+            let mut h = open(finish, 1500.0, 900.0);
+            h.snapshot(format!("bench-{tag}"));
+            let _errors = h.take_snapshot_results().into_inner();
+        }
+    }
+    let shot = |h: &mut egui_kittest::Harness<'static, confluence_app::app::ConfluenceApp>, tag: &str| {
+        for _ in 0..8 {
+            h.step();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        h.snapshot(format!("bench-{tag}"));
+        let _errors = h.take_snapshot_results().into_inner();
+    };
+    if wanted("cable") {
+        let mut h = open(Finish::Graphite, 1500.0, 900.0);
+        let at = h
+            .query_all_by_label_contains("stereo route")
+            .find(|n| n.accesskit_node().label().is_some_and(|l| l.contains("Soundboard") && l.contains("VASIO B")))
+            .map(|n| n.rect().center())
+            .expect("the cable");
+        h.event(Event::PointerMoved(at));
+        for pressed in [true, false] {
+            h.event(Event::PointerButton {
+                pos: at,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            });
+            h.step();
+        }
+        shot(&mut h, "cable");
+        h.key_press(Key::Enter);
+        shot(&mut h, "cable-between");
+    }
+    if wanted("wire") {
+        let mut h = open(Finish::Graphite, 1500.0, 900.0);
+        let at = |h: &egui_kittest::Harness<'static, _>, part: &str| -> Pos2 {
+            h.query_all_by_label_contains(part).next().unwrap_or_else(|| panic!("{part}")).rect().center()
+        };
+        let (p, q) = (at(&h, "Flow pair VASIO B"), at(&h, "Flow bus Echoes"));
+        h.event(Event::PointerMoved(p));
+        h.event(Event::PointerButton {
+            pos: p,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        });
+        h.step();
+        for k in 1..=6 {
+            h.event(Event::PointerMoved(p + (q - p) * (k as f32 / 6.0)));
+            h.step();
+        }
+        shot(&mut h, "wire");
+    }
+    if wanted("moment") {
+        // Frame by frame: arriving, a cable plugged in, one cut, a tile at hand.
+        let mut h = harness_fast(app_for(&d));
+        h.state_mut().inspector_open = false;
+        pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+        h.get_by_label("Flow").click();
+        let still =
+            |h: &mut egui_kittest::Harness<'static, confluence_app::app::ConfluenceApp>, n: usize, tag: &str| {
+                for _ in 0..n {
+                    h.step();
+                }
+                h.snapshot(format!("bench-moment-{tag}"));
+                let _errors = h.take_snapshot_results().into_inner();
+            };
+        still(&mut h, 22, "arrive");
+        still(&mut h, 80, "rest");
+        let at = |h: &egui_kittest::Harness<'static, _>, part: &str| -> Pos2 {
+            h.query_all_by_label_contains(part).next().unwrap_or_else(|| panic!("{part}")).rect().center()
+        };
+        let (p, q) = (at(&h, "Flow pair VASIO B"), at(&h, "Flow pair Echoes"));
+        let press = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        h.event(Event::PointerMoved(p));
+        h.event(press(p, true));
+        h.step();
+        h.event(Event::PointerMoved(p + (q - p) * 0.5));
+        h.step();
+        h.event(Event::PointerMoved(q));
+        h.step();
+        h.event(press(q, false));
+        still(&mut h, 9, "plug");
+        still(&mut h, 60, "plugged");
+        h.key_press(Key::Delete);
+        still(&mut h, 8, "cut");
+        let tile = at(&h, "Flow effect Compressor");
+        h.event(Event::PointerMoved(tile - Vec2::new(60.0, 0.0)));
+        still(&mut h, 7, "hover");
+    }
+    if wanted("help") {
+        let mut h = open(Finish::Graphite, 1500.0, 900.0);
+        h.get_by_label("Shortcuts").click();
+        shot(&mut h, "help");
+        h.key_press(Key::Escape);
+        settle(&mut h);
+        h.query_all_by_label_contains("Health").next().unwrap().click();
+        shot(&mut h, "help-health");
+    }
+    if wanted("small") {
+        let mut h = open(Finish::Graphite, 1100.0, 700.0);
+        shot(&mut h, "small");
+    }
+    if wanted("large") {
+        let mut h = open(Finish::Graphite, 1920.0, 1080.0);
+        shot(&mut h, "large");
+    }
+    if wanted("many") {
+        for n in 0..36u32 {
+            bus(&mut c, &format!("Bus {n}"), if n % 3 == 0 { &["compressor"] } else { &[] });
+        }
+        let all = slots(&mut c);
+        let buses: Vec<_> = all.iter().filter(|s| s.is_bus()).cloned().collect();
+        for (n, b) in buses.iter().enumerate().skip(2) {
+            let from = if n < 14 { left } else { buses[n - 12].first_input };
+            for k in 0..2 {
+                let (input, output) = (from + k, b.first_output + k);
+                let _ = c.call(Command::SetPoint { input, output, gain_db: 0.0, mute: false, invert: false });
+            }
+        }
+        let mut h = open(Finish::Graphite, 1500.0, 900.0);
+        shot(&mut h, "many");
+    }
+    // Eight buses of 16 with 36 routes from each to each after it: over 1,000.
+    if wanted("thousand") {
+        for n in 0..8 {
+            let name = format!("Wide {n}");
+            let add = Command::AddBus { name, channels: 16, first_input: None, first_output: None };
+            assert!(matches!(c.call(add).unwrap(), Response::Added { .. }));
+        }
+        let wide: Vec<_> = slots(&mut c).into_iter().filter(|s| s.name.starts_with("Wide")).collect();
+        for (n, from) in wide.iter().enumerate() {
+            for k in 0..16 {
+                let (input, output) = (left + k % 2, from.first_output + k);
+                let _ = c.call(Command::SetPoint { input, output, gain_db: 0.0, mute: false, invert: false });
+            }
+            for to in &wide[n + 1..] {
+                let edits = (0..36).map(|k| {
+                    let (input, output) = (from.first_input + k * 7 % 16, to.first_output + (k + k / 16) % 16);
+                    Command::SetPoint { input, output, gain_db: -20.0, mute: false, invert: false }
+                });
+                let batch = Command::Batch { label: "many".into(), commands: edits.collect() };
+                assert!(!matches!(c.call(batch).unwrap(), Response::Error { .. }));
+            }
+        }
+        let mut h = open(Finish::Graphite, 1500.0, 900.0);
+        shot(&mut h, "thousand");
+    }
+    let _ = c.call(Command::Shutdown);
+}
+
+fn c_state(d: &EngineDir) -> confluence_api::State {
+    confluence_client::Subscription::connect(&d.pipe, LONG).unwrap().0
 }
 
 /// A chain of effects on one bus: one bypassed, and the menu of presets open.
@@ -721,4 +955,47 @@ fn the_shell_in_pictures() {
         }
     }
     let _ = c.call(Command::Shutdown);
+}
+
+/// A plugin that was photographed, on the Flow bench and in its picker.
+#[test]
+#[ignore = "renders with the GPU; run on a workstation"]
+fn a_photographed_plugin_in_flow() {
+    let d = EngineDir::new("flow-photo");
+    d.add_test_plugin();
+    let _engine = Engine::spawn(&d);
+    let mut c = client(&d);
+    let until = |what: &str, done: &mut dyn FnMut() -> bool| {
+        let from = std::time::Instant::now();
+        while !done() {
+            assert!(from.elapsed() < std::time::Duration::from_secs(60), "{what}");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    };
+    until("the scan", &mut || !c_state(&d).plugins.is_empty());
+    c.call(Command::TakePhotos { paths: Vec::new() }).unwrap();
+    until("the photos", &mut || c_state(&d).library.photographing.is_none());
+    let plugin = c_state(&d).plugins.into_iter().find(|p| p.id.ends_with("gain")).unwrap();
+    let source = confluence_api::EffectSource::Plugin { path: plugin.path, plugin_id: plugin.id };
+    let r = c.call(Command::SpliceEffect { routes: vec![], from: vec![], to: vec![], source, name: "Voice".into() });
+    assert!(matches!(r, Ok(Response::Added { .. })), "{r:?}");
+    let mut app = app_for(&d);
+    app.inspector_open = false;
+    let mut h = harness_sized(app, 1200.0, 800.0);
+    pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+    h.get_by_label("Flow").click();
+    let wait = |h: &mut egui_kittest::Harness<'static, confluence_app::app::ConfluenceApp>| {
+        for _ in 0..80 {
+            h.step();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+    };
+    wait(&mut h);
+    h.snapshot("bench-photo");
+    h.key_press(eframe::egui::Key::A);
+    wait(&mut h);
+    h.event(eframe::egui::Event::Text("test".into()));
+    wait(&mut h);
+    h.snapshot("bench-photo-picker");
+    let _errors = h.take_snapshot_results().into_inner();
 }

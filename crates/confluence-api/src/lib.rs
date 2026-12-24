@@ -69,6 +69,9 @@ pub enum Capability {
     NetworkReach,
     /// The plugin library: choosing which plugin files are scanned and offered.
     PluginLibrary,
+    /// Effects put into routes and buses taken out of them in one step
+    /// (`SpliceEffect`, `HealBus`, `CloneBus`).
+    Patching,
 }
 
 impl Capability {
@@ -94,6 +97,7 @@ impl Capability {
             Capability::Macros => 32,
             Capability::NetworkReach => 32,
             Capability::PluginLibrary => 32,
+            Capability::Patching => 32,
         }
     }
 }
@@ -784,6 +788,32 @@ pub enum Command {
     },
     /// Takes no more photos; those taken stay.
     StopPhotos,
+    /// Puts an effect in between: makes an insert bus called `name` with the
+    /// effect in it and moves `routes` (input, output) through it. What is
+    /// heard keeps its gain, mute and polarity. The inputs `from` feed it too
+    /// and the outputs `to` hear it, a lane each (one alone: every lane). With
+    /// none of the three it is stereo and connected to nothing. One undo step;
+    /// replies [`Response::Added`] with the bus.
+    SpliceEffect {
+        routes: Vec<(u32, u32)>,
+        from: Vec<u32>,
+        to: Vec<u32>,
+        source: EffectSource,
+        name: String,
+    },
+    /// Removes an insert bus and connects what fed it to where it went: gains
+    /// add, a mute on either side mutes, two inverts cancel. Routes that would
+    /// double another are summed into it. One undo step.
+    HealBus {
+        bus: BusRef,
+    },
+    /// Makes another bus called `name` with the same effects, settings, macros
+    /// and feeds. Its returns go nowhere yet: they would double the sound.
+    /// Replies [`Response::Added`] with the bus.
+    CloneBus {
+        bus: BusRef,
+        name: String,
+    },
 }
 
 /// Channels a scene recall leaves alone: their routes keep their values, and
@@ -3562,6 +3592,34 @@ b", "", 0
         let chains = postcard::to_allocvec(&Capability::EffectChains).unwrap()[0];
         assert_eq!(postcard::to_allocvec(&Capability::Macros).unwrap()[0], chains + 1);
         assert_eq!((Capability::Macros.since(), API_VERSION), (32, 32), "in the version not released yet");
+    }
+
+    #[test]
+    fn patching_is_appended() {
+        let first = |b: Vec<u8>| b[0];
+        let last = first(postcard::to_allocvec(&Command::StopLearning).unwrap());
+        let bus = BusRef::Id(4);
+        let source = EffectSource::Builtin { name: "equalizer".into() };
+        let added = [
+            Command::SpliceEffect {
+                routes: vec![(0, 1), (2, 3)],
+                from: vec![4],
+                to: vec![],
+                source,
+                name: "EQ".into(),
+            },
+            Command::HealBus { bus },
+            Command::CloneBus { bus, name: "EQ 2".into() },
+        ];
+        for (i, c) in added.into_iter().enumerate() {
+            let b = postcard::to_allocvec(&c).unwrap();
+            assert_eq!(b[0], last + 1 + i as u8);
+            assert_eq!(postcard::from_bytes::<Command>(&b).unwrap(), c);
+            assert!(!c.fits_batch());
+        }
+        let last = first(postcard::to_allocvec(&Capability::PluginLibrary).unwrap());
+        assert_eq!(first(postcard::to_allocvec(&Capability::Patching).unwrap()), last + 1);
+        assert_eq!(Capability::Patching.since(), 32);
     }
 
     #[test]
