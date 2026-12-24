@@ -13,17 +13,21 @@ use confluence_api::{ParamState, PluginInfo as ApiPluginInfo};
 use confluence_core::mailbox;
 use vst3::Steinberg::Vst::{
     BusDirections_, BusInfo, BusTypes_, IAudioProcessor, IAudioProcessorTrait, IComponent, IComponentHandler,
-    IComponentTrait, IConnectionPoint, IConnectionPointTrait, IEditController, IEditControllerTrait, MediaTypes_,
-    ParameterInfo as Vst3ParameterInfo, ProcessModes_, ProcessSetup, SpeakerArr, SpeakerArrangement,
-    SymbolicSampleSizes_, UnitInfo,
+    IComponentTrait, IConnectionPoint, IConnectionPointTrait, IEditController, IEditControllerTrait, IMidiMapping,
+    IMidiMappingTrait, MediaTypes_, ParameterInfo as Vst3ParameterInfo, ProcessModes_, ProcessSetup, SpeakerArr,
+    SpeakerArrangement, SymbolicSampleSizes_, UnitInfo,
 };
 use vst3::Steinberg::{kResultOk, FUnknown, IPlugView, IPlugViewTrait, IPluginBaseTrait, ViewRect, TUID};
 use vst3::{ComPtr, ComWrapper};
 
-use super::host::{wide_string, ComponentHandler, EditSlots, HandlerState, HostApplication, MemoryStream, PlugFrame};
+use super::host::{
+    wide_string, ComponentHandler, ControllerMap, EditSlots, HandlerState, HostApplication, MemoryStream, PlugFrame,
+};
 use super::module::{create, module_for, Module};
-use super::processor::Processor;
+use super::processor::{Instrument, Processor, PENDING};
 use crate::editor;
+use crate::through::Through;
+use crate::Described;
 
 /// The native editor platform VST3 views are asked to support.
 #[cfg(windows)]
@@ -57,11 +61,14 @@ pub(crate) struct Bus {
 pub(crate) struct Buses {
     pub inputs: Vec<Bus>,
     pub outputs: Vec<Bus>,
-    pub main_input: usize,
+    /// `None`: an instrument.
+    pub main_input: Option<usize>,
     pub main_output: usize,
+    pub instrument: bool,
 }
 
-fn read_buses(component: &ComPtr<IComponent>) -> Buses {
+/// The component's audio buses. `says_instrument`: its class does.
+fn read_buses(component: &ComPtr<IComponent>, says_instrument: bool) -> Buses {
     let side = |direction| {
         // SAFETY: the component is alive, and the call takes plain values.
         let count = unsafe { component.getBusCount(MediaTypes_::kAudio as i32, direction) }.max(0);
@@ -82,9 +89,18 @@ fn read_buses(component: &ComPtr<IComponent>) -> Buses {
     };
     let inputs = side(BusDirections_::kInput as i32);
     let outputs = side(BusDirections_::kOutput as i32);
-    let main_input = inputs.iter().position(|b| b.main).unwrap_or(0);
     let main_output = outputs.iter().position(|b| b.main).unwrap_or(0);
-    Buses { inputs, outputs, main_input, main_output }
+    let (main_input, instrument) = main_input(&inputs, says_instrument);
+    Buses { inputs, outputs, main_input, main_output, instrument }
+}
+
+/// The input a bus plays into, and whether the plugin is an instrument, which
+/// has none: only side inputs, or no input at all. An effect may forget to say
+/// which input is its main one: it is the first.
+fn main_input(inputs: &[Bus], says_instrument: bool) -> (Option<usize>, bool) {
+    let main = inputs.iter().position(|b| b.main);
+    let instrument = main.is_none() && (inputs.is_empty() || says_instrument);
+    (if instrument { None } else { main.or(Some(0)) }, instrument)
 }
 
 /// An open editor view and the window it draws in.
@@ -111,6 +127,9 @@ pub(crate) struct Instance {
     _handler: ComWrapper<ComponentHandler>,
     edits: Arc<EditSlots>,
     handler_state: Arc<HandlerState>,
+    /// Which parameters an instrument's controllers move.
+    controllers: Arc<ControllerMap>,
+    says_instrument: bool,
     connection: Option<Connection>,
     separate_controller: bool,
     processing: bool,
@@ -190,7 +209,7 @@ impl Instance {
     ) -> Result<(Instance, Processor), String> {
         let mut instance = Instance::open(plugin, path, id)?;
         instance.activate(rate, block, channels)?;
-        let processor = instance.make_processor(rate, block as usize, params_rx, reported_tx);
+        let processor = instance.make_processor(rate, block as usize, channels, params_rx, reported_tx);
         Ok((instance, processor))
     }
 
@@ -198,7 +217,7 @@ impl Instance {
     /// editor.
     pub(crate) fn open(plugin: u64, path: &std::path::Path, id: &str) -> Result<Instance, String> {
         let module = module_for(path)?;
-        let (cid, class) = module.find_class(id)?;
+        let (cid, Described { info: class, kinds }) = module.find_class(id)?;
         let host = ComWrapper::new(HostApplication { name: "Confluence".to_string() });
         let context = host
             .as_com_ref::<vst3::Steinberg::Vst::IHostApplication>()
@@ -258,7 +277,8 @@ impl Instance {
         // own, kept until the drop clears it.
         unsafe { controller.setComponentHandler(handler_ptr) };
 
-        let buses = read_buses(&component);
+        let says_instrument = kinds.iter().any(|k| k == "Instrument");
+        let buses = read_buses(&component, says_instrument);
         let editor_open = Arc::new(AtomicBool::new(false));
         let mut instance = Instance {
             plugin,
@@ -280,6 +300,8 @@ impl Instance {
             _handler: handler,
             edits,
             handler_state,
+            controllers: Arc::new(ControllerMap::new()),
+            says_instrument,
             connection,
             separate_controller,
             processing: false,
@@ -296,9 +318,6 @@ impl Instance {
 
     /// Sets the bus layout, activates the plugin, and starts processing.
     fn activate(&mut self, rate: f64, block: u32, channels: u32) -> Result<(), String> {
-        if self.buses.inputs.is_empty() {
-            return Err("this plugin has no audio input".into());
-        }
         if self.buses.outputs.is_empty() {
             return Err("this plugin has no audio output".into());
         }
@@ -319,7 +338,8 @@ impl Instance {
         };
         let mut input_arr = current(BusDirections_::kInput as i32, inputs);
         let mut output_arr = current(BusDirections_::kOutput as i32, outputs);
-        if let (Some(bus), Some(arr)) = (input_arr.get_mut(self.buses.main_input), arrangement(channels)) {
+        let main_in = self.buses.main_input.and_then(|i| input_arr.get_mut(i));
+        if let (Some(bus), Some(arr)) = (main_in, arrangement(channels)) {
             *bus = arr;
         }
         if let (Some(bus), Some(arr)) = (output_arr.get_mut(self.buses.main_output), arrangement(channels)) {
@@ -329,22 +349,31 @@ impl Instance {
         // channel counts it reports are what the processor maps.
         // SAFETY: the processor is alive, and the arrays outlive the call.
         unsafe {
-            self.processor.setBusArrangements(input_arr.as_mut_ptr(), inputs, output_arr.as_mut_ptr(), outputs);
+            let ins = if input_arr.is_empty() { std::ptr::null_mut() } else { input_arr.as_mut_ptr() };
+            self.processor.setBusArrangements(ins, inputs, output_arr.as_mut_ptr(), outputs);
         }
         for (direction, buses, main) in [
             (BusDirections_::kInput as i32, self.buses.inputs.clone(), self.buses.main_input),
-            (BusDirections_::kOutput as i32, self.buses.outputs.clone(), self.buses.main_output),
+            (BusDirections_::kOutput as i32, self.buses.outputs.clone(), Some(self.buses.main_output)),
         ] {
             for (index, _) in buses.iter().enumerate() {
-                let active = index == main;
+                let active = Some(index) == main;
                 // SAFETY: the component is alive, and the call takes plain values.
                 unsafe {
                     self.component.activateBus(MediaTypes_::kAudio as i32, direction, index as i32, u8::from(active));
                 }
             }
         }
+        // The notes' way in: many plugins hear none while it is off.
+        let (events, input) = (MediaTypes_::kEvent as i32, BusDirections_::kInput as i32);
+        // SAFETY: the component is alive, and the calls take plain values.
+        unsafe {
+            if self.component.getBusCount(events, input) > 0 {
+                self.component.activateBus(events, input, 0, 1);
+            }
+        }
         // The arrangement call may have changed the channel counts.
-        self.buses = read_buses(&self.component);
+        self.buses = read_buses(&self.component, self.says_instrument);
         let mut setup = ProcessSetup {
             processMode: ProcessModes_::kRealtime as i32,
             symbolicSampleSize: SymbolicSampleSizes_::kSample32 as i32,
@@ -371,18 +400,41 @@ impl Instance {
         self.processing = true;
         // SAFETY: the processor is active.
         self.latency = unsafe { self.processor.getLatencySamples() };
+        self.read_controllers();
         Ok(())
+    }
+
+    /// Asks an instrument which parameter each MIDI controller moves: VST3 has
+    /// no other way to hand it a pedal or a wheel.
+    fn read_controllers(&self) {
+        if !self.buses.instrument {
+            return;
+        }
+        let mapping = self.controller.cast::<IMidiMapping>();
+        self.controllers.fill(|channel, controller| {
+            let mut id = 0;
+            // SAFETY: the mapping is alive, and `id` is a local.
+            let found = unsafe { mapping.as_ref()?.getMidiControllerAssignment(0, channel, controller, &mut id) };
+            (found == kResultOk).then_some(id)
+        });
     }
 
     fn make_processor(
         &self,
         rate: f64,
         block: usize,
+        bus_channels: u32,
         params_rx: mailbox::Receiver<(u32, f64)>,
         reported_tx: mailbox::Sender<(u32, f64)>,
     ) -> Processor {
-        let active =
-            |buses: &[Bus], main: usize| -> Vec<bool> { buses.iter().enumerate().map(|(i, _)| i == main).collect() };
+        let active = |buses: &[Bus], main: Option<usize>| -> Vec<bool> {
+            buses.iter().enumerate().map(|(i, _)| Some(i) == main).collect()
+        };
+        let instrument = self.buses.instrument.then(|| Instrument {
+            controllers: self.controllers.clone(),
+            through: Through::new(bus_channels as usize, self.latency),
+            pending: Vec::with_capacity(PENDING),
+        });
         let inputs = self.buses.inputs.iter().map(|b| if b.channels > 0 { b.channels as usize } else { 0 }).collect();
         let outputs = self.buses.outputs.iter().map(|b| if b.channels > 0 { b.channels as usize } else { 0 }).collect();
         Processor::new(
@@ -390,7 +442,7 @@ impl Instance {
             inputs,
             outputs,
             active(&self.buses.inputs, self.buses.main_input),
-            active(&self.buses.outputs, self.buses.main_output),
+            active(&self.buses.outputs, Some(self.buses.main_output)),
             self.buses.main_input,
             self.buses.main_output,
             rate,
@@ -398,6 +450,7 @@ impl Instance {
             params_rx,
             reported_tx,
             self.edits.clone(),
+            instrument,
         )
     }
 
@@ -686,6 +739,9 @@ impl Instance {
         {
             self.params = self.read_params();
         }
+        if flags & (RestartFlags_::kMidiCCAssignmentChanged | RestartFlags_::kReloadComponent) != 0 {
+            self.read_controllers();
+        }
         self.handler_state.parameters_changed.store(false, Ordering::Relaxed);
         self.handler_state.values_changed.store(false, Ordering::Relaxed);
         self.handler_state.dirty.store(false, Ordering::Relaxed);
@@ -780,4 +836,18 @@ fn unit_names(controller: &ComPtr<IEditController>) -> std::collections::HashMap
         }
     }
     names
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_plugin_without_a_main_input_is_an_instrument() {
+        let bus = |main| Bus { channels: 2, main };
+        assert_eq!(main_input(&[], false), (None, true));
+        assert_eq!(main_input(&[bus(false)], true), (None, true), "a side input is not played into");
+        assert_eq!(main_input(&[bus(false), bus(true)], true), (Some(1), false));
+        assert_eq!(main_input(&[bus(false)], false), (Some(0), false), "an effect that does not say");
+    }
 }

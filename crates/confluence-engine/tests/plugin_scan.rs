@@ -20,7 +20,7 @@ fn test_plugin() -> PathBuf {
 }
 
 #[test]
-fn scanning_the_file_lists_both_test_plugins() {
+fn scanning_the_file_lists_the_test_plugins() {
     let found = plugins::describe(&engine(), &test_plugin()).unwrap();
     let names: Vec<&str> = found.iter().map(|p| p.name.as_str()).collect();
     assert_eq!(
@@ -31,7 +31,9 @@ fn scanning_the_file_lists_both_test_plugins() {
             "Confluence Test Exit",
             "Confluence Test Plain",
             "Confluence Test Echo",
-            "Confluence Test Stuck"
+            "Confluence Test Stuck",
+            "Confluence Test Synth",
+            "Confluence Test Raw Synth"
         ]
     );
     assert!(found.iter().all(|p| p.vendor == "Confluence" && p.path.ends_with("confluence_test_plugin.dll")));

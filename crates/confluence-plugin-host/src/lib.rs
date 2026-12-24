@@ -13,6 +13,7 @@ mod host;
 mod photo;
 mod processor;
 mod thread;
+mod through;
 mod vst3;
 mod wake;
 
