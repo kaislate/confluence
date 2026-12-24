@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 
 use confluence_api::MeterFrame;
-use eframe::egui::{epaint::Mesh, Color32, Pos2, Rect, Shape, Vec2};
+use eframe::egui::{Color32, Pos2, Rect, Vec2};
 
 use super::model::input_byte;
 use super::panel::Key;
@@ -23,6 +23,8 @@ const WAVE: f32 = 150.0;
 const BIND_FROM: usize = 90;
 /// And only when there are more than this many of them.
 const BUNDLE: usize = 4;
+/// More bundles than this are drawn plainer.
+const MANY: usize = 24;
 
 /// How a cable hangs from `a` to `b`: it leaves each jack level and sags.
 pub fn hang(a: Pos2, b: Pos2, z: f32, most: usize) -> Course {
@@ -63,7 +65,7 @@ pub struct Strand {
     pub course: Course,
     /// 0..1: selected, under the pointer, connected to something selected.
     pub gold: f32,
-    pub hot: bool,
+    pub hot: f32,
     pub near: bool,
 }
 
@@ -72,7 +74,13 @@ pub struct Loom {
     pub ends: (Key, Key),
     pub strands: Vec<usize>,
     pub course: Course,
-    /// Where the leads from the jacks meet it.
+}
+
+/// The bundles, and the leads from the jacks to where a module's bundles
+/// begin: one from each jack, whatever number of cables is in it.
+#[derive(Default)]
+pub struct Harness {
+    pub looms: Vec<Loom>,
     leads: Vec<(Course, usize)>,
 }
 
@@ -115,44 +123,58 @@ impl Current {
 
 /// Binds cables together where there are very many; those in `open` stay on
 /// their own. Bound ones lose their course.
-pub fn bind(strands: &mut [Strand], open: &HashSet<(Key, Key)>, z: f32) -> Vec<Loom> {
-    if strands.len() < BIND_FROM {
-        return Vec::new();
+pub fn bind(strands: &mut [Strand], open: &HashSet<(Key, Key)>, z: f32) -> Harness {
+    if !binds(strands.len()) {
+        return Harness::default();
     }
     let mut out: Vec<Loom> = Vec::new();
     let mut at: HashMap<(Key, Key), usize> = HashMap::new();
     for (i, s) in strands.iter().enumerate() {
         let k = *at.entry(s.ends).or_insert_with(|| {
-            out.push(Loom { ends: s.ends, strands: Vec::new(), course: Course { bends: vec![] }, leads: vec![] });
+            out.push(Loom { ends: s.ends, strands: Vec::new(), course: Course { bends: vec![] } });
             out.len() - 1
         });
         out[k].strands.push(i);
     }
     out.retain(|l| l.strands.len() > BUNDLE && !open.contains(&l.ends));
-    for l in &mut out {
-        let ends = |s: &Strand| Some((s.course.bends.first()?.at, s.course.bends.last()?.at));
-        let all: Vec<(Pos2, Pos2)> = l.strands.iter().filter_map(|i| ends(&strands[*i])).collect();
-        let n = all.len().max(1) as f32;
-        let mean = |f: &dyn Fn(&(Pos2, Pos2)) -> Pos2| {
-            (all.iter().map(|e| f(e).to_vec2()).fold(Vec2::ZERO, |a, b| a + b) / n).to_pos2()
-        };
-        let (a, b) = (mean(&|e| e.0) + Vec2::new(54.0 * z, 0.0), mean(&|e| e.1) - Vec2::new(54.0 * z, 0.0));
-        l.course = hang(a, b, z, 14);
-        let mut jacks = HashSet::new();
-        for i in &l.strands {
-            let Some((from, to)) = ends(&strands[*i]) else { continue };
-            for (p, q, first) in [(from, a, true), (b, to, false)] {
-                let own = if first { p } else { q };
-                if jacks.insert((first, own.y.to_bits())) {
-                    l.leads.push((river::Course::new(p, q, 5), *i));
-                }
+    // Every jack in use once, by module and side, with its loudest cable.
+    let mut jacks: HashMap<(Key, bool), HashMap<u32, (Pos2, usize)>> = HashMap::new();
+    for i in out.iter().flat_map(|l| &l.strands) {
+        let s = &strands[*i];
+        let (Some(a), Some(b)) = (s.course.bends.first(), s.course.bends.last()) else { continue };
+        for (k, first, p) in [(s.ends.0, true, a.at), (s.ends.1, false, b.at)] {
+            let e = jacks.entry((k, first)).or_default().entry(p.y.to_bits()).or_insert((p, *i));
+            if s.level > strands[e.1].level {
+                e.1 = *i;
             }
+        }
+    }
+    let mut leads = Vec::new();
+    let mut gathered: HashMap<(Key, bool), Pos2> = HashMap::new();
+    let many = out.len() > MANY;
+    for ((k, first), all) in jacks {
+        let mid = all.values().map(|j| j.0.to_vec2()).fold(Vec2::ZERO, |a, b| a + b) / all.len().max(1) as f32;
+        let mid = mid.to_pos2() + Vec2::new(if first { 54.0 } else { -54.0 } * z, 0.0);
+        gathered.insert((k, first), mid);
+        for (p, i) in all.into_values() {
+            let (from, to) = if first { (p, mid) } else { (mid, p) };
+            leads.push((river::Course::new(from, to, if many { 3 } else { 5 }), i));
+        }
+    }
+    for l in &mut out {
+        if let (Some(a), Some(b)) = (gathered.get(&(l.ends.0, true)), gathered.get(&(l.ends.1, false))) {
+            l.course = hang(*a, *b, z, if many { 10 } else { 16 });
         }
         for i in &l.strands {
             strands[*i].course.bends.clear();
         }
     }
-    out
+    Harness { looms: out, leads }
+}
+
+/// Whether so many cables are bound together.
+pub fn binds(cables: usize) -> bool {
+    cables >= BIND_FROM
 }
 
 /// How thick a cable is on screen.
@@ -160,9 +182,42 @@ pub fn width(stereo: bool, z: f32) -> f32 {
     if stereo { 5.4 * z } else { 5.0 * z }.max(1.3)
 }
 
+/// The part of a course from `from` to `to` along it, `side` off its middle.
 fn course_of(c: &Course, from: f32, to: f32, side: f32) -> Vec<(Pos2, Vec2)> {
-    let within = |d: f32| d >= from - 0.01 && d <= to + 0.01;
-    c.bends.iter().filter(|b| within(b.dist)).map(|b| (b.at + b.normal * side, b.normal)).collect()
+    let mut out = Vec::with_capacity(c.bends.len());
+    let mut put = |at: Pos2, normal: Vec2| out.push((at + normal * side, normal));
+    for (i, b) in c.bends.iter().enumerate() {
+        // Where it is cut between two bends.
+        if let Some(a) = i.checked_sub(1).map(|i| &c.bends[i]) {
+            for d in [from, to] {
+                if a.dist < d && d < b.dist {
+                    let t = (d - a.dist) / (b.dist - a.dist);
+                    put(a.at.lerp(b.at, t), (a.normal + (b.normal - a.normal) * t).normalized());
+                }
+            }
+        }
+        if b.dist >= from && b.dist <= to {
+            put(b.at, b.normal);
+        }
+    }
+    out
+}
+
+/// How far along the course, going through `bends`, it leaves `r`.
+fn leaves<'a>(mut bends: impl Iterator<Item = &'a Bend>, r: Rect) -> Option<f32> {
+    let mut last = bends.next().filter(|b| r.contains(b.at))?;
+    for b in bends {
+        if !r.contains(b.at) {
+            let (mut t, mut step) = (0.5, 0.25);
+            for _ in 0..6 {
+                t += if r.contains(last.at.lerp(b.at, t)) { step } else { -step };
+                step /= 2.0;
+            }
+            return Some(last.dist + (b.dist - last.dist) * t);
+        }
+        last = b;
+    }
+    Some(last.dist)
 }
 
 /// Lays one cable, from `from` to `to` along it, into a batch.
@@ -174,10 +229,10 @@ fn lay(b: &mut Batch, s: &Strand, z: f32, light: bool, (from, to): (f32, f32), t
         (_, true) => paint::mix(s.colour, Color32::BLACK, 0.22),
         _ => paint::mix(s.colour, Color32::BLACK, 0.42),
     };
-    let level = if s.mute { 0.0 } else { (s.level * 1.1).min(1.0) + if s.hot { 0.12 } else { 0.0 } };
+    let level = if s.mute { 0.0 } else { (s.level * 1.1).min(1.0) + 0.45 * s.hot };
     let cable = lit::Cable {
         color: jacket,
-        width: w * if s.gold > 0.0 || s.hot { 1.12 } else { 1.0 },
+        width: w * (1.0 + 0.12 * s.gold.max(s.hot) + 0.10 * s.hot),
         glow: s.colour,
         level,
         phase: s.phase.unwrap_or(0.0) * z - from,
@@ -199,58 +254,57 @@ fn lay(b: &mut Batch, s: &Strand, z: f32, light: bool, (from, to): (f32, f32), t
 pub fn draw(
     p: &eframe::egui::Painter,
     strands: &[Strand],
-    looms: &[Loom],
+    harness: &Harness,
     z: f32,
     s: &GearSkin,
     which: impl Fn(&Strand) -> bool,
 ) {
     let clip = p.clip_rect().expand(30.0);
     let seen = |c: &Course| c.bends.len() > 1 && clip.intersects(c.bounds());
-    if !lit::on(p.ctx()) {
-        let mut mesh = Mesh::default();
-        for t in strands.iter().filter(|t| which(t) && seen(&t.course)) {
-            let w = width(t.id.stereo, z) * if t.id.stereo { 2.0 } else { 1.0 };
-            if t.gold > 0.0 {
-                river::line(&mut mesh, &t.course, w + 4.0, s.accent);
-            }
-            if t.mute {
-                river::dashes(&mut mesh, &t.course, w, Color32::GRAY);
-            } else {
-                river::line(&mut mesh, &t.course, w, paint::mix(t.colour, Color32::WHITE, 0.5 * t.level));
-            }
-        }
-        for l in looms {
-            river::line(&mut mesh, &l.course, 12.0 * z, strands[l.strands[0]].colour);
-        }
-        if !mesh.is_empty() {
-            p.add(Shape::mesh(mesh));
-        }
-        return;
-    }
     let mut b = Batch::new();
+    b.room(harness.looms.len() * 40 + harness.leads.len() * 5);
     for t in strands.iter().filter(|t| which(t) && seen(&t.course)) {
+        if t.hot > 0.0 {
+            // Its light in the air round it.
+            let run = course_of(&t.course, 0.0, f32::MAX, 0.0);
+            let wide = width(t.id.stereo, z) * 3.4;
+            b.cable(
+                &run,
+                &lit::Cable {
+                    color: Color32::TRANSPARENT,
+                    width: wide,
+                    glow: t.colour,
+                    level: 0.55 * t.hot,
+                    phase: 0.0,
+                    wave: 1.0e6,
+                    selected: 0.0,
+                    opacity: 0.0,
+                    lift: 0.0,
+                },
+            );
+        }
         lay(&mut b, t, z, s.light(), (0.0, f32::MAX), false);
     }
-    for l in looms.iter().filter(|l| seen(&l.course)) {
-        // The loudest few stand for all of them.
+    for (lead, i) in harness.leads.iter().filter(|l| seen(&l.0)) {
+        let s_ = &strands[*i];
+        let t = Strand { course: lead.clone(), id: CableId { stereo: false, ..s_.id }, ..copy(s_) };
+        lay(&mut b, &t, z * 0.6, s.light(), (0.0, f32::MAX), true);
+    }
+    // The loudest few stand for all of a bundle.
+    let plain = harness.looms.len() > MANY;
+    let few = if plain { 3 } else { 5 };
+    for l in harness.looms.iter().filter(|l| seen(&l.course)) {
         let mut by: Vec<usize> = l.strands.clone();
         by.sort_by(|a, b| strands[*b].level.total_cmp(&strands[*a].level));
-        let of = |i: usize| {
-            let t = &strands[by[i % by.len()]];
-            Strand { course: Course { bends: vec![] }, id: CableId { stereo: false, ..t.id }, ..copy(t) }
-        };
-        for (lead, i) in &l.leads {
-            let t =
-                Strand { course: lead.clone(), id: CableId { stereo: false, ..strands[*i].id }, ..copy(&strands[*i]) };
-            lay(&mut b, &t, z * 0.6, s.light(), (0.0, f32::MAX), true);
-        }
+        let gold = l.strands.iter().map(|i| strands[*i].gold).fold(0.0, f32::max);
         let w = width(false, z);
-        for k in 0..5 {
-            let side = (k as f32 - 2.0) * w * 0.92;
-            let mut t = of(k);
-            t.course =
-                Course { bends: l.course.bends.iter().map(|b| Bend { at: b.at + b.normal * side, ..*b }).collect() };
-            lay(&mut b, &t, z, s.light(), (0.0, f32::MAX), false);
+        for k in 0..few {
+            let side = (k as f32 - (few - 1) as f32 / 2.0) * w * 0.92;
+            let of = &strands[by[k % by.len()]];
+            let bends = l.course.bends.iter().map(|b| Bend { at: b.at + b.normal * side, ..*b }).collect();
+            let t = Strand { course: Course { bends }, id: CableId { stereo: false, ..of.id }, gold, ..copy(of) };
+            // One shadow for the lot.
+            lay(&mut b, &t, z, s.light(), (0.0, f32::MAX), plain || k != few / 2);
         }
     }
     b.paint(p);
@@ -274,17 +328,13 @@ fn copy(s: &Strand) -> Strand {
 
 /// The two ends of a cable that lie on its modules, over the panels.
 pub fn ends(b: &mut Batch, s: &Strand, from: Rect, to: Rect, z: f32, light: bool) {
-    let n = s.course.length();
-    let inside = |r: Rect, d: &Bend| r.expand(2.0).contains(d.at);
-    let lead = s.course.bends.iter().take_while(|d| inside(from, d)).last().map(|d| d.dist);
-    let tail = s.course.bends.iter().rev().take_while(|d| inside(to, d)).last().map(|d| d.dist);
-    // One bend further, so that nothing gapes at the edge.
-    let step = n / (s.course.bends.len().max(2) - 1) as f32 * 1.6;
-    if let Some(d) = lead {
-        lay(b, s, z, light, (0.0, d + step), true);
+    // A little further, so that nothing gapes at the edge.
+    let more = 2.0 * z;
+    if let Some(d) = leaves(s.course.bends.iter(), from.expand(2.0)) {
+        lay(b, s, z, light, (0.0, d + more), true);
     }
-    if let Some(d) = tail {
-        lay(b, s, z, light, ((d - step).max(0.0), f32::MAX), true);
+    if let Some(d) = leaves(s.course.bends.iter().rev(), to.expand(2.0)) {
+        lay(b, s, z, light, ((d - more).max(0.0), f32::MAX), true);
     }
 }
 
@@ -308,6 +358,18 @@ pub fn at(c: &Course, t: f32) -> Option<Pos2> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cable_is_cut_where_it_leaves_its_module() {
+        // Two bends 100 apart, and the edge at 30.
+        let c = Course::new(Pos2::ZERO, Pos2::new(200.0, 0.0), 2);
+        let module = Rect::from_min_max(Pos2::new(-50.0, -10.0), Pos2::new(30.0, 10.0));
+        let d = leaves(c.bends.iter(), module).unwrap();
+        assert!((d - 30.0).abs() < 2.0, "{d}");
+        let part = course_of(&c, 0.0, d, 0.0);
+        assert!((part.last().unwrap().0.x - 30.0).abs() < 2.0 && part.len() == 2, "{part:?}");
+        assert_eq!(leaves(c.bends.iter().rev(), module), None, "its other end is not on it");
+    }
 
     #[test]
     fn a_cable_hangs_below_its_jacks_and_joins_them() {

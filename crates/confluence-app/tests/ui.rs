@@ -1382,13 +1382,19 @@ fn drag(
     from: eframe::egui::Pos2,
     to: eframe::egui::Pos2,
 ) {
+    drag_with(h, from, to, Default::default());
+}
+
+/// A drag with modifier keys held.
+fn drag_with(
+    h: &mut egui_kittest::Harness<'static, confluence_app::app::ConfluenceApp>,
+    from: eframe::egui::Pos2,
+    to: eframe::egui::Pos2,
+    modifiers: eframe::egui::Modifiers,
+) {
     use eframe::egui::{Event, PointerButton};
-    let button = |pos, pressed| Event::PointerButton {
-        pos,
-        button: PointerButton::Primary,
-        pressed,
-        modifiers: Default::default(),
-    };
+    let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers };
+    h.event(Event::ModifiersChanged(modifiers));
     h.event(Event::PointerMoved(from));
     h.event(button(from, true));
     h.step();
@@ -1398,6 +1404,7 @@ fn drag(
     }
     h.event(button(to, false));
     h.step();
+    h.event(Event::ModifiersChanged(Default::default()));
     h.step();
 }
 
@@ -1781,6 +1788,9 @@ fn the_flow_screen_shows_the_path_its_issues_and_ranked_outputs() {
     pump_until(&mut h, "the flow nodes", LONG, |h| h.query_by_label("Flow input VASIO A").is_some());
     assert!(h.query_by_label("Flow bus Verb").is_some());
     assert!(h.query_by_label("Flow output VASIO A").is_some());
+    // What is wrong is on the module it is about, and all of it in the drawer.
+    pump_until(&mut h, "the badge", LONG, |h| h.query_by_label_contains("Show bus: Verb: ").is_some());
+    h.key_press(eframe::egui::Key::H);
     // The bus's two issues, each with the action that shows it.
     pump_until(&mut h, "the bus issues", LONG, |h| {
         h.query_all_by_label_contains("nothing sends to it").next().is_some()
@@ -1819,6 +1829,267 @@ fn a_route_is_dragged_between_flow_ports() {
     c.call(Command::Shutdown).unwrap();
 }
 
+type Desk = egui_kittest::Harness<'static, confluence_app::app::ConfluenceApp>;
+
+/// The Flow screen of `d`'s engine, everything on it at rest.
+fn flow_desk(d: &EngineDir) -> Desk {
+    let mut h = harness_fast(app_for(d));
+    pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+    h.get_by_label("Flow").click();
+    pump_until(&mut h, "the modules", LONG, |h| h.query_by_label("Flow output VASIO A").is_some());
+    flow_rest(&mut h);
+    h
+}
+
+/// Until what arrived or moved stands still.
+fn flow_rest(h: &mut Desk) {
+    for _ in 0..70 {
+        h.step();
+    }
+}
+
+fn flow_at(h: &Desk, label: &str) -> eframe::egui::Pos2 {
+    h.get_by_label(label).rect().center()
+}
+
+fn points_are(h: &mut Desk, c: &mut confluence_client::Client, what: &str, mut want: Vec<(u32, u32)>) {
+    want.sort_unstable();
+    let mut last = Vec::new();
+    let t = std::time::Instant::now();
+    loop {
+        h.step();
+        let mut now = engine_points(c);
+        now.sort_unstable();
+        if now == want {
+            return;
+        }
+        last = if last == now { last } else { now };
+        assert!(t.elapsed() < LONG, "{what}: {last:?}, not {want:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn route(c: &mut confluence_client::Client, input: u32, output: u32) {
+    let r = c.call(Command::SetPoint { input, output, gain_db: 0.0, mute: false, invert: false }).unwrap();
+    assert!(!matches!(r, Response::Error { .. }), "{r:?}");
+}
+
+/// The only cable's button.
+fn the_cable(h: &Desk) -> eframe::egui::Pos2 {
+    h.get_by_label_contains("stereo route").rect().center()
+}
+
+fn named(c: &mut confluence_client::Client, name: &str) -> Option<confluence_api::SlotState> {
+    slots(c).into_iter().find(|s| s.name == name)
+}
+
+const OUT_1: &str = "Flow port VASIO A \u{b7} 1  DAW out 1";
+const IN_1: &str = "Flow port VASIO A \u{b7} 1  DAW in 1";
+const OUT_PAIR: &str = "Flow pair VASIO A \u{b7} 1  DAW out 1 + 2  DAW out 2";
+const IN_PAIR: &str = "Flow pair VASIO A \u{b7} 1  DAW in 1 + 2  DAW in 2";
+
+#[test]
+fn shift_connects_the_stereo_pair_in_one_step_and_parts_it_again() {
+    use eframe::egui::{Key, Modifiers};
+    let d = EngineDir::new("flow-shift");
+    let _engine = Engine::spawn(&d);
+    let mut c = client(&d);
+    let (i, o) = add_vasio(&mut c, 1);
+    let mut h = flow_desk(&d);
+    let (a, b) = (flow_at(&h, OUT_1), flow_at(&h, IN_1));
+    drag_with(&mut h, a, b, Modifiers::SHIFT);
+    points_are(&mut h, &mut c, "both channels", vec![(i, o), (i + 1, o + 1)]);
+    // One step back takes both, one forward brings both.
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    points_are(&mut h, &mut c, "undone", vec![]);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Y);
+    points_are(&mut h, &mut c, "redone", vec![(i, o), (i + 1, o + 1)]);
+    flow_rest(&mut h);
+    let (a, b) = (flow_at(&h, OUT_1), flow_at(&h, IN_1));
+    drag_with(&mut h, a, b, Modifiers::SHIFT);
+    points_are(&mut h, &mut c, "disconnected", vec![]);
+    // The pair's own jacks need no key, and either end can be the first.
+    flow_rest(&mut h);
+    let (a, b) = (flow_at(&h, IN_PAIR), flow_at(&h, OUT_PAIR));
+    drag(&mut h, a, b);
+    points_are(&mut h, &mut c, "the pair", vec![(i, o), (i + 1, o + 1)]);
+    c.call(Command::Shutdown).unwrap();
+}
+
+#[test]
+fn keys_work_on_the_selected_cable_and_delete_removes_it() {
+    use eframe::egui::{Key, Modifiers};
+    let d = EngineDir::new("flow-delete");
+    let _engine = Engine::spawn(&d);
+    let mut c = client(&d);
+    let (i, o) = add_vasio(&mut c, 1);
+    route(&mut c, i, o);
+    route(&mut c, i + 1, o + 1);
+    let mut h = flow_desk(&d);
+    let at = the_cable(&h);
+    h.event(eframe::egui::Event::PointerMoved(at));
+    settle(&mut h);
+    h.get_by_label_contains("stereo route").click();
+    settle(&mut h);
+    let state = |c: &mut confluence_client::Client| match c.call(Command::ListPoints).unwrap() {
+        Response::Points(p) => p,
+        other => panic!("{other:?}"),
+    };
+    h.key_press(Key::M);
+    pump_until(&mut h, "both muted", LONG, |_| state(&mut c).iter().all(|p| p.mute));
+    h.key_press(Key::I);
+    pump_until(&mut h, "both inverted", LONG, |_| state(&mut c).iter().all(|p| p.invert));
+    h.key_press(Key::ArrowDown);
+    pump_until(&mut h, "both quieter", LONG, |_| state(&mut c).iter().all(|p| p.gain_db == -1.0));
+    h.key_press(Key::Delete);
+    points_are(&mut h, &mut c, "deleted", vec![]);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    points_are(&mut h, &mut c, "back", vec![(i, o), (i + 1, o + 1)]);
+    assert!(state(&mut c).iter().all(|p| p.mute && p.invert && p.gain_db == -1.0), "as it was");
+    c.call(Command::Shutdown).unwrap();
+}
+
+#[test]
+fn an_effect_goes_into_a_cable_and_deleting_the_bus_closes_it() {
+    use eframe::egui::{Key, Modifiers};
+    let d = EngineDir::new("flow-between");
+    let _engine = Engine::spawn(&d);
+    let mut c = client(&d);
+    let (i, o) = add_vasio(&mut c, 1);
+    route(&mut c, i, o);
+    route(&mut c, i + 1, o + 1);
+    let mut h = flow_desk(&d);
+    let at = the_cable(&h);
+    h.event(eframe::egui::Event::PointerMoved(at));
+    settle(&mut h);
+    h.get_by_label_contains("stereo route").click();
+    settle(&mut h);
+    h.key_press(Key::Enter);
+    pump_until(&mut h, "the picker", LONG, |h| h.query_by_label("Search to add").is_some());
+    settle(&mut h);
+    h.get_by_label("Search to add").type_text("compressor");
+    settle(&mut h);
+    h.key_press(Key::Enter);
+    pump_until(&mut h, "the bus", LONG, |h| h.query_by_label("Flow bus Compressor").is_some());
+    let bus = named(&mut c, "Compressor").expect("a bus");
+    let (send, back) = (bus.first_output, bus.first_input);
+    let through = vec![(i, send), (i + 1, send + 1), (back, o), (back + 1, o + 1)];
+    points_are(&mut h, &mut c, "through the bus", through.clone());
+    assert!(h.query_by_label("Flow effect Compressor on Compressor").is_some());
+    // One step.
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    points_are(&mut h, &mut c, "undone", vec![(i, o), (i + 1, o + 1)]);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Y);
+    points_are(&mut h, &mut c, "redone", through.clone());
+    // Taken out, its path closes; that is one step too.
+    pump_until(&mut h, "the bus again", LONG, |h| h.query_by_label("Flow bus Compressor").is_some());
+    flow_rest(&mut h);
+    h.get_by_label("Flow bus Compressor").click();
+    settle(&mut h);
+    h.key_press(Key::Delete);
+    points_are(&mut h, &mut c, "healed", vec![(i, o), (i + 1, o + 1)]);
+    assert!(named(&mut c, "Compressor").is_none());
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    points_are(&mut h, &mut c, "the bus is back", through);
+    c.call(Command::Shutdown).unwrap();
+}
+
+#[test]
+fn a_plug_is_moved_to_another_jack_and_dropped_on_the_bench_to_cut_the_cable() {
+    let d = EngineDir::new("flow-plug");
+    let _engine = Engine::spawn(&d);
+    let mut c = client(&d);
+    let r = c.call(Command::AddDevice { kind: DeviceKind::Vasio, name: "1:4x4".into() }).unwrap();
+    assert!(matches!(r, Response::Added { .. }), "{r:?}");
+    let vasio = named(&mut c, "VASIO A").unwrap();
+    let (i, o) = (vasio.first_input, vasio.first_output);
+    route(&mut c, i, o);
+    let r = c.call(Command::SetPoint { input: i, output: o, gain_db: -6.0, mute: false, invert: true }).unwrap();
+    assert!(!matches!(r, Response::Error { .. }), "{r:?}");
+    let mut h = flow_desk(&d);
+    let at = flow_at(&h, "Cable into VASIO A, channel 1");
+    let to = flow_at(&h, "Flow port VASIO A \u{b7} 3  DAW in 3");
+    drag(&mut h, at, to);
+    points_are(&mut h, &mut c, "moved", vec![(i, o + 2)]);
+    let Response::Points(p) = c.call(Command::ListPoints).unwrap() else { panic!() };
+    assert_eq!((p[0].gain_db, p[0].invert), (-6.0, true), "with its gain and polarity");
+    flow_rest(&mut h);
+    let at = flow_at(&h, "Cable into VASIO A, channel 3");
+    drag(&mut h, at, eframe::egui::Pos2::new(600.0, 640.0));
+    points_are(&mut h, &mut c, "cut", vec![]);
+    c.call(Command::Shutdown).unwrap();
+}
+
+#[test]
+fn an_effect_is_added_with_the_keyboard_and_typing_does_nothing_to_the_bench() {
+    use eframe::egui::Key;
+    let d = EngineDir::new("flow-keys");
+    let _engine = Engine::spawn(&d);
+    let mut c = client(&d);
+    let (i, o) = add_vasio(&mut c, 1);
+    route(&mut c, i, o);
+    route(&mut c, i + 1, o + 1);
+    let mut h = flow_desk(&d);
+    let at = the_cable(&h);
+    h.event(eframe::egui::Event::PointerMoved(at));
+    settle(&mut h);
+    h.get_by_label_contains("stereo route").click();
+    settle(&mut h);
+    h.key_press(Key::A);
+    pump_until(&mut h, "the picker", LONG, |h| h.query_by_label("Search to add").is_some());
+    settle(&mut h);
+    // Every one of these is a shortcut, but not in a text field.
+    for key in [Key::M, Key::I, Key::B, Key::L, Key::Delete, Key::Backspace] {
+        h.key_press(key);
+        settle(&mut h);
+    }
+    h.get_by_label("Search to add").type_text("limiter");
+    settle(&mut h);
+    let Response::Points(p) = c.call(Command::ListPoints).unwrap() else { panic!() };
+    assert_eq!(p.len(), 2);
+    assert!(p.iter().all(|p| !p.mute && !p.invert), "{p:?}");
+    h.key_press(Key::Enter);
+    pump_until(&mut h, "the bus", LONG, |h| h.query_by_label("Flow bus Limiter").is_some());
+    points_are(&mut h, &mut c, "unconnected", vec![(i, o), (i + 1, o + 1)]);
+    // It is selected; Escape lets go of it, F1 shows the keys.
+    assert_eq!(h.state().selection(), confluence_app::matrix::Selection::Slot(named(&mut c, "Limiter").unwrap().id));
+    h.key_press(Key::Escape);
+    settle(&mut h);
+    assert_eq!(h.state().selection(), confluence_app::matrix::Selection::None);
+    h.key_press(Key::F1);
+    pump_until(&mut h, "the keys", LONG, |h| h.query_by_label("Close shortcuts").is_some());
+    c.call(Command::Shutdown).unwrap();
+}
+
+#[test]
+fn a_bus_dropped_on_a_cable_with_shift_goes_in_between_and_its_place_is_kept() {
+    use eframe::egui::{Modifiers, Pos2};
+    let d = EngineDir::new("flow-insert");
+    let _engine = Engine::spawn(&d);
+    let mut c = client(&d);
+    let (i, o) = add_vasio(&mut c, 1);
+    route(&mut c, i, o);
+    route(&mut c, i + 1, o + 1);
+    let add = Command::AddBus { name: "Verb".into(), channels: 2, first_input: None, first_output: None };
+    assert!(matches!(c.call(add).unwrap(), Response::Added { .. }));
+    let bus = named(&mut c, "Verb").unwrap();
+    let mut h = flow_desk(&d);
+    // Out of the way first: that alone changes no route.
+    let name = |h: &Desk| h.get_by_label("Flow bus Verb").rect().center();
+    let from = name(&h);
+    drag(&mut h, from, Pos2::new(from.x, 640.0));
+    flow_rest(&mut h);
+    points_are(&mut h, &mut c, "moved only", vec![(i, o), (i + 1, o + 1)]);
+    let kept = h.state().prefs().layout.flow.clone();
+    assert!(kept.keys().any(|k| k.ends_with("/bus")), "{kept:?}");
+    let (at, wire) = (name(&h), the_cable(&h));
+    drag_with(&mut h, at, wire, Modifiers::SHIFT);
+    let (send, back) = (bus.first_output, bus.first_input);
+    let through = vec![(i, send), (i + 1, send + 1), (back, o), (back + 1, o + 1)];
+    points_are(&mut h, &mut c, "in between", through);
+    c.call(Command::Shutdown).unwrap();
+}
+
 #[test]
 fn the_flow_master_choice_can_be_handed_back_to_the_internal_clock() {
     let d = EngineDir::new("flow-master");
@@ -1830,8 +2101,10 @@ fn the_flow_master_choice_can_be_handed_back_to_the_internal_clock() {
     let mut h = harness_sized(app_for(&d), 1600.0, 1000.0);
     pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
     h.get_by_label("Flow").click();
+    pump_until(&mut h, "the bench", LONG, |h| h.query_by_label("Flow input VASIO A").is_some());
+    h.key_press(eframe::egui::Key::H);
     pump_until(&mut h, "the master clock", LONG, |h| h.query_by_label("MASTER CLOCK \u{b7} ASIO 1").is_some());
-    h.get_by_label("Use internal clock").click();
+    click_when_still(&mut h, "Use internal clock");
     let master = || {
         let (state, _sub) = confluence_client::Subscription::connect(&d.pipe, Duration::from_secs(5)).unwrap();
         state.positions.iter().find(|p| p.master).map(|p| p.pos)
@@ -1937,6 +2210,8 @@ fn the_flow_lists_are_columns_of_readable_rows() {
     let mut h = harness_sized(app_for(&d), 1600.0, 1000.0);
     pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
     h.get_by_label("Flow").click();
+    pump_until(&mut h, "the bench", LONG, |h| h.query_by_label("Flow bus Echo").is_some());
+    h.key_press(eframe::egui::Key::H);
     pump_until(&mut h, "the bus issues", LONG, |h| h.query_all_by_label_contains("nothing sends to it").count() >= 4);
     settle(&mut h);
     let issues: Vec<_> = h

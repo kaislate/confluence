@@ -6,6 +6,7 @@ use eframe::egui::{self, Align2, Id, Pos2, Rect, Sense, Vec2, WidgetInfo, Widget
 use super::model::{issues, ranked_outputs, Issue, IssueFix, Severity};
 use super::{FlowAction, Views};
 use crate::commands::Edit;
+use crate::gear::lit::Batch;
 use crate::gear::paint;
 use crate::gear::skins::{GearSkin, AMBER, GREEN, RED};
 use crate::matrix::Selection;
@@ -200,8 +201,11 @@ fn ranked_panel(ui: &mut egui::Ui, v: &Views, skin: &GearSkin, actions: &mut Vec
             }
         }
         let p = ui.painter();
-        if resp.hovered() {
-            p.rect_filled(r, 6.0, paint::alpha(skin.ink, 0.06));
+        let t = paint::touch(ui.ctx(), &resp);
+        if t.hover > 0.0 {
+            let mut b = Batch::new();
+            b.pane(r.shrink(1.0), 7.0, skin.p1, 0.35 * t.hover, skin.accent, t.hover, t.hover);
+            b.paint(p);
         }
         paint::seam(p, r.left_bottom(), r.right_bottom(), skin);
         let tag = Rect::from_min_size(Pos2::new(r.left() + 4.0, r.top() + 10.0), Vec2::new(22.0, 22.0));

@@ -8,8 +8,8 @@ use eframe::egui::{Pos2, Rect, Vec2};
 use super::panel::{Key, SideKey};
 
 /// Between two columns, and between two modules of a column.
-const ACROSS: f32 = 170.0;
-const DOWN: f32 = 44.0;
+const ACROSS: f32 = 130.0;
+const DOWN: f32 = 34.0;
 /// A column taller than this goes on beside itself.
 const TALL: f32 = 1_500.0;
 /// Modules closer than this overlap as far as making room goes.

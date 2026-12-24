@@ -7,9 +7,9 @@ use eframe::egui::{
     WidgetInfo, WidgetType,
 };
 
-use super::pen::Pen;
+use super::pen::{self, Pen};
 use crate::faces::controls::cap;
-use crate::gear::lit::{self, Batch};
+use crate::gear::lit::Batch;
 use crate::gear::paint::{self, KnobLook};
 use crate::gear::skins;
 
@@ -24,29 +24,25 @@ const WHEEL: f32 = 40.0;
 pub fn key(ui: &mut Ui, pen: &Pen, r: Rect, id: Id, sign: &str, accessible: &str, on: bool, glow: Color32) -> Response {
     let resp = ui.interact(r, id, Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
     resp.widget_info(|| WidgetInfo::selected(WidgetType::Button, ui.is_enabled(), on, accessible));
-    let down = if resp.is_pointer_button_down_on() { 1.0 } else { 0.0 };
+    let t = paint::touch(ui.ctx(), &resp);
     let radius = 5.0 * pen.z;
+    let r = r.translate(Vec2::new(0.0, -t.lift() * 0.6 * pen.z));
     if pen.z > 0.42 {
-        if pen.lit() {
-            let mut b = Batch::new();
-            if on {
-                b.glow(r, radius, 14.0 * pen.z, glow, 0.5);
-            }
-            let s = pen.s;
-            paint::lit_key(&mut b, r, radius, s, down, on.then_some(glow));
-            b.paint(pen.p);
-            if on {
-                lit::light(ui.ctx(), r.center(), 14.0 * pen.z, glow, 0.35, 60.0 * pen.z);
-            }
-        } else {
-            ui.painter().rect_filled(r, radius, if on { glow } else { pen.s.p1 });
+        let mut b = Batch::new();
+        if on {
+            b.glow(r, radius, 14.0 * pen.z, glow, 0.5 + 0.3 * t.hover);
+        }
+        paint::glass_key(&mut b, r, radius, pen.s, t, on.then_some(glow));
+        b.paint(pen.p);
+        let (c, k) = if on { (glow, 0.35 + 0.3 * t.hover) } else { (pen.s.accent, 0.25 * t.hover) };
+        if k > 0.0 {
+            pen::light(ui.ctx(), r.center(), 14.0 * pen.z, c, k, 70.0 * pen.z);
         }
     }
     let ink = if on { skins::ink_on(glow) } else { pen.s.ink };
-    pen.text(r.center() + Vec2::new(0.0, down * pen.z), Align2::CENTER_CENTER, sign, 11.5, true, ink, 60.0);
-    if resp.has_focus() || (resp.hovered() && !on) {
-        let k = if resp.has_focus() { 0.9 } else { 0.3 };
-        pen.p.rect_stroke(r, radius, Stroke::new(1.2, paint::alpha(pen.s.accent, k)), StrokeKind::Outside);
+    pen.text(r.center(), Align2::CENTER_CENTER, sign, 11.5, true, ink, 60.0);
+    if resp.has_focus() {
+        pen.p.rect_stroke(r, radius, Stroke::new(1.2, pen.s.accent), StrokeKind::Outside);
     }
     resp
 }
@@ -162,6 +158,16 @@ pub fn knob(ui: &mut Ui, pen: &Pen, c: Pos2, size: f32, id: Id, t: &Turn) -> (Re
         n.set_max_numeric_value(1.0);
     });
     if ui.is_rect_visible(hit) {
+        let touch = paint::touch(ui.ctx(), &resp);
+        let k = touch.hover.max(touch.press);
+        if k > 0.0 {
+            // Its colour under it, on the glass.
+            let mut b = Batch::new();
+            let body = Rect::from_center_size(c, Vec2::splat(size * 0.62));
+            b.glow(body, size * 0.31, 12.0 * pen.z, t.arc, 0.75 * k);
+            b.paint(pen.p);
+            pen::light(ui.ctx(), c, 20.0 * pen.z, t.arc, 0.5 * k, 110.0 * pen.z);
+        }
         let look = KnobLook {
             at: held.unwrap_or(t.at),
             from: t.from,

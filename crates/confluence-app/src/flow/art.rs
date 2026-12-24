@@ -11,8 +11,12 @@ use crate::gear::paint;
 
 /// The picture kept under `key`: an effect's name, `plugin-clap`,
 /// `device-mic`, `bus` and so on.
-pub fn picture(_ctx: &Context, _key: &str) -> Option<TextureHandle> {
-    None
+pub fn picture(ctx: &Context, key: &str, small: bool) -> Option<TextureHandle> {
+    if small {
+        crate::art::thumbnail(ctx, key)
+    } else {
+        crate::art::texture(ctx, key)
+    }
 }
 
 /// The picture of a device.
@@ -59,7 +63,7 @@ pub fn show(pen: &Pen, r: Rect, key: &str, colour: Color32) {
         b.recess(r.expand(1.5 * pen.z), radius + 1.5 * pen.z, 3.0 * pen.z, Material::plastic(Color32::from_gray(8)));
         b.paint(pen.p);
     }
-    match picture(pen.p.ctx(), key) {
+    match picture(pen.p.ctx(), key, r.width() * pen.p.ctx().pixels_per_point() < 190.0) {
         Some(t) => pen::picture(pen.p, r, &t, radius, Color32::WHITE),
         None => drawn(pen, r, key, colour),
     }
@@ -118,7 +122,7 @@ fn drawn(pen: &Pen, r: Rect, key: &str, colour: Color32) {
                 } else {
                     for y in [-0.13, 0.13] {
                         let pad = Rect::from_center_size(Pos2::new(x, c.y + h * y), Vec2::splat(h * 0.2));
-                        let k = if (k + (y > 0.0) as usize) % 3 == 0 { 1.1 } else { 0.15 };
+                        let k = if (k + (y > 0.0) as usize).is_multiple_of(3) { 1.1 } else { 0.15 };
                         b.lamp(pad, h * 0.03, h * 0.03, h * 0.03, Material::plastic(deep), colour, k, 1.0);
                     }
                 }

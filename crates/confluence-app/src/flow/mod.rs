@@ -6,6 +6,7 @@
 //! - `panel`: the shape of a module; `layout`: where the modules stand.
 //! - `face`, `parts`, `pen`, `art`: drawing a module and its controls.
 //! - `cables`, `bench`, `tag`: the cables, the bench and its map, a cable's tag.
+//! - `fx`: what moves for a moment: arrivals, sparks, a cut cable.
 //! - `picker`, `drawer`, `keys`: the quick add, the health drawer, the keys.
 //! - `canvas`: puts them together and turns what is done into actions.
 
@@ -15,6 +16,7 @@ pub mod cables;
 mod canvas;
 mod drawer;
 mod face;
+mod fx;
 pub mod keys;
 pub mod layout;
 pub mod model;

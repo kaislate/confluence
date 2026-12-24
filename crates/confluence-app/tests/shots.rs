@@ -197,7 +197,6 @@ fn the_desk_in_pictures() {
 #[test]
 #[ignore = "renders with the GPU; run on a workstation"]
 fn the_flow_in_pictures() {
-    use confluence_app::gear::lit;
     use eframe::egui::{Event, Key, Modifiers, PointerButton, Pos2, Vec2};
     let only = std::env::var("FLOW_SHOTS").unwrap_or_default();
     let wanted = |tag: &str| only.is_empty() || only.split(',').any(|t| tag.starts_with(t));
@@ -257,7 +256,6 @@ fn the_flow_in_pictures() {
         }
         h
     };
-    let _ = lit::on;
     for (finish, tag) in [
         (Finish::Graphite, "graphite"),
         (Finish::Silver, "silver"),
@@ -280,15 +278,19 @@ fn the_flow_in_pictures() {
     };
     if wanted("cable") {
         let mut h = open(Finish::Graphite, 1500.0, 900.0);
-        let wire = "VASIO A out 1";
         let at = h
             .query_all_by_label_contains("stereo route")
-            .find(|n| n.accesskit_node().label().is_some_and(|l| l.contains("Voice") && l.contains(wire)))
+            .find(|n| n.accesskit_node().label().is_some_and(|l| l.contains("Soundboard") && l.contains("VASIO B")))
             .map(|n| n.rect().center())
             .expect("the cable");
         h.event(Event::PointerMoved(at));
         for pressed in [true, false] {
-            h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+            h.event(Event::PointerButton {
+                pos: at,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            });
             h.step();
         }
         shot(&mut h, "cable");
@@ -301,15 +303,61 @@ fn the_flow_in_pictures() {
             h.query_all_by_label_contains(part).next().unwrap_or_else(|| panic!("{part}")).rect().center()
         };
         let (p, q) = (at(&h, "Flow pair VASIO B"), at(&h, "Flow bus Echoes"));
-        let _ = Vec2::ZERO;
         h.event(Event::PointerMoved(p));
-        h.event(Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+        h.event(Event::PointerButton {
+            pos: p,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        });
         h.step();
         for k in 1..=6 {
             h.event(Event::PointerMoved(p + (q - p) * (k as f32 / 6.0)));
             h.step();
         }
         shot(&mut h, "wire");
+    }
+    if wanted("moment") {
+        // Frame by frame: arriving, a cable plugged in, one cut, a tile at hand.
+        let mut h = harness_fast(app_for(&d));
+        h.state_mut().inspector_open = false;
+        pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+        h.get_by_label("Flow").click();
+        let still =
+            |h: &mut egui_kittest::Harness<'static, confluence_app::app::ConfluenceApp>, n: usize, tag: &str| {
+                for _ in 0..n {
+                    h.step();
+                }
+                h.snapshot(format!("bench-moment-{tag}"));
+                let _errors = h.take_snapshot_results().into_inner();
+            };
+        still(&mut h, 22, "arrive");
+        still(&mut h, 80, "rest");
+        let at = |h: &egui_kittest::Harness<'static, _>, part: &str| -> Pos2 {
+            h.query_all_by_label_contains(part).next().unwrap_or_else(|| panic!("{part}")).rect().center()
+        };
+        let (p, q) = (at(&h, "Flow pair VASIO B"), at(&h, "Flow pair Echoes"));
+        let press = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        h.event(Event::PointerMoved(p));
+        h.event(press(p, true));
+        h.step();
+        h.event(Event::PointerMoved(p + (q - p) * 0.5));
+        h.step();
+        h.event(Event::PointerMoved(q));
+        h.step();
+        h.event(press(q, false));
+        still(&mut h, 9, "plug");
+        still(&mut h, 60, "plugged");
+        h.key_press(Key::Delete);
+        still(&mut h, 8, "cut");
+        let tile = at(&h, "Flow effect Compressor");
+        h.event(Event::PointerMoved(tile - Vec2::new(60.0, 0.0)));
+        still(&mut h, 7, "hover");
     }
     if wanted("help") {
         let mut h = open(Finish::Graphite, 1500.0, 900.0);
@@ -343,6 +391,31 @@ fn the_flow_in_pictures() {
         }
         let mut h = open(Finish::Graphite, 1500.0, 900.0);
         shot(&mut h, "many");
+    }
+    // Eight buses of 16 with 36 routes from each to each after it: over 1,000.
+    if wanted("thousand") {
+        for n in 0..8 {
+            let name = format!("Wide {n}");
+            let add = Command::AddBus { name, channels: 16, first_input: None, first_output: None };
+            assert!(matches!(c.call(add).unwrap(), Response::Added { .. }));
+        }
+        let wide: Vec<_> = slots(&mut c).into_iter().filter(|s| s.name.starts_with("Wide")).collect();
+        for (n, from) in wide.iter().enumerate() {
+            for k in 0..16 {
+                let (input, output) = (left + k % 2, from.first_output + k);
+                let _ = c.call(Command::SetPoint { input, output, gain_db: 0.0, mute: false, invert: false });
+            }
+            for to in &wide[n + 1..] {
+                let edits = (0..36).map(|k| {
+                    let (input, output) = (from.first_input + k * 7 % 16, to.first_output + (k + k / 16) % 16);
+                    Command::SetPoint { input, output, gain_db: -20.0, mute: false, invert: false }
+                });
+                let batch = Command::Batch { label: "many".into(), commands: edits.collect() };
+                assert!(!matches!(c.call(batch).unwrap(), Response::Error { .. }));
+            }
+        }
+        let mut h = open(Finish::Graphite, 1500.0, 900.0);
+        shot(&mut h, "thousand");
     }
     let _ = c.call(Command::Shutdown);
 }

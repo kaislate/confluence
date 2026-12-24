@@ -1,14 +1,39 @@
 //! Drawing at any zoom: text that keeps its sharpness, and the small parts
 //! every module is built from.
 
-use eframe::egui::{Align2, Color32, CornerRadius, Painter, Pos2, Rect, Stroke, StrokeKind, Vec2};
+use eframe::egui::{Align2, Color32, Context, CornerRadius, Id, Painter, Pos2, Rect, Stroke, StrokeKind, Vec2};
 
 use crate::gear::lit::{self, Batch, Material};
 use crate::gear::paint;
-use crate::gear::skins::{self, GearSkin};
+use crate::gear::skins::{self, Finish, GearSkin};
 
 /// Letters smaller than this on screen are left out.
 const LEAST: f32 = 5.6;
+
+/// The glass of every display, whatever the finish.
+pub const WELL: Color32 = Color32::from_rgb(0x07, 0x08, 0x0c);
+
+/// How bright the modules light what is round them: less while something lies
+/// over the bench, whose glass would show every one of them.
+pub fn set_house(ctx: &Context, k: f32) {
+    ctx.data_mut(|d| d.insert_temp(Id::new("flow-house"), k));
+}
+
+/// A light over the bench: see [`lit::light`].
+pub fn light(ctx: &Context, at: Pos2, height: f32, c: Color32, k: f32, reach: f32) {
+    let house = ctx.data(|d| d.get_temp::<f32>(Id::new("flow-house"))).unwrap_or(1.0);
+    lit::light(ctx, at, height, c, k * house, reach);
+}
+
+/// The finish a module wears. On the light benches it is dark glass too: the
+/// device colours stay deep on it. The moulded finish has its own.
+pub fn module_skin(s: &GearSkin, colour: Color32) -> GearSkin {
+    if s.mould || !s.light() {
+        return s.for_device(Some(colour));
+    }
+    let dark = GearSkin::preset(Finish::Graphite);
+    GearSkin { accent: mark_on(s.accent, dark.p2), ..dark }
+}
 
 /// What a module is drawn with: the painter, the zoom and the finish.
 #[derive(Clone, Copy)]
@@ -19,11 +44,18 @@ pub struct Pen<'a> {
 }
 
 impl Pen<'_> {
+    /// How high letters of `size` are on screen: small ones shrink less than
+    /// the module does, so they can be read a while longer. Half points only:
+    /// the font atlas keeps every size it is asked for.
+    fn points(&self, size: f32) -> f32 {
+        let own = size * self.z;
+        (own.max((own * 1.45).min(7.5)) * 2.0).round() / 2.0
+    }
+
     /// Text `size` points high at zoom 1, cut to `room` (also at zoom 1).
     #[allow(clippy::too_many_arguments)]
     pub fn text(&self, at: Pos2, align: Align2, text: &str, size: f32, bold: bool, ink: Color32, room: f32) -> Rect {
-        // Half points only: the font atlas keeps every size it is asked for.
-        let size = (size * self.z * 2.0).round() / 2.0;
+        let size = self.points(size);
         if size < LEAST || text.is_empty() {
             return Rect::from_min_size(at, Vec2::ZERO);
         }
@@ -33,7 +65,7 @@ impl Pen<'_> {
 
     /// A readout on glass.
     pub fn glass(&self, at: Pos2, align: Align2, text: &str, size: f32, ink: Color32, room: f32) -> Rect {
-        let size = (size * self.z * 2.0).round() / 2.0;
+        let size = self.points(size);
         if size < LEAST || text.is_empty() {
             return Rect::from_min_size(at, Vec2::ZERO);
         }
@@ -48,14 +80,10 @@ impl Pen<'_> {
     /// The deep glass a screen lies under.
     pub fn well(&self, r: Rect) {
         let radius = (6.0 * self.z).max(1.0);
-        if self.lit() {
-            let mut b = Batch::new();
-            let m = Material { rough: 0.25, ..Material::plastic(self.s.well) };
-            b.recess(r, radius, 3.0 * self.z, m);
-            b.paint(self.p);
-        } else {
-            self.p.rect_filled(r, radius, self.s.well);
-        }
+        let mut b = Batch::new();
+        let m = Material { rough: 0.25, ..Material::plastic(WELL) };
+        b.recess(r, radius, 3.0 * self.z, m);
+        b.paint(self.p);
     }
 
     /// The reflection on it.
@@ -67,17 +95,18 @@ impl Pen<'_> {
         }
     }
 
-    /// Gold round something selected, with its light in the air.
+    /// Gold round something selected. Its light goes under the thing itself:
+    /// see [`halo`].
     pub fn ring(&self, r: Rect, radius: f32) {
         let gold = self.s.accent;
         let w = (2.2 * self.z).clamp(1.2, 3.0);
-        if self.lit() {
-            let mut b = Batch::new();
-            b.glow(r, radius * self.z, 26.0 * self.z.max(0.4), gold, 0.55);
-            b.paint(self.p);
-        }
         self.p.rect_stroke(r.expand(w), radius * self.z + w, Stroke::new(w, gold), StrokeKind::Inside);
     }
+}
+
+/// The light of a selected thing, to be laid under it.
+pub fn halo(b: &mut Batch, r: Rect, radius: f32, z: f32, s: &GearSkin) {
+    b.glow(r, radius * z, 34.0 * z.max(0.4), s.accent, 0.75);
 }
 
 /// `c` as a mark that can be read on `ground`.
@@ -113,14 +142,20 @@ pub fn picture(p: &Painter, r: Rect, tex: &eframe::egui::TextureHandle, radius: 
 /// A level as a row of lit segments in a slot, green to red, its peak held.
 pub fn meter(b: &mut Batch, r: Rect, level: f32, hold: f32, z: f32) {
     b.recess(r, r.height() / 2.0, 1.6 * z, Material::plastic(Color32::from_rgb(0x07, 0x08, 0x0a)));
-    let n = if z > 0.62 {
-        24
-    } else if z > 0.34 {
-        10
-    } else {
-        4
-    };
+    let n = if z > 0.62 { 24 } else { 10 };
     let inner = r.shrink2(Vec2::new(2.0 * z, 1.4 * z));
+    if z < 0.5 {
+        // Too small for segments: a bar in three colours.
+        let to = paint::meter_frac(level);
+        for (a, e, c) in [(0.0_f32, 0.74_f32, skins::GREEN), (0.74, 0.93, skins::AMBER), (0.93, 1.0, skins::RED)] {
+            if to > a {
+                let x = |t: f32| inner.left() + inner.width() * t;
+                let bar = Rect::from_x_y_ranges(x(a)..=x(e.min(to)), inner.y_range());
+                b.lamp(bar, 1.0, 0.6, 0.6, Material::plastic(paint::mix(c, Color32::BLACK, 0.45)), c, 1.15, 1.0);
+            }
+        }
+        return;
+    }
     let step = inner.width() / n as f32;
     let (level, hold) = (paint::meter_frac(level) * n as f32, paint::meter_frac(hold) * n as f32);
     for i in 0..n {
@@ -160,15 +195,18 @@ pub enum Mood {
 }
 
 /// A jack: a nut, its washer in `colour` and the dark bore.
-pub fn socket(b: &mut Batch, c: Pos2, radius: f32, z: f32, colour: Color32, mood: Mood, live: f32) {
+/// `hover` (0..1) is how much the pointer is on it.
+#[allow(clippy::too_many_arguments)]
+pub fn socket(b: &mut Batch, c: Pos2, radius: f32, z: f32, colour: Color32, mood: Mood, live: f32, hover: f32) {
     let disc = |r: f32| Rect::from_center_size(c, Vec2::splat(2.0 * r));
-    let r = radius * z;
+    let r = radius * z * (1.0 + 0.16 * hover);
     let (glow, k) = match mood {
         Mood::Idle => (colour, 0.10 + 0.9 * live),
         Mood::Ready => (skins::GREEN, 1.0),
         Mood::Chosen => (skins::GREEN, 2.2),
         Mood::Refused => (Color32::from_gray(60), 0.0),
     };
+    let k = k + 1.1 * hover * if mood == Mood::Refused { 0.0 } else { 1.0 };
     if k > 0.6 {
         b.glow(disc(r), r, 12.0 * z * k.min(1.6), glow, 0.30 * k.min(1.6));
     }

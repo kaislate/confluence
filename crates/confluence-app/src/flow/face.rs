@@ -20,7 +20,7 @@ use crate::commands::Edit;
 use crate::faces::glass::{Pulse, HISTORY};
 use crate::faces::plan::Size;
 use crate::faces::{self, travel, Bench, Grip, Levels, Memory, Unit, CARRIED};
-use crate::gear::lit::{self, Batch, Material};
+use crate::gear::lit::{Batch, Material};
 use crate::gear::motion::Motion;
 use crate::gear::paint;
 use crate::gear::skins::{self, GearSkin, AMBER, GREEN, RED};
@@ -70,8 +70,9 @@ pub struct Look<'a> {
     pub fx: Option<u32>,
     /// It is being dragged: higher over the bench.
     pub lift: f32,
-    /// A cable is held that cannot end here.
-    pub dim: bool,
+    /// How much the pointer is on it, and how far a glint has crossed it.
+    pub hover: f32,
+    pub gleam: f32,
     /// The jack a held cable would end on, and those it could.
     pub mood: &'a dyn Fn(Jack) -> Mood,
     /// The cable its trim turns, and where that goes.
@@ -91,6 +92,11 @@ pub struct Kept {
     pub memories: HashMap<(u32, u32), Memory>,
 }
 
+/// The bar with a module's name.
+fn title(r: Rect, z: f32) -> Rect {
+    Rect::from_min_size(r.min + Vec2::splat(4.0 * z), Vec2::new(r.width() - 8.0 * z, (HEAD - 4.0) * z))
+}
+
 /// What every module is drawn with.
 pub struct Stage<'a> {
     pub v: &'a Views<'a>,
@@ -99,16 +105,18 @@ pub struct Stage<'a> {
     pub motion: &'a mut Motion,
     pub kept: &'a mut Kept,
     pub out: Vec<Touch>,
-    /// The bench's own area, for what must stay inside.
-    pub clip: Rect,
 }
 
-/// The panel's colour: the finish, tinted by the device.
+/// The glass a module is made of: smoked and tinted by the device on a dark
+/// finish, frosted on a light one.
 fn body(s: &GearSkin, colour: Color32) -> Color32 {
     if s.mould {
-        return s.p2;
+        s.p2
+    } else if s.light() {
+        paint::mix(s.p2, colour, 0.14)
+    } else {
+        paint::mix(paint::mix(s.p3, Color32::BLACK, 0.72), colour, 0.13)
     }
-    paint::mix(s.p2, colour, if s.light() { 0.16 } else { 0.13 })
 }
 
 impl Stage<'_> {
@@ -120,7 +128,7 @@ impl Stage<'_> {
 
     /// Draws `m` at `r` (on screen) and works it.
     pub fn module(&mut self, ui: &mut Ui, m: &Panel, r: Rect, colour: Color32, look: &Look) {
-        let s = self.s.for_device(Some(colour));
+        let s = pen::module_skin(self.s, colour);
         let z = self.z;
         let id = Id::new(("flow-module", m.key));
         let grab = ui.interact(r, id, Sense::click_and_drag());
@@ -147,12 +155,10 @@ impl Stage<'_> {
             }
             self.menu(resp, m, look);
         }
-        let hot = grab.hovered() || name.hovered() || name.has_focus();
 
         let painter = ui.painter().clone();
         let pen = Pen { p: &painter, z, s: &s };
-        let lift = look.lift.max(if hot { 0.25 } else { 0.0 });
-        self.chassis(&pen, m, r, colour, lift);
+        self.chassis(&pen, m, r, colour, look);
         if look.picked {
             pen.ring(r, 12.0);
         } else if name.has_focus() {
@@ -161,16 +167,16 @@ impl Stage<'_> {
         if z < 0.3 {
             self.far(&pen, m, r, colour, slot);
             self.jacks(ui, &pen, m, r, colour, look);
-            return self.veil(&pen, r, look);
+            return;
         }
         self.header(ui, &pen, m, r, colour, slot, look);
+        self.screen(&pen, m, r, colour, slot);
         if m.is_bus() {
             for i in 0..m.tiles.len() {
                 self.tile(ui, &pen, m, r, i, look);
             }
             self.add_effect(ui, &pen, m, r, look);
         } else {
-            self.screen(&pen, m, r, colour, slot);
             self.foot(ui, &pen, m, r, colour, look);
         }
         if let Some(more) = m.more() {
@@ -178,18 +184,11 @@ impl Stage<'_> {
         }
         self.rows(&pen, m, r);
         self.jacks(ui, &pen, m, r, colour, look);
-        self.veil(&pen, r, look);
     }
 
-    /// What cannot be patched to now steps back.
-    fn veil(&self, pen: &Pen, r: Rect, look: &Look) {
-        if look.dim {
-            pen.p.rect_filled(r, 12.0 * pen.z, paint::alpha(pen.s.ground, 0.62));
-        }
-    }
-
-    /// The panel: a slab with a lit strip along its top in the device's colour.
-    fn chassis(&mut self, pen: &Pen, m: &Panel, r: Rect, colour: Color32, lift: f32) {
+    /// The module's body: a pane of tinted glass whose edge is lit in the
+    /// device's colour, under a title bar of that colour.
+    fn chassis(&mut self, pen: &Pen, m: &Panel, r: Rect, colour: Color32, look: &Look) {
         let (z, s) = (pen.z, pen.s);
         let radius = 12.0 * z;
         let sides = m.rows.iter().flat_map(|w| [&w.left, &w.right]).flatten();
@@ -197,18 +196,18 @@ impl Stage<'_> {
             sides.flat_map(|t| t.jack.channels().map(move |c| (t.jack.source, c))).collect();
         let level = self.loudest(Id::new(("flow-loud", m.key)), channels.into_iter());
         let live = paint::meter_frac(level);
-        if !pen.lit() {
-            pen.p.rect_filled(r, radius, body(s, colour));
-            pen.p.rect_filled(Rect::from_min_size(r.min, Vec2::new(r.width(), 4.0 * z)), 0.0, colour);
-            return;
-        }
-        let k = if s.light() { 0.5 } else { 0.95 };
+        let lift = look.lift.max(0.35 * look.hover);
+        let k = if self.s.light() { 0.5 } else { 0.95 };
         let mut b = Batch::new();
         // Its light on the bench round it.
-        b.glow(r, radius, 46.0 * z, colour, (if s.light() { 0.10 } else { 0.05 }) + 0.30 * live);
+        let air = if self.s.light() { 0.08 } else { 0.10 } + 0.26 * live + 0.22 * look.hover;
+        b.glow(r, radius, 44.0 * z, colour, air);
+        if look.picked {
+            pen::halo(&mut b, r, 12.0, z, s);
+        }
         b.shadow(r, radius, (30.0 + 34.0 * lift) * z, Vec2::new(12.0 + 14.0 * lift, 20.0 + 26.0 * lift) * z, 0.85 * k);
         b.shadow(r, radius, 6.0 * z, Vec2::new(2.0, 4.0) * z, 0.8 * k);
-        let m_ = Material { rough: if s.light() { 0.58 } else { 0.44 }, ..Material::coat(body(s, colour)) };
+        let (tint, edge) = (body(s, colour), 0.55 + 0.55 * live + 0.65 * look.hover);
         // The ears the pairs' jacks stand on.
         for (i, row) in m.rows.iter().enumerate() {
             let y = r.top() + m.row_middle(i) * z;
@@ -216,48 +215,56 @@ impl Stage<'_> {
                 if strip.is_some() {
                     let ear = Rect::from_center_size(Pos2::new(x, y), Vec2::new(40.0, 34.0) * z);
                     b.shadow(ear, 9.0 * z, 9.0 * z, Vec2::new(3.0, 6.0) * z, 0.7 * k);
-                    b.slab(ear, 9.0 * z, 4.0 * z, 4.0 * z, m_);
+                    b.pane(ear, 9.0 * z, tint, 0.95, colour, edge * 0.8, 0.0);
                 }
             }
         }
-        b.slab(r, radius, 6.0 * z, 6.0 * z, m_);
-        // The head is a plate of its own, brushed.
-        let head = Rect::from_min_max(
-            r.min + Vec2::splat(5.0 * z),
-            Pos2::new(r.right() - 5.0 * z, r.top() + (HEAD - 4.0) * z),
-        );
-        let plate = paint::mix(paint::mix(s.p3, colour, if s.light() { 0.30 } else { 0.24 }), s.p1, 0.15);
-        b.slab(head, 8.0 * z, 1.6 * z, 1.4 * z, Material { rough: 0.42, ..Material::brushed(plate) });
-        // The strip of light.
-        let strip = Rect::from_min_size(
-            head.left_bottom() + Vec2::new(4.0 * z, -3.5 * z),
-            Vec2::new(head.width() - 8.0 * z, 2.5 * z),
-        );
-        b.lamp(strip, 1.2 * z, 0.8 * z, 0.8 * z, Material::plastic(colour), colour, 0.35 + 1.5 * live, 1.0);
-        b.glow(strip, 1.0, 12.0 * z, colour, 0.12 + 0.35 * live);
-        if z > 0.55 {
-            for c in [r.left_bottom() + Vec2::new(9.0, -9.0) * z, r.right_bottom() + Vec2::new(-9.0, -9.0) * z] {
-                b.screw(c, 3.4 * z, (c.x * 0.37).sin() * 3.0);
-            }
-        }
+        b.pane(r, radius, tint, if s.light() { 0.95 } else { 0.88 }, colour, edge, look.gleam);
+        let bar = title(r, z);
+        let (cap, k) = if look.muted {
+            (paint::mix(colour, Color32::from_gray(40), 0.78), 0.0)
+        } else {
+            (colour, 0.10 + 0.75 * live + 0.30 * look.hover)
+        };
+        b.glow(bar, 8.0 * z, 12.0 * z, colour, if look.muted { 0.0 } else { 0.18 + 0.4 * live });
+        b.lamp(bar, 8.0 * z, 3.0 * z, 3.0 * z, Material { rough: 0.22, ..Material::plastic(cap) }, colour, k, 1.0);
         b.paint(pen.p);
-        lit::light(pen.p.ctx(), head.center_bottom(), 36.0 * z, colour, 0.12 + 0.75 * live, 230.0 * z);
+        let at = bar.center_bottom();
+        pen::light(pen.p.ctx(), at, 36.0 * z, colour, 0.20 + 0.75 * live + 0.5 * look.hover, 250.0 * z);
     }
 
-    /// Seen from far away: its picture, its name, its colour.
+    /// Seen from far away: its colour and its name.
     fn far(&mut self, pen: &Pen, m: &Panel, r: Rect, colour: Color32, slot: &SlotState) {
         let z = pen.z;
-        let pic = Rect::from_min_max(
-            r.min + Vec2::splat(12.0 * z),
-            Pos2::new(r.right() - 12.0 * z, r.top() + (HEAD - 10.0) * z),
+        // As much of its picture as there is room for under the name.
+        let size = 34.0f32.min(11.0 / z);
+        let pic = Rect::from_min_size(
+            r.min + Vec2::new(PAD, HEAD + 14.0 + size) * z,
+            Vec2::new(m.size.x - 2.0 * PAD, 0.0) * z,
         );
-        if pic.height() > 5.0 {
-            pen.p.rect_filled(pic, 4.0 * z, paint::alpha(colour, 0.35));
+        let tall = (pic.width() / 1.6).min(r.bottom() - pic.top() - PAD * z);
+        if tall > 8.0 {
+            let pic =
+                Rect::from_center_size(pic.center_top() + Vec2::new(0.0, tall / 2.0), Vec2::new(tall * 1.6, tall));
+            let holds = units(self.v.state, slot.id);
+            if m.is_bus() && !holds.is_empty() {
+                // A bus shows what is in it, each effect in its place.
+                for (i, h) in holds.iter().enumerate().take(m.tiles.len()) {
+                    let t = place(r, m.tile(i), z);
+                    let accent = builtin_of(&h.plugin.info).and_then(|e| faces::plan::plan(e.name)).map(|p| p.accent);
+                    let accent = accent.unwrap_or(colour);
+                    let mut b = Batch::new();
+                    b.pane(t, 7.0 * z, body(pen.s, accent), 0.95, accent, if h.bypassed { 0.05 } else { 0.5 }, 0.0);
+                    b.paint(pen.p);
+                    let size = Vec2::new(t.height() * 1.6, t.height()) * 0.9;
+                    let at = Rect::from_center_size(t.center(), size);
+                    art::show(pen, at, art::effect_key(&h.plugin.info), accent);
+                }
+            } else {
+                art::show(pen, pic, art::device_key(self.v.state, slot), colour);
+            }
         }
-        let _ = slot;
-        // Its name as large as it fits.
-        let size = (38.0f32).min(11.0 / z);
-        let at = Pos2::new(r.center().x, r.top() + (HEAD + 26.0) * z);
+        let at = Pos2::new(r.center().x, r.top() + (HEAD + 6.0 + size / 2.0) * z);
         pen.text(at, Align2::CENTER_CENTER, &m.title, size, true, pen.s.ink, m.size.x - 24.0);
     }
 
@@ -265,26 +272,21 @@ impl Stage<'_> {
     fn header(&mut self, ui: &mut Ui, pen: &Pen, m: &Panel, r: Rect, colour: Color32, slot: &SlotState, look: &Look) {
         let z = pen.z;
         let at = |x: f32, y: f32| r.min + Vec2::new(x, y) * z;
-        let pic = Rect::from_min_size(at(11.0, 10.0), Vec2::new(66.0, 41.0) * z);
-        art::show(pen, pic, art::device_key(self.v.state, slot), colour);
+        let y = HEAD / 2.0 + 2.0;
         let keys = if m.is_bus() { 62.0 } else { 34.0 };
-        let room = m.size.x - 86.0 - keys - 18.0;
-        let ink = pen.s.ink;
-        pen.text(at(87.0, 21.0), Align2::LEFT_CENTER, &m.title, 15.5, true, ink, room);
+        let room = m.size.x - 14.0 - keys - 34.0;
+        let ink = if look.muted { Color32::from_gray(225) } else { skins::ink_on(colour) };
+        let name = pen.text(at(14.0, y), Align2::LEFT_CENTER, &m.title, 15.5, true, ink, room);
         let where_ = position_of(self.v.state, slot.id).map(|p| p.pos.label());
-        let sub = match (&where_, m.is_bus()) {
-            (Some(w), _) if *w != m.title => format!("{w} \u{b7} {}", m.subtitle),
-            (_, true) => {
-                let n = m.tiles.len();
-                let chain = self.v.state.bus_chains.iter().find(|c| c.bus == slot.id);
-                let late = chain.map_or(0, |c| c.latency);
-                let ms = f64::from(late) * 1_000.0 / self.v.state.status.sample_rate.max(1.0);
-                let late = if late > 0 { format!(" \u{b7} {ms:.1} ms") } else { String::new() };
-                format!("{n} effect{}{late}", if n == 1 { "" } else { "s" })
-            }
+        let sub = match &where_ {
+            Some(w) if *w != m.title => format!("{w} \u{b7} {}", m.subtitle),
             _ => m.subtitle.clone(),
         };
-        pen.text(at(87.0, 38.0), Align2::LEFT_CENTER, &sub, 11.0, false, pen.s.text(ink, 0.72), room);
+        let left = room - name.width() / z - 10.0;
+        if left > 56.0 {
+            let at = Pos2::new(name.right() + 9.0 * z, r.top() + (y + 0.5) * z);
+            pen.text(at, Align2::LEFT_CENTER, &sub, 10.5, false, pen.s.text(ink, 0.8), left);
+        }
         // The lamp: green while it can carry sound, and what is wrong else.
         let bad = unavailable(self.v.state, slot);
         let lamp = match look.issue.map(|i| i.severity) {
@@ -293,19 +295,16 @@ impl Stage<'_> {
             None if bad.is_some() => AMBER,
             None => GREEN,
         };
-        let c = at(m.size.x - 15.0, 16.0);
-        if pen.lit() {
-            let mut b = Batch::new();
-            paint::lit_led(&mut b, c, 3.6 * z, lamp, 1.0);
-            b.paint(pen.p);
-        } else {
-            pen.p.circle_filled(c, 3.6 * z, lamp);
-        }
-        let mut x = m.size.x - 14.0;
+        let c = at(m.size.x - 17.0, y);
+        let mut b = Batch::new();
+        let hole = Rect::from_center_size(c, Vec2::splat(13.0 * z));
+        b.recess(hole, 6.5 * z, 2.0 * z, Material::plastic(Color32::from_gray(10)));
+        paint::lit_led(&mut b, c, 3.8 * z, lamp, 1.0);
+        b.paint(pen.p);
+        let mut x = m.size.x - 27.0;
         let mut take = |w: f32| {
             x -= w;
-            let k = Rect::from_min_size(at(x, 28.0), Vec2::new(w - 5.0, 21.0) * z);
-            k
+            Rect::from_min_size(at(x, y - 10.0), Vec2::new(w - 5.0, 20.0) * z)
         };
         let id = Id::new(("flow-keys", m.key));
         let side = match m.key.side {
@@ -333,7 +332,7 @@ impl Stage<'_> {
     /// What is wrong with it, on its shoulder, and the way to mend it.
     fn badge(&mut self, ui: &mut Ui, pen: &Pen, m: &Panel, r: Rect, i: &Issue) {
         let z = pen.z;
-        let c = r.min + Vec2::new(4.0, 4.0) * z;
+        let c = r.min - Vec2::new(3.0, 3.0) * z;
         let hit = Rect::from_center_size(c, Vec2::splat(24.0 * z.max(0.6)));
         let resp = ui.interact(hit, Id::new(("flow-badge", m.key)), Sense::click());
         let fix = i.fix_label.unwrap_or("Show issues");
@@ -373,69 +372,97 @@ impl Stage<'_> {
         }
     }
 
-    /// The display of a device: its level over the last seconds, and how its
-    /// clock does.
+    /// Its picture and, beside it, its display: the level over the last
+    /// seconds, and how its clock does or, on a bus, what its chain costs.
     fn screen(&mut self, pen: &Pen, m: &Panel, r: Rect, colour: Color32, slot: &SlotState) {
         let z = pen.z;
-        let well = Rect::from_min_size(r.min + Vec2::new(PAD, HEAD) * z, Vec2::new(m.size.x - 2.0 * PAD, SCREEN) * z);
+        let top = r.min + Vec2::new(PAD, HEAD + 8.0) * z;
+        let pic = Rect::from_min_size(top, Vec2::new(SCREEN * 1.6, SCREEN) * z);
+        art::show(pen, pic, art::device_key(self.v.state, slot), colour);
+        let well = Rect::from_min_max(
+            pic.right_top() + Vec2::new(8.0 * z, 0.0),
+            top + Vec2::new(m.size.x - 2.0 * PAD, SCREEN) * z,
+        );
         pen.well(well);
-        let source = m.key.side == SideKey::Input;
+        // What comes out is drawn bright; on a bus what goes in stands behind it.
+        let source = m.key.side != SideKey::Output;
         let (first, n) = if source { (slot.first_input, slot.inputs) } else { (slot.first_output, slot.outputs) };
         let level = self.loudest(Id::new(("flow-scope", m.key)), (first..first + n).map(|c| (source, c)));
+        let sent = (m.is_bus()).then(|| {
+            let sends = slot.first_output..slot.first_output + slot.outputs;
+            self.loudest(Id::new(("flow-scope-in", m.key)), sends.map(|c| (false, c)))
+        });
         let pulse = self.kept.pulses.entry(m.key).or_default();
-        pulse.step(self.motion.now(), (level, level), 0.0, self.motion.reduce);
-        let glow = if self.s.light() { paint::mix(colour, Color32::WHITE, 0.2) } else { colour };
+        pulse.step(self.motion.now(), (sent.unwrap_or(level), level), 0.0, self.motion.reduce);
+        let glow = pen::mark_on(colour, pen::WELL);
         let clip = pen.p.with_clip_rect(well.shrink(2.0 * z).intersect(pen.p.clip_rect()));
         let g = well.shrink2(Vec2::new(6.0, 5.0) * z);
         if z > 0.45 {
             for k in 1..4 {
                 let y = g.top() + g.height() * k as f32 / 4.0;
-                clip.hline(g.x_range(), y, Stroke::new(0.6, paint::alpha(glow, 0.10)));
+                clip.hline(g.x_range(), y, Stroke::new(0.6, paint::alpha(glow, 0.12)));
+            }
+            for k in 1..8 {
+                let x = g.left() + g.width() * k as f32 / 8.0;
+                clip.vline(x, g.y_range(), Stroke::new(0.6, paint::alpha(glow, 0.07)));
             }
         }
-        // A mirrored trace, the newest at the right.
+        // Mirrored traces, the newest at the right.
         let step = if z > 0.6 { 2 } else { 4 };
-        let past: Vec<f32> = pulse.history.iter().rev().step_by(step).map(|h| paint::meter_frac(h.0)).collect();
+        let past: Vec<(f32, f32)> = pulse.history.iter().rev().step_by(step).map(|h| (h.0, h.1)).collect();
+        let mid = g.center().y + 4.0 * z;
         if past.len() > 1 {
-            let mid = g.center().y;
             let dx = g.width() / (HISTORY / step) as f32;
             let mut mesh = egui::Mesh::default();
-            for (i, v) in past.iter().enumerate() {
-                let x = g.right() - i as f32 * dx;
-                let h = (v * v * g.height() * 0.5).max(0.5);
-                let a = 1.0 - i as f32 / (HISTORY / step) as f32;
-                let (core, edge) =
-                    (paint::alpha(paint::mix(glow, Color32::WHITE, 0.35), 0.85 * a), paint::alpha(glow, 0.25 * a));
-                for (y, c) in [(mid - h, edge), (mid, core), (mid + h, edge)] {
-                    mesh.colored_vertex(Pos2::new(x, y), c);
-                }
-                if i > 0 {
-                    let k = i as u32 * 3;
-                    for t in [[k - 3, k - 2, k], [k - 2, k, k + 1], [k - 2, k - 1, k + 1], [k - 1, k + 1, k + 2]] {
-                        mesh.add_triangle(t[0], t[1], t[2]);
+            let mut trace = |of: &dyn Fn(&(f32, f32)) -> f32, k: f32| {
+                let base = mesh.vertices.len() as u32;
+                for (i, v) in past.iter().enumerate() {
+                    let x = g.right() - i as f32 * dx;
+                    let v = paint::meter_frac(of(v));
+                    let h = (v * v * g.height() * 0.46).max(0.6 * z);
+                    let a = (1.0 - i as f32 / (HISTORY / step) as f32) * k;
+                    let core = paint::alpha(paint::mix(glow, Color32::WHITE, 0.25), 0.95 * a);
+                    let edge = paint::alpha(glow, 0.45 * a);
+                    for (y, c) in [(mid - h, edge), (mid, core), (mid + h, edge)] {
+                        mesh.colored_vertex(Pos2::new(x, y), c);
+                    }
+                    if i > 0 {
+                        let k = base + i as u32 * 3;
+                        for t in [[k - 3, k - 2, k], [k - 2, k, k + 1], [k - 2, k - 1, k + 1], [k - 1, k + 1, k + 2]] {
+                            mesh.add_triangle(t[0], t[1], t[2]);
+                        }
                     }
                 }
+            };
+            if sent.is_some() {
+                trace(&|v| v.0, 0.35);
             }
+            trace(&|v| v.1, 1.0);
             clip.add(egui::Shape::mesh(mesh));
         } else {
-            clip.hline(g.x_range(), g.center().y, Stroke::new(1.0, paint::alpha(glow, 0.5)));
+            clip.hline(g.x_range(), mid, Stroke::new(1.0, paint::alpha(glow, 0.5)));
         }
-        let health: Vec<_> = self.v.health.iter().filter(|h| h.id == slot.id).collect();
-        let bad = unavailable(self.v.state, slot).map(|b| b.1.to_uppercase());
-        let clock = bad.clone().unwrap_or_else(|| output_health(&health, slot.role == ClockRole::Master));
-        let ink = if bad.is_some() || clock.starts_with("XRUNS") || clock.contains("LOST") { AMBER } else { glow };
-        let inkl = pen::mark_on(ink, self.s.well);
-        pen.glass(g.left_top() + Vec2::new(1.0, 5.0) * z, Align2::LEFT_CENTER, &clock, 9.5, inkl, 170.0);
+        let (words, ink) = if m.is_bus() {
+            let n = m.tiles.len();
+            let chain = self.v.state.bus_chains.iter().find(|c| c.bus == slot.id);
+            let late = chain.map_or(0, |c| c.latency);
+            let ms = f64::from(late) * 1_000.0 / self.v.state.status.sample_rate.max(1.0);
+            let late = if late > 0 { format!(" \u{b7} {ms:.1} MS") } else { String::new() };
+            (format!("{n} EFFECT{}{late}", if n == 1 { "" } else { "S" }), glow)
+        } else {
+            let health: Vec<_> = self.v.health.iter().filter(|h| h.id == slot.id).collect();
+            let bad = unavailable(self.v.state, slot).map(|b| b.1.to_uppercase());
+            let clock = bad.clone().unwrap_or_else(|| output_health(&health, slot.role == ClockRole::Master));
+            let wrong = bad.is_some() || clock.starts_with("XRUNS") || clock.contains("LOST");
+            (clock, if wrong { AMBER } else { glow })
+        };
+        let ink = pen::mark_on(ink, pen::WELL);
         let db =
             if level > -89.0 { format!("{level:.0} dB").replace('-', "\u{2212}") } else { "\u{2212}\u{221e}".into() };
-        pen.glass(
-            g.right_top() + Vec2::new(-1.0, 5.0) * z,
-            Align2::RIGHT_CENTER,
-            &db,
-            9.5,
-            pen::mark_on(glow, self.s.well),
-            60.0,
-        );
+        let right = g.right_top() + Vec2::new(-1.0, 5.0) * z;
+        let took = pen.glass(right, Align2::RIGHT_CENTER, &db, 10.0, pen::mark_on(glow, pen::WELL), 60.0);
+        let room = (g.width() - took.width()) / z - 8.0;
+        pen.glass(g.left_top() + Vec2::new(1.0, 5.0) * z, Align2::LEFT_CENTER, &words, 10.0, ink, room);
         pen.glare(well);
     }
 
@@ -533,21 +560,14 @@ impl Stage<'_> {
             if resp.clicked() {
                 self.out.push(Touch::ClickJack(j));
             }
-            let mood = if mood == Mood::Idle && (resp.hovered() || resp.has_focus()) { Mood::Ready } else { mood };
-            if far && !socket.pair && mood == Mood::Idle && !wired {
+            let hover = paint::touch(ui.ctx(), &resp).hover;
+            if far && !socket.pair && mood == Mood::Idle && !wired && hover == 0.0 {
                 continue;
             }
-            if pen.lit() {
-                let live = if wired { 0.35 } else { 0.0 };
-                pen::socket(&mut b, c, radius, z, colour, mood, live);
-            } else {
-                let ink = match mood {
-                    Mood::Idle => colour,
-                    Mood::Refused => Color32::GRAY,
-                    _ => GREEN,
-                };
-                pen.p.circle_filled(c, radius * z, ink);
-                pen.p.circle_filled(c, radius * z * 0.45, Color32::BLACK);
+            let live = if wired { 0.35 } else { 0.0 };
+            pen::socket(&mut b, c, radius, z, colour, mood, live, hover);
+            if hover > 0.0 {
+                pen::light(ui.ctx(), c, 14.0 * z, colour, 0.7 * hover, 90.0 * z);
             }
         }
         b.paint(pen.p);
@@ -563,8 +583,12 @@ impl Stage<'_> {
             format!("All channels \u{b7} {} more pairs", m.hidden)
         };
         resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, format!("{text} of {}", m.title)));
-        let k = if resp.hovered() || resp.has_focus() { 1.0 } else { 0.7 };
-        pen.text(r.center(), Align2::CENTER_CENTER, &text, 10.5, true, pen.s.text(pen.s.ink, k), 220.0);
+        let t = paint::touch(ui.ctx(), &resp);
+        let mut b = Batch::new();
+        let key = Rect::from_center_size(r.center(), Vec2::new(190.0, 19.0) * pen.z);
+        paint::glass_key(&mut b, key, 9.5 * pen.z, pen.s, t, None);
+        b.paint(pen.p);
+        pen.text(key.center(), Align2::CENTER_CENTER, &text, 10.5, true, pen.s.text(pen.s.ink, 0.95), 180.0);
         if resp.clicked() {
             self.out.push(Touch::Expand(m.key));
         }
@@ -574,7 +598,7 @@ impl Stage<'_> {
     fn foot(&mut self, ui: &mut Ui, pen: &Pen, m: &Panel, r: Rect, colour: Color32, look: &Look) {
         let z = pen.z;
         let f = place(r, m.foot(), z);
-        if pen.lit() {
+        {
             let mut b = Batch::new();
             let line = Rect::from_min_size(f.min, Vec2::new(f.width(), 1.4 * z));
             b.recess(line, 0.6 * z, 1.0 * z, Material::coat(skins::shift(body(pen.s, colour), -0.4)));
@@ -634,15 +658,14 @@ impl Stage<'_> {
         let resp =
             ui.interact(at, Id::new(("flow-add-fx", bus)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
         resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, format!("Add an effect to {}", m.title)));
-        let lit = resp.hovered() || resp.has_focus() || look.gap == Some(m.tiles.len());
-        let ink = if lit { faces::controls::on_plate(pen.s.accent, pen.s) } else { pen.s.text(pen.s.ink, 0.6) };
-        if pen.lit() {
-            let mut b = Batch::new();
-            b.recess(at, 8.0 * z, 2.2 * z, Material::coat(skins::shift(body(pen.s, pen.s.p3), -0.38)));
-            b.paint(pen.p);
-        } else {
-            pen.p.rect_stroke(at, 8.0 * z, Stroke::new(1.0, ink), StrokeKind::Inside);
-        }
+        let t = paint::touch(ui.ctx(), &resp);
+        let k = if look.gap == Some(m.tiles.len()) { 1.0 } else { t.hover };
+        let mut b = Batch::new();
+        b.recess(at, 8.0 * z, 2.2 * z, Material::coat(skins::shift(body(pen.s, pen.s.p3), -0.38)));
+        b.pane(at, 8.0 * z, body(pen.s, pen.s.accent), 0.35 + 0.35 * k, pen.s.accent, 0.12 + 1.1 * k, t.hover);
+        b.glow(at, 8.0 * z, 12.0 * z, pen.s.accent, 0.35 * k);
+        b.paint(pen.p);
+        let ink = paint::mix(pen.s.text(pen.s.ink, 0.75), faces::controls::on_plate(pen.s.accent, pen.s), k);
         pen.text(at.center(), Align2::CENTER_CENTER, "+  Effect", 12.0, true, ink, 200.0);
         if resp.clicked() {
             self.out.push(Touch::AddEffect { bus, at: m.tiles.len() });
@@ -688,7 +711,8 @@ impl Stage<'_> {
 
         // Its plate.
         let ok = h.plugin.status == PluginStatus::Running;
-        let tone = paint::mix(paint::mix(pen.s.p3, pen.s.p2, 0.5), accent, if pen.s.light() { 0.20 } else { 0.14 });
+        let tone = body(pen.s, accent);
+        let touch = paint::touch(ui.ctx(), &resp);
         let out_level = self.v.effect_levels.iter().find(|l| l.bus == bus && Some(l.key) == h.key);
         let whole = self.bus_levels(bus);
         let level = |l: Option<&confluence_api::EffectLevel>, or: f32| {
@@ -701,23 +725,26 @@ impl Stage<'_> {
         };
         let live = paint::meter_frac(output.max(input)) * if h.bypassed { 0.0 } else { 1.0 };
         let radius = 7.0 * z;
-        if pen.lit() {
-            let mut b = Batch::new();
-            b.shadow(t, radius, 9.0 * z, Vec2::new(3.0, 6.0) * z, if pen.s.light() { 0.4 } else { 0.7 });
-            b.slab(t, radius, 3.0 * z, 3.0 * z, Material { rough: 0.40, ..Material::coat(tone) });
-            let edge = Rect::from_min_size(t.min + Vec2::new(4.0, 10.0) * z, Vec2::new(3.0 * z, t.height() - 20.0 * z));
-            let k = if h.bypassed { 0.0 } else { 0.4 + 1.3 * live };
-            b.lamp(edge, 1.5 * z, 1.0 * z, 1.0 * z, Material::plastic(accent), accent, k, 1.0);
-            b.paint(pen.p);
-            lit::light(ui.ctx(), edge.center(), 18.0 * z, accent, 0.5 * live, 130.0 * z);
-        } else {
-            pen.p.rect_filled(t, radius, tone);
+        let t = t.translate(Vec2::new(0.0, -1.6 * touch.hover * z));
+        let hover = touch.hover;
+        let mut b = Batch::new();
+        let deep = if pen.s.light() { 0.4 } else { 0.7 };
+        b.shadow(t, radius, (9.0 + 6.0 * hover) * z, Vec2::new(3.0, 6.0 + 4.0 * hover) * z, deep);
+        let edge = if h.bypassed { 0.05 } else { 0.22 + 0.45 * live } + 0.9 * hover;
+        b.glow(t, radius, 14.0 * z, accent, 0.30 * hover);
+        if picked {
+            pen::halo(&mut b, t, 7.0, 0.6 * z, pen.s);
         }
+        b.pane(t, radius, tone, 0.93, accent, edge, hover);
+        let side = Rect::from_min_size(t.min + Vec2::new(4.0, 10.0) * z, Vec2::new(3.0 * z, t.height() - 20.0 * z));
+        let k = if h.bypassed { 0.0 } else { 0.4 + 1.3 * live + 0.4 * hover };
+        b.lamp(side, 1.5 * z, 1.0 * z, 1.0 * z, Material::plastic(accent), accent, k, 1.0);
+        b.paint(pen.p);
+        pen::light(ui.ctx(), side.center(), 18.0 * z, accent, 0.5 * live + 0.4 * hover, 150.0 * z);
         if picked {
             pen.ring(t, 7.0);
-        } else if resp.has_focus() || resp.hovered() {
-            let k = if resp.has_focus() { 0.9 } else { 0.25 };
-            pen.p.rect_stroke(t, radius, Stroke::new(1.2, paint::alpha(pen.s.accent, k)), StrokeKind::Inside);
+        } else if resp.has_focus() {
+            pen.p.rect_stroke(t, radius, Stroke::new(1.2, pen.s.accent), StrokeKind::Inside);
         }
 
         let ink = pen.s.ink;
@@ -763,7 +790,9 @@ impl Stage<'_> {
             wires: None,
         };
         let memory = self.kept.memories.entry((bus, key)).or_default();
-        let mut bench = Bench { skin: pen.s, motion: self.motion, sample_rate: self.v.state.status.sample_rate as f32 };
+        let screens = GearSkin::preset(skins::Finish::Graphite);
+        let mut bench =
+            Bench { skin: &screens, motion: self.motion, sample_rate: self.v.state.status.sample_rate as f32 };
         let levels = Levels { input, output };
         if !faces::miniature(ui, well.shrink(2.5 * z), &unit, levels, memory, &mut bench) {
             self.hosted(ui, pen, well, h, bus, key, accent, output);
@@ -807,15 +836,7 @@ impl Stage<'_> {
             // Its value while the hand is on it, its name else.
             let on = knob.hovered() || knob.dragged() || knob.has_focus();
             let (text, a) = if on { (p.text.as_str(), 1.0) } else { (label.as_str(), 0.78) };
-            pen.text(
-                at(300.0 + 48.0 * k as f32, 89.0),
-                Align2::CENTER_CENTER,
-                text,
-                10.5,
-                on,
-                pen.s.text(ink, a),
-                48.0,
-            );
+            pen.text(at(300.0 + 48.0 * k as f32, 89.0), Align2::CENTER_CENTER, text, 9.2, on, pen.s.text(ink, a), 48.0);
         }
         if h.bypassed || carried {
             pen.p.rect_filled(t, radius, paint::alpha(tone, if carried { 0.75 } else { 0.55 }));

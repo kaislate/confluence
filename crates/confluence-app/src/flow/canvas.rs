@@ -11,6 +11,7 @@ use eframe::egui::{
 
 use super::cables::{self, Current, Strand};
 use super::face::{Kept, Look, Stage, Touch};
+use super::fx::Moments;
 use super::keys::{self, Cmd};
 use super::layout::{self, Camera, Places, Sizes};
 use super::model::{self, issues, Issue, IssueFix, Severity};
@@ -19,7 +20,7 @@ use super::patch::{self, Cable, CableId, Deed, Jack, Link};
 use super::pen::{self, Mood, Pen};
 use super::picker::{self, Choice, For, Picker};
 use super::tag::{self, Tag};
-use super::{art, bench, drawer, face, FlowAction, Views};
+use super::{art, bench, drawer, FlowAction, Views};
 use crate::commands::Edit;
 use crate::faces::{Grip, CARRIED};
 use crate::gear::lit::{self, Batch};
@@ -94,6 +95,10 @@ pub struct ScreenState {
     /// The modules, last touched on top.
     order: Vec<Key>,
     current: Current,
+    moments: Moments,
+    /// The module the pointer is on, and how lit each cable is by it.
+    under: Option<Key>,
+    heat: HashMap<CableId, f32>,
     kept: Kept,
     tag: Option<Tag>,
     picker: Option<Picker>,
@@ -236,13 +241,18 @@ struct Scene<'a> {
     cables: &'a [Cable],
     /// Where each module is on screen.
     rects: HashMap<Key, Rect>,
+    /// How big each is drawn: the zoom, less while it arrives.
+    scales: HashMap<Key, f32>,
     /// Where each jack is on screen, and its module.
     jacks: HashMap<Jack, (Pos2, Key)>,
+    /// Each cable's place in `cables`, and those that are a module's own.
+    by_id: HashMap<CableId, usize>,
+    own: HashMap<Key, Vec<usize>>,
 }
 
 impl Scene<'_> {
     fn cable(&self, id: CableId) -> Option<&Cable> {
-        self.cables.iter().find(|c| c.id() == id)
+        self.cables.get(*self.by_id.get(&id)?)
     }
 
     fn panel(&self, k: Key) -> Option<&Panel> {
@@ -252,14 +262,7 @@ impl Scene<'_> {
     /// The cables a module's mute is about: what leaves a source or a bus,
     /// what arrives at a destination.
     fn own<'b>(&'b self, k: Key) -> impl Iterator<Item = &'b Cable> + 'b {
-        self.cables.iter().filter(move |c| {
-            let end = if k.side == SideKey::Output { c.to } else { c.from };
-            self.jacks.get(&end).is_some_and(|j| j.1 == k)
-        })
-    }
-
-    fn touches(&self, c: &Cable, k: Key) -> bool {
-        [c.from, c.to].iter().any(|j| self.jacks.get(j).is_some_and(|x| x.1 == k))
+        self.own.get(&k).into_iter().flatten().map(|i| &self.cables[*i])
     }
 
     /// A jack of `k` that a cable from `fixed` can sensibly end on: the first
@@ -325,6 +328,17 @@ pub fn show(ui: &mut Ui, v: &Views, skin: &GearSkin, st: &mut ScreenState, motio
     let cam = ease_camera(st, dt, motion);
     let z = cam.zoom;
 
+    let over = if st.sheet {
+        0.0
+    } else if st.picker.is_some() {
+        0.12
+    } else if st.health {
+        0.45
+    } else {
+        1.0
+    };
+    pen::set_house(ui.ctx(), motion.tween(Id::new("flow-house"), over, Curve::Enter, 0.2));
+
     // The modules held follow the hand.
     let pointer = ui.input(|i| i.pointer.interact_pos());
     let hover = ui.input(|i| i.pointer.hover_pos()).filter(|p| view.contains(*p));
@@ -371,14 +385,38 @@ pub fn show(ui: &mut Ui, v: &Views, skin: &GearSkin, st: &mut ScreenState, motio
         } else {
             (motion.spring(id.with("x"), at.x, SETTLE), motion.spring(id.with("y"), at.y, SETTLE))
         };
-        rects.insert(p.key, cam.rect(view, Rect::from_min_size(Pos2::new(x, y), p.size)));
+        rects.insert(p.key, Rect::from_min_size(Pos2::new(x, y), p.size));
+    }
+    // They arrive one after the other, and rise toward the pointer.
+    let there: Vec<(Key, Rect, Color32)> =
+        panels.iter().map(|p| (p.key, rects[&p.key], slot_color(v, p.key.slot))).collect();
+    st.moments.modules(&there, now, motion.reduce);
+    let mut scales = HashMap::new();
+    let mut hovers = HashMap::new();
+    for (k, r) in rects.iter_mut() {
+        let (big, _) = st.moments.arrival(*k, now);
+        let up = motion.spring(Id::new(("flow-up", *k)), if st.under == Some(*k) { 1.0 } else { 0.0 }, SETTLE);
+        hovers.insert(*k, up.clamp(0.0, 1.0));
+        let on = cam.rect(view, *r);
+        *r = Rect::from_center_size(on.center() - Vec2::new(0.0, 3.0 * up * z), on.size() * big);
+        scales.insert(*k, z * big);
     }
     let mut jacks = HashMap::new();
     for p in &panels {
         let r = rects[&p.key];
-        jacks.extend(p.sockets().into_iter().map(|s| (s.jack, (r.min + s.at * z, p.key))));
+        jacks.extend(p.sockets().into_iter().map(|s| (s.jack, (r.min + s.at * scales[&p.key], p.key))));
     }
-    let scene = Scene { panels: &panels, cables: &cables, rects, jacks };
+    let by_id = cables.iter().enumerate().map(|(i, c)| (c.id(), i)).collect();
+    let mut own: HashMap<Key, Vec<usize>> = HashMap::new();
+    for (i, c) in cables.iter().enumerate() {
+        let of = |j: Jack| jacks.get(&j).map(|j| j.1);
+        let from = of(c.from).filter(|k| k.side != SideKey::Output);
+        let to = of(c.to).filter(|k| k.side == SideKey::Output);
+        for k in from.into_iter().chain(to) {
+            own.entry(k).or_default().push(i);
+        }
+    }
+    let scene = Scene { panels: &panels, cables: &cables, rects, scales, jacks, by_id, own };
 
     // The bench is under everything and takes what nothing else does.
     let back = ui.interact(view, Id::new("flow-bench"), Sense::click_and_drag());
@@ -401,12 +439,52 @@ pub fn show(ui: &mut Ui, v: &Views, skin: &GearSkin, st: &mut ScreenState, motio
         _ => None,
     };
     strands.retain(|s| Some(s.id) != pulled);
-    let open: HashSet<(Key, Key)> = strands.iter().filter(|s| s.gold > 0.0 || s.near).map(|s| s.ends).collect();
-    let looms = cables::bind(&mut strands, &open, z);
-    let hot = over.and_then(|p| cables::hit(&strands, p, z));
-    if let Some(i) = hot {
-        strands[i].hot = true;
+    if let Some(id) = pulled {
+        // In the hand it is not gone.
+        st.moments.forget(id);
     }
+    st.moments.cables(&mut strands, &cam, view, now, motion.reduce);
+    // What is selected or beside it stands on its own, unless that is most of them.
+    let mut open: HashMap<(Key, Key), bool> = HashMap::new();
+    for s in &strands {
+        *open.entry(s.ends).or_default() |= s.gold > 0.0 || s.near;
+    }
+    let mut open: HashSet<(Key, Key)> = open.into_iter().filter(|o| o.1).map(|o| o.0).collect();
+    if strands.iter().filter(|s| open.contains(&s.ends)).count() > 260 {
+        open.clear();
+    }
+    let harness = cables::bind(&mut strands, &open, z);
+    if cables::binds(strands.len()) {
+        // Only now is it known which need a course of their own.
+        let most = if open.len() > 4 { 12 } else { 20 };
+        for s in strands.iter_mut() {
+            if let (Some(a), Some(b)) = (s.course.bends.first(), s.course.bends.last()) {
+                s.course = cables::hang(a.at, b.at, z, most);
+            }
+        }
+    }
+    let looms = &harness.looms;
+    let hot = over.and_then(|p| cables::hit(&strands, p, z));
+    let mut heat = std::mem::take(&mut st.heat);
+    if let Some(i) = hot {
+        heat.entry(strands[i].id).or_insert(0.0);
+    }
+    heat.retain(|id, k| {
+        let on = hot.is_some_and(|i| strands[i].id == *id);
+        let to = if on { 1.0 } else { 0.0 };
+        *k = if motion.reduce { to } else { *k + (to - *k) * (1.0 - (-dt / 0.06).exp()) };
+        if (*k - to).abs() < 0.01 {
+            *k = to;
+        } else {
+            motion.wake();
+        }
+        *k > 0.0
+    });
+    for s in strands.iter_mut() {
+        s.hot = heat.get(&s.id).copied().unwrap_or(0.0);
+    }
+    st.heat = heat;
+    let hot_ends = hot.map(|i| strands[i].ends);
     let loom = over.filter(|_| hot.is_none()).and_then(|p| {
         let near = |l: &&cables::Loom| l.course.distance(p) < 16.0 * z.max(0.5);
         looms.iter().find(near)
@@ -431,16 +509,16 @@ pub fn show(ui: &mut Ui, v: &Views, skin: &GearSkin, st: &mut ScreenState, motio
         near.min_by(|a, b| a.1.course.distance(r.center()).total_cmp(&b.1.course.distance(r.center()))).map(|(i, _)| i)
     });
     if let Some(i) = falls {
-        strands[i].hot = true;
+        strands[i].hot = 1.0;
         strands[i].gold = 1.0;
     }
-    cable_widgets(ui, v, st, &scene, &strands, hot, over, &mut actions);
-    let top = |s: &Strand| s.gold > 0.0 || s.hot;
-    cables::draw(ui.painter(), &strands, &looms, z, skin, |s| !top(s));
+    cable_widgets(ui, v, st, &scene, &strands, hot, over);
+    let top = |s: &Strand| s.gold > 0.0 || s.hot > 0.0;
+    cables::draw(ui.painter(), &strands, &harness, z, skin, |s| !top(s));
     for s in strands.iter().filter(|s| s.level > 0.05 && !s.course.bends.is_empty()).take(60) {
         for t in [0.25, 0.75] {
             if let Some(c) = cables::at(&s.course, t) {
-                lit::light(ui.ctx(), c, 26.0 * z, s.colour, 0.42 * s.level, 120.0 * z);
+                pen::light(ui.ctx(), c, 26.0 * z, s.colour, 0.42 * s.level, 120.0 * z);
             }
         }
     }
@@ -467,7 +545,7 @@ pub fn show(ui: &mut Ui, v: &Views, skin: &GearSkin, st: &mut ScreenState, motio
         Item::Effect(b, k) => Some((*b, *k)),
         _ => None,
     });
-    let mut stage = Stage { v, s: skin, z, motion, kept: &mut st.kept, out: Vec::new(), clip: view };
+    let mut stage = Stage { v, s: skin, z, motion, kept: &mut st.kept, out: Vec::new() };
     for k in &order {
         let (Some(p), r) = (scene.panel(*k), scene.rects[k]) else { continue };
         if !view.expand(60.0 * z).intersects(r) {
@@ -520,7 +598,18 @@ pub fn show(ui: &mut Ui, v: &Views, skin: &GearSkin, st: &mut ScreenState, motio
             picked: st.picked.contains(&Item::Module(*k)),
             fx: picked_fx.filter(|f| f.0 == k.slot && k.side == SideKey::Bus).map(|f| f.1),
             lift: if held(k) { 1.0 } else { 0.0 },
-            dim,
+            hover: hovers[k].max(if hot_ends.is_some_and(|e| e.0 == *k || e.1 == *k) { 0.45 } else { 0.0 }),
+            gleam: {
+                // A glint when it is picked, and when the pointer comes to it.
+                let on = st.picked.contains(&Item::Module(*k));
+                let id = Id::new(("flow-gleam", *k));
+                let g = stage.motion.tween(id, if on { 1.0 } else { 0.0 }, Curve::Linear, 0.45);
+                if g > 0.0 && g < 1.0 {
+                    g
+                } else {
+                    hovers[k]
+                }
+            },
             mood: &mood,
             trim,
             muted: !own.is_empty() && own.iter().all(|c| c.mute()),
@@ -529,13 +618,17 @@ pub fn show(ui: &mut Ui, v: &Views, skin: &GearSkin, st: &mut ScreenState, motio
             gap,
         };
         let colour = slot_color(v, k.slot);
+        let solid = st.moments.arrival(*k, now).1;
         ui.scope_builder(UiBuilder::new().max_rect(view).id_salt(("flow-module-ui", *k)), |ui| {
             ui.set_clip_rect(view.intersect(ui.clip_rect()));
+            // What cannot be patched to now steps back.
+            ui.multiply_opacity(if dim { 0.32 * solid } else { solid });
+            stage.z = scene.scales[k];
             stage.module(ui, p, r, colour, &look);
         });
         // The cables' ends run over the panel into its jacks.
         let mine: Vec<&Strand> = strands.iter().filter(|s| s.ends.0 == *k || s.ends.1 == *k).collect();
-        plugs(ui, &scene, &mine, *k, z, skin, used_jacks(&looms, &strands, *k));
+        plugs(ui, &scene, &mine, *k, z, skin, used_jacks(looms, &strands, *k));
     }
     let touches = std::mem::take(&mut stage.out);
     let trims: Vec<(Key, Cable)> = touches
@@ -556,16 +649,24 @@ pub fn show(ui: &mut Ui, v: &Views, skin: &GearSkin, st: &mut ScreenState, motio
         .collect();
 
     // Selected and pointed at: over the modules, whole.
-    cables::draw(ui.painter(), &strands, &[], z, skin, top);
+    cables::draw(ui.painter(), &strands, &cables::Harness::default(), z, skin, top);
     let mut b = Batch::new();
     for s in strands.iter().filter(|s| top(s) && !s.course.bends.is_empty()) {
         both_plugs(&mut b, s, &scene, z);
         if let Some(c) = cables::at(&s.course, 0.5) {
-            lit::light(ui.ctx(), c, 30.0 * z, if s.gold > 0.0 { skin.accent } else { s.colour }, 0.35, 160.0 * z);
+            pen::light(ui.ctx(), c, 30.0 * z, if s.gold > 0.0 { skin.accent } else { s.colour }, 0.35, 160.0 * z);
         }
     }
     b.paint(ui.painter());
     plug_widgets(ui, v, st, &scene, &strands, z);
+    st.moments.draw(ui.painter(), &cam, view, now);
+    if st.moments.busy(now) {
+        motion.wake();
+    }
+    st.under = hover.filter(|p| !busy && !st.covered.iter().any(|r| r.contains(*p))).and_then(|p| {
+        let on = |k: &&Key| scene.rects.get(k).is_some_and(|r| r.expand(14.0 * z).contains(p));
+        st.order.iter().rev().find(on).copied()
+    });
 
     for t in touches {
         touched(t, ui, v, st, &scene, &cam, view, &trims, now, &mut actions);
@@ -627,7 +728,7 @@ pub fn show(ui: &mut Ui, v: &Views, skin: &GearSkin, st: &mut ScreenState, motio
             st.grab = Grab::Nothing;
         }
     }
-    move_view(ui, st, &cam, view, hover, motion);
+    move_view(ui, st, &cam, view, hover);
 
     // Over the bench: bars, the map, the tag, the picker, the drawer, the sheet.
     if panels.is_empty() {
@@ -656,7 +757,7 @@ pub fn show(ui: &mut Ui, v: &Views, skin: &GearSkin, st: &mut ScreenState, motio
         &mut actions,
     );
     st.covered = covered;
-    keys_pressed(ui, v, st, &scene, &strands, &cam, view, hover, now, &panels, &links, &mut actions);
+    keys_pressed(ui, v, st, &scene, &cam, view, hover, now, &panels, &links, &mut actions);
 
     carried_chip(ui, skin);
     if st.flowing() {
@@ -771,11 +872,7 @@ fn ease_camera(st: &mut ScreenState, dt: f32, motion: &mut Motion) -> Camera {
 }
 
 fn strands(v: &Views, st: &ScreenState, scene: &Scene, z: f32) -> Vec<Strand> {
-    let most = match scene.cables.len() {
-        0..=80 => 34,
-        81..=300 => 20,
-        _ => 12,
-    };
+    let many = cables::binds(scene.cables.len());
     let mut colours: HashMap<u32, Color32> = HashMap::new();
     let picked = |k: Key| st.picked.contains(&Item::Module(k));
     let strand = |c: &Cable| {
@@ -790,9 +887,9 @@ fn strands(v: &Views, st: &ScreenState, scene: &Scene, z: f32) -> Vec<Strand> {
             phase: st.current.phases.get(&id).copied(),
             mute: c.mute(),
             invert: c.invert(),
-            course: cables::hang(a, b, z, most),
+            course: if many { crate::river::Course::new(a, b, 1) } else { cables::hang(a, b, z, 34) },
             gold: if st.picked.contains(&Item::Cable(id)) { 1.0 } else { 0.0 },
-            hot: false,
+            hot: 0.0,
             near: picked(from) || picked(to),
         })
     };
@@ -820,9 +917,7 @@ fn cable_widgets(
     strands: &[Strand],
     hot: Option<usize>,
     over: Option<Pos2>,
-    actions: &mut Vec<FlowAction>,
 ) {
-    let _ = actions;
     let labels = std::cell::OnceCell::new();
     let mut clicked = None;
     for (i, s) in strands.iter().enumerate() {
@@ -859,7 +954,9 @@ fn cable_widgets(
             clicked = Some((s.id, resp.double_clicked()));
         }
         let id = s.id;
-        resp.context_menu(|ui| cable_menu(ui, v, st, scene, id));
+        if hot == Some(i) || resp.has_focus() || resp.context_menu_opened() || !cables::binds(strands.len()) {
+            resp.context_menu(|ui| cable_menu(ui, v, st, scene, id));
+        }
     }
     if let Some((id, twice)) = clicked {
         st.pick(Item::Cable(id), joins(ui));
@@ -882,7 +979,7 @@ impl Scene<'_> {
 
 fn cable_menu(ui: &mut Ui, v: &Views, st: &mut ScreenState, scene: &Scene, id: CableId) {
     let Some(c) = scene.cable(id) else { return };
-    let mut item = |ui: &mut Ui, on: bool, text: &str| {
+    let item = |ui: &mut Ui, on: bool, text: &str| {
         let hit = ui.add_enabled(on && v.editable, egui::Button::new(text)).clicked();
         if hit {
             ui.close();
@@ -926,13 +1023,13 @@ fn between(ui: &Ui, st: &mut ScreenState, scene: &Scene, id: CableId) {
 }
 
 /// The jacks of `k` that hold cables which are bound together: they keep a plug.
-fn used_jacks(looms: &[cables::Loom], strands: &[Strand], k: Key) -> Vec<(CableId, bool)> {
+fn used_jacks<'a>(looms: &[cables::Loom], strands: &'a [Strand], k: Key) -> Vec<(&'a Strand, bool)> {
     let on = looms.iter().filter(|l| l.ends.0 == k || l.ends.1 == k);
-    on.flat_map(|l| l.strands.iter().map(move |i| (strands[*i].id, l.ends.0 == k))).collect()
+    on.flat_map(|l| l.strands.iter().map(move |i| (&strands[*i], l.ends.0 == k))).collect()
 }
 
 /// The ends of the cables that run into module `k`, and their plugs.
-fn plugs(ui: &Ui, scene: &Scene, mine: &[&Strand], k: Key, z: f32, skin: &GearSkin, bound: Vec<(CableId, bool)>) {
+fn plugs(ui: &Ui, scene: &Scene, mine: &[&Strand], k: Key, z: f32, skin: &GearSkin, bound: Vec<(&Strand, bool)>) {
     if !lit::on(ui.ctx()) {
         return;
     }
@@ -945,14 +1042,17 @@ fn plugs(ui: &Ui, scene: &Scene, mine: &[&Strand], k: Key, z: f32, skin: &GearSk
         for (j, end, out) in [(c.from, s.ends.0, 1.0), (c.to, s.ends.1, -1.0)] {
             if end == k && done.insert((j.source, j.first * 4 + j.wide)) {
                 if let Some((at, _)) = scene.jacks.get(&j) {
-                    pen::plug(&mut b, *at, out, z, s.colour, j.wide == 2, s.level);
+                    // It slides out a little under the pointer.
+                    let hand = ui.ctx().read_response(plug_id(j)).map_or(0.0, |r| paint::touch(ui.ctx(), &r).hover);
+                    let at = *at + Vec2::new(out * 3.0 * hand * z, 0.0);
+                    pen::plug(&mut b, at, out, z, s.colour, j.wide == 2, s.level.max(0.8 * hand));
                 }
             }
         }
     }
     if z > 0.3 {
-        for (id, source) in bound {
-            let (Some(c), Some(s)) = (scene.cable(id), mine.iter().find(|s| s.id == id)) else { continue };
+        for (s, source) in bound {
+            let Some(c) = scene.cable(s.id) else { continue };
             let j = if source { c.from } else { c.to };
             if done.insert((j.source, j.first * 4 + j.wide)) {
                 if let Some((at, _)) = scene.jacks.get(&j) {
@@ -972,6 +1072,10 @@ fn both_plugs(b: &mut Batch, s: &Strand, scene: &Scene, z: f32) {
             pen::plug(b, *at, out, z, s.colour, j.wide == 2, s.level.max(0.3));
         }
     }
+}
+
+fn plug_id(j: Jack) -> Id {
+    Id::new(("flow-plug", j.source, j.first, j.wide))
 }
 
 /// A plug can be pulled out of its jack.
@@ -998,12 +1102,16 @@ fn plug_widgets(ui: &mut Ui, v: &Views, st: &mut ScreenState, scene: &Scene, str
         let out = if j.source { 1.0 } else { -1.0 };
         let (from, long, half) = if j.wide == 2 { (13.5, 32.0, 10.0) } else { (12.5, 26.0, 8.0) };
         let hit = Rect::from_two_pos(*at + Vec2::new(out * from, -half) * z, *at + Vec2::new(out * long, half) * z);
-        let resp = ui.interact(hit, Id::new(("flow-plug", j.source, j.first, j.wide)), Sense::click_and_drag());
+        let resp = ui.interact(hit, plug_id(j), Sense::click_and_drag());
         resp.widget_info(|| {
             let name = scene.panel(*k).map_or("", |p| &p.title);
             let c = if j.wide == 2 { "pair" } else { "channel" };
             let first = j.first + 1;
-            WidgetInfo::labeled(WidgetType::Button, true, format!("Plug in {name}, {c} {first}"))
+            WidgetInfo::labeled(
+                WidgetType::Button,
+                true,
+                format!("Cable {} {name}, {c} {first}", if j.source { "out of" } else { "into" }),
+            )
         });
         if resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::Grab);
@@ -1103,17 +1211,17 @@ fn preview(ui: &mut Ui, v: &Views, st: &ScreenState, scene: &Scene, a: &Aim, z: 
         invert: false,
         course: cables::hang(p, q, z, 34),
         gold: 0.0,
-        hot: true,
+        hot: 0.6,
         near: false,
     };
-    cables::draw(ui.painter(), std::slice::from_ref(&s), &[], z, skin, |_| true);
+    cables::draw(ui.painter(), std::slice::from_ref(&s), &cables::Harness::default(), z, skin, |_| true);
     if lit::on(ui.ctx()) {
         let mut b = Batch::new();
         pen::plug(&mut b, p, 1.0, z, colour, stereo, 1.0);
         pen::plug(&mut b, q, -1.0, z, colour, stereo, 1.0);
         b.glow(Rect::from_center_size(a.at, Vec2::splat(10.0)), 5.0, 26.0, colour, 0.5);
         b.paint(ui.painter());
-        lit::light(ui.ctx(), a.at, 24.0, colour, 0.9, 170.0);
+        pen::light(ui.ctx(), a.at, 24.0, colour, 0.9, 170.0);
     }
     let words = match &a.link {
         Ok(l) => {
@@ -1196,6 +1304,9 @@ fn release(
                         CableId { input: l.from.first, output: l.to.first, stereo: l.from.wide == 2 && l.to.wide == 2 };
                     let cuts = l.cuts;
                     actions.extend(act(l.deed));
+                    if !cuts {
+                        st.moments.plug(id, now);
+                    }
                     if !cuts && !more {
                         st.picked = BTreeSet::from([Item::Cable(id)]);
                     }
@@ -1567,8 +1678,7 @@ fn duplicate(
 }
 
 /// The wheel, the middle button and Space move the view.
-fn move_view(ui: &mut Ui, st: &mut ScreenState, cam: &Camera, view: Rect, hover: Option<Pos2>, motion: &Motion) {
-    let _ = motion;
+fn move_view(ui: &mut Ui, st: &mut ScreenState, cam: &Camera, view: Rect, hover: Option<Pos2>) {
     let free = hover.filter(|p| !st.covered.iter().any(|r| r.contains(*p)) && st.picker.is_none() && !st.sheet);
     let typing = ui.ctx().text_edit_focused();
     let space = !typing && ui.input(|i| i.key_down(Press::Space));
@@ -1670,7 +1780,7 @@ fn cable_tag(
     let heard = c.routes.iter().filter_map(|p| Some(model::peak_db(v.meters, true, p.input)? + p.gain_db));
     let level = if c.mute() { -90.0 } else { heard.fold(-90.0, f32::max) };
     let name = cable_name(v, c);
-    let (done, on) = tag::show(&mut child, r, c, &name, level, skin, motion, v.editable, v.patching);
+    let (done, on) = tag::show(&mut child, r, c, &name, level, skin, motion, v.editable, v.patching, s.colour, k);
     if on {
         if let Some(t) = &mut st.tag {
             t.touched = now;
@@ -1911,7 +2021,6 @@ fn keys_pressed(
     v: &Views,
     st: &mut ScreenState,
     scene: &Scene,
-    strands: &[Strand],
     cam: &Camera,
     view: Rect,
     hover: Option<Pos2>,
@@ -1920,7 +2029,6 @@ fn keys_pressed(
     links: &[(Key, Key)],
     actions: &mut Vec<FlowAction>,
 ) {
-    let _ = strands;
     let deed = Id::new("flow-menu-deed");
     if let Some(d) = ui.data_mut(|m| m.remove_temp::<Deed>(deed)) {
         actions.extend(act(d));

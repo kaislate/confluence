@@ -179,6 +179,7 @@ pub fn sheet(ui: &mut Ui, area: Rect, s: &GearSkin, k: f32) -> bool {
     back.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Close shortcuts"));
     let p = ui.painter().with_clip_rect(area);
     p.rect_filled(area, 0.0, Color32::from_black_alpha((165.0 * k) as u8));
+    crate::gear::lit::dim(ui.ctx(), area, 1.0 - k);
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(area));
     child.set_opacity(k);
     let p = child.painter().clone();

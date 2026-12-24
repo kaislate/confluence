@@ -12,8 +12,11 @@ use crate::rack_screen::units;
 
 pub const DEVICE_W: f32 = 300.0;
 pub const BUS_W: f32 = 452.0;
-pub const HEAD: f32 = 62.0;
-pub const SCREEN: f32 = 50.0;
+/// The title bar, and the line under it with the picture and the display.
+pub const HEAD: f32 = 32.0;
+pub const SCREEN: f32 = 58.0;
+/// Where the lines of jacks start.
+const TOP: f32 = HEAD + 8.0 + SCREEN + 6.0;
 pub const ROW: f32 = 46.0;
 pub const FOOT: f32 = 62.0;
 pub const TILE: f32 = 108.0;
@@ -143,9 +146,9 @@ pub fn panels(state: &State, flow: &Flow, used: &HashSet<(bool, u32)>, opened: &
         let more = if hidden > 0 || (open && count > ROOMY) { MORE } else { 0.0 };
         let body = rows.len() as f32 * ROW + more;
         let size = if bus {
-            Vec2::new(BUS_W, HEAD + body + tiles.len() as f32 * (TILE + GAP) + ADD + PAD)
+            Vec2::new(BUS_W, TOP + body + tiles.len() as f32 * (TILE + GAP) + ADD + PAD)
         } else {
-            Vec2::new(DEVICE_W, HEAD + SCREEN + 8.0 + body + FOOT)
+            Vec2::new(DEVICE_W, TOP + body + FOOT)
         };
         Panel {
             key,
@@ -178,11 +181,7 @@ impl Panel {
 
     /// Where the lines of jacks start.
     pub fn rows_top(&self) -> f32 {
-        if self.is_bus() {
-            HEAD
-        } else {
-            HEAD + SCREEN + 8.0
-        }
+        TOP
     }
 
     pub fn row_middle(&self, i: usize) -> f32 {

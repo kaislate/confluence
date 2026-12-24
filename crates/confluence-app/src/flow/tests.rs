@@ -105,8 +105,12 @@ pub(crate) fn state(slots: Vec<SlotState>, points: Vec<PointState>, positions: V
 }
 
 fn views<'a>(s: &'a State, health: &'a [SlotHealth], meters: Option<&'a MeterFrame>) -> Views<'a> {
-    static NONE: std::sync::OnceLock<(HashMap<(u32, u32), f64>, HashMap<(u32, u32, u32), f64>, BTreeMap<String, [f32; 2]>)> =
-        std::sync::OnceLock::new();
+    #[allow(clippy::type_complexity)]
+    static NONE: std::sync::OnceLock<(
+        HashMap<(u32, u32), f64>,
+        HashMap<(u32, u32, u32), f64>,
+        BTreeMap<String, [f32; 2]>,
+    )> = std::sync::OnceLock::new();
     let none = NONE.get_or_init(Default::default);
     Views {
         state: s,
@@ -365,12 +369,14 @@ fn the_bench_asks_for_frames_only_while_signal_passes() {
 }
 
 #[test]
-fn reduced_motion_shows_the_level_without_travel() {
+fn with_reduced_motion_nothing_travels_and_everything_is_there_at_once() {
     let s = two_devices(vec![point(0, 0)]);
     let mut d = Desk::new();
     d.motion.reduce = true;
-    d.frames(&views(&s, &[], Some(&levels(&[-6.0, -6.0]))), 200);
-    assert!(!d.motion.active() && !d.st.flowing(), "nothing travels, no frames are asked for");
+    d.frames(&views(&s, &[], None), 2);
+    assert!(!d.motion.active() && d.st.settled(), "no arrivals to wait for");
+    d.frames(&views(&s, &[], Some(&levels(&[-6.0, -6.0]))), 3);
+    assert!(!d.st.flowing(), "the level shows, but no light travels");
 }
 
 #[test]
@@ -433,15 +439,15 @@ fn river_cost_of_a_thousand_routes() {
                 crate::gear::lit::enable(&d.ctx, eframe::egui_wgpu::wgpu::TextureFormat::Rgba8Unorm, 1);
             }
             d.frames(&v, 60);
-            let (mut ui, mut tess, mut verts) = (0.0, 0.0, 0);
+            let (mut ui, mut tess, mut verts) = (vec![], vec![], 0);
             const N: usize = 100;
             for _ in 0..N {
                 let t = std::time::Instant::now();
                 let (out, _) = d.frame(&v, vec![]);
-                ui += t.elapsed().as_secs_f64();
+                ui.push(t.elapsed().as_secs_f64() * 1000.0);
                 let t = std::time::Instant::now();
                 let prims = d.ctx.tessellate(out.shapes, 1.0);
-                tess += t.elapsed().as_secs_f64();
+                tess.push(t.elapsed().as_secs_f64() * 1000.0);
                 verts = prims
                     .iter()
                     .map(|p| match &p.primitive {
@@ -450,8 +456,16 @@ fn river_cost_of_a_thousand_routes() {
                     })
                     .sum();
             }
-            let ms = 1000.0 / N as f64;
-            println!("{what}, lit {lit}: ui {:.2} ms, tessellate {:.2} ms, {verts} vertices", ui * ms, tess * ms);
+            // The middle frame and the best one: a busy machine spoils a mean.
+            ui.sort_by(f64::total_cmp);
+            tess.sort_by(f64::total_cmp);
+            println!(
+                "{what}, lit {lit}: ui {:.2} ms (best {:.2}), tessellate {:.2} ms (best {:.2}), {verts} vertices",
+                ui[N / 2],
+                ui[0],
+                tess[N / 2],
+                tess[0]
+            );
         }
     }
 }

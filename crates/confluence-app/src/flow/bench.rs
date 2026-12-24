@@ -6,8 +6,8 @@ use eframe::egui::{
 
 use super::layout::{Camera, STEP};
 use super::panel::Key;
-use super::pen::Pen;
-use crate::gear::lit::{self, Batch, Material};
+use super::pen::{self, Pen};
+use crate::gear::lit::{Batch, Material};
 use crate::gear::paint;
 use crate::gear::skins::{self, GearSkin};
 
@@ -22,13 +22,10 @@ pub fn mat(p: &Painter, view: Rect, cam: &Camera, s: &GearSkin) {
         step *= 2.0;
     }
     let light = s.light();
-    if !lit::on(p.ctx()) {
-        return;
-    }
     // Deep down: soft dots, at two thirds of the speed.
     let deep = Camera { at: (cam.at.to_vec2() * 0.62).to_pos2(), zoom: cam.zoom };
     let mut mesh = Mesh::default();
-    let ink = if light { Color32::from_black_alpha(16) } else { Color32::from_white_alpha(9) };
+    let ink = if light { Color32::from_black_alpha(20) } else { Color32::from_white_alpha(16) };
     each(view, &deep, step * 2.0, |c, _| {
         mesh.add_colored_rect(Rect::from_center_size(c, Vec2::splat(2.0)), ink);
     });
@@ -36,15 +33,29 @@ pub fn mat(p: &Painter, view: Rect, cam: &Camera, s: &GearSkin) {
     let mut b = Batch::new();
     let hole = Material::matte(skins::shift(s.ground, if light { -0.30 } else { -0.6 }));
     let r = (1.7 * cam.zoom.sqrt() * (step / (STEP * 2.0)).sqrt()).clamp(1.3, 2.6);
-    let brass = Material::chrome(Color32::from_rgb(0xb8, 0x94, 0x4c));
+    let brass = Material::chrome(Color32::from_rgb(0xd8, 0xa2, 0x3c));
+    let pointer = p.ctx().pointer_hover_pos().filter(|c| view.contains(*c));
+    if let Some(c) = pointer {
+        // The hand brings its own light: the pins round it glint.
+        pen::light(p.ctx(), c, 60.0, skins::shift(s.accent, 0.1), if light { 0.18 } else { 0.42 }, 260.0);
+    }
+    let mut glints = Mesh::default();
+    let rim = Color32::from_white_alpha(if light { 150 } else { 58 });
     each(view, cam, step, |c, major| {
+        let near = pointer.map_or(0.0, |q| (1.0 - q.distance(c) / 170.0).max(0.0));
         if major {
-            b.dome(c, r * 1.15, brass, Color32::BLACK, 0.0);
+            b.dome(c, r * 1.25, brass, s.accent, 0.25 + 0.9 * near);
         } else {
             b.recess(Rect::from_center_size(c, Vec2::splat(2.0 * r)), r, 1.6, hole);
+            glints.add_colored_rect(Rect::from_center_size(c + Vec2::splat(r * 0.7), Vec2::splat(1.0)), rim);
+            if near > 0.0 {
+                let ink = paint::alpha(s.accent, 0.65 * near * near);
+                glints.add_colored_rect(Rect::from_center_size(c, Vec2::splat(r * 1.2)), ink);
+            }
         }
     });
     b.paint(p);
+    p.add(Shape::mesh(glints));
 }
 
 fn each(view: Rect, cam: &Camera, step: f32, mut f: impl FnMut(Pos2, bool)) {

@@ -15,7 +15,7 @@ use super::patch::Jack;
 use super::pen::Pen;
 use crate::faces::plan::Category;
 use crate::faces::CARRIED;
-use crate::gear::lit::{Batch, Material};
+use crate::gear::lit::Batch;
 use crate::gear::paint;
 use crate::gear::skins::{self, GearSkin};
 use crate::plugins::matches_filter;
@@ -103,8 +103,8 @@ fn entries(
         }
     };
     let hit = |a: &str, b: &str| matches_filter(a, b, filter);
+    let mut buses = Vec::new();
     if !matches!(what, For::Chain { .. }) {
-        let mut buses = Vec::new();
         if !matches!(what, For::Cable(..)) && hit("New bus", "empty insert bus") {
             buses.push(Entry {
                 choice: Choice::NewBus,
@@ -134,7 +134,10 @@ fn entries(
                 }
             }
         }
-        add("Buses and what is here", buses);
+        // Where a cable may simply end at one of them they come first.
+        if matches!(what, For::Jack(..)) {
+            add("Buses and what is here", std::mem::take(&mut buses));
+        }
     }
     for c in Category::ALL.into_iter().filter(|_| builtins) {
         let all = confluence_builtin::effects().iter().filter_map(|e| Some((e, crate::faces::plan::plan(e.name)?)));
@@ -156,6 +159,7 @@ fn entries(
         colour: Color32::from_rgb(0x9a, 0xc4, 0xd8),
     });
     add("Plugins", plugins.collect());
+    add("Buses", buses);
     if matches!(what, For::Bench(_) | For::Jack(..)) {
         let mut list = Vec::new();
         let mut seen = BTreeSet::new();
@@ -297,7 +301,9 @@ pub fn show(
                     resp.scroll_to_me(None);
                 }
                 if ui.is_rect_visible(r) {
-                    row(&pen, r, e, on || resp.hovered());
+                    let t = paint::touch(ui.ctx(), &resp);
+                    let lit = ui.ctx().animate_bool_with_time(resp.id.with("on"), on, 0.12);
+                    row(&pen, r.translate(Vec2::new(0.0, -t.lift() * 0.7)), e, t.hover.max(lit), t.hover);
                 }
                 if resp.clicked() || (on && enter) {
                     out = Outcome::Chosen(e.choice.clone());
@@ -327,26 +333,21 @@ pub fn show(
     out
 }
 
-fn row(pen: &Pen, r: Rect, e: &Entry, on: bool) {
+/// `on` (0..1): chosen or under the pointer; `gleam`: how far a glint is.
+fn row(pen: &Pen, r: Rect, e: &Entry, on: f32, gleam: f32) {
     let s = pen.s;
-    if pen.lit() {
-        let mut b = Batch::new();
-        let tone = paint::mix(s.p2, e.colour, if on { 0.26 } else { 0.08 });
-        b.slab(r, 7.0, 2.0, if on { 3.0 } else { 1.6 }, Material::coat(tone));
-        if on {
-            b.glow(r, 7.0, 10.0, e.colour, 0.25);
-        }
-        b.paint(pen.p);
-    } else if on {
-        pen.p.rect_filled(r, 7.0, paint::alpha(s.accent, 0.2));
-    }
+    let mut b = Batch::new();
+    let tone = paint::mix(paint::mix(s.p3, s.ground, 0.4), e.colour, 0.06 + 0.16 * on);
+    b.glow(r, 7.0, 12.0, e.colour, 0.45 * on);
+    b.pane(r, 7.0, tone, 0.9, e.colour, 0.10 + 1.1 * on, gleam);
+    b.paint(pen.p);
     let pic = Rect::from_min_size(r.min + Vec2::new(5.0, 5.0), Vec2::new(64.0, 40.0));
     art::show(pen, pic, &e.art, e.colour);
     let room = r.width() - 92.0;
     pen.text(Pos2::new(pic.right() + 12.0, r.top() + 17.0), Align2::LEFT_CENTER, &e.name, 13.0, true, s.ink, room);
     let ink = s.text(s.ink, 0.72);
     pen.text(Pos2::new(pic.right() + 12.0, r.top() + 34.0), Align2::LEFT_CENTER, &e.about, 11.0, false, ink, room);
-    if on {
+    if on > 0.5 {
         pen.p.rect_stroke(r, 7.0, Stroke::new(1.4, crate::faces::controls::on_plate(s.accent, s)), StrokeKind::Inside);
     }
 }

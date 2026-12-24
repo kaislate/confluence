@@ -1,11 +1,11 @@
 //! The glass tag on a cable: what it carries, and its controls.
 
-use eframe::egui::{Align2, Id, Pos2, Rect, Sense, Ui, Vec2, WidgetInfo, WidgetType};
+use eframe::egui::{Align2, Color32, Id, Pos2, Rect, Sense, Ui, Vec2, WidgetInfo, WidgetType};
 
 use super::parts::{self, Turn, Turned};
 use super::patch::{Cable, CableId};
 use super::pen::{self, Pen};
-use crate::gear::lit::{Batch, Material};
+use crate::gear::lit::Batch;
 use crate::gear::motion::Motion;
 use crate::gear::paint;
 use crate::gear::skins::{GearSkin, AMBER, OLED_CYAN, RED};
@@ -58,21 +58,20 @@ pub fn show(
     motion: &mut Motion,
     editable: bool,
     patching: bool,
+    colour: Color32,
+    gleam: f32,
 ) -> (Option<Done>, bool) {
     let id = Id::new(("flow-tag", c.id()));
     let body = ui.interact(r, id, Sense::click_and_drag());
     body.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, format!("Cable {name}")));
     let p = ui.painter().clone();
     let pen = Pen { p: &p, z: 1.0, s };
-    if pen.lit() {
-        let mut b = Batch::new();
-        b.shadow(r, 12.0, 26.0, Vec2::new(8.0, 14.0), 0.75);
-        b.slab(r, 12.0, 4.0, 4.0, Material { rough: 0.22, ..Material::plastic(paint::mix(s.p3, s.ground, 0.25)) });
-        b.glass(r, 12.0, 0.8);
-        b.paint(&p);
-    } else {
-        p.rect_filled(r, 12.0, s.p2);
-    }
+    let hover = paint::touch(ui.ctx(), &body).hover;
+    let mut b = Batch::new();
+    b.shadow(r, 12.0, 26.0, Vec2::new(8.0, 14.0), 0.75);
+    b.pane(r, 12.0, paint::mix(s.p3, s.ground, 0.25), 0.90, colour, 0.9 + 0.5 * hover, gleam);
+    b.glow(r, 12.0, 18.0, colour, 0.20 + 0.15 * hover);
+    b.paint(&p);
     let mut done = None;
     let db = c.gain();
     let t = Turn {
