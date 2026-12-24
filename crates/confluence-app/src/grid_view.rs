@@ -57,6 +57,8 @@ pub struct GridActions {
 /// What the grid remembers between frames.
 #[derive(Default)]
 pub struct GridState {
+    /// Channels no scene recall touches (`None`: the engine has no such thing).
+    pub recall_safe: Option<confluence_api::RecallSafe>,
     /// The hovered cell (row, column).
     pub hover: Option<(usize, usize)>,
     /// Cells whose lift or pop is still moving.
@@ -558,6 +560,7 @@ pub fn show(
                             gs,
                             skin,
                             meters,
+                            &mut actions,
                         );
                         channel_text(band, k, if band.bus { "send" } else { "out" })
                     };
@@ -653,6 +656,7 @@ pub fn show(
                             gs,
                             skin,
                             meters,
+                            &mut actions,
                         );
                         channel_text(band, k, if band.bus { "return" } else { "in" })
                     };
@@ -971,6 +975,7 @@ fn channel_label(
     gs: &mut GridState,
     skin: &GearSkin,
     meters: Option<&MeterFrame>,
+    actions: &mut GridActions,
 ) {
     if !hit.is_positive() {
         return;
@@ -1020,15 +1025,30 @@ fn channel_label(
             }
         }
     }
+    let safe = gs
+        .recall_safe
+        .as_ref()
+        .is_some_and(|s| if input { &s.inputs } else { &s.outputs }.contains(&(band.first_channel + k)));
+    if safe {
+        // At the outer end of the name: left of a row's, above a column's.
+        let at = if input {
+            Pos2::new(hit.left() + 7.0, hit.center().y)
+        } else {
+            Pos2::new(hit.center().x, hit.top() + 7.0)
+        };
+        padlock(ui.painter(), at, skin.accent);
+    }
     if !editable {
         return;
     }
     let mut open = resp.double_clicked();
+    let channel = band.first_channel + k;
     resp.context_menu(|ui| {
         if ui.button("Rename\u{2026}").clicked() {
             open = true;
             ui.close();
         }
+        safe_item(ui, gs, input, channel..channel + 1, actions);
     });
     if open {
         let custom = band.channel_labels.get(k as usize).cloned().flatten();
@@ -1037,6 +1057,42 @@ fn channel_label(
         let channel = Some(confluence_api::ChannelRef { input, index: k });
         gs.renaming = Some(Rename::new(band.slot, band.key.clone(), channel, custom, hint, at));
     }
+}
+
+/// The menu item that keeps channels out of scene recalls (ticked when all of
+/// them are).
+fn safe_item(
+    ui: &mut egui::Ui,
+    gs: &GridState,
+    input: bool,
+    channels: std::ops::Range<u32>,
+    actions: &mut GridActions,
+) {
+    let Some(safe) = &gs.recall_safe else { return };
+    let list = if input { &safe.inputs } else { &safe.outputs };
+    let mut all = channels.clone().all(|c| list.contains(&c));
+    let hint = "Recalling a scene leaves these channels' routes as they are";
+    if ui.checkbox(&mut all, "Safe from scenes").on_hover_text(hint).changed() {
+        let mut safe = safe.clone();
+        let list = if input { &mut safe.inputs } else { &mut safe.outputs };
+        list.retain(|c| !channels.contains(c));
+        if all {
+            list.extend(channels);
+        }
+        list.sort_unstable();
+        actions.edits.push(Edit::SetRecallSafe { safe });
+        ui.close();
+    }
+}
+
+/// A padlock beside a channel no scene recall touches.
+fn padlock(p: &egui::Painter, at: Pos2, colour: Color32) {
+    p.circle_stroke(at + Vec2::new(0.0, -2.0), 2.4, Stroke::new(1.2, colour));
+    p.rect_filled(
+        Rect::from_center_size(at + Vec2::new(0.0, 1.8), Vec2::new(7.0, 5.0)),
+        egui::CornerRadius::same(1),
+        colour,
+    );
 }
 
 /// A band's strip: a click selects its slot, a drag moves the band, a
@@ -1091,6 +1147,9 @@ fn strip_interact(
         if ui.button(last).clicked() {
             actions.moves.push((input, band.key.clone(), usize::MAX));
             ui.close();
+        }
+        if editable {
+            safe_item(ui, gs, input, band.first_channel..band.first_channel + band.channels, actions);
         }
         ui.separator();
         if ui.button(format!("Fold all {side}")).clicked() {

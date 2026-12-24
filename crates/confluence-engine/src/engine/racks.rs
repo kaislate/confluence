@@ -62,10 +62,15 @@ impl Engine {
     pub(super) fn fed_after(&self, scene: &Scene) -> BTreeSet<u32> {
         let mut points: BTreeMap<(u32, u32), (f32, bool)> =
             self.matrix.points().into_iter().map(|(i, o, p)| ((i, o), (p.gain_db, p.mute))).collect();
+        let full = self.scenes.restores_routes(&scene.name);
+        if full {
+            // The routes it does not hold go, except the user's safe ones.
+            points.retain(|(i, o), _| self.scenes.safe().covers(*i, *o));
+        }
         for p in &scene.points {
-            // A point whose route is gone is skipped on recall; it must not
-            // mark a bus fed here either.
-            if self.matrix.point(p.input, p.output).is_some() {
+            // A point whose route is gone is skipped on recall (unless the
+            // scene makes its routes); it must not mark a bus fed here either.
+            if (full && self.has_channels(p.input, p.output)) || self.matrix.point(p.input, p.output).is_some() {
                 points.insert((p.input, p.output), (p.gain_db, p.mute));
             }
         }

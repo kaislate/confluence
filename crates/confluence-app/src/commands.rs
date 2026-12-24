@@ -224,6 +224,22 @@ pub enum Edit {
         id: u32,
     },
     CancelSoundMidiLearn,
+    Undo,
+    Redo,
+    /// Several quick edits as one undo step, called `label`.
+    Batch {
+        label: String,
+        edits: Vec<Edit>,
+    },
+    /// Whether recalling a scene makes and removes routes too.
+    SetSceneRoutes {
+        name: String,
+        restore: bool,
+    },
+    /// The channels no scene recall touches.
+    SetRecallSafe {
+        safe: confluence_api::RecallSafe,
+    },
 }
 
 /// What a merged, rate-limited edit is about.
@@ -316,6 +332,13 @@ impl Edit {
             Edit::SetDucking { ducking } => Command::SetDucking { ducking: *ducking },
             Edit::LearnSoundMidi { id } => Command::LearnSoundMidi { id: *id },
             Edit::CancelSoundMidiLearn => Command::CancelSoundMidiLearn,
+            Edit::Undo => Command::Undo,
+            Edit::Redo => Command::Redo,
+            Edit::Batch { label, edits } => {
+                Command::Batch { label: label.clone(), commands: edits.iter().map(Edit::command).collect() }
+            }
+            Edit::SetSceneRoutes { name, restore } => Command::SetSceneRoutes { name: name.clone(), restore: *restore },
+            Edit::SetRecallSafe { safe } => Command::SetRecallSafe { safe: safe.clone() },
         }
     }
 

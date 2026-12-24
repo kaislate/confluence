@@ -28,6 +28,8 @@ Status: Milestone 0 in progress. Done so far:
 - click a cell to select it; Space or a double-click routes or unroutes it;
 - drag up or down (or use the wheel) on a route to change its gain, holding Shift for fine steps;
 - right-click a cell for mute, invert and remove.
+- Ctrl+Z takes back the last change (routes, effects, buses, names, scenes, a recall) and Ctrl+Y makes it again; opening and closing devices is not undone, and clears the list;
+- the pills along the bottom are scenes: a click glides the whole mix there, making and removing routes as needed (a scene's menu can limit it to levels), and **Safe from scenes** in a channel's menu keeps that channel out of every recall;
 - with a cell selected: arrows move, `+`/`-` change gain by 1 dB (hold Alt for 0.1 dB), `M` mutes, `I` inverts, Delete removes.
 
 Click a slot's header to see its clock health. The **Devices** screen fills and switches devices, **Flow** draws the whole signal path and lists problems, and **Tools** opens the soundboard, actions and scripts. Ctrl+1 to Ctrl+5 switch screens. **Settings > Engine** sets the internal clock's sample rate and buffer; they apply when the engine restarts. If no engine is running, **Start engine** starts the one next to the window's executable. Closing the window never stops the audio.
