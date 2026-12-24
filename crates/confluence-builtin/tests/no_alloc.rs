@@ -11,13 +11,19 @@ use confluence_core::processor::BusIo;
 #[global_allocator]
 static ALLOC: AllocDisabler = AllocDisabler;
 
-/// Warms up `rounds` blocks, then checks that `rounds` more never allocate.
+/// Warms up `rounds` blocks, then checks that `rounds` more never allocate. A
+/// loud 110 Hz sawtooth plays, so every detector and shaper has work to do.
 fn no_alloc_after_warmup(name: &str, params: &[(u32, f64)], rounds: usize) {
     let (mut instance, mut processor) = create(name, 48_000.0, 256, 2).unwrap();
     for (id, value) in params {
         instance.set_param(*id, *value).unwrap();
     }
-    let sends = PlanarBuffer::new(2, 256);
+    let mut sends = PlanarBuffer::new(2, 256);
+    for c in 0..2 {
+        for (n, x) in sends.channel_mut(c).iter_mut().enumerate() {
+            *x = (n as f32 * 110.0 / 48_000.0).fract() * 1.6 - 0.8;
+        }
+    }
     let mut returns = PlanarBuffer::new(2, 256);
     for _ in 0..rounds {
         processor.process(BusIo::new(&sends, 0, &mut returns, 0, 2)).unwrap();
@@ -124,4 +130,68 @@ fn spectral_memory_process_does_not_allocate() {
 fn mimic_process_does_not_allocate() {
     // A full bank with the formant shifted and a fast envelope.
     no_alloc_after_warmup("mimic", &[(0, 12.0), (1, 7.0), (2, 5.0), (3, 120.0)], 32);
+}
+
+#[test]
+fn equalizer_process_does_not_allocate() {
+    // Every band working.
+    no_alloc_after_warmup(
+        "equalizer",
+        &[(0, 80.0), (2, 6.0), (4, -9.0), (7, 12.0), (10, 3.0), (13, -6.0), (14, 9_000.0)],
+        64,
+    );
+}
+
+#[test]
+fn compressor_process_does_not_allocate() {
+    // Deep in compression, with the detector filtered.
+    no_alloc_after_warmup("compressor", &[(0, -50.0), (1, 12.0), (4, 12.0), (6, 200.0), (7, 70.0)], 64);
+}
+
+#[test]
+fn noise_gate_process_does_not_allocate() {
+    // Opening and closing around the threshold.
+    no_alloc_after_warmup("noise-gate", &[(0, -6.0), (3, 0.0), (4, 5.0)], 64);
+}
+
+#[test]
+fn limiter_process_does_not_allocate() {
+    // Driven far into the ceiling.
+    no_alloc_after_warmup("limiter", &[(0, 24.0), (1, -6.0), (2, 5.0)], 64);
+}
+
+#[test]
+fn drive_process_does_not_allocate() {
+    // Folding hard, tightened and mixed.
+    no_alloc_after_warmup("drive", &[(0, 3.0), (1, 90.0), (3, 200.0), (4, 60.0)], 64);
+}
+
+#[test]
+fn chorus_process_does_not_allocate() {
+    // Four voices with feedback.
+    no_alloc_after_warmup("chorus", &[(0, 5.0), (1, 100.0), (2, 2.0), (3, 4.0), (5, 80.0)], 64);
+}
+
+#[test]
+fn phaser_process_does_not_allocate() {
+    // All twelve stages, resonant.
+    no_alloc_after_warmup("phaser", &[(0, 5.0), (3, 5.0), (4, 90.0), (5, 100.0)], 64);
+}
+
+#[test]
+fn tremolo_process_does_not_allocate() {
+    // The harmonic shape, split in stereo.
+    no_alloc_after_warmup("tremolo", &[(1, 100.0), (2, 3.0), (3, 180.0)], 64);
+}
+
+#[test]
+fn amp_process_does_not_allocate() {
+    // The heaviest voicing into a cabinet.
+    no_alloc_after_warmup("amp", &[(0, 3.0), (1, 100.0), (6, 80.0), (7, 3.0)], 64);
+}
+
+#[test]
+fn tuner_process_does_not_allocate() {
+    // Tuning while muted: whole analyses run and are published.
+    no_alloc_after_warmup("tuner", &[(0, 1.0), (1, 442.0)], 64);
 }
