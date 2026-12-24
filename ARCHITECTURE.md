@@ -410,7 +410,7 @@ thread, so the window never waits on the engine
   frames (`flow.rs`).
 - **Pairing** - the fingerprints to compare and the peers to pair with
   (`pairing_screen.rs`).
-- **Settings** - appearance, meters, names, motion, devices, advanced
+- **Settings** - appearance, meters, names, motion, devices, hotkeys, advanced
   (`settings.rs`), stored in eframe storage.
 
 Around the screens sit the rail (`shell.rs`: wordmark, Matrix | Devices toggle,

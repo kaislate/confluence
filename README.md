@@ -37,6 +37,8 @@ Status: Milestone 0 in progress. Done so far:
 
 Click a slot's header to see its clock health. The **Devices** screen fills and switches devices, **Flow** draws the whole signal path as currents (a route is as wide as its gain and level, and light moves along it only while signal passes) and lists problems, and **Tools** opens the soundboard, actions and scripts. Ctrl+1 to Ctrl+5 switch screens. **Settings > Engine** sets the internal clock's sample rate and buffer; they apply when the engine restarts. If no engine is running, **Start engine** starts the one next to the window's executable. Closing the window never stops the audio.
 
+A tray icon shows the window, recalls scenes and quits. **Settings > Tray and hotkeys** can make closing the window hide it there instead (off by default), and binds global hotkeys, which work in every program: show or hide the window, recall a scene, next or previous setlist part, play a soundboard pad, mute the selected route. It says so when another program already has the keys.
+
 `--skin <folder>` loads a skin: a `skin.toml` (colours, slot colours, sizes) plus PNG images for the background, panels, cells and slot bands. Anything a skin leaves out uses the built-in look, and problems show as warnings rather than errors.
 
 ## Devices

@@ -60,6 +60,35 @@ fn the_desk_in_pictures() {
         // so the collected errors are drained, never asserted.
         let _errors = h.take_snapshot_results().into_inner();
     }
+    // Global hotkeys: one held, one that another program has, one whose scene is gone.
+    {
+        use confluence_app::hotkeys::{Action, Binding, Bound, Chord};
+        use confluence_app::tray::{Event, Link};
+        let hotkey = |keys: &str, action| Binding { chord: Chord::parse(keys).unwrap(), action };
+        let hotkeys = vec![
+            hotkey("Ctrl+Alt+M", Action::ToggleWindow),
+            hotkey("Ctrl+Alt+PageDown", Action::NextPart),
+            hotkey("F9", Action::Scene("Verse".into())),
+            hotkey("Ctrl+Alt+F9", Action::Scene("Encore".into())),
+        ];
+        let bound = hotkeys.iter().map(|b| (b.chord, Bound::Ours)).chain([(hotkeys[2].chord, Bound::Taken)]).collect();
+        let mut app = app_for(&d);
+        app.set_prefs(confluence_app::prefs::ViewPrefs { close_to_tray: true, hotkeys, ..Default::default() });
+        let (link, windows) = Link::detached();
+        app.set_tray(link);
+        windows.send(Event::Icon(true)).unwrap();
+        windows.send(Event::Bound(bound)).unwrap();
+        let mut h = harness_sized(app, 1200.0, 800.0);
+        pump_until(&mut h, "Live", std::time::Duration::from_secs(15), |h| h.query_by_label("Live").is_some());
+        h.get_by_label("Settings").click();
+        settle(&mut h);
+        h.get_by_label("Add a hotkey").scroll_to_me();
+        for _ in 0..30 {
+            h.step();
+        }
+        h.snapshot("settings-hotkeys");
+        let _errors = h.take_snapshot_results().into_inner();
+    }
     // The window as it first opens, with the soundboard up.
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("horn.wav");

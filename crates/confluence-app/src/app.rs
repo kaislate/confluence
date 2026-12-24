@@ -291,6 +291,21 @@ pub struct ConfluenceApp {
     clip: Option<crate::zone::Clip>,
     /// The command palette, while open.
     palette: Option<crate::palette::Palette>,
+    /// The tray icon and global hotkeys (`None` in tests, or before main
+    /// starts them), and whether the icon is up.
+    tray: Option<crate::tray::Link>,
+    tray_icon: Option<bool>,
+    /// The window is in the tray.
+    hidden: bool,
+    /// It was in the tray for this whole frame: nothing is drawn.
+    asleep: bool,
+    /// Quit was chosen: closing closes.
+    quitting: bool,
+    hotkeys: crate::hotkeys::Editor,
+    /// What Windows said to each hotkey.
+    bound: HashMap<crate::hotkeys::Chord, crate::hotkeys::Bound>,
+    /// Where in the setlist a hotkey last stepped to, and when.
+    place: Option<(usize, Instant)>,
 }
 
 /// The engine owns plugin editor windows; Windows lets a background process
@@ -384,6 +399,14 @@ impl ConfluenceApp {
             matrix_area: Vec2::new(800.0, 600.0),
             clip: None,
             palette: None,
+            tray: None,
+            tray_icon: None,
+            hidden: false,
+            asleep: false,
+            quitting: false,
+            hotkeys: crate::hotkeys::Editor::default(),
+            bound: HashMap::new(),
+            place: None,
         }
     }
 
@@ -618,31 +641,116 @@ impl ConfluenceApp {
         matches!(self.view.conn, ConnState::Live)
     }
 
-    pub fn draw(&mut self, ui: &mut egui::Ui) {
+    /// What happens whether or not the window is seen: it runs before every
+    /// frame, and alone while the window is minimized. Hotkeys and the tray
+    /// act here.
+    pub fn tick(&mut self, ctx: &egui::Context) {
         let now = Instant::now();
-        let ctx = ui.ctx().clone();
-        if let Ok(mut r) = self.repaint.lock() {
-            if r.is_none() {
-                // First frame: load the skin (textures need the context) and style egui.
-                if let Some(dir) = self.skin_dir.clone() {
-                    let (look, warnings) = Look::load(&ctx, &dir);
-                    self.cell = look.skin.cell;
-                    self.look = look;
-                    for w in warnings {
-                        self.notes.error(w, now);
+        let window = ctx.input(|i| i.viewport().clone());
+        let was_hidden = self.hidden;
+        let away = was_hidden || window.visible() == Some(false);
+        if away {
+            // Nothing is on screen: no meter or graph may wake us.
+            self.meters_live.store(false, Ordering::Relaxed);
+            self.graphs_live.store(false, Ordering::Relaxed);
+            self.hotkeys.cancel(); // or they would stay released
+            self.housekeeping(ctx, now);
+        }
+        for e in self.tray.as_ref().map(|t| t.events()).unwrap_or_default() {
+            use crate::hotkeys::Action;
+            use crate::tray::Event;
+            match e {
+                Event::Show => self.show_window(ctx),
+                Event::Do(Action::ToggleWindow) if away || window.focused == Some(false) => self.show_window(ctx),
+                Event::Do(Action::ToggleWindow) => self.hide_window(ctx),
+                Event::Do(a) => self.act(&a, now),
+                Event::Quit => {
+                    self.quitting = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Event::Icon(up) => {
+                    self.tray_icon = Some(up);
+                    if !up && self.hidden {
+                        self.show_window(ctx); // nothing else would bring it back
                     }
                 }
-                self.look.apply(&ctx);
-                crate::gear::install_fonts(&ctx);
-                ctx.options_mut(|o| o.input_options.max_click_dist = CLICK_DIST);
-                *r = Some(ctx.clone());
+                Event::Bound(b) => self.bound = b,
             }
         }
-        if self.skin_dir.is_none() && self.styled_for != Some(self.finish) {
-            crate::gear::apply_visuals(&ctx, &self.skin());
-            self.styled_for = Some(self.finish);
+        let to_tray = self.prefs.close_to_tray && self.tray_icon == Some(true) && !self.quitting;
+        if window.close_requested() && to_tray {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.hide_window(ctx);
         }
-        self.motion.begin_frame(&ctx);
+        self.asleep = was_hidden && self.hidden;
+        self.tell_tray();
+    }
+
+    fn show_window(&mut self, ctx: &egui::Context) {
+        self.hidden = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        if ctx.input(|i| i.viewport().minimized) == Some(true) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
+    }
+
+    /// Into the tray, or to the taskbar while there is no icon to come back by.
+    fn hide_window(&mut self, ctx: &egui::Context) {
+        if self.tray_icon == Some(true) {
+            self.hidden = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+    }
+
+    /// Does what a hotkey or the tray asks of the engine.
+    fn act(&mut self, action: &crate::hotkeys::Action, now: Instant) {
+        let state = self.view.state.as_ref();
+        let edit = match state.filter(|_| self.live()) {
+            Some(s) => action.edit(s, &mut self.place, now),
+            None => Err("The engine is not running".into()),
+        };
+        let title = action.title(state);
+        match edit {
+            Ok(e) => self.send(e),
+            Err(why) => self.notes.error(format!("{title}: {why}"), now),
+        }
+    }
+
+    fn tell_tray(&mut self) {
+        let live = self.live();
+        let Some(tray) = &mut self.tray else { return };
+        let state = self.view.state.as_ref().filter(|_| live);
+        let scene =
+            |s: &confluence_api::State, name: &str| (name.to_string(), s.current_scene.as_deref() == Some(name));
+        tray.want(crate::tray::Wanted {
+            scenes: state.map(|s| s.scenes.iter().map(|x| scene(s, &x.name)).collect()).unwrap_or_default(),
+            live: state.is_some(),
+            // A held chord would never reach the pane that is waiting for keys.
+            bindings: if self.hotkeys.listening() { Vec::new() } else { self.prefs.hotkeys.clone() },
+        });
+    }
+
+    /// The tray icon and hotkeys, once there is a window.
+    pub fn set_tray(&mut self, tray: crate::tray::Link) {
+        self.tray = Some(tray);
+    }
+
+    /// What the tray was last asked to show and hold (for tests).
+    pub fn tray_wanted(&self) -> Option<&crate::tray::Wanted> {
+        self.tray.as_ref()?.wanted()
+    }
+
+    /// The window is in the tray.
+    pub fn hidden(&self) -> bool {
+        self.hidden
+    }
+
+    /// The engine's news, the outcome of edits, and restarts.
+    fn housekeeping(&mut self, ctx: &egui::Context, now: Instant) {
         self.view = self.store.view();
         for o in self.worker.outcomes() {
             self.on_outcome(o, now);
@@ -689,6 +797,38 @@ impl ConfluenceApp {
                 self.selection = Selection::None;
             }
         }
+    }
+
+    pub fn draw(&mut self, ui: &mut egui::Ui) {
+        if self.asleep {
+            return;
+        }
+        let now = Instant::now();
+        let ctx = ui.ctx().clone();
+        if let Ok(mut r) = self.repaint.lock() {
+            if r.is_none() {
+                // First frame: load the skin (textures need the context) and style egui.
+                if let Some(dir) = self.skin_dir.clone() {
+                    let (look, warnings) = Look::load(&ctx, &dir);
+                    self.cell = look.skin.cell;
+                    self.look = look;
+                    for w in warnings {
+                        self.notes.error(w, now);
+                    }
+                }
+                self.look.apply(&ctx);
+                crate::gear::install_fonts(&ctx);
+                ctx.options_mut(|o| o.input_options.max_click_dist = CLICK_DIST);
+                *r = Some(ctx.clone());
+            }
+        }
+        if self.skin_dir.is_none() && self.styled_for != Some(self.finish) {
+            crate::gear::apply_visuals(&ctx, &self.skin());
+            self.styled_for = Some(self.finish);
+        }
+        self.motion.begin_frame(&ctx);
+        self.housekeeping(&ctx, now);
+        let view = self.view.clone();
         self.notes.prune(now);
         self.shortcuts(ui);
 
@@ -709,6 +849,9 @@ impl ConfluenceApp {
             // picker (and stops its running-app reader).
             self.screen_state.picker = None;
             self.screen_state.apps = None;
+        }
+        if self.screen != Screen::Settings {
+            self.hotkeys.cancel();
         }
         // A name being typed on the matrix is dropped once the grid is not
         // drawn: its box would come back without focus, on a slot id that an
@@ -758,6 +901,9 @@ impl ConfluenceApp {
     /// the matrix.
     fn shortcuts(&mut self, ui: &egui::Ui) {
         // Ctrl+K opens the palette from anywhere, a text field included.
+        if self.hotkeys.listening() {
+            return; // the Settings pane waits for keys
+        }
         if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::K)) {
             self.palette = if self.palette.is_some() { None } else { Some(crate::palette::Palette::new()) };
         }
@@ -1123,9 +1269,27 @@ impl ConfluenceApp {
         }
         let engine = (known && self.live()).then_some(&self.engine_settings);
         let master = self.view.status.as_ref().map(|s| s.master.clone()).unwrap_or_default();
-        let (prefs, motion) = (&mut self.prefs, &mut self.motion);
+        let (prefs, motion, hotkeys) = (&mut self.prefs, &mut self.motion, &mut self.hotkeys);
+        let around = crate::hotkeys::Around {
+            state: self.view.state.as_ref(),
+            selection: self.selection,
+            bound: &self.bound,
+            icon: self.tray_icon,
+        };
         let edits = egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
-            crate::settings::screen(ui, &skin, &mut finish, &mut reduce, prefs, motion, tail, engine, &master)
+            crate::settings::screen(
+                ui,
+                &skin,
+                &mut finish,
+                &mut reduce,
+                prefs,
+                motion,
+                tail,
+                engine,
+                &master,
+                hotkeys,
+                &around,
+            )
         });
         for e in edits.inner {
             self.send(e);
@@ -1711,6 +1875,15 @@ impl ConfluenceApp {
 }
 
 impl eframe::App for ConfluenceApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.tick(ctx);
+    }
+
+    /// The icon and the hotkeys go with the window, not when Windows notices.
+    fn on_exit(&mut self) {
+        self.tray = None;
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.draw(ui);
     }
