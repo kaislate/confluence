@@ -3148,8 +3148,7 @@ b", "", 0
 
     #[test]
     fn chain_commands_are_appended_in_order_and_round_trip() {
-        let last =
-            postcard::to_allocvec(&Command::SetEngineSettings { settings: EngineSettings::default() }).unwrap()[0];
+        let last = postcard::to_allocvec(&Command::SetRecallSafe { safe: Default::default() }).unwrap()[0];
         let bus = BusRef::IdFx(3, 1);
         let builtin = EffectSource::Builtin { name: "equalizer".into() };
         // Each with whether it is part of the saved state.
@@ -3186,7 +3185,7 @@ b", "", 0
     #[test]
     fn chain_replies_changes_and_the_capability_are_appended() {
         let settings = EngineSettings::default();
-        let last = postcard::to_allocvec(&Command::SetRecallSafe { safe: Default::default() }).unwrap()[0];
+        let last = postcard::to_allocvec(&Response::EngineSettings { saved: settings, running: settings }).unwrap()[0];
         let replies = [
             Response::EffectAdded { key: 3, version: 9 },
             Response::EffectPresets(vec![EffectPresetInfo {
