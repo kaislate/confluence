@@ -457,6 +457,10 @@ mod app {
     const PUBLISH_TICKS: u64 = 10;
     /// App captures are checked every 2 s.
     const FOLLOW_APPS_TICKS: u64 = 200;
+    /// How often Windows is asked whether a missing device is there again.
+    const LOOK_FOR_RETURNED: Duration = Duration::from_secs(3);
+    /// One that came back but could not be opened is tried again after this.
+    const RETRY_RETURNED: Duration = Duration::from_secs(30);
     /// The control loop's tick.
     const TICK: Duration = Duration::from_millis(10);
     /// Between meter frames: about 60 a second.
@@ -1302,9 +1306,26 @@ mod app {
         // opening a device can take seconds, and the loop must keep ticking.
         let (recover_tx, recover_rx) = std::sync::mpsc::channel::<confluence_api::PosId>();
         {
-            let handler = handler.clone();
+            let (handler, state) = (handler.clone(), state.clone());
             std::thread::Builder::new().name("confluence-recover".into()).spawn(move || {
-                while let Ok(pos) = recover_rx.recv() {
+                use std::sync::mpsc::RecvTimeoutError;
+                // When a device that came back was last tried.
+                let mut tried: std::collections::HashMap<confluence_api::PosId, Instant> = Default::default();
+                loop {
+                    let pos = match recover_rx.recv_timeout(LOOK_FOR_RETURNED) {
+                        Ok(pos) => pos,
+                        Err(RecvTimeoutError::Disconnected) => break,
+                        Err(RecvTimeoutError::Timeout) => {
+                            // A Windows device that was unplugged and is there again.
+                            tried.retain(|_, at| at.elapsed() < RETRY_RETURNED);
+                            let missing = lock(&state).devices.missing_endpoints();
+                            let Some(m) = missing.iter().find(|m| !tried.contains_key(&m.pos) && m.is_back()) else {
+                                continue;
+                            };
+                            tried.insert(m.pos, Instant::now());
+                            m.pos
+                        }
+                    };
                     if let Response::Error(e) = handler.handle(&Command::SetEnabled { pos, on: false }) {
                         eprintln!("confluence-engine: warning: {} could not be closed for a reset: {e}", pos.label());
                         continue;
