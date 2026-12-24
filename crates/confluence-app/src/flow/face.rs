@@ -841,7 +841,7 @@ impl Stage<'_> {
             }
             // Its value while the hand is on it, its name else.
             let on = knob.hovered() || knob.dragged() || knob.has_focus();
-            let (text, a) = if on { (p.text.as_str(), 1.0) } else { (label.as_str(), 0.78) };
+            let (text, a) = if on { (p.text.as_str(), 1.0) } else { (short(label), 0.78) };
             pen.text(at(300.0 + 48.0 * k as f32, 89.0), Align2::CENTER_CENTER, text, 9.2, on, pen.s.text(ink, a), 48.0);
         }
         if h.bypassed || carried {
@@ -954,6 +954,26 @@ fn lone(row: &super::panel::Row, j: Jack) -> bool {
 /// A part of a module's panel, on screen.
 pub fn place(r: Rect, part: Rect, z: f32) -> Rect {
     Rect::from_min_size(r.min + part.min.to_vec2() * z, part.size() * z)
+}
+
+/// A knob's name as short as consoles print it: the space under one is narrow.
+fn short(label: &str) -> &str {
+    match label {
+        "Feedback" => "Fdbk",
+        "Threshold" => "Thresh",
+        "Hysteresis" => "Hyst",
+        "Resonance" => "Reso",
+        "Reference" => "Ref",
+        "Presence" => "Pres",
+        "Hologram" => "Holo",
+        "Damping" => "Damp",
+        "Density" => "Dens",
+        "Ceiling" => "Ceil",
+        "Release" => "Rel",
+        "Sustain" => "Sust",
+        "Frequency" => "Freq",
+        other => other,
+    }
 }
 
 /// The three knobs worth having on a tile: the large ones first.
