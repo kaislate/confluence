@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    BusChain, Change, LoadedPlugin, MidiMonitorEntry, PointState, ScriptletInfo, SlotState, State,
+    BusChain, BusControls, Change, LoadedPlugin, MidiMonitorEntry, PointState, ScriptletInfo, SlotState, State,
     MIDI_MONITOR_CAPACITY,
 };
 
@@ -135,6 +135,24 @@ pub fn diff(old: &State, new: &State) -> Vec<Change> {
     for bus in old_chains.keys().filter(|b| !new.bus_chains.iter().any(|c| c.bus == **b)) {
         out.push(Change::BusChainRemoved { bus: *bus });
     }
+    let old_controls: BTreeMap<u32, &BusControls> = old.bus_controls.iter().map(|c| (c.bus, c)).collect();
+    for c in &new.bus_controls {
+        match old_controls.get(&c.bus) {
+            Some(o) if *o == c => {}
+            Some(o) if only_macro_values_differ(o, c) => {
+                for (i, (_, m)) in o.macros.iter().zip(&c.macros).enumerate().filter(|(_, (a, b))| a != b) {
+                    out.push(Change::MacroMoved { bus: c.bus, index: i as u8, value: m.value });
+                }
+            }
+            _ => out.push(Change::BusControlsSet(c.clone())),
+        }
+    }
+    for bus in old_controls.keys().filter(|b| !new.bus_controls.iter().any(|c| c.bus == **b)) {
+        out.push(Change::BusControlsRemoved { bus: *bus });
+    }
+    if old.control_bindings != new.control_bindings || old.control_learning != new.control_learning {
+        out.push(Change::ControlBindingsChanged(new.control_bindings.clone(), new.control_learning));
+    }
     out
 }
 
@@ -195,6 +213,13 @@ fn only_chain_values_differ(a: &BusChain, b: &BusChain) -> bool {
             .iter()
             .zip(&b.effects)
             .all(|(x, y)| x.key == y.key && x.bypassed == y.bypassed && only_values_differ(&x.plugin, &y.plugin))
+}
+
+/// Same modulators and macros; only how far macros are turned differs.
+fn only_macro_values_differ(a: &BusControls, b: &BusControls) -> bool {
+    a.modulators == b.modulators
+        && a.macros.len() == b.macros.len()
+        && a.macros.iter().zip(&b.macros).all(|(x, y)| x.name == y.name && x.links == y.links)
 }
 
 impl State {
@@ -292,6 +317,21 @@ impl State {
                         q.text = text.clone();
                     }
                 }
+                Change::BusControlsSet(c) => match self.bus_controls.binary_search_by_key(&c.bus, |x| x.bus) {
+                    Ok(i) => self.bus_controls[i] = c.clone(),
+                    Err(i) => self.bus_controls.insert(i, c.clone()),
+                },
+                Change::BusControlsRemoved { bus } => self.bus_controls.retain(|c| c.bus != *bus),
+                Change::MacroMoved { bus, index, value } => {
+                    let c = self.bus_controls.iter_mut().find(|c| c.bus == *bus);
+                    if let Some(m) = c.and_then(|c| c.macros.get_mut(*index as usize)) {
+                        m.value = *value;
+                    }
+                }
+                Change::ControlBindingsChanged(bindings, learning) => {
+                    self.control_bindings = bindings.clone();
+                    self.control_learning = *learning;
+                }
             }
         }
     }
@@ -376,6 +416,9 @@ mod tests {
             undo: Default::default(),
             redo: Default::default(),
             bus_chains: Vec::new(),
+            bus_controls: Vec::new(),
+            control_bindings: Vec::new(),
+            control_learning: None,
         }
     }
 
@@ -639,6 +682,7 @@ mod tests {
             a.soundboard.clone(),
             (a.scene_routes.clone(), a.recall_safe.clone(), a.undo.clone(), a.redo.clone()),
             a.bus_chains.clone(),
+            (a.bus_controls.clone(), a.control_bindings.clone(), a.control_learning),
         ))
         .unwrap();
         assert!(ea.ends_with(&tail), "the appended fields are the last bytes");
@@ -717,6 +761,50 @@ mod tests {
         let mut gone = bypassed.clone();
         gone.bus_chains.clear();
         check(&bypassed, &gone, vec![Change::BusChainRemoved { bus: 1 }]);
+    }
+
+    #[test]
+    fn macros_are_sent_whole_when_they_change_and_by_value_when_only_values_do() {
+        let a = state(vec![slot(1, true)], vec![]);
+        let mut b = a.clone();
+        b.bus_controls = vec![BusControls::new(1)];
+        b.bus_controls[0].macros[0].name = Some("Air".into());
+        let check = |a: &State, b: &State, want: Vec<Change>| {
+            let changes = diff(a, b);
+            assert_eq!(changes, want);
+            let mut applied = a.clone();
+            applied.apply(&changes);
+            assert_eq!(&applied, b);
+        };
+        check(&a, &b, vec![Change::BusControlsSet(b.bus_controls[0].clone())]);
+        let mut moved = b.clone();
+        moved.bus_controls[0].macros[0].value = 0.25;
+        moved.bus_controls[0].macros[7].value = 1.0;
+        let to = |index, value| Change::MacroMoved { bus: 1, index, value };
+        check(&b, &moved, vec![to(0, 0.25), to(7, 1.0)]);
+        check(&moved, &a, vec![Change::BusControlsRemoved { bus: 1 }]);
+        let target = crate::ControlTarget::Bypass { effect: crate::BusRef::IdFx(1, 0) };
+        let control = crate::MidiControl { device: "Pad".into(), channel: 1, cc: 7 };
+        let mut bound = a.clone();
+        bound.control_bindings = vec![crate::ControlBinding { control, target }];
+        bound.control_learning = Some(target);
+        check(&a, &bound, vec![Change::ControlBindingsChanged(bound.control_bindings.clone(), Some(target))]);
+    }
+
+    #[test]
+    fn a_snapshot_for_an_older_client_leaves_out_what_it_does_not_know() {
+        let mut s = state(vec![slot(1, true)], vec![]);
+        s.bus_chains = vec![BusChain { bus: 1, latency: 0, effects: Vec::new() }];
+        s.bus_controls = vec![BusControls::new(1)];
+        s.control_learning = Some(crate::ControlTarget::Macro { bus: crate::BusRef::Id(1), index: 0 });
+        let sent = |version| match crate::shape(crate::Response::Snapshot(s.clone()), version) {
+            crate::Response::Snapshot(s) => s,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(sent(32), s);
+        let v31 = sent(31);
+        assert_eq!((v31.bus_chains.len(), v31.bus_controls.len(), v31.control_learning), (1, 0, None));
+        assert!(sent(30).bus_chains.is_empty());
     }
 
     #[test]
