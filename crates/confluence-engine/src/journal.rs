@@ -26,8 +26,9 @@ fn record(id: u32, cmd: &Command) -> Envelope<Command> {
 /// Drops every `SetParam` that a later `SetParam` for the same bus and
 /// parameter overrides, before replay: a long drag leaves hundreds of records,
 /// and replayed values queue for the plugin's audio side, which does not run
-/// yet. Edits are not moved across a (re)load or a state load of their bus, nor
-/// across buses being added or removed.
+/// yet. Edits are not moved across a change of their bus's chain or a state load
+/// on it (the same reference can mean another effect before it), nor across
+/// buses being added or removed.
 pub fn collapse_params(cmds: Vec<Command>) -> Vec<Command> {
     use std::collections::HashSet;
     let mut seen: HashSet<(confluence_api::BusRef, u32)> = HashSet::new();
@@ -39,8 +40,11 @@ pub fn collapse_params(cmds: Vec<Command>) -> Vec<Command> {
             Command::LoadPlugin { bus, .. }
             | Command::LoadBuiltin { bus, .. }
             | Command::UnloadPlugin { bus }
-            | Command::SetPluginState { bus, .. } => {
-                seen.retain(|(b, _)| b != bus);
+            | Command::SetPluginState { bus, .. }
+            | Command::InsertEffect { bus, .. }
+            | Command::MoveEffect { bus, .. }
+            | Command::ClearChain { bus } => {
+                seen.retain(|(b, _)| b.bus() != bus.bus());
             }
             Command::AddBus { .. } | Command::RemoveSlot { .. } => seen.clear(),
             _ => {}
@@ -219,6 +223,23 @@ mod tests {
     }
 
     /// Hundreds of edits of one pad replay as one load: the last state wins.
+    #[test]
+    fn parameter_edits_are_not_collapsed_across_a_change_of_their_chain() {
+        use confluence_api::BusRef;
+        let set = |bus, value| Command::SetParam { bus, param: 1, value };
+        let (first, other) = (BusRef::At(8), BusRef::AtFx(8, 1));
+        let cmds = vec![
+            set(first, 1.0),
+            set(other, 2.0),
+            set(first, 3.0),
+            Command::MoveEffect { bus: other, position: 0 },
+            // Now the plain reference means the other effect.
+            set(first, 4.0),
+            set(BusRef::At(10), 5.0),
+        ];
+        assert_eq!(collapse_params(cmds.clone()), cmds[1..], "only an edit nothing happened after goes");
+    }
+
     #[test]
     fn runs_of_soundboard_edits_collapse_to_their_last_state() {
         use confluence_api::{DuckSettings, SoundPad};

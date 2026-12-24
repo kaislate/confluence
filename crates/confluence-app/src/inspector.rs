@@ -2,8 +2,8 @@
 //! or a summary when nothing is selected.
 
 use confluence_api::{
-    ClockRole, MidiBinding, MidiControl, PluginStatus, PointState, ScaleCurve, SlotState, State, WidgetGroup,
-    WidgetKind, WidgetMember,
+    BusRef, ChainEffect, ClockRole, Command, MidiBinding, MidiControl, PluginStatus, PointState, ScaleCurve, SlotState,
+    State, WidgetGroup, WidgetKind, WidgetMember,
 };
 use std::collections::VecDeque;
 
@@ -77,7 +77,13 @@ pub fn routes_of(state: &State, slot: &SlotState) -> usize {
 pub fn header(state: &State, selection: &Selection, point: Option<&PointState>) -> (String, String) {
     match *selection {
         Selection::None => (
-            format!("{} DEVICES \u{b7} {} ROUTES", state.slots.len(), state.points.len()),
+            format!(
+                "{} DEVICE{} \u{b7} {} ROUTE{}",
+                state.slots.len(),
+                if state.slots.len() == 1 { "" } else { "S" },
+                state.points.len(),
+                if state.points.len() == 1 { "" } else { "S" }
+            ),
             "SELECT A CARD OR A CROSSPOINT".into(),
         ),
         Selection::Cell { input, output } => {
@@ -93,6 +99,8 @@ pub fn header(state: &State, selection: &Selection, point: Option<&PointState>) 
             };
             (label, state_line)
         }
+        // The app says it (see `zone::header`): it knows how the lines are ordered.
+        Selection::Zone { .. } => ("ZONE".into(), String::new()),
         Selection::Block { inputs, outputs } => {
             let label =
                 format!("{} > {}", range_label(&state.slots, true, inputs), range_label(&state.slots, false, outputs));
@@ -149,6 +157,7 @@ pub fn show(
         Selection::Cell { input, output } => point_panel(ui, state, input, output, point, &mut actions),
         Selection::Slot(id) => slot_panel(ui, look, view, history, state, id, plugin_ui, &mut actions),
         Selection::Block { inputs, outputs } => block_panel(ui, state, inputs, outputs, &mut actions),
+        Selection::Zone { .. } => {}
     });
     for e in crate::midi_monitor::show(ui, state, monitor, editable) {
         actions.push(Action::Edit(e));
@@ -685,6 +694,28 @@ fn open_in_rack(ui: &mut egui::Ui, bus: u32, actions: &mut Vec<Action>) {
     }
 }
 
+/// The effects of a chain, each with its switch. Their controls are in the Rack.
+fn effects(ui: &mut egui::Ui, bus: u32, chain: &[ChainEffect], error: Color32, actions: &mut Vec<Action>) {
+    for e in chain {
+        ui.horizontal(|ui| {
+            let mut on = !e.bypassed;
+            let r = ui.checkbox(&mut on, &e.plugin.info.name);
+            if r.changed() {
+                let bus = BusRef::IdFx(bus, e.key);
+                actions.push(Action::Edit(Edit::Fx(Command::SetEffectBypass { bus, bypass: !on })));
+            }
+            match &e.plugin.status {
+                PluginStatus::Running => {}
+                PluginStatus::Faulted => drop(ui.label(RichText::new("Stopped after an error").color(error))),
+                PluginStatus::Failed(why) => {
+                    ui.label(RichText::new("Missing").color(error)).on_hover_text(why);
+                }
+            }
+        });
+    }
+    open_in_rack(ui, bus, actions);
+}
+
 /// An insert bus: its channels, its plugin and the plugin's parameters.
 fn bus_panel(
     ui: &mut egui::Ui,
@@ -705,9 +736,16 @@ fn bus_panel(
             range_text(slot.first_input, slot.inputs)
         ),
     );
-    desk::section(ui, "Plugin");
     let bus = slot.id;
+    let chain = state.bus_chains.iter().find(|c| c.bus == bus).map_or(&[][..], |c| &c.effects);
+    if chain.len() > 1 {
+        desk::section(ui, "Effects");
+        effects(ui, bus, chain, error, actions);
+    } else {
+        desk::section(ui, "Plugin");
+    }
     match state.bus_plugins.iter().find(|p| p.bus == bus) {
+        _ if chain.len() > 1 => {}
         _ if plugin_ui.loading == Some(bus) => {
             ui.horizontal(|ui| {
                 ui.add(egui::Spinner::new());
@@ -873,6 +911,11 @@ mod tests {
             scriptlet_chain: Vec::new(),
             tail: Default::default(),
             soundboard: Default::default(),
+            scene_routes: Default::default(),
+            recall_safe: Default::default(),
+            undo: Default::default(),
+            redo: Default::default(),
+            bus_chains: Vec::new(),
         };
         assert_eq!(routes_of(&state, &a), 2, "0→2 (its input) and 1→1 (both)");
         assert_eq!(routes_of(&state, &b), 2, "0→2 (its output) and 3→3");
@@ -943,6 +986,11 @@ mod display_tests {
                 scriptlet_chain: Vec::new(),
                 tail: Default::default(),
                 soundboard: Default::default(),
+                scene_routes: Default::default(),
+                recall_safe: Default::default(),
+                undo: Default::default(),
+                redo: Default::default(),
+                bus_chains: Vec::new(),
             }),
             conn: ConnState::Live,
             status: None,
@@ -950,6 +998,7 @@ mod display_tests {
             last_event: None,
             snapshots: 1,
             meters: None,
+            effect_levels: Vec::new(),
             capabilities: Vec::new(),
         }
     }

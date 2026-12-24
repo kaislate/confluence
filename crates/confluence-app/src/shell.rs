@@ -345,6 +345,23 @@ pub fn segmented(ui: &mut egui::Ui, s: &GearSkin, screen: &mut Screen, tight: bo
     }
 }
 
+/// Undo and Redo, right to left at the end of the scene rail; each says what
+/// it would do. Returns `Some(true)` for undo, `Some(false)` for redo.
+pub fn history(ui: &mut egui::Ui, s: &GearSkin, undo: Option<&str>, redo: Option<&str>) -> Option<bool> {
+    let mut clicked = None;
+    for (word, what, keys, is_undo) in [("Redo", redo, "Ctrl+Y", false), ("Undo", undo, "Ctrl+Z", true)] {
+        let pill = ui.add_enabled_ui(what.is_some(), |ui| paint::pill(ui, word, s)).inner;
+        let pill = match what {
+            Some(what) => pill.on_hover_text(format!("{word} {what} ({keys})")),
+            None => pill.on_disabled_hover_text(format!("Nothing to {}", word.to_lowercase())),
+        };
+        if pill.clicked() && what.is_some() {
+            clicked = Some(is_undo);
+        }
+    }
+    clicked
+}
+
 /// The engine's status in a word, beside its light.
 fn status_word(ui: &mut egui::Ui, s: &GearSkin, badge: &str) {
     let text_w =

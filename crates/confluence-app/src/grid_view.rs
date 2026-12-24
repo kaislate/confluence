@@ -24,6 +24,7 @@ use crate::gear::skins::{self, GearSkin};
 use crate::matrix::{cell_edit, Band, CellInput, GridLayout, Selection, SEP};
 use crate::skin::Look;
 use crate::theme;
+use crate::zone::Zone;
 
 /// Width of the row headers and height of the column headers: channel
 /// names read across on the left and upward along the top.
@@ -52,11 +53,15 @@ pub struct GridActions {
     pub moves: Vec<(bool, String, usize)>,
     /// Fold (true) or unfold every band of one side: (inputs?, fold?).
     pub fold_all: Option<(bool, bool)>,
+    /// Something to do to the selected cell or zone.
+    pub zone_op: Option<crate::zone::Op>,
 }
 
 /// What the grid remembers between frames.
 #[derive(Default)]
 pub struct GridState {
+    /// Channels no scene recall touches (`None`: the engine has no such thing).
+    pub recall_safe: Option<confluence_api::RecallSafe>,
     /// The hovered cell (row, column).
     pub hover: Option<(usize, usize)>,
     /// Cells whose lift or pop is still moving.
@@ -75,6 +80,10 @@ pub struct GridState {
     pub strip_drop: Option<usize>,
     /// The name being typed for a device or channel.
     pub renaming: Option<Rename>,
+    /// The cell a zone is being dragged from.
+    pub zone_from: Option<(u32, u32)>,
+    /// Whether routes were copied, to offer Paste.
+    pub can_paste: bool,
 }
 
 /// A device or channel being renamed in place.
@@ -197,6 +206,14 @@ pub struct RouteFace {
 /// nothing), and faded when `dim` (its device is away, or the engine is).
 /// The mark ink is picked against the colour actually painted, so a badge
 /// stays readable on a dark, quiet route as on a bright one.
+/// How loud a route is, 0..1: its input's meter byte after its gain.
+pub fn route_level(byte: u8, p: &PointState) -> f32 {
+    if p.mute || byte == 0 {
+        return 0.0;
+    }
+    ((byte_db(byte) + p.gain_db + 60.0) / 60.0).clamp(0.0, 1.0)
+}
+
 pub fn route_face(colour: Color32, bed: Color32, gain_db: f32, mute: bool, dim: bool) -> RouteFace {
     let mut fill = theme::scale(colour, theme::gain_brightness(gain_db));
     if mute {
@@ -249,6 +266,12 @@ pub fn show(
     let selected_block = match *selection {
         Selection::Block { inputs, outputs } => Some((inputs, outputs)),
         _ => None,
+    };
+    // A zone's channels: its cells are outlined together, once.
+    let zone = matches!(selection, Selection::Zone { .. }).then(|| Zone::of(layout, selection)).flatten();
+    let in_zone = |p: (u32, u32)| zone.as_ref().is_some_and(|z| z.inputs.contains(&p.0) && z.outputs.contains(&p.1));
+    let input_level = |ch: u32| -> u8 {
+        meters.and_then(|m| m.inputs.get(ch.checked_sub(m.first_input)? as usize)).map_or(0, |lv| lv[0])
     };
     let selected_slot = match *selection {
         Selection::Slot(id) => Some(id),
@@ -304,9 +327,14 @@ pub fn show(
         // The selection's sight line: from its two names to its cell, in
         // the accent. It stays while the pointer is elsewhere.
         let chosen = crate::matrix::selection_cell(layout, selection);
-        if let Some((r, c)) = chosen {
+        if let Some((r, c)) = chosen.filter(|_| zone.is_none()) {
             let (x, y) = (origin.x + layout.cols.pos(c), origin.y + layout.rows.pos(r));
-            let tint = paint::alpha(skin.accent, SIGHT_ALPHA);
+            // It brightens with what the selected route carries.
+            let heard = layout
+                .point(r, c)
+                .and_then(|p| lookup(p).0.map(|pt| route_level(input_level(p.0), &pt)))
+                .unwrap_or(0.0);
+            let tint = paint::alpha(skin.accent, SIGHT_ALPHA * (1.0 + 1.5 * heard));
             bed.rect_filled(Rect::from_min_max(Pos2::new(grid.left(), y), Pos2::new(x + cell, y + cell)), 0.0, tint);
             bed.rect_filled(Rect::from_min_max(Pos2::new(x, grid.top()), Pos2::new(x + cell, y)), 0.0, tint);
         }
@@ -378,7 +406,9 @@ pub fn show(
                 if skinned {
                     look.paint_cell(ui.painter(), rect, cur.as_ref(), pending, selected == Some(p), dim);
                 } else {
-                    let face = Face { colour: row_colour, bed: skin.bed, ink, dim, scale, blink, pending };
+                    let level = cur.as_ref().map_or(0.0, |pt| route_level(input_level(p.0), pt));
+                    let face = Face { colour: row_colour, bed: skin.bed, ink, dim, scale, blink, pending, level };
+
                     cell_face(&bed, rect, cur.as_ref(), &face, &badge_font);
                     if is_selected {
                         paint::selection_ring(&bed, rect, skin, ink);
@@ -387,11 +417,36 @@ pub fn show(
                 let resp = resp.on_hover_ui(|ui| {
                     ui.label(tooltip(&label(), cur.as_ref()));
                 });
+                let pick = || {
+                    if fine {
+                        crate::matrix::stretched(selection, p)
+                    } else {
+                        Selection::Cell { input: p.0, output: p.1 }
+                    }
+                };
                 if !editable {
                     if resp.clicked() {
-                        actions.select = Some(Selection::Cell { input: p.0, output: p.1 });
+                        actions.select = Some(pick());
                     }
                     continue;
+                }
+                // A drag from an empty cell, or with Ctrl from any, draws a zone
+                // to the cell under the pointer.
+                if resp.drag_started() && (cur.is_none() || ctrl) {
+                    gs.zone_from = Some(p);
+                }
+                let zoning = gs.zone_from == Some(p);
+                if zoning {
+                    if let Some(at) = resp.interact_pointer_pos() {
+                        let at = cell_area.shrink(1.0).clamp(at) - origin;
+                        if let Some(to) = layout.cell_at(at.x, at.y).and_then(|(r, c)| layout.point(r, c)) {
+                            let from = Selection::Cell { input: p.0, output: p.1 };
+                            actions.select = Some(crate::matrix::stretched(&from, to));
+                        }
+                    }
+                    if resp.drag_stopped() || !resp.dragged() {
+                        gs.zone_from = None;
+                    }
                 }
                 let mut wheel = 0.0;
                 if resp.hovered() && cur.is_some() && !ctrl {
@@ -404,14 +459,29 @@ pub fn show(
                 let input = CellInput {
                     clicked: resp.clicked(),
                     double_clicked: resp.double_clicked(),
-                    drag_dy: if resp.dragged() { resp.drag_delta().y } else { 0.0 },
+                    drag_dy: if resp.dragged() && !zoning { resp.drag_delta().y } else { 0.0 },
                     wheel_notches: wheel,
                     fine,
                 };
                 if let Some(e) = cell_edit(p, cur.as_ref(), &input) {
                     actions.edits.push(e);
                 }
-                if resp.clicked() || resp.drag_started() {
+                if resp.clicked() {
+                    actions.select = Some(pick());
+                } else if resp.drag_started() {
+                    actions.select = Some(Selection::Cell { input: p.0, output: p.1 });
+                }
+                if in_zone(p) {
+                    resp.context_menu(|ui| {
+                        let any = zone.as_ref().is_some_and(|z| {
+                            z.inputs.iter().any(|i| z.outputs.iter().any(|o| routes.contains(&(*i, *o))))
+                        });
+                        actions.zone_op = crate::zone::menu(ui, gs.can_paste, any).or(actions.zone_op);
+                    });
+                    continue;
+                }
+                // A menu on a cell is about that cell: it is selected first.
+                if resp.secondary_clicked() {
                     actions.select = Some(Selection::Cell { input: p.0, output: p.1 });
                 }
                 resp.context_menu(|ui| {
@@ -448,7 +518,29 @@ pub fn show(
                             }
                         }
                     }
+                    ui.separator();
+                    for (on, text, keys, op) in [
+                        (cur.is_some(), "Copy", "Ctrl+C", crate::zone::Op::Copy),
+                        (gs.can_paste, "Paste", "Ctrl+V", crate::zone::Op::Paste),
+                    ] {
+                        if ui.add_enabled(on, egui::Button::new(text).shortcut_text(keys)).clicked() {
+                            actions.zone_op = Some(op);
+                            ui.close();
+                        }
+                    }
                 });
+            }
+        }
+        // The zone's outline, over its cells.
+        if let Selection::Zone { from, to } = *selection {
+            if let (Some((r0, c0)), Some((r1, c1))) = (layout.cell_of(from.0, from.1), layout.cell_of(to.0, to.1)) {
+                let corner = |r: usize, c: usize| {
+                    let (x, y) = layout.cell_pos(r, c);
+                    Rect::from_min_size(origin + Vec2::new(x, y), Vec2::splat(cell))
+                };
+                let r = corner(r0, c0).union(corner(r1, c1));
+                bed.rect_filled(r, egui::CornerRadius::same(5), paint::alpha(skin.accent, 0.12));
+                paint::selection_ring(&bed, r, skin, ink);
             }
         }
         if layout.rows.len > 0 && layout.cols.len > 0 && routes.is_empty() && !layout_has_routes(layout, lookup) {
@@ -558,6 +650,7 @@ pub fn show(
                             gs,
                             skin,
                             meters,
+                            &mut actions,
                         );
                         channel_text(band, k, if band.bus { "send" } else { "out" })
                     };
@@ -653,6 +746,7 @@ pub fn show(
                             gs,
                             skin,
                             meters,
+                            &mut actions,
                         );
                         channel_text(band, k, if band.bus { "return" } else { "in" })
                     };
@@ -971,6 +1065,7 @@ fn channel_label(
     gs: &mut GridState,
     skin: &GearSkin,
     meters: Option<&MeterFrame>,
+    actions: &mut GridActions,
 ) {
     if !hit.is_positive() {
         return;
@@ -1020,15 +1115,30 @@ fn channel_label(
             }
         }
     }
+    let safe = gs
+        .recall_safe
+        .as_ref()
+        .is_some_and(|s| if input { &s.inputs } else { &s.outputs }.contains(&(band.first_channel + k)));
+    if safe {
+        // At the outer end of the name: left of a row's, above a column's.
+        let at = if input {
+            Pos2::new(hit.left() + 7.0, hit.center().y)
+        } else {
+            Pos2::new(hit.center().x, hit.top() + 7.0)
+        };
+        padlock(ui.painter(), at, skin.accent);
+    }
     if !editable {
         return;
     }
     let mut open = resp.double_clicked();
+    let channel = band.first_channel + k;
     resp.context_menu(|ui| {
         if ui.button("Rename\u{2026}").clicked() {
             open = true;
             ui.close();
         }
+        safe_item(ui, gs, input, channel..channel + 1, actions);
     });
     if open {
         let custom = band.channel_labels.get(k as usize).cloned().flatten();
@@ -1037,6 +1147,42 @@ fn channel_label(
         let channel = Some(confluence_api::ChannelRef { input, index: k });
         gs.renaming = Some(Rename::new(band.slot, band.key.clone(), channel, custom, hint, at));
     }
+}
+
+/// The menu item that keeps channels out of scene recalls (ticked when all of
+/// them are).
+fn safe_item(
+    ui: &mut egui::Ui,
+    gs: &GridState,
+    input: bool,
+    channels: std::ops::Range<u32>,
+    actions: &mut GridActions,
+) {
+    let Some(safe) = &gs.recall_safe else { return };
+    let list = if input { &safe.inputs } else { &safe.outputs };
+    let mut all = channels.clone().all(|c| list.contains(&c));
+    let hint = "Recalling a scene leaves these channels' routes as they are";
+    if ui.checkbox(&mut all, "Safe from scenes").on_hover_text(hint).changed() {
+        let mut safe = safe.clone();
+        let list = if input { &mut safe.inputs } else { &mut safe.outputs };
+        list.retain(|c| !channels.contains(c));
+        if all {
+            list.extend(channels);
+        }
+        list.sort_unstable();
+        actions.edits.push(Edit::SetRecallSafe { safe });
+        ui.close();
+    }
+}
+
+/// A padlock beside a channel no scene recall touches.
+fn padlock(p: &egui::Painter, at: Pos2, colour: Color32) {
+    p.circle_stroke(at + Vec2::new(0.0, -2.0), 2.4, Stroke::new(1.2, colour));
+    p.rect_filled(
+        Rect::from_center_size(at + Vec2::new(0.0, 1.8), Vec2::new(7.0, 5.0)),
+        egui::CornerRadius::same(1),
+        colour,
+    );
 }
 
 /// A band's strip: a click selects its slot, a drag moves the band, a
@@ -1091,6 +1237,9 @@ fn strip_interact(
         if ui.button(last).clicked() {
             actions.moves.push((input, band.key.clone(), usize::MAX));
             ui.close();
+        }
+        if editable {
+            safe_item(ui, gs, input, band.first_channel..band.first_channel + band.channels, actions);
         }
         ui.separator();
         if ui.button(format!("Fold all {side}")).clicked() {
@@ -1149,8 +1298,6 @@ fn band_name(band: &Band) -> String {
     }
 }
 
-/// A channel's margin text: its number and name ("3  Front L"), the custom
-/// name first, else the device's; "in 3" when it has neither.
 /// A meter byte as 0..1 for a presence bar: silence below -60 dB, full at 0.
 pub fn level_fraction(byte: u8) -> f32 {
     let db = byte_db(byte);
@@ -1160,6 +1307,8 @@ pub fn level_fraction(byte: u8) -> f32 {
     ((db + 60.0) / 60.0).clamp(0.0, 1.0)
 }
 
+/// A channel's margin text: its number and name ("3  Front L"), the custom
+/// name first, else the device's; "in 3" when it has neither.
 pub fn channel_text(band: &Band, k: u32, word: &str) -> String {
     let named = band
         .channel_labels
@@ -1201,6 +1350,8 @@ struct Face {
     scale: f32,
     blink: bool,
     pending: bool,
+    /// How loud its signal is, 0..1 (see `route_level`).
+    level: f32,
 }
 
 /// One crosspoint's face: a pin, or a raised square with its marks.
@@ -1227,10 +1378,42 @@ fn cell_face(p: &egui::Painter, rect: Rect, cur: Option<&PointState>, f: &Face, 
     } else {
         paint::raised(p, r, face.fill, radius);
     }
+    // The signal: the square fills from its foot with its own light, and
+    // glows once it is loud. Without signal nothing is drawn, so only what
+    // is heard ever moves.
+    let mut lit = None;
+    if f.level > 0.0 && !f.dim {
+        let light = paint::mix(face.fill, Color32::WHITE, 0.5);
+        let inner = r.shrink(1.0);
+        let top = inner.bottom() - inner.height() * f.level;
+        let loud = ((f.level - 0.6) / 0.4).clamp(0.0, 1.0);
+        if loud > 0.0 {
+            let halo =
+                egui::epaint::Shadow { offset: [0, 0], blur: 8, spread: 1, color: paint::alpha(light, 0.55 * loud) };
+            p.add(halo.as_shape(r, egui::CornerRadius::same(radius as u8)));
+            if !face.hollow {
+                paint::raised(p, r, face.fill, radius);
+            }
+        }
+        let column = Rect::from_min_max(Pos2::new(inner.left(), top), inner.max);
+        p.with_clip_rect(column.intersect(p.clip_rect())).rect_filled(
+            inner,
+            egui::CornerRadius::same((radius - 1.0) as u8),
+            if face.hollow { paint::alpha(light, 0.45) } else { light },
+        );
+        // The badge sits in the middle: its ink is for what is behind it there.
+        lit = (f.level >= 0.5 && !face.hollow).then_some(light);
+    }
     // A ring shows the bed through it: its marks take the bed's ink.
     let (mark, outline) = if face.hollow {
         let on_dark = skins::luminance(f.bed) < 0.3;
         (ink, if on_dark { Color32::from_black_alpha(160) } else { Color32::from_white_alpha(160) })
+    } else if let Some(light) = lit {
+        if skins::contrast(Color32::BLACK, light) >= skins::contrast(Color32::WHITE, light) {
+            (Color32::BLACK, Color32::from_white_alpha(160))
+        } else {
+            (Color32::WHITE, Color32::from_black_alpha(160))
+        }
     } else {
         (face.mark, face.outline)
     };
@@ -1278,6 +1461,17 @@ fn rotated(p: &egui::Painter, bottom: Pos2, text: &str, font: FontId, colour: Co
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_route_is_as_loud_as_its_input_after_its_gain() {
+        let p = |gain_db, mute| confluence_api::PointState { input: 0, output: 0, gain_db, mute, invert: false };
+        let level = |db, gain, mute| super::route_level(confluence_api::meter_byte(db), &p(gain, mute));
+        assert!((level(-30.0, 0.0, false) - 0.5).abs() < 0.01);
+        assert!((level(-30.0, -15.0, false) - 0.25).abs() < 0.01);
+        assert_eq!(level(0.0, 12.0, false), 1.0);
+        assert_eq!(level(0.0, 0.0, true), 0.0, "a muted route passes nothing");
+        assert_eq!(super::route_level(0, &p(12.0, false)), 0.0, "silence stays silent");
+    }
+
     #[test]
     fn a_meter_byte_reads_as_presence() {
         use super::level_fraction;

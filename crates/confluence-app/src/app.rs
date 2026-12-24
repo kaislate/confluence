@@ -26,6 +26,7 @@ use crate::notify::Notes;
 use crate::pending::Pending;
 use crate::shell;
 use crate::skin::Look;
+use crate::zone::Zone;
 
 /// eframe storage key for the inspector's open state.
 pub const INSPECTOR_KEY: &str = "inspector_open";
@@ -261,6 +262,8 @@ pub struct ConfluenceApp {
     picker: Option<crate::plugins::Picker>,
     /// Parameter values sent and not yet confirmed: (bus, param) → value.
     param_pending: HashMap<(u32, u32), f64>,
+    /// The same for the effects of a chain: by bus, key and parameter.
+    fx_pending: HashMap<(u32, u32, u32), f64>,
     /// A bus whose plugin is being loaded.
     plugin_loading: Option<u32>,
     scene_bar: crate::scenes::SceneBar,
@@ -288,6 +291,24 @@ pub struct ConfluenceApp {
     grid_state: grid_view::GridState,
     /// The cell area's size last frame, for Ctrl+0.
     matrix_area: Vec2,
+    /// The routes last copied.
+    clip: Option<crate::zone::Clip>,
+    /// The command palette, while open.
+    palette: Option<crate::palette::Palette>,
+}
+
+/// The bus an edit loads an effect into, while that may take a while.
+fn loads_into(edit: &Edit) -> Option<u32> {
+    let to = match edit {
+        Edit::LoadPlugin { bus, .. } | Edit::LoadBuiltin { bus, .. } => return Some(*bus),
+        Edit::Fx(Command::InsertEffect { bus, .. } | Command::LoadChainPreset { bus, .. }) => bus,
+        Edit::Fx(Command::CopyEffect { to, .. }) => to,
+        _ => return None,
+    };
+    match to.bus() {
+        confluence_api::BusRef::Id(id) => Some(id),
+        _ => None,
+    }
 }
 
 /// The engine owns plugin editor windows; Windows lets a background process
@@ -369,6 +390,7 @@ impl ConfluenceApp {
             engine_settings: crate::settings::EngineView::default(),
             picker: None,
             param_pending: HashMap::new(),
+            fx_pending: HashMap::new(),
             plugin_loading: None,
             scene_bar: crate::scenes::SceneBar::default(),
             actions_open: false,
@@ -387,6 +409,8 @@ impl ConfluenceApp {
             routes_seen: HashSet::new(),
             grid_state: grid_view::GridState::default(),
             matrix_area: Vec2::new(800.0, 600.0),
+            clip: None,
+            palette: None,
         }
     }
 
@@ -414,12 +438,131 @@ impl ConfluenceApp {
             Edit::SetParam { bus, param, value } => {
                 self.param_pending.insert((bus, param), value);
             }
-            Edit::LoadPlugin { bus, .. } | Edit::LoadBuiltin { bus, .. } => self.plugin_loading = Some(bus),
-            Edit::ShowEditor { .. } => allow_engine_to_the_front(),
+            Edit::SetFxParam { bus, key, param, value } => {
+                self.fx_pending.insert((bus, key, param), value);
+            }
+            Edit::ShowEditor { .. } | Edit::Fx(Command::ShowEditor { .. }) => allow_engine_to_the_front(),
             _ => {}
+        }
+        if let Some(bus) = loads_into(&edit) {
+            self.plugin_loading = Some(bus);
         }
         self.pending.sent(&edit);
         self.worker.send(edit);
+    }
+
+    /// Sends edits made together: one undo step where the engine has those.
+    fn send_together(&mut self, label: String, mut edits: Vec<Edit>) {
+        if edits.len() < 2 || !self.view.capabilities.contains(&Capability::History) {
+            for e in edits {
+                self.send(e);
+            }
+            return;
+        }
+        while !edits.is_empty() {
+            let rest = edits.split_off(edits.len().min(confluence_api::MAX_BATCH));
+            self.send(Edit::Batch { label: label.clone(), edits });
+            edits = rest;
+        }
+    }
+
+    fn layout(&self) -> Option<GridLayout> {
+        let state = self.view.state.as_ref()?;
+        Some(GridLayout::arranged(&state.slots, &state.positions, self.cell, &self.prefs.layout))
+    }
+
+    /// Every shown route by its crosspoint: the engine's, with what is pending.
+    fn shown_points(&self) -> impl Fn(u32, u32) -> Option<PointState> + '_ {
+        let by_point: HashMap<(u32, u32), &PointState> =
+            self.view.state.iter().flat_map(|s| &s.points).map(|p| ((p.input, p.output), p)).collect();
+        move |i, o| self.pending.effective((i, o), by_point.get(&(i, o)).copied())
+    }
+
+    /// Does `op` to the selected cell or zone.
+    fn zone_op(&mut self, ctx: &egui::Context, op: crate::zone::Op) {
+        use crate::zone::{apply, Op, Zone};
+        if !self.live() && op != Op::Copy {
+            return;
+        }
+        let Some(layout) = self.layout() else { return };
+        let Some(zone) = Zone::of(&layout, &self.selection) else { return };
+        if zone.cells() > confluence_api::MAX_BATCH {
+            self.notes.error("That zone is too big to change at once: select a smaller one".into(), Instant::now());
+            return;
+        }
+        let out = apply(op, &zone, &layout, self.clip.as_ref(), &self.shown_points());
+        if let Some(clip) = out.clip {
+            // Text on the clipboard too: Windows sends no Paste without it.
+            ctx.copy_text(clip.text());
+            self.clip = Some(clip);
+            self.grid_state.can_paste = true;
+        }
+        if let Some(s) = out.select {
+            self.selection = s;
+        }
+        self.send_together(out.label, out.edits);
+    }
+
+    fn palette(&mut self, ctx: &egui::Context, view: &StoreView) {
+        use crate::palette::{Act, Tool};
+        let Some(p) = &mut self.palette else { return };
+        let has = |c: Capability| view.capabilities.contains(&c);
+        let mut tools = vec![Tool::Actions, Tool::Scripts];
+        if has(Capability::Soundboard) {
+            tools.insert(0, Tool::Soundboard);
+        }
+        if has(Capability::Scriptlets) {
+            tools.push(Tool::Scriptlets);
+        }
+        let live = matches!(view.conn, ConnState::Live);
+        // Without the engine only the window's own things can be done.
+        let state = view.state.as_ref().filter(|_| live);
+        // Only where an effect is added rather than put in another's place.
+        let rack = view.state.as_ref().filter(|_| has(Capability::EffectChains));
+        let rack = rack.and_then(|s| crate::rack_screen::shown_bus(self.rack_state.bus, &crate::rack_screen::buses(s)));
+        let skin = GearSkin::preset(self.finish);
+        let Some(done) = crate::palette::show(ctx, p, &skin, state, &tools, has(Capability::History), rack) else {
+            return;
+        };
+        self.palette = None;
+        ctx.memory_mut(|m| m.surrender_focus(Id::new("palette-query")));
+        match done {
+            None => {}
+            Some(Act::Go(s)) => self.screen = s,
+            Some(Act::Open(t)) => match t {
+                Tool::Soundboard => self.soundboard_open = true,
+                Tool::Actions => self.actions_open = true,
+                Tool::Scripts => self.scripts_open = true,
+                Tool::Scriptlets => self.scriptlets_open = true,
+            },
+            Some(Act::Inspector) => self.inspector_open = !self.inspector_open,
+            Some(Act::Fit) => {
+                self.screen = Screen::Matrix;
+                self.fit();
+            }
+            Some(Act::Send(e)) => self.send(e),
+            Some(Act::Routes { label, edits, select }) => {
+                self.selection = select;
+                self.send_together(label, edits);
+            }
+            Some(Act::AddEffect { bus, name }) => {
+                self.screen = Screen::Rack;
+                self.selection = Selection::Slot(bus);
+                let at = confluence_api::MAX_CHAIN;
+                self.send(crate::rack_screen::Pick::Builtin(name).insert(bus, at));
+            }
+            Some(Act::Select(s)) => {
+                self.selection = s;
+                self.inspector_open = true;
+            }
+        }
+    }
+
+    /// Zooms so the whole matrix shows.
+    fn fit(&mut self) {
+        if let Some(l) = self.layout() {
+            self.cell = fit_cell(self.matrix_area, (l.rows.len, l.rows.bands.len()), (l.cols.len, l.cols.bands.len()));
+        }
     }
 
     fn on_outcome(&mut self, outcome: Outcome, now: Instant) {
@@ -442,6 +585,11 @@ impl ConfluenceApp {
             Outcome::Reply { edit, response } => match edit {
                 Edit::Pairing(_) => self.pairing_state.reply(*response),
                 Edit::EngineSettings(_) => self.engine_settings.reply(*response),
+                Edit::Fx(_) => match *response {
+                    confluence_api::Response::EffectPresets(all) => self.rack_state.effect_presets = all,
+                    confluence_api::Response::ChainPresets(all) => self.rack_state.chain_presets = all,
+                    _ => {}
+                },
                 _ => {}
             },
         }
@@ -455,10 +603,13 @@ impl ConfluenceApp {
                 self.param_pending.remove(&(*bus, *param));
             }
         }
-        if let Edit::LoadPlugin { bus, .. } | Edit::LoadBuiltin { bus, .. } = edit {
-            if self.plugin_loading == Some(*bus) {
-                self.plugin_loading = None;
+        if let Edit::SetFxParam { bus, key, param, value } = edit {
+            if self.fx_pending.get(&(*bus, *key, *param)) == Some(value) {
+                self.fx_pending.remove(&(*bus, *key, *param));
             }
+        }
+        if loads_into(edit).is_some_and(|bus| self.plugin_loading == Some(bus)) {
+            self.plugin_loading = None;
         }
     }
 
@@ -471,6 +622,20 @@ impl ConfluenceApp {
             self.notes.info(format!("Added insert bus {name}"), now);
             if let Some(id) = ids.first() {
                 self.selection = Selection::Slot(*id);
+            }
+        }
+        if let Edit::Fx(c) = edit {
+            let said = match c {
+                Command::SaveEffectPreset { name, .. } => Some(format!("Saved preset {name}")),
+                Command::SaveChainPreset { name, .. } => Some(format!("Saved rack preset {name}")),
+                Command::DeleteEffectPreset { name, .. } | Command::DeleteChainPreset { name } => {
+                    Some(format!("Deleted preset {name}"))
+                }
+                _ => None,
+            };
+            if let Some(said) = said {
+                self.notes.info(said, now);
+                self.rack_state.presets_known = false;
             }
         }
         if let Edit::AddDevice { kind, name } = edit {
@@ -647,6 +812,7 @@ impl ConfluenceApp {
         }
         self.notifications(&ctx, &view, now);
         self.dialogs(&ctx, &view);
+        self.palette(&ctx, &view);
 
         if let Some(wait) = next_check(&view.conn, view.last_event, now) {
             ctx.request_repaint_after(wait);
@@ -660,6 +826,13 @@ impl ConfluenceApp {
     /// Ctrl+1 to Ctrl+6 switch screens in the order of their tabs; Ctrl+0 fits
     /// the matrix.
     fn shortcuts(&mut self, ui: &egui::Ui) {
+        // Ctrl+K opens the palette from anywhere, a text field included.
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::K)) {
+            self.palette = if self.palette.is_some() { None } else { Some(crate::palette::Palette::new()) };
+        }
+        if self.palette.is_some() {
+            return; // it has the keys
+        }
         if ui.ctx().memory(|m| m.focused().is_some()) {
             return;
         }
@@ -670,12 +843,25 @@ impl ConfluenceApp {
                 self.screen = screen;
             }
         }
-        if pressed(Key::Num0) {
+        let zero = pressed(Key::Num0);
+        // Ctrl+Z, and Ctrl+Y or Ctrl+Shift+Z.
+        let (undo, redo) = ui.input(|i| {
+            let (c, shift, z) = (i.modifiers.command, i.modifiers.shift, i.key_pressed(Key::Z));
+            (c && !shift && z, c && (i.key_pressed(Key::Y) || (shift && z)))
+        });
+        if self.live() && self.view.capabilities.contains(&Capability::History) {
+            // A held key repeats: only as many steps as there are.
             if let Some(state) = &self.view.state {
-                let l = GridLayout::arranged(&state.slots, &state.positions, self.cell, &self.prefs.layout);
-                self.cell =
-                    fit_cell(self.matrix_area, (l.rows.len, l.rows.bands.len()), (l.cols.len, l.cols.bands.len()));
+                let (undo, redo) = (undo && state.undo.is_some(), redo && state.redo.is_some());
+                if undo {
+                    self.send(Edit::Undo);
+                } else if redo {
+                    self.send(Edit::Redo);
+                }
             }
+        }
+        if zero {
+            self.fit();
         }
         // Pad shortcuts play their clips while the soundboard is open. egui
         // only sees keys the window has focus for, so they are not global.
@@ -703,6 +889,8 @@ impl ConfluenceApp {
         let editable = self.live();
         let skin = self.skin();
         let (bar, motion) = (&mut self.scene_bar, &mut self.motion);
+        let (history, scoped) =
+            (view.capabilities.contains(&Capability::History), view.capabilities.contains(&Capability::SceneRoutes));
         let edits = egui::Panel::bottom("scene-bar")
             .frame(egui::Frame::NONE)
             .exact_size(shell::SCENE_RAIL_H)
@@ -712,9 +900,22 @@ impl ConfluenceApp {
                 shell::rail_face(ui.painter(), r, &skin);
                 paint::seam(ui.painter(), Pos2::new(r.left(), r.top()), Pos2::new(r.right(), r.top()), &skin);
                 let inner = Rect::from_min_max(r.min + Vec2::new(12.0, 8.0), r.max - Vec2::new(12.0, 8.0));
+                // Undo and Redo hold the right end; the scenes have the rest.
+                let mut end =
+                    ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::right_to_left(Align::Center)));
+                end.spacing_mut().item_spacing.x = 6.0;
+                let mut asked = None;
+                if history {
+                    let (undo, redo) = (state.undo.as_deref(), state.redo.as_deref());
+                    end.add_enabled_ui(editable, |ui| asked = shell::history(ui, &skin, undo, redo));
+                }
+                let room = Rect::from_min_max(inner.min, Pos2::new(end.min_rect().left() - 12.0, inner.bottom()));
                 let mut child =
-                    ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::left_to_right(Align::Center)));
-                crate::scenes::show(&mut child, state, bar, &skin, motion, editable)
+                    ui.new_child(egui::UiBuilder::new().max_rect(room).layout(Layout::left_to_right(Align::Center)));
+                child.set_clip_rect(room.expand2(Vec2::new(0.0, 8.0)).intersect(ui.clip_rect()));
+                let mut edits = crate::scenes::show(&mut child, state, bar, &skin, motion, editable, scoped);
+                edits.extend(asked.map(|undo| if undo { Edit::Undo } else { Edit::Redo }));
+                edits
             })
             .inner;
         for e in edits {
@@ -736,6 +937,7 @@ impl ConfluenceApp {
         if !flashing {
             self.xruns.1 = None;
         }
+        let mut palette = self.palette.is_some();
         let motion = &mut self.motion;
         let screen = &mut self.screen;
         let (inspector, scripts, scriptlets, actions_open, soundboard) = (
@@ -804,6 +1006,7 @@ impl ConfluenceApp {
                     if view.capabilities.contains(&Capability::Scriptlets) {
                         tools.push((scriptlets, "Scriptlets…"));
                     }
+                    tools.push((&mut palette, "Find or route…   Ctrl+K"));
                     shell::tools_menu(ui, &skin, tools);
                 }
                 let right = Rect::from_min_max(Pos2::new(end.min_rect().left(), inner.top()), inner.max);
@@ -826,6 +1029,9 @@ impl ConfluenceApp {
                 ctx.data_mut(|d| d.insert_temp(egui::Id::new("title-blocked"), vec![tabs, right]));
             },
         );
+        if palette != self.palette.is_some() {
+            self.palette = palette.then(crate::palette::Palette::new);
+        }
         self.banner(ui, view, now);
     }
 
@@ -941,6 +1147,11 @@ impl ConfluenceApp {
     /// Restores the preferences saved last time (see [`crate::prefs::PREFS_KEY`]).
     pub fn set_prefs(&mut self, prefs: crate::prefs::ViewPrefs) {
         self.prefs = prefs;
+    }
+
+    /// The engine's state as last heard (for tests).
+    pub fn state(&self) -> Option<&confluence_api::State> {
+        self.view.state.as_ref()
     }
 
     pub fn finish(&self) -> Finish {
@@ -1059,6 +1270,9 @@ impl ConfluenceApp {
                     state,
                     meters: view.meters.as_ref(),
                     pending: &self.param_pending,
+                    fx_pending: &self.fx_pending,
+                    effect_levels: &view.effect_levels,
+                    chains: view.capabilities.contains(&Capability::EffectChains),
                     loading: self.plugin_loading,
                     palette: &self.look.skin.slot_colors,
                     builtins: view.capabilities.contains(&Capability::BuiltinEffects),
@@ -1157,6 +1371,16 @@ impl ConfluenceApp {
             _ => None,
         };
         let selection = self.selection;
+        // A zone's size, and its routes.
+        let zone = match selection {
+            Selection::Zone { .. } => self.layout().and_then(|l| Zone::of(&l, &selection)).map(|z| {
+                let n = z.routes(&self.shown_points()).len();
+                (z, n)
+            }),
+            _ => None,
+        };
+        let can_paste = self.clip.is_some();
+        let mut zone_op = None;
         // Only the inspected slot's history is copied, once per frame.
         let history = match selection {
             Selection::Slot(id) => self.store.history_of(id),
@@ -1185,7 +1409,10 @@ impl ConfluenceApp {
                 let (l1, l2) = view
                     .state
                     .as_ref()
-                    .map(|s| crate::inspector::header(s, &selection, point.as_ref()))
+                    .map(|s| match &zone {
+                        Some((z, n)) => crate::zone::header(z, *n),
+                        None => crate::inspector::header(s, &selection, point.as_ref()),
+                    })
                     .unwrap_or_else(|| ("NO ENGINE".into(), "WAITING\u{2026}".into()));
                 let oled = Rect::from_min_size(r.min + Vec2::new(16.0, 14.0), Vec2::new(r.width() - 32.0, 52.0));
                 paint::oled(ui.painter(), oled, &skin, &l1, &l2, crate::gear::skins::OLED_CYAN);
@@ -1195,6 +1422,9 @@ impl ConfluenceApp {
                 child.set_opacity(reveal);
                 egui::ScrollArea::vertical()
                     .show(&mut child, |ui| {
+                        if let Some((_, n)) = &zone {
+                            ui.add_enabled_ui(editable, |ui| zone_op = crate::zone::panel(ui, *n > 0, can_paste));
+                        }
                         let plugin_ui =
                             crate::inspector::PluginUi { pending: &self.param_pending, loading: self.plugin_loading };
                         crate::inspector::show(
@@ -1212,6 +1442,10 @@ impl ConfluenceApp {
                     .inner
             })
             .inner;
+        if let Some(op) = zone_op {
+            let ctx = ui.ctx().clone();
+            self.zone_op(&ctx, op);
+        }
         for a in actions {
             match a {
                 crate::inspector::Action::Edit(e) => self.send(e),
@@ -1414,6 +1648,8 @@ impl ConfluenceApp {
             self.routes_seen = routed;
             let inner = ui.max_rect().shrink(8.0);
             self.matrix_area = inner.size() - Vec2::new(grid_view::HEADER_W, grid_view::HEADER_H);
+            let scoped = view.capabilities.contains(&Capability::SceneRoutes);
+            self.grid_state.recall_safe = scoped.then(|| state.recall_safe.clone());
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
             child.set_opacity(reveal);
             let actions = grid_view::show(
@@ -1438,6 +1674,9 @@ impl ConfluenceApp {
             }
             for e in actions.edits {
                 self.send(e);
+            }
+            if let Some(op) = actions.zone_op {
+                self.zone_op(ui.ctx(), op);
             }
             let l = &mut self.prefs.layout;
             for (input, key) in actions.fold {
@@ -1467,8 +1706,8 @@ impl ConfluenceApp {
     }
 
     fn keyboard(&mut self, ui: &mut egui::Ui, view: &StoreView) {
-        if ui.ctx().memory(|m| m.focused().is_some()) {
-            return; // a text field or slider has the keys
+        if self.palette.is_some() || ui.ctx().memory(|m| m.focused().is_some()) {
+            return; // the palette, a text field or a slider has the keys
         }
         if ui.input(|i| i.key_pressed(Key::Escape)) {
             self.selection = Selection::None;
@@ -1481,6 +1720,18 @@ impl ConfluenceApp {
         let Some(at) = selection_cell(&layout, &self.selection) else {
             return;
         };
+        let clipboard = ui.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::Copy => Some(crate::zone::Op::Copy),
+                egui::Event::Cut => Some(crate::zone::Op::Cut),
+                egui::Event::Paste(_) => Some(crate::zone::Op::Paste),
+                _ => None,
+            })
+        });
+        if let Some(op) = clipboard {
+            self.zone_op(ui.ctx(), op);
+        }
+        let stretch = ui.input(|i| i.modifiers.shift);
         let (fine, keys, moves) = ui.input(|i| {
             let pressed: Vec<Key> = CELL_KEYS.iter().map(|(k, _)| *k).filter(|k| i.key_pressed(*k)).collect();
             let (keys, fine) = cell_keys(&pressed, i.modifiers);
@@ -1498,15 +1749,39 @@ impl ConfluenceApp {
         });
         // Keys act on a route; a folded cell's block has none to act on.
         if let Selection::Cell { input, output } = self.selection {
-            for key in keys {
+            for key in &keys {
                 let cur = self.point(input, output);
-                if let Some(e) = key_edit((input, output), cur.as_ref(), key, fine) {
+                if let Some(e) = key_edit((input, output), cur.as_ref(), *key, fine) {
                     self.send(e);
                 }
             }
         }
+        if let Selection::Zone { .. } = self.selection {
+            use crate::zone::Op;
+            let any = Zone::of(&layout, &self.selection).is_some_and(|z| {
+                let at = self.shown_points();
+                z.inputs.iter().any(|i| z.outputs.iter().any(|o| at(*i, *o).is_some()))
+            });
+            for key in keys {
+                let step = crate::matrix::step(fine);
+                let op = match key {
+                    // Space patches an empty zone, and empties a patched one.
+                    CellKey::Toggle if any => Op::Clear,
+                    CellKey::Toggle => Op::OneToOne,
+                    CellKey::Up => Op::Nudge(step),
+                    CellKey::Down => Op::Nudge(-step),
+                    CellKey::Mute => Op::Mute,
+                    CellKey::Invert => Op::Invert,
+                    CellKey::Remove => Op::Clear,
+                };
+                self.zone_op(ui.ctx(), op);
+            }
+        }
         if let Some(&(dr, dc)) = moves.last() {
-            if let Some(s) = move_selection(&layout, at, dr, dc).and_then(|(r, c)| selection_at(&layout, r, c)) {
+            let next = move_selection(&layout, at, dr, dc);
+            if let Some(to) = next.and_then(|(r, c)| layout.point(r, c)).filter(|_| stretch) {
+                self.selection = crate::matrix::stretched(&self.selection, to);
+            } else if let Some(s) = next.and_then(|(r, c)| selection_at(&layout, r, c)).filter(|_| !stretch) {
                 self.selection = s;
             }
         }

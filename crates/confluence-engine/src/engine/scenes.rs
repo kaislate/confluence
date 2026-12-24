@@ -1,13 +1,19 @@
 //! Scenes: saved route and plugin-parameter values, recalled with a morph.
-//! Parameter-only: recalling creates or removes nothing; it changes routes and
-//! parameters that exist now and leaves the rest alone.
+//! A scene that restores its routes makes the ones it holds and removes the
+//! others; one saved before that existed (or set so) only changes routes that
+//! exist now. No scene loads or unloads a plugin. Channels the user marked
+//! safe keep their routes and parameters whatever is recalled.
 
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
-use confluence_api::{BusRef, Command, PointState, Response, Scene, SceneInfo, SceneParam, MAX_MORPH_MS};
+use confluence_api::{
+    BusRef, Command, PointState, RecallSafe, Response, Scene, SceneEffectParam, SceneInfo, SceneParam, MAX_MORPH_MS,
+};
 use confluence_core::gain::PointParams;
 
-use super::{BusPlugin, Engine, EngineError, RackState};
+use super::chains::EffectPlugin;
+use super::{Engine, EngineError, RackState};
 
 /// Gain a muted route glides through: treated as silence.
 const SILENT_DB: f32 = -100.0;
@@ -20,10 +26,14 @@ struct RouteGlide {
     to_db: f32,
     to_mute: bool,
     invert: bool,
+    /// The scene does not hold this route: it goes once it is silent.
+    remove: bool,
 }
 
 struct ParamGlide {
     bus: u32,
+    /// The effect's key in the bus's chain.
+    key: u32,
     param: u32,
     from: f64,
     to: f64,
@@ -42,14 +52,21 @@ struct Morph {
 #[derive(Default)]
 pub(super) struct Scenes {
     list: Vec<Scene>,
+    /// The scenes that restore which routes exist, by name.
+    full: BTreeSet<String>,
+    /// Channels no recall touches.
+    safe: RecallSafe,
+    /// Values for effects other than the one with key 0 (whose are in the
+    /// scene itself), by scene name.
+    effects: std::collections::BTreeMap<String, Vec<SceneEffectParam>>,
     current: Option<String>,
     morph: Option<Morph>,
 }
 
 impl Scenes {
     /// Where a parameter is going, if a morph moves it.
-    pub(super) fn param_target(&self, bus: u32, param: u32) -> Option<f64> {
-        self.morph.as_ref()?.params.iter().find(|g| (g.bus, g.param) == (bus, param)).map(|g| g.to)
+    pub(super) fn param_target(&self, bus: u32, key: u32, param: u32) -> Option<f64> {
+        self.morph.as_ref()?.params.iter().find(|g| (g.bus, g.key, g.param) == (bus, key, param)).map(|g| g.to)
     }
 
     /// A slot moved to other channels: its scene points, glides and bus
@@ -63,11 +80,34 @@ impl Scenes {
                 q.bus_at = mv.output(q.bus_at);
             }
         }
+        self.safe.inputs.iter_mut().for_each(|c| *c = mv.input(*c));
+        self.safe.outputs.iter_mut().for_each(|c| *c = mv.output(*c));
+        self.safe.inputs.sort_unstable();
+        self.safe.outputs.sort_unstable();
+        for q in self.effects.values_mut().flatten() {
+            q.bus_at = mv.output(q.bus_at);
+        }
         if let Some(m) = &mut self.morph {
             for r in &mut m.routes {
                 (r.input, r.output) = (mv.input(r.input), mv.output(r.output));
             }
         }
+    }
+
+    /// Channels that are gone are safe no longer: whatever takes their place
+    /// starts like any other channel.
+    pub(super) fn channels_gone(&mut self, inputs: std::ops::Range<u32>, outputs: std::ops::Range<u32>) {
+        self.safe.inputs.retain(|c| !inputs.contains(c));
+        self.safe.outputs.retain(|c| !outputs.contains(c));
+    }
+
+    /// Whether recalling `scene` also makes and removes routes.
+    pub(super) fn restores_routes(&self, scene: &str) -> bool {
+        self.full.contains(scene)
+    }
+
+    pub(super) fn safe(&self) -> &RecallSafe {
+        &self.safe
     }
 
     /// The user changed a route: its glide stops, and the mix no longer
@@ -80,16 +120,28 @@ impl Scenes {
     }
 
     /// Whether a morph is moving this parameter.
-    pub(super) fn is_gliding(&self, bus: u32, param: u32) -> bool {
-        self.morph.as_ref().is_some_and(|m| m.params.iter().any(|g| (g.bus, g.param) == (bus, param)))
+    pub(super) fn is_gliding(&self, bus: u32, key: u32, param: u32) -> bool {
+        self.morph.as_ref().is_some_and(|m| m.params.iter().any(|g| (g.bus, g.key, g.param) == (bus, key, param)))
     }
 
-    /// The bus's plugin was replaced, unloaded or given a new state: the
-    /// morph no longer moves its parameters.
-    pub(super) fn bus_changed(&mut self, bus: u32) {
+    /// The effect was replaced, unloaded or given a new state: the morph no
+    /// longer moves its parameters.
+    pub(super) fn effect_changed(&mut self, bus: u32, key: u32) {
         if let Some(m) = &mut self.morph {
-            m.params.retain(|g| g.bus != bus);
+            m.params.retain(|g| (g.bus, g.key) != (bus, key));
         }
+    }
+
+    /// The highest effect key any scene has values for on the bus at `at`.
+    pub(super) fn last_key(&self, at: u32) -> Option<u32> {
+        self.effects.values().flatten().filter(|q| q.bus_at == at).map(|q| q.key).max()
+    }
+
+    /// Every parameter value of a scene, each with its effect's key.
+    fn values(&self, scene: &Scene) -> Vec<SceneEffectParam> {
+        let first =
+            scene.params.iter().map(|q| SceneEffectParam { bus_at: q.bus_at, key: 0, param: q.param, value: q.value });
+        first.chain(self.effects.get(&scene.name).into_iter().flatten().copied()).collect()
     }
 
     /// The mix changed by other means than a recall.
@@ -98,9 +150,9 @@ impl Scenes {
     }
 
     /// The user changed a plugin parameter.
-    pub(super) fn param_changed(&mut self, bus: u32, param: u32) {
+    pub(super) fn param_changed(&mut self, bus: u32, key: u32, param: u32) {
         if let Some(m) = &mut self.morph {
-            m.params.retain(|g| (g.bus, g.param) != (bus, param));
+            m.params.retain(|g| (g.bus, g.key, g.param) != (bus, key, param));
         }
         self.current = None;
     }
@@ -122,30 +174,103 @@ impl Engine {
     /// parameters as scene `name` (replacing a scene with that name).
     pub fn save_scene(&mut self, name: &str, morph_ms: u32) -> Result<(), EngineError> {
         let name = check(name, morph_ms)?;
+        // A route on its way out is not part of the mix any more.
+        let leaving: BTreeSet<(u32, u32)> = self
+            .scenes
+            .morph
+            .iter()
+            .flat_map(|m| m.routes.iter().filter(|g| g.remove).map(|g| (g.input, g.output)))
+            .collect();
         let points = self
             .matrix
             .points()
             .into_iter()
+            .filter(|(input, output, _)| !leaving.contains(&(*input, *output)))
             .map(|(input, output, p)| PointState { input, output, gain_db: p.gain_db, mute: p.mute, invert: p.invert })
             .collect();
-        let mut params = Vec::new();
-        for (bus, p) in &self.plugins {
-            let BusPlugin::Loaded { control, .. } = p else { continue };
-            let Some(at) = self.slots.iter().find(|s| s.state.id == *bus).map(|s| s.state.first_output) else {
-                continue;
-            };
-            params.extend(control.params().into_iter().filter(|q| !q.read_only).map(|q| SceneParam {
-                bus_at: at,
-                param: q.id,
-                value: q.value,
-            }));
+        let (mut params, mut effects) = (Vec::new(), Vec::new());
+        for (bus, chain) in &self.chains {
+            let Some((bus_at, _)) = self.bus_place(*bus) else { continue };
+            for e in &chain.effects {
+                let EffectPlugin::Loaded(control) = &e.plugin else { continue };
+                for q in control.params().into_iter().filter(|q| !q.read_only) {
+                    match e.key {
+                        0 => params.push(SceneParam { bus_at, param: q.id, value: q.value }),
+                        key => effects.push(SceneEffectParam { bus_at, key, param: q.id, value: q.value }),
+                    }
+                }
+            }
         }
-        self.put_scene(Scene { name, morph_ms, points, params })
+        // Updating a scene keeps how it recalls; a new one restores its routes.
+        let known = self.scene(&name).is_some();
+        self.put_scene(Scene { name: name.clone(), morph_ms, points, params })?;
+        self.put_scene_effects(&name, effects)?;
+        if !known {
+            self.scenes.full.insert(name);
+        }
+        Ok(())
+    }
+
+    /// Stores a scene's values for effects other than those with key 0.
+    fn put_scene_effects(&mut self, name: &str, params: Vec<SceneEffectParam>) -> Result<(), EngineError> {
+        if self.scene(name).is_none() {
+            return Err(EngineError::NoScene(name.into()));
+        }
+        if params.is_empty() {
+            self.scenes.effects.remove(name);
+        } else {
+            self.scenes.effects.insert(name.into(), params);
+        }
+        Ok(())
+    }
+
+    /// The record that follows a scene's `PutScene`, if it needs one.
+    pub fn scene_effects_command(&self, name: &str) -> Option<Command> {
+        let params = self.scenes.effects.get(name)?.clone();
+        Some(Command::PutSceneEffects { name: name.into(), params })
+    }
+
+    /// Whether recalling scene `name` also makes and removes routes.
+    pub fn set_scene_routes(&mut self, name: &str, restore: bool) -> Result<(), EngineError> {
+        if self.scene(name).is_none() {
+            return Err(EngineError::NoScene(name.to_string()));
+        }
+        if restore {
+            self.scenes.full.insert(name.to_string());
+        } else {
+            self.scenes.full.remove(name);
+        }
+        Ok(())
+    }
+
+    /// The scenes that restore their routes, by name.
+    pub fn scene_routes(&self) -> Vec<String> {
+        self.scenes.full.iter().cloned().collect()
+    }
+
+    /// Channels no recall touches.
+    pub fn recall_safe(&self) -> &RecallSafe {
+        &self.scenes.safe
+    }
+
+    pub fn set_recall_safe(&mut self, mut safe: RecallSafe) -> Result<(), EngineError> {
+        // The soundboard's rows sit after the device rows.
+        let rows = self.cfg.max_inputs + crate::soundboard::CHANNELS;
+        for (list, max) in [(&mut safe.inputs, rows), (&mut safe.outputs, self.cfg.max_outputs)] {
+            list.sort_unstable();
+            list.dedup();
+            if list.last().is_some_and(|c| *c as usize >= max) {
+                return Err(EngineError::OutOfRange);
+            }
+        }
+        self.scenes.safe = safe;
+        Ok(())
     }
 
     /// Stores a scene as given (replacing one with its name).
     pub fn put_scene(&mut self, mut scene: Scene) -> Result<(), EngineError> {
         scene.name = check(&scene.name, scene.morph_ms)?;
+        self.scenes.effects.remove(&scene.name);
         match self.scenes.list.iter_mut().find(|s| s.name == scene.name) {
             Some(s) => *s = scene,
             None => self.scenes.list.push(scene),
@@ -159,6 +284,8 @@ impl Engine {
         if self.scenes.list.len() == before {
             return Err(EngineError::NoScene(name.to_string()));
         }
+        self.scenes.full.remove(name);
+        self.scenes.effects.remove(name);
         if self.scenes.current.as_deref() == Some(name) {
             self.scenes.current = None;
         }
@@ -185,7 +312,7 @@ impl Engine {
                 name: s.name.clone(),
                 morph_ms: s.morph_ms,
                 routes: s.points.len() as u32,
-                params: s.params.len() as u32,
+                params: (s.params.len() + self.scenes.effects.get(&s.name).map_or(0, Vec::len)) as u32,
             })
             .collect()
     }
@@ -202,7 +329,13 @@ impl Engine {
     /// Recalls scene `name` starting at `now`: glides over its morph time, or
     /// at once if `instant` (start-up replay) or its morph time is 0.
     pub fn recall_scene_at(&mut self, name: &str, now: Instant, instant: bool) -> Result<(), EngineError> {
-        let scene = self.scene(name).cloned().ok_or_else(|| EngineError::NoScene(name.into()))?;
+        let mut scene = self.scene(name).cloned().ok_or_else(|| EngineError::NoScene(name.into()))?;
+        let full = self.scenes.restores_routes(name);
+        // What the user marked safe is as if the scene did not mention it.
+        scene.points.retain(|p| !self.scenes.safe.covers(p.input, p.output));
+        scene.params.retain(|p| !self.scenes.safe.outputs.contains(&p.bus_at));
+        let mut values = self.scenes.values(&scene);
+        values.retain(|v| !self.scenes.safe.outputs.contains(&v.bus_at));
         // Racks: what this scene feeds comes in, what it no longer feeds rings
         // out. A morph still feeds the outgoing racks while it runs, so they
         // drain at its end (the tick reconciles), not at its start.
@@ -222,26 +355,60 @@ impl Engine {
         if let Some(old) = self.scenes.morph.take() {
             for g in old.routes {
                 let covered = scene.points.iter().any(|p| (p.input, p.output) == (g.input, g.output));
-                if !covered && self.matrix.point(g.input, g.output).is_some() {
+                if !covered && g.remove {
+                    self.drop_route(g.input, g.output);
+                } else if !covered && self.matrix.point(g.input, g.output).is_some() {
                     let end = PointParams { gain_db: g.to_db, mute: g.to_mute, invert: g.invert };
                     let _ = self.matrix.set_point(g.input, g.output, end);
                 }
             }
             for g in old.params {
                 let at = self.slots.iter().find(|s| s.state.id == g.bus).map(|s| s.state.first_output);
-                let covered = scene.params.iter().any(|sp| Some(sp.bus_at) == at && sp.param == g.param);
+                let covered = values.iter().any(|v| (Some(v.bus_at), v.key, v.param) == (at, g.key, g.param));
                 if !covered {
-                    if let Some(BusPlugin::Loaded { control, .. }) = self.plugins.get_mut(&g.bus) {
+                    if let Some(control) = self.control_mut(g.bus, g.key) {
                         let _ = control.set_param(g.param, g.to);
                     }
                 }
             }
         }
         // Editor changes waiting to be saved are superseded by the recall.
-        for sp in &scene.params {
-            self.edits_held.remove(&(sp.bus_at, sp.param));
+        for v in &values {
+            self.edits_held.remove(&(v.bus_at, v.key, v.param));
         }
         let mut routes = Vec::new();
+        if full {
+            let held: BTreeSet<(u32, u32)> = scene.points.iter().map(|p| (p.input, p.output)).collect();
+            for (input, output, cur) in self.matrix.points() {
+                if held.contains(&(input, output)) || self.scenes.safe.covers(input, output) {
+                    continue;
+                }
+                let from_db = if cur.mute { SILENT_DB } else { cur.gain_db.max(SILENT_DB) };
+                routes.push(RouteGlide {
+                    input,
+                    output,
+                    from_db,
+                    to_db: SILENT_DB,
+                    to_mute: true,
+                    invert: cur.invert,
+                    remove: true,
+                });
+            }
+            for p in &scene.points {
+                if self.matrix.point(p.input, p.output).is_some() || !self.has_channels(p.input, p.output) {
+                    continue;
+                }
+                // Made silent; it glides up below.
+                let start = PointParams { gain_db: SILENT_DB, mute: p.mute, invert: p.invert };
+                if let Err(EngineError::BusLoop) = self.set_point(p.input, p.output, start) {
+                    // A route that is leaving stands in its way: those go now.
+                    for g in routes.extract_if(.., |g| g.remove) {
+                        self.drop_route(g.input, g.output);
+                    }
+                    let _ = self.set_point(p.input, p.output, start);
+                }
+            }
+        }
         for p in &scene.points {
             let Some(cur) = self.matrix.point(p.input, p.output) else { continue };
             if (cur.gain_db, cur.mute, cur.invert) == (p.gain_db, p.mute, p.invert) {
@@ -260,12 +427,14 @@ impl Engine {
                 to_db: p.gain_db,
                 to_mute: p.mute,
                 invert: p.invert,
+                remove: false,
             });
         }
         let mut params = Vec::new();
-        for sp in &scene.params {
+        for sp in &values {
             let Ok(bus) = self.resolve_bus(&BusRef::At(sp.bus_at)) else { continue };
-            let Some(BusPlugin::Loaded { control, .. }) = self.plugins.get_mut(&bus) else { continue };
+            self.keep_failed_value(bus, sp.key, sp.param, sp.value);
+            let Some(control) = self.control_mut(bus, sp.key) else { continue };
             let Some(q) = control.params().into_iter().find(|q| q.id == sp.param && !q.read_only) else { continue };
             if q.value == sp.value {
                 continue; // already there
@@ -273,7 +442,14 @@ impl Engine {
             if q.stepped {
                 let _ = control.set_param(sp.param, sp.value);
             } else {
-                params.push(ParamGlide { bus, param: sp.param, from: q.value, to: sp.value, sent: q.value });
+                params.push(ParamGlide {
+                    bus,
+                    key: sp.key,
+                    param: sp.param,
+                    from: q.value,
+                    to: sp.value,
+                    sent: q.value,
+                });
             }
         }
         let duration = if instant { Duration::ZERO } else { Duration::from_millis(u64::from(scene.morph_ms)) };
@@ -290,7 +466,7 @@ impl Engine {
         }
         // Changes made in a plugin's own editor stop that parameter's glide.
         self.collect_plugin_edits();
-        let Some(m) = &mut self.scenes.morph else { return };
+        let Some(mut m) = self.scenes.morph.take() else { return };
         // A route removed meanwhile (by the user, a slot removal, a new bus)
         // stays removed.
         let matrix = &self.matrix;
@@ -312,7 +488,7 @@ impl Engine {
         }
         let mut unsent = false;
         for g in &mut m.params {
-            let Some(BusPlugin::Loaded { control, .. }) = self.plugins.get_mut(&g.bus) else { continue };
+            let Some(control) = self.control_mut(g.bus, g.key) else { continue };
             let v = if t >= 1.0 { g.to } else { g.from + (g.to - g.from) * t };
             if v != g.sent {
                 match control.set_param(g.param, v) {
@@ -322,12 +498,36 @@ impl Engine {
             }
             unsent |= g.sent != g.to && t >= 1.0;
         }
+        if t >= 1.0 {
+            // Silent now: the routes the scene does not hold go.
+            let gone: Vec<(u32, u32)> = m.routes.extract_if(.., |g| g.remove).map(|g| (g.input, g.output)).collect();
+            for (input, output) in gone {
+                self.drop_route(input, output);
+            }
+        }
         // Done once every final value went through (a full queue: next tick).
-        if t >= 1.0 && !unsent {
-            self.scenes.morph = None;
+        if t < 1.0 || unsent {
+            self.scenes.morph = Some(m);
+        } else {
             // A recalled scene can leave several members of a radio set on.
             self.settle_radios();
         }
+    }
+
+    /// Removes a route a recall does away with.
+    fn drop_route(&mut self, input: u32, output: u32) {
+        let _ = self.matrix.remove_point(input, output);
+        self.plan_dirty |= self.buses > 0;
+        self.reconcile_racks();
+    }
+
+    /// Whether something (a device, a bus, the soundboard) is at both ends of
+    /// a route: a scene does not route channels that are not there.
+    pub(super) fn has_channels(&self, input: u32, output: u32) -> bool {
+        let within = |first: u32, count: u32, c: u32| c >= first && c - first < count;
+        let slots = || self.slots.iter().map(|s| &s.state);
+        (input as usize >= self.cfg.max_inputs || slots().any(|s| within(s.first_input, s.inputs, input)))
+            && slots().any(|s| within(s.first_output, s.outputs, output))
     }
 
     /// The routes as they will be when the running morph ends (for saving).
@@ -335,15 +535,16 @@ impl Engine {
         self.matrix
             .points()
             .into_iter()
-            .map(|(input, output, p)| {
+            .filter_map(|(input, output, p)| {
                 let glide = self
                     .scenes
                     .morph
                     .as_ref()
                     .and_then(|m| m.routes.iter().find(|g| (g.input, g.output) == (input, output)));
                 match glide {
-                    Some(g) => PointState { input, output, gain_db: g.to_db, mute: g.to_mute, invert: g.invert },
-                    None => PointState { input, output, gain_db: p.gain_db, mute: p.mute, invert: p.invert },
+                    Some(g) if g.remove => None,
+                    Some(g) => Some(PointState { input, output, gain_db: g.to_db, mute: g.to_mute, invert: g.invert }),
+                    None => Some(PointState { input, output, gain_db: p.gain_db, mute: p.mute, invert: p.invert }),
                 }
             })
             .collect()
@@ -351,13 +552,41 @@ impl Engine {
 
     /// Every scene, as journal records.
     pub fn scene_commands(&self) -> Vec<Command> {
-        self.scenes.list.iter().map(|s| Command::PutScene { scene: s.clone() }).collect()
+        let mut out: Vec<Command> = self
+            .scenes
+            .list
+            .iter()
+            .flat_map(|s| [Some(self.scene_record(s)), self.scene_effects_command(&s.name)])
+            .flatten()
+            .collect();
+        if !self.scenes.safe.is_empty() {
+            out.push(Command::SetRecallSafe { safe: self.scenes.safe.clone() });
+        }
+        out
+    }
+
+    /// The command that stores `scene` as it is, how it recalls included.
+    pub fn scene_record(&self, scene: &Scene) -> Command {
+        if self.scenes.restores_routes(&scene.name) {
+            Command::PutFullScene { scene: scene.clone() }
+        } else {
+            Command::PutScene { scene: scene.clone() }
+        }
     }
 
     pub(super) fn scene_command(&mut self, cmd: &Command) -> Response {
         let r = match cmd {
             Command::SaveScene { name, morph_ms } => self.save_scene(name, *morph_ms),
-            Command::PutScene { scene } => self.put_scene(scene.clone()),
+            // Says how it recalls too: a scene put back is as it was.
+            Command::PutScene { scene } => self.put_scene(scene.clone()).map(|()| {
+                self.scenes.full.remove(scene.name.trim());
+            }),
+            Command::PutFullScene { scene } => self.put_scene(scene.clone()).map(|()| {
+                self.scenes.full.insert(scene.name.trim().to_string());
+            }),
+            Command::SetSceneRoutes { name, restore } => self.set_scene_routes(name, *restore),
+            Command::SetRecallSafe { safe } => self.set_recall_safe(safe.clone()),
+            Command::PutSceneEffects { name, params } => self.put_scene_effects(name, params.clone()),
             Command::DeleteScene { name } => self.delete_scene(name),
             Command::SetSceneMorph { name, morph_ms } => self.set_scene_morph(name, *morph_ms),
             Command::RecallScene { name } => {

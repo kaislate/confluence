@@ -12,8 +12,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use confluence_api::{
-    BusRef, ClockRole, Command, DuckSettings, LoadedPlugin, ParamState, PluginInfo, PluginStatus, PointState, Response,
-    SlotHealth, SlotState, SoundPad, SoundboardState, TapCapacity, TapInfo, TapSource, TapStat, BUS_DEVICE,
+    ClockRole, Command, DuckSettings, ParamState, PluginInfo, PointState, Response, SlotHealth, SlotState, SoundPad,
+    SoundboardState, TapCapacity, TapInfo, TapSource, TapStat, BUS_DEVICE,
 };
 use confluence_core::asrc::AsrcQuality;
 use confluence_core::bridge::{soft_input, soft_output, BridgeConfig, BridgeStats, InputDeviceSide, OutputDeviceSide};
@@ -25,10 +25,13 @@ use confluence_core::plan::{compile, order, plan, BusSpan, PlanController};
 use confluence_core::processor::Processor;
 
 use crate::alloc::ChannelAllocator;
+use crate::chain::{Chain, Effect};
 use crate::tap;
+pub use chains::{load_builtin, EffectSetup};
 
 mod actions;
 mod builtin;
+mod chains;
 mod colours;
 mod labels;
 mod midi_map;
@@ -107,6 +110,12 @@ pub enum EngineError {
     NotABus(u32),
     #[error("no insert bus at channel {0}")]
     NoBusAt(u32),
+    #[error("insert bus {0} has no effect {1}")]
+    NoEffect(u32, u32),
+    #[error("insert bus {0} already has an effect {1}")]
+    EffectKey(u32, u32),
+    #[error("a chain has at most 8 effects")]
+    ChainFull,
     #[error("a scene needs a name")]
     SceneName,
     #[error("morph time is 0 to 10 s")]
@@ -229,24 +238,8 @@ pub trait PluginControl: Send {
 /// A loaded plugin: the engine's control of it and its processor for the bus.
 pub type PluginParts = (Box<dyn PluginControl>, Box<dyn Processor>);
 
-/// What is on an insert bus besides its routes.
-enum BusPlugin {
-    Loaded {
-        control: Box<dyn PluginControl>,
-        /// The bus's fault count when this plugin was installed.
-        faults_before: u64,
-    },
-    /// Could not be loaded: the bus is silent; the reference, the last state
-    /// and the last value set per parameter are kept, so the plugin comes back
-    /// as it was when it can be loaded again.
-    Failed { info: PluginInfo, why: String, state: Option<Vec<u8>>, values: std::collections::BTreeMap<u32, f64> },
-}
-
 /// A parameter changed in a plugin's editor is saved at most this often.
 pub const EDIT_SAVE_INTERVAL: Duration = Duration::from_secs(2);
-
-/// Room left in a journal record around a plugin state chunk.
-const STATE_HEADROOM: usize = 4096;
 
 /// Most channels an insert bus can have.
 pub const MAX_BUS_CHANNELS: u32 = 64;
@@ -447,10 +440,10 @@ pub struct Engine {
     plan_dirty: bool,
     /// Processors the audio side gave back, for their owner to dispose of.
     returned_processors: Vec<Box<dyn Processor>>,
-    /// Plugins on insert buses, by bus id.
-    plugins: std::collections::BTreeMap<u32, BusPlugin>,
-    /// Plugin trouble the user should know about, by bus id.
-    plugin_notices: std::collections::BTreeMap<u32, String>,
+    /// The effects on insert buses, by bus id (a bus without any is not here).
+    chains: std::collections::BTreeMap<u32, chains::BusEffects>,
+    /// Plugin trouble the user should know about, by bus id and effect key.
+    plugin_notices: std::collections::BTreeMap<(u32, u32), String>,
     /// Scenes and the running morph.
     scenes: scenes::Scenes,
     /// MIDI bindings and learn.
@@ -471,10 +464,10 @@ pub struct Engine {
     colours: colours::Colours,
     /// Custom names for devices and channels.
     labels: labels::Labels,
-    /// Editor changes not saved yet, by (send column, param).
-    edits_held: std::collections::BTreeMap<(u32, u32), f64>,
-    /// When each (send column, param) was last saved.
-    edits_saved: std::collections::HashMap<(u32, u32), std::time::Instant>,
+    /// Editor changes not saved yet, by (send column, effect key, param).
+    edits_held: std::collections::BTreeMap<(u32, u32, u32), f64>,
+    /// When each (send column, effect key, param) was last saved.
+    edits_saved: std::collections::HashMap<(u32, u32, u32), std::time::Instant>,
     blocks: Arc<AtomicU64>,
     master_ppm: Arc<AtomicU64>,
     dsp_load: Arc<AtomicU32>,
@@ -523,8 +516,9 @@ impl Engine {
         let total_inputs = cfg.max_inputs + crate::soundboard::CHANNELS;
         let (matrix_ctl, router) = matrix(total_inputs, cfg.max_outputs, cfg.ramp, cfg.sample_rate as f32);
         let (plan_ctl, plan_run) = plan(cfg.max_outputs as u32);
-        let (to_audio, inbox) = mailbox::channel(4 * (MAX_SLOTS + MAX_BUSES));
-        let (returns_tx, returns) = mailbox::channel(4 * (MAX_SLOTS + MAX_BUSES));
+        let mailbox_size = 4 * (MAX_SLOTS + MAX_BUSES) + MAX_BUSES * confluence_api::MAX_CHAIN;
+        let (to_audio, inbox) = mailbox::channel(mailbox_size);
+        let (returns_tx, returns) = mailbox::channel(mailbox_size);
         let blocks = Arc::new(AtomicU64::new(0));
         let master_ppm = Arc::new(AtomicU64::new(0f64.to_bits()));
         let dsp_load = Arc::new(AtomicU32::new(0));
@@ -591,7 +585,7 @@ impl Engine {
             plan: plan_ctl,
             plan_dirty: false,
             returned_processors: Vec::new(),
-            plugins: std::collections::BTreeMap::new(),
+            chains: std::collections::BTreeMap::new(),
             plugin_notices: std::collections::BTreeMap::new(),
             edits_held: std::collections::BTreeMap::new(),
             scenes: scenes::Scenes::default(),
@@ -815,15 +809,14 @@ impl Engine {
         let faults = Arc::new(AtomicU64::new(0));
         let id = self.next_id;
         let has_processor = processor.is_some();
+        let first = processor.map(|p| Box::new(Effect::new(0, Some(p), Default::default(), 0, ch as usize)));
         let entry = Box::new(BusEntry {
             id,
             first_send: first_output as usize,
             first_return: first_input as usize,
             channels: ch as usize,
-            processor,
+            chain: Chain::new(first, ch as usize, self.cfg.block, self.cfg.sample_rate),
             faults: faults.clone(),
-            faulted: false,
-            silent: false,
             draining: false,
             suspended: false,
             drain_frames: 0,
@@ -853,341 +846,6 @@ impl Engine {
         let state = self.state(id, &spec.name, BUS_DEVICE, ClockRole::Strict, (first_input, ch), (first_output, ch));
         self.slots.push(SlotRecord { state, stats: SlotStats::Bus(faults), color_key: None });
         Ok(id)
-    }
-
-    /// Replaces a bus's processor (`None`: a summing bus). The old one is
-    /// stopped on the audio side and comes back through
-    /// [`take_returned_processors`](Self::take_returned_processors). Clears a fault.
-    pub fn set_bus_processor(&mut self, bus: u32, processor: Option<Box<dyn Processor>>) -> Result<(), EngineError> {
-        self.check_bus(bus)?;
-        let has = processor.is_some();
-        self.to_audio.try_send(AudioMsg::SetProcessor { bus, processor }).map_err(|_| EngineError::Busy)?;
-        if has {
-            self.racks.insert(bus, RackState::Active);
-        } else {
-            // The bus stays: keep its drain generation for a processor later.
-            self.clear_rack(bus);
-        }
-        Ok(())
-    }
-
-    /// A silent bus passes nothing (a plugin that could not be loaded must not
-    /// send the dry signal on).
-    pub fn set_bus_silent(&mut self, bus: u32, silent: bool) -> Result<(), EngineError> {
-        self.check_bus(bus)?;
-        self.to_audio.try_send(AudioMsg::SetSilent { bus, silent }).map_err(|_| EngineError::Busy)
-    }
-
-    /// Processors the audio side has given back since the last call (replaced,
-    /// or from removed buses). Call after `tick`.
-    pub fn take_returned_processors(&mut self) -> Vec<Box<dyn Processor>> {
-        std::mem::take(&mut self.returned_processors)
-    }
-
-    /// Installs a plugin on a bus (its control and its processor), replacing
-    /// whatever was there, or takes it off (`None`: a summing bus again).
-    pub fn set_plugin(&mut self, bus: u32, plugin: Option<PluginParts>) -> Result<(), EngineError> {
-        self.check_bus(bus)?;
-        let (control, processor) = match plugin {
-            Some((c, p)) => (Some(c), Some(p)),
-            None => (None, None),
-        };
-        self.set_bus_processor(bus, processor)?;
-        self.set_bus_silent(bus, false)?;
-        self.scenes.bus_changed(bus);
-        match control {
-            Some(control) => {
-                let faults_before = self.bus_faults(bus);
-                self.plugins.insert(bus, BusPlugin::Loaded { control, faults_before });
-            }
-            None => {
-                self.plugins.remove(&bus);
-            }
-        }
-        // A plugin's latency changes every path through its bus.
-        self.plan_dirty = true;
-        Ok(())
-    }
-
-    /// Records a plugin that could not be loaded: the bus goes silent, and the
-    /// plugin's reference (and any state loaded for it) is kept.
-    pub fn set_failed_plugin(&mut self, bus: u32, info: PluginInfo, why: String) -> Result<(), EngineError> {
-        self.check_bus(bus)?;
-        self.set_bus_processor(bus, None)?;
-        self.set_bus_silent(bus, true)?;
-        self.scenes.bus_changed(bus);
-        self.plugins.insert(bus, BusPlugin::Failed { info, why, state: None, values: Default::default() });
-        Ok(())
-    }
-
-    /// The bus a [`BusRef`] names.
-    pub fn resolve_bus(&self, r: &BusRef) -> Result<u32, EngineError> {
-        match *r {
-            BusRef::Id(id) => self.check_bus(id).map(|()| id),
-            BusRef::At(first) => self
-                .slots
-                .iter()
-                .find(|s| matches!(s.stats, SlotStats::Bus(_)) && s.state.first_output == first)
-                .map(|s| s.state.id)
-                .ok_or(EngineError::NoBusAt(first)),
-        }
-    }
-
-    /// The plugin on each bus that has one, sorted by bus id, with the values
-    /// the plugins reported since the last call taken in.
-    pub fn bus_plugins(&mut self) -> Vec<LoadedPlugin> {
-        let buses: Vec<u32> = self.plugins.keys().copied().collect();
-        let mut out = Vec::with_capacity(buses.len());
-        for bus in buses {
-            let faults = self.bus_faults(bus);
-            let Some(p) = self.plugins.get_mut(&bus) else { continue };
-            out.push(match p {
-                BusPlugin::Loaded { control, faults_before } => {
-                    control.poll();
-                    LoadedPlugin {
-                        bus,
-                        info: control.info(),
-                        status: if faults > *faults_before { PluginStatus::Faulted } else { PluginStatus::Running },
-                        latency: control.latency(),
-                        has_editor: control.has_editor(),
-                        editor_open: control.editor_open(),
-                        params: control.params(),
-                    }
-                }
-                BusPlugin::Failed { info, why, .. } => LoadedPlugin {
-                    bus,
-                    info: info.clone(),
-                    status: PluginStatus::Failed(why.clone()),
-                    latency: 0,
-                    has_editor: false,
-                    editor_open: false,
-                    params: Vec::new(),
-                },
-            });
-        }
-        out
-    }
-
-    /// The commands that recreate every bus's plugin as it is now, for the
-    /// journal: per bus (by send column) `LoadPlugin`, its state chunk when the
-    /// plugin has one that fits a journal record, then every settable
-    /// parameter's value. The values come last: a state read from the plugin
-    /// may not have taken in the latest values yet, and a plugin may have no
-    /// state at all. A state too large to save raises a notice.
-    pub fn plugin_commands(&mut self) -> Vec<Command> {
-        let places: Vec<(u32, u32)> = {
-            let mut v: Vec<(u32, u32)> = self
-                .slots
-                .iter()
-                .filter(|s| matches!(s.stats, SlotStats::Bus(_)))
-                .map(|s| (s.state.first_output, s.state.id))
-                .collect();
-            v.sort();
-            v
-        };
-        let mut out = Vec::new();
-        /// What the journal needs of one bus's plugin: how it is shown, its
-        /// state chunk, its parameter values, and its built-in name (if any).
-        type Saved = (PluginInfo, Option<Vec<u8>>, Vec<(u32, f64)>, Option<&'static str>);
-        for (at, bus) in places {
-            let Some(p) = self.plugins.get_mut(&bus) else { continue };
-            let (info, state, values, builtin): Saved = match p {
-                BusPlugin::Loaded { control, .. } => {
-                    let values = control
-                        .params()
-                        .iter()
-                        .filter(|q| !q.read_only)
-                        .map(|q| (q.id, self.scenes.param_target(bus, q.id).unwrap_or(q.value)))
-                        .collect();
-                    (control.info(), control.save_state().ok(), values, control.builtin())
-                }
-                BusPlugin::Failed { info, state, values, .. } => {
-                    (info.clone(), state.clone(), values.iter().map(|(k, v)| (*k, *v)).collect(), None)
-                }
-            };
-            out.push(match builtin {
-                Some(name) => Command::LoadBuiltin { bus: BusRef::At(at), name: name.to_string() },
-                None => {
-                    Command::LoadPlugin { bus: BusRef::At(at), path: info.path.clone(), plugin_id: info.id.clone() }
-                }
-            });
-            match state {
-                Some(state) if state.len() + STATE_HEADROOM <= confluence_api::MAX_FRAME_BYTES as usize => {
-                    self.plugin_notices.remove(&bus);
-                    out.push(Command::SetPluginState { bus: BusRef::At(at), state });
-                }
-                Some(state) => {
-                    self.plugin_notices.insert(
-                        bus,
-                        format!(
-                            "{}: its settings are too large to save ({} KB); only its parameter values are saved",
-                            info.name,
-                            state.len() / 1024
-                        ),
-                    );
-                }
-                None => {
-                    self.plugin_notices.remove(&bus);
-                }
-            }
-            out.extend(values.into_iter().map(|(param, value)| Command::SetParam {
-                bus: BusRef::At(at),
-                param,
-                value,
-            }));
-        }
-        out
-    }
-
-    /// Takes in values plugins changed themselves (in their editors): held
-    /// for saving, and a change to a parameter a morph is moving stops that
-    /// glide (the user's value is sent to the plugin again, in case a glide
-    /// step overtook it).
-    fn collect_plugin_edits(&mut self) {
-        let places: Vec<(u32, u32)> = self
-            .slots
-            .iter()
-            .filter(|s| matches!(s.stats, SlotStats::Bus(_)))
-            .map(|s| (s.state.id, s.state.first_output))
-            .collect();
-        for (bus, at) in places {
-            let Some(BusPlugin::Loaded { control, .. }) = self.plugins.get_mut(&bus) else { continue };
-            control.poll();
-            for (param, value) in control.take_edited() {
-                self.edits_held.insert((at, param), value);
-                if self.scenes.is_gliding(bus, param) {
-                    let _ = control.set_param(param, value);
-                }
-                self.scenes.param_changed(bus, param);
-            }
-        }
-    }
-
-    /// Values plugins changed themselves (in their editors), as journal
-    /// records (buses by send column). A parameter is saved at most once per
-    /// [`EDIT_SAVE_INTERVAL`]: a plugin moving its own parameter all the time
-    /// must not flood the journal; the latest value is held and saved when due.
-    pub fn take_edited_values(&mut self, now: std::time::Instant) -> Vec<Command> {
-        let places: Vec<(u32, u32)> = self
-            .slots
-            .iter()
-            .filter(|s| matches!(s.stats, SlotStats::Bus(_)))
-            .map(|s| (s.state.id, s.state.first_output))
-            .collect();
-        let _ = places;
-        let mut out = Vec::new();
-        self.collect_plugin_edits();
-        let due: Vec<(u32, u32)> = self
-            .edits_held
-            .keys()
-            .filter(|k| {
-                self.edits_saved.get(*k).is_none_or(|t| now.saturating_duration_since(*t) >= EDIT_SAVE_INTERVAL)
-            })
-            .copied()
-            .collect();
-        for (at, param) in due {
-            if let Some(value) = self.edits_held.remove(&(at, param)) {
-                self.edits_saved.insert((at, param), now);
-                out.push(Command::SetParam { bus: BusRef::At(at), param, value });
-            }
-        }
-        out
-    }
-
-    /// Plugin trouble the user should know about.
-    pub fn plugin_notices(&self) -> Vec<String> {
-        self.plugin_notices.values().cloned().collect()
-    }
-
-    /// A bus's plugin and its current state chunk (for saving the project).
-    pub fn plugin_snapshot(&mut self, bus: u32) -> Option<(PluginInfo, Option<Vec<u8>>)> {
-        match self.plugins.get_mut(&bus)? {
-            BusPlugin::Loaded { control, .. } => Some((control.info(), control.save_state().ok())),
-            BusPlugin::Failed { info, state, .. } => Some((info.clone(), state.clone())),
-        }
-    }
-
-    fn bus_faults(&self, bus: u32) -> u64 {
-        self.slots
-            .iter()
-            .find(|s| s.state.id == bus)
-            .and_then(|s| match &s.stats {
-                SlotStats::Bus(f) => Some(f.load(Ordering::Relaxed)),
-                _ => None,
-            })
-            .unwrap_or(0)
-    }
-
-    fn plugin_command(&mut self, cmd: &Command) -> Result<(), String> {
-        match cmd {
-            Command::LoadBuiltin { bus, name } => {
-                let bus = self.resolve_bus(bus).map_err(|e| e.to_string())?;
-                let channels =
-                    self.slots.iter().find(|s| s.state.id == bus).map(|s| s.state.outputs as usize).unwrap_or(0);
-                let (control, processor) = builtin::load(name, self.cfg.sample_rate, self.cfg.block, channels)
-                    .ok_or_else(|| format!("no built-in effect named {name}"))?;
-                self.set_plugin(bus, Some((Box::new(control), processor))).map_err(|e| e.to_string())
-            }
-            Command::UnloadPlugin { bus } => {
-                let bus = self.resolve_bus(bus).map_err(|e| e.to_string())?;
-                self.set_plugin(bus, None).map_err(|e| e.to_string())
-            }
-            Command::SetParam { bus, param, value } => {
-                let bus = self.resolve_bus(bus).map_err(|e| e.to_string())?;
-                match self.plugins.get_mut(&bus) {
-                    Some(BusPlugin::Loaded { control, .. }) => {
-                        let r = control.set_param(*param, *value);
-                        if r.is_ok() {
-                            self.scenes.param_changed(bus, *param);
-                            if let Some(at) =
-                                self.slots.iter().find(|s| s.state.id == bus).map(|s| s.state.first_output)
-                            {
-                                self.edits_held.remove(&(at, *param));
-                            }
-                        }
-                        r
-                    }
-                    Some(BusPlugin::Failed { values, .. }) => {
-                        values.insert(*param, *value);
-                        Ok(())
-                    }
-                    None => Err(format!("insert bus {bus} has no plugin")),
-                }
-            }
-            Command::SetPluginState { bus, state } => {
-                let bus = self.resolve_bus(bus).map_err(|e| e.to_string())?;
-                self.scenes.bus_changed(bus);
-                self.scenes.mix_changed();
-                match self.plugins.get_mut(&bus) {
-                    Some(BusPlugin::Loaded { control, .. }) => control.load_state(state),
-                    Some(BusPlugin::Failed { state: kept, .. }) => {
-                        *kept = Some(state.clone());
-                        Ok(())
-                    }
-                    None => Err(format!("insert bus {bus} has no plugin")),
-                }
-            }
-            Command::ShowEditor { bus } | Command::HideEditor { bus } => {
-                let bus = self.resolve_bus(bus).map_err(|e| e.to_string())?;
-                let title_bus = self.slots.iter().find(|s| s.state.id == bus).map(|s| s.state.name.clone());
-                match self.plugins.get_mut(&bus) {
-                    Some(BusPlugin::Loaded { control, .. }) => {
-                        if matches!(cmd, Command::HideEditor { .. }) {
-                            control.hide_editor();
-                            return Ok(());
-                        }
-                        if !control.has_editor() {
-                            return Err(format!("{} has no editor", control.info().name));
-                        }
-                        let title = format!("{} — {}", control.info().name, title_bus.unwrap_or_default());
-                        control.show_editor(&title)
-                    }
-                    Some(BusPlugin::Failed { info, .. }) => Err(format!("{} is not loaded", info.name)),
-                    None => Err(format!("insert bus {bus} has no plugin")),
-                }
-            }
-            _ => Err("plugins are loaded by the engine process".into()),
-        }
     }
 
     fn check_bus(&self, bus: u32) -> Result<(), EngineError> {
@@ -1293,17 +951,9 @@ impl Engine {
         self.plan.set(compile(&spans, &ids, self.cfg.max_outputs as u32));
     }
 
-    /// The latency of the plugin on `bus`, in frames.
-    fn bus_latency(&self, bus: u32) -> u32 {
-        match self.plugins.get(&bus) {
-            Some(BusPlugin::Loaded { control, .. }) => control.latency(),
-            _ => 0,
-        }
-    }
-
-    /// The latency at each bus's return: its plugin's plus the longest path
+    /// The latency at each bus's return: its effects' plus the longest path
     /// feeding it. Buses come in plan order, so upstream ones are known.
-    fn bus_chains(&self, spans: &[BusSpan], ids: &[u32]) -> std::collections::BTreeMap<u32, u32> {
+    fn path_latencies(&self, spans: &[BusSpan], ids: &[u32]) -> std::collections::BTreeMap<u32, u32> {
         let points: Vec<(u32, u32)> = self.matrix.points().into_iter().map(|(i, o, _)| (i, o)).collect();
         let mut chain = std::collections::BTreeMap::new();
         for id in ids {
@@ -1335,7 +985,7 @@ impl Engine {
         }
         let points: Vec<(u32, u32)> = self.matrix.points().into_iter().map(|(i, o, _)| (i, o)).collect();
         let Ok(ids) = order(&spans, points.iter().copied()) else { return DelayBank::default() };
-        let chain = self.bus_chains(&spans, &ids);
+        let chain = self.path_latencies(&spans, &ids);
         let max = chain.values().copied().max().unwrap_or(0);
         let cap = (self.cfg.sample_rate * MAX_COMPENSATION_S) as u32;
         if max == 0 || max > cap {
@@ -1460,8 +1110,7 @@ impl Engine {
             self.to_audio.try_send(AudioMsg::Remove(id)).map_err(|_| EngineError::Busy)?;
             self.buses -= 1;
             self.plan_dirty = true;
-            self.plugins.remove(&id);
-            self.plugin_notices.remove(&id);
+            self.forget_chain(id);
             self.forget_rack(id);
             // Pads that sent to it forget it: its send column is gone, and a
             // compacted journal must not bring a phantom route back.
@@ -1478,6 +1127,9 @@ impl Engine {
                 // In range by construction; removal cannot fail.
                 let _ = self.matrix.remove_point(input, output);
             }
+        }
+        if drop_routes {
+            self.scenes.channels_gone(ins, outs);
         }
         self.inputs.free(s.first_input, s.inputs);
         self.outputs.free(s.first_output, s.outputs);
@@ -1617,18 +1269,14 @@ impl Engine {
 
     /// Takes back what the audio side returned and frees it here. Never on the
     /// audio thread.
-    fn drain_returns(&mut self) {
+    pub fn drain_returns(&mut self) {
         while let Some(r) = self.returns.try_recv() {
             match r {
                 Returned::Input(entry) => drop(entry),
                 Returned::Output(entry) => drop(entry),
                 Returned::Strict(entry) => drop(entry),
-                Returned::Bus(mut entry) => {
-                    if let Some(p) = entry.processor.take() {
-                        self.returned_processors.push(p);
-                    }
-                }
-                Returned::Processor(p) => self.returned_processors.push(p),
+                Returned::Bus(mut entry) => self.returned_processors.extend(entry.chain.take_processors()),
+                Returned::Effect(e) => self.returned_processors.extend(e.processor),
                 Returned::MeterRanges(r) => drop(r),
                 Returned::Tap(t) => drop(t),
                 Returned::Delays(d) => drop(d),
@@ -1994,6 +1642,9 @@ impl Engine {
             Command::GetEngineSettings | Command::SetEngineSettings { .. } => {
                 Response::Error("engine settings are kept by the engine process".into())
             }
+            Command::Undo | Command::Redo | Command::Batch { .. } => {
+                Response::Error("undo and batches are handled by the engine process".into())
+            }
             Command::Hello { min_version, max_version } => crate::handshake::welcome(min_version, max_version),
             Command::SetScript { .. } | Command::DeleteScript { .. } => self.script_command(cmd),
             Command::SetScriptletChain { .. } | Command::ReloadScriptlets => self.scriptlet_command(cmd),
@@ -2084,9 +1735,13 @@ impl Engine {
             | Command::PutRig { .. } => self.rig_command(cmd),
             Command::SaveScene { .. }
             | Command::PutScene { .. }
+            | Command::PutSceneEffects { .. }
             | Command::DeleteScene { .. }
             | Command::SetSceneMorph { .. }
             | Command::RecallScene { .. }
+            | Command::SetSceneRoutes { .. }
+            | Command::PutFullScene { .. }
+            | Command::SetRecallSafe { .. }
             | Command::ListScenes => self.scene_command(cmd),
             Command::PutActionList { .. }
             | Command::DeleteActionList { .. }
@@ -2104,6 +1759,19 @@ impl Engine {
                 Ok(()) => Response::Ok,
                 Err(e) => Response::Error(e),
             },
+            Command::InsertEffect { .. }
+            | Command::MoveEffect { .. }
+            | Command::SetEffectBypass { .. }
+            | Command::CopyEffect { .. }
+            | Command::ClearChain { .. }
+            | Command::ListEffectPresets { .. }
+            | Command::SaveEffectPreset { .. }
+            | Command::LoadEffectPreset { .. }
+            | Command::DeleteEffectPreset { .. }
+            | Command::ListChainPresets
+            | Command::SaveChainPreset { .. }
+            | Command::LoadChainPreset { .. }
+            | Command::DeleteChainPreset { .. } => self.chain_command(cmd),
             Command::AddBus { ref name, channels, first_input, first_output } => {
                 let spec = BusSpec { name: name.clone(), channels, first_input, first_output };
                 match self.add_bus(&spec) {
@@ -2278,9 +1946,12 @@ fn claim_maybe(a: &mut ChannelAllocator, at: Option<u32>, len: u32, what: &'stat
 #[cfg(test)]
 mod tests {
     use super::*;
+    use confluence_api::{BusRef, PluginStatus};
     use confluence_core::processor::{BusIo, ProcessError, Processor};
     use std::sync::Mutex;
     use std::time::Instant;
+
+    mod chains;
 
     fn small() -> (Engine, AudioEngine) {
         let mut cfg = EngineConfig::new(48_000.0, 64);
@@ -2609,23 +2280,6 @@ mod tests {
         block(&mut e, &mut a, 1.0, 3);
         assert_eq!(block(&mut e, &mut a, 1.0, 3), 1.0, "no processor: a summing bus again");
         assert_eq!(e.take_returned_processors().len(), 1);
-    }
-
-    #[test]
-    fn a_silent_bus_passes_nothing() {
-        let (mut e, mut a) = small();
-        let b = e.add_bus(&bus_at("Missing", 1, 8)).unwrap();
-        route(&mut e, 0, 8);
-        route(&mut e, 8, 3);
-        e.set_bus_silent(b, true).unwrap();
-        for _ in 0..30 {
-            assert_eq!(block(&mut e, &mut a, 1.0, 3), 0.0);
-        }
-        e.set_bus_silent(b, false).unwrap();
-        for _ in 0..30 {
-            block(&mut e, &mut a, 1.0, 3);
-        }
-        assert_eq!(block(&mut e, &mut a, 1.0, 3), 1.0);
     }
 
     /// A plugin as the engine sees it, without a plugin.
@@ -3229,7 +2883,14 @@ mod tests {
         (a - b).abs() < 0.5
     }
 
+    /// Saves a scene that only sets routes that exist.
     fn save(e: &mut Engine, name: &str, morph_ms: u32) {
+        save_full(e, name, morph_ms);
+        e.set_scene_routes(name, false).unwrap();
+    }
+
+    /// Saves a scene as a person does: it restores its routes.
+    fn save_full(e: &mut Engine, name: &str, morph_ms: u32) {
         assert_eq!(e.handle(&Command::SaveScene { name: name.into(), morph_ms }), Response::Ok);
     }
 
@@ -3261,6 +2922,91 @@ mod tests {
         e.advance_morph(t0 + Duration::from_millis(1000));
         assert_eq!(level(&mut e, 0, 1), (-40.0, false));
         assert!(!e.morphing());
+    }
+
+    fn gains(e: &Engine) -> Vec<(u32, u32, f32)> {
+        e.settled_points().into_iter().map(|p| (p.input, p.output, p.gain_db)).collect()
+    }
+
+    #[test]
+    fn a_scene_brings_its_routes_back_and_takes_the_others_away() {
+        let (mut e, _a) = small();
+        // Something to route: a bus on rows and columns 0 and 1.
+        e.add_bus(&bus_at("FX", 2, 0)).unwrap();
+        e.add_bus(&bus_at("FY", 2, 4)).unwrap();
+        set(&mut e, 0, 4, -6.0, false);
+        save_full(&mut e, "Verse", 1000);
+        assert_eq!(e.scene_routes(), ["Verse"]);
+        assert_eq!(e.handle(&Command::RemovePoint { input: 0, output: 4 }), Response::Ok);
+        set(&mut e, 1, 5, 0.0, false);
+        let t0 = std::time::Instant::now();
+        e.recall_scene_at("Verse", t0, false).unwrap();
+        assert_eq!(gains(&e), [(0, 4, -6.0)], "saved as it will end");
+        e.advance_morph(t0 + Duration::from_millis(500));
+        assert!(level(&mut e, 0, 4).0 < -40.0, "coming in from silence");
+        assert!(near(level(&mut e, 1, 5).0, -50.0), "on its way out");
+        e.advance_morph(t0 + Duration::from_millis(1000));
+        let Response::Points(p) = e.handle(&Command::ListPoints) else { panic!() };
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert_eq!((p[0].input, p[0].output, p[0].gain_db), (0, 4, -6.0));
+        assert_eq!(e.current_scene(), Some("Verse"));
+        // Set back to how scenes were: only routes that exist change.
+        assert_eq!(e.handle(&Command::SetSceneRoutes { name: "Verse".into(), restore: false }), Response::Ok);
+        set(&mut e, 1, 5, 0.0, false);
+        e.recall_scene_at("Verse", t0, true).unwrap();
+        assert_eq!(gains(&e).len(), 2);
+    }
+
+    #[test]
+    fn safe_channels_keep_their_routes_whatever_is_recalled() {
+        let (mut e, _a) = small();
+        e.add_bus(&bus_at("FX", 2, 0)).unwrap();
+        let fy = e.add_bus(&bus_at("FY", 2, 4)).unwrap();
+        set(&mut e, 0, 4, -6.0, false);
+        set(&mut e, 0, 5, -6.0, false);
+        save_full(&mut e, "A", 0);
+        let safe = confluence_api::RecallSafe { inputs: vec![], outputs: vec![5, 5] };
+        assert_eq!(e.handle(&Command::SetRecallSafe { safe }), Response::Ok);
+        set(&mut e, 0, 4, -20.0, false);
+        set(&mut e, 0, 5, -20.0, false);
+        set(&mut e, 1, 5, -3.0, false);
+        e.recall_scene_at("A", std::time::Instant::now(), false).unwrap();
+        assert_eq!(gains(&e), [(0, 4, -6.0), (0, 5, -20.0), (1, 5, -3.0)]);
+        // The channel goes: whatever takes its place is an ordinary one.
+        e.remove_slot(fy).unwrap();
+        assert!(e.recall_safe().is_empty());
+        let far = confluence_api::RecallSafe { inputs: vec![1 << 20], outputs: vec![] };
+        assert!(matches!(e.handle(&Command::SetRecallSafe { safe: far }), Response::Error(_)));
+    }
+
+    #[test]
+    fn a_scene_turns_a_chain_of_buses_around() {
+        let (mut e, _a) = small();
+        e.add_bus(&bus_at("A", 1, 0)).unwrap();
+        e.add_bus(&bus_at("B", 1, 1)).unwrap();
+        set(&mut e, 0, 1, 0.0, false); // A into B
+        save_full(&mut e, "AB", 1000);
+        assert_eq!(e.handle(&Command::RemovePoint { input: 0, output: 1 }), Response::Ok);
+        set(&mut e, 1, 0, 0.0, false); // B into A: the other way would loop
+        e.recall_scene_at("AB", std::time::Instant::now(), false).unwrap();
+        assert_eq!(gains(&e), [(0, 1, 0.0)]);
+    }
+
+    #[test]
+    fn how_a_scene_recalls_survives_the_journal() {
+        let (mut e, _a) = small();
+        set(&mut e, 0, 1, -6.0, false);
+        save_full(&mut e, "New", 0);
+        save(&mut e, "Old", 0);
+        e.set_scene_routes("Old", false).unwrap();
+        e.set_recall_safe(confluence_api::RecallSafe { inputs: vec![3], outputs: vec![] }).unwrap();
+        let (mut back, _b) = small();
+        for c in e.scene_commands() {
+            assert_eq!(back.handle(&c), Response::Ok);
+        }
+        assert_eq!(back.scene_routes(), ["New"]);
+        assert_eq!(back.recall_safe().inputs, [3]);
+        assert_eq!(back.scene_commands(), e.scene_commands());
     }
 
     #[test]

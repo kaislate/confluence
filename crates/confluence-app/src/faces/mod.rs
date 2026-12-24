@@ -21,7 +21,7 @@ pub mod travel;
 
 use std::borrow::Cow;
 
-use confluence_api::{ParamState, PluginStatus};
+use confluence_api::{EffectPresetInfo, ParamState, PluginStatus};
 use confluence_builtin::EffectInfo;
 use eframe::egui::{
     self, Align2, Color32, ColorImage, CornerRadius, Id, Mesh, Painter, Pos2, Rect, Sense, Shape, Stroke,
@@ -34,6 +34,7 @@ use self::plan::Plan;
 use crate::gear::motion::Motion;
 use crate::gear::paint;
 use crate::gear::skins::{self, GearSkin, RED};
+use crate::presets_menu::{self, PresetAct};
 
 /// The rack ears either side of a plate, its header, and the margin round
 /// its body.
@@ -46,8 +47,9 @@ const HOSTED: Color32 = Color32::from_rgb(0x9a, 0xc4, 0xd8);
 
 /// One effect in a rack, as its faceplate shows it.
 pub struct Unit<'a> {
-    /// What tells it from every other unit on the screen.
-    pub key: u32,
+    /// What tells it from every other unit on the screen: its bus and its key
+    /// in the chain.
+    pub key: (u32, u32),
     pub name: &'a str,
     pub vendor: &'a str,
     /// The built-in it is; `None` for a CLAP or VST3 plugin.
@@ -58,7 +60,26 @@ pub struct Unit<'a> {
     pub latency: u32,
     pub has_editor: bool,
     pub editor_open: bool,
+    /// Its place in a chain (`None`: an engine whose buses hold one effect).
+    pub place: Option<Place<'a>>,
 }
+
+/// A unit's place in its bus's chain, and what can be done with it there.
+pub struct Place<'a> {
+    pub at: usize,
+    pub of: usize,
+    pub bypassed: bool,
+    /// The presets for this type of effect.
+    pub presets: Vec<&'a EffectPresetInfo>,
+}
+
+/// A unit being dragged by its header: its bus and key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Grip(pub u32, pub u32);
+
+/// What is drawn under the pointer while something is dragged: a name and its
+/// colour, in egui's memory under this id.
+pub const CARRIED: &str = "rack-carried";
 
 /// The loudest channel going in and coming out, in dBFS.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -74,10 +95,18 @@ impl Levels {
 /// What the user did on a faceplate.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Change {
-    Set { param: u32, value: f64 },
+    Set {
+        param: u32,
+        value: f64,
+    },
     ShowEditor,
     HideEditor,
     Unload,
+    Bypass(bool),
+    /// To this place in the chain.
+    Move(usize),
+    Duplicate,
+    Preset(PresetAct),
 }
 
 /// What a faceplate keeps from frame to frame.
@@ -88,6 +117,8 @@ pub struct Memory {
     hands: Hands,
     page: usize,
     search: String,
+    /// The name a preset is being saved under.
+    naming: String,
 }
 
 /// What every plate in a rack is drawn with.
@@ -101,6 +132,10 @@ pub struct Bench<'a> {
 impl Unit<'_> {
     pub fn plan(&self) -> Option<&'static Plan> {
         self.effect.and_then(|e| plan::plan(e.name))
+    }
+
+    fn bypassed(&self) -> bool {
+        self.place.as_ref().is_some_and(|p| p.bypassed)
     }
 
     pub fn accent(&self) -> Color32 {
@@ -151,7 +186,7 @@ pub fn show(
     let still = bench.motion.reduce;
     memory.pulse.step(bench.motion.now(), (levels.input, levels.output), rate, still);
     let present = glass::present((levels.input, levels.output));
-    let glow = bench.motion.phosphor(id.with("glow"), if present { 1.0 } else { 0.0 }, 0.25);
+    let glow = bench.motion.phosphor(id.with("glow"), if present && !unit.bypassed() { 1.0 } else { 0.0 }, 0.25);
     if !ui.is_rect_visible(r.expand(24.0)) {
         // Scrolled out of sight: its clocks go on, nothing is drawn.
         return Vec::new();
@@ -161,7 +196,7 @@ pub fn show(
     let body =
         Rect::from_min_size(r.min + Vec2::new(EAR + PAD, HEAD), Vec2::new(body_width(width), r.height() - HEAD - PAD));
     memory.hands.touched = None;
-    let Memory { pulse, curves, hands, page, search } = memory;
+    let Memory { pulse, curves, hands, page, search, naming } = memory;
     let mut desk = Desk { skin: &skin, accent, motion: bench.motion, hands, out: &mut out, id };
     match unit.plan() {
         Some(plan) if !unit.params.is_empty() => {
@@ -196,7 +231,12 @@ pub fn show(
         _ => hosted::body(ui, body, unit, page, search, &mut desk),
     }
     let touched = desk.hands.touched;
-    header(ui, r, unit, (input, output, glow), touched, &skin, &mut out);
+    if unit.bypassed() {
+        // Still there to be read and turned, but plainly out of the path.
+        let veil = Rect::from_min_max(body.min - Vec2::new(PAD, 2.0), body.max + Vec2::new(PAD, PAD - 3.0));
+        ui.painter().rect_filled(veil, CornerRadius::same(3), paint::alpha(skin.p3, 0.55));
+    }
+    header(ui, r, unit, (input, output, glow), touched, naming, &skin, &mut out);
     out
 }
 
@@ -231,17 +271,19 @@ fn screen(name: &str, ui: &mut Ui, g: &mut Glass, desk: &mut Desk) {
     }
 }
 
+/// The narrowest plate with a pill of its own for taking the unit out.
+const ROOMY: f32 = 640.0;
+
 /// The header: the signal lamp, the name, what the hand is on, the levels
-/// and what can be done with the unit.
-///
-/// A unit's own bypass and presets belong here, right of its name, once the
-/// engine has them.
+/// and what can be done with the unit. The unit is dragged by it.
+#[allow(clippy::too_many_arguments)]
 fn header(
     ui: &mut Ui,
     r: Rect,
     unit: &Unit,
     (input, output, glow): (f32, f32, f32),
     touched: Option<u32>,
+    naming: &mut String,
     s: &GearSkin,
     out: &mut Vec<Change>,
 ) {
@@ -259,8 +301,12 @@ fn header(
         ui.new_child(egui::UiBuilder::new().max_rect(row).layout(egui::Layout::right_to_left(egui::Align::Center)));
     buttons.spacing_mut().item_spacing.x = 6.0;
     paint::compact_pills(&mut buttons, |ui| {
-        if paint::pill_labeled(ui, "Unload", &format!("Unload {}", unit.name), s).clicked() {
+        let roomy = unit.place.is_none() || r.width() >= ROOMY;
+        if roomy && paint::pill_labeled(ui, "Unload", &format!("Unload {}", unit.name), s).clicked() {
             out.push(Change::Unload);
+        }
+        if let Some(p) = &unit.place {
+            place(ui, unit, p, roomy, naming, s, out);
         }
         if unit.has_editor {
             if unit.editor_open && paint::pill_labeled(ui, "Close", "Close editor", s).clicked() {
@@ -292,6 +338,7 @@ fn header(
         let display = Rect::from_min_max(Pos2::new(x - w, y - 11.0), Pos2::new(x, y + 11.0));
         let (text, ink) = match (touched.and_then(|id| unit.params.iter().find(|p| p.id == id)), unit.status) {
             (Some(p), _) => (format!("{} {}", p.name, p.text), unit.accent()),
+            (None, _) if unit.bypassed() => ("Bypassed".into(), paint::alpha(unit.accent(), 0.6)),
             (None, PluginStatus::Running) if unit.latency == 0 => {
                 ("No latency".into(), paint::alpha(unit.accent(), 0.6))
             }
@@ -304,13 +351,58 @@ fn header(
     let name = Pos2::new(left + 20.0, y);
     let f = paint::font(ui.ctx(), "label-bold", 15.0);
     let drawn = paint::truncated(ui.painter(), name, Align2::LEFT_CENTER, unit.name, f, s.ink, x - name.x);
-    let label = ui.interact(drawn, Id::new(("faceplate-name", unit.key)), Sense::hover());
+    let grip = unit.place.is_some();
+    let area = if grip { Rect::from_min_max(r.min, Pos2::new(x, r.top() + HEAD)) } else { drawn };
+    let sense = if grip { Sense::click_and_drag() } else { Sense::hover() };
+    let label = ui.interact(area, Id::new(("faceplate-name", unit.key)), sense);
+    if grip {
+        if label.dragged() {
+            label.dnd_set_drag_payload(Grip(unit.key.0, unit.key.1));
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            ui.ctx().data_mut(|d| d.insert_temp(Id::new(CARRIED), (unit.name.to_string(), unit.accent())));
+            ui.painter().rect_filled(r, CornerRadius::same(5), paint::alpha(s.ground, 0.45));
+        } else if label.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        }
+    }
     label.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, format!("{} faceplate", unit.name)));
     let free = x - drawn.right() - 10.0;
     if free > 60.0 && !unit.vendor.is_empty() {
         let at = Pos2::new(drawn.right() + 10.0, y + 1.0);
         let f = paint::font(ui.ctx(), "label", 11.0);
         paint::truncated(ui.painter(), at, Align2::LEFT_CENTER, unit.vendor, f, s.text(s.ink, 0.6), free);
+    }
+}
+
+/// The pills a unit in a chain has: on or bypassed, its presets, and a menu.
+/// Laid out from the right.
+fn place(ui: &mut Ui, unit: &Unit, p: &Place, roomy: bool, naming: &mut String, s: &GearSkin, out: &mut Vec<Change>) {
+    let more = paint::pill_labeled(ui, "\u{2022}\u{2022}\u{2022}", &format!("More for {}", unit.name), s);
+    egui::Popup::menu(&more).show(|ui| {
+        ui.set_min_width(150.0);
+        if ui.add_enabled(p.at > 0, egui::Button::new("Move up")).clicked() {
+            out.push(Change::Move(p.at - 1));
+        }
+        if ui.add_enabled(p.at + 1 < p.of, egui::Button::new("Move down")).clicked() {
+            out.push(Change::Move(p.at + 1));
+        }
+        if ui.add_enabled(p.of < confluence_api::MAX_CHAIN, egui::Button::new("Duplicate")).clicked() {
+            out.push(Change::Duplicate);
+        }
+        if !roomy && ui.button("Unload").clicked() {
+            out.push(Change::Unload);
+        }
+    });
+    let presets = paint::pill_labeled(ui, "Presets", &format!("Presets for {}", unit.name), s);
+    let items: Vec<_> = p
+        .presets
+        .iter()
+        .map(|i| presets_menu::Item { name: &i.name, factory: i.factory, about: String::new() })
+        .collect();
+    let can_save = *unit.status == PluginStatus::Running;
+    out.extend(presets_menu::show(&presets, &items, can_save, naming).map(Change::Preset));
+    if paint::pill_latched(ui, "On", &format!("{} on", unit.name), !p.bypassed, s).clicked() {
+        out.push(Change::Bypass(!p.bypassed));
     }
 }
 

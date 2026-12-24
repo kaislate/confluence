@@ -4,7 +4,8 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    Change, LoadedPlugin, MidiMonitorEntry, PointState, ScriptletInfo, SlotState, State, MIDI_MONITOR_CAPACITY,
+    BusChain, Change, LoadedPlugin, MidiMonitorEntry, PointState, ScriptletInfo, SlotState, State,
+    MIDI_MONITOR_CAPACITY,
 };
 
 /// The changes that turn `old` into `new`. Version and status are not compared.
@@ -105,6 +106,35 @@ pub fn diff(old: &State, new: &State) -> Vec<Change> {
     if old.soundboard.ducking != new.soundboard.ducking {
         out.push(Change::DuckingChanged(new.soundboard.ducking));
     }
+    if old.scene_routes != new.scene_routes || old.recall_safe != new.recall_safe {
+        out.push(Change::SceneScopeChanged(new.scene_routes.clone(), new.recall_safe.clone()));
+    }
+    if old.undo != new.undo || old.redo != new.redo {
+        out.push(Change::HistoryChanged(new.undo.clone(), new.redo.clone()));
+    }
+    let old_chains: BTreeMap<u32, &BusChain> = old.bus_chains.iter().map(|c| (c.bus, c)).collect();
+    for c in &new.bus_chains {
+        match old_chains.get(&c.bus) {
+            Some(o) if *o == c => {}
+            Some(o) if only_chain_values_differ(o, c) => {
+                for (a, b) in o.effects.iter().zip(&c.effects) {
+                    for (_, q) in a.plugin.params.iter().zip(&b.plugin.params).filter(|(p, q)| p != q) {
+                        out.push(Change::EffectParamChanged {
+                            bus: c.bus,
+                            key: b.key,
+                            id: q.id,
+                            value: q.value,
+                            text: q.text.clone(),
+                        });
+                    }
+                }
+            }
+            _ => out.push(Change::BusChainSet(c.clone())),
+        }
+    }
+    for bus in old_chains.keys().filter(|b| !new.bus_chains.iter().any(|c| c.bus == **b)) {
+        out.push(Change::BusChainRemoved { bus: *bus });
+    }
     out
 }
 
@@ -155,6 +185,16 @@ fn only_values_differ(a: &LoadedPlugin, b: &LoadedPlugin) -> bool {
             (x.value, x.text, y.value, y.text) = (0.0, String::new(), 0.0, String::new());
             x == y
         })
+}
+
+/// Same effects in the same order; only their values and texts differ.
+fn only_chain_values_differ(a: &BusChain, b: &BusChain) -> bool {
+    a.latency == b.latency
+        && a.effects.len() == b.effects.len()
+        && a.effects
+            .iter()
+            .zip(&b.effects)
+            .all(|(x, y)| x.key == y.key && x.bypassed == y.bypassed && only_values_differ(&x.plugin, &y.plugin))
 }
 
 impl State {
@@ -236,6 +276,22 @@ impl State {
                 Change::SoundPadsChanged(pads) => self.soundboard.pads = pads.clone(),
                 Change::SoundPlayingChanged(playing) => self.soundboard.playing = playing.clone(),
                 Change::DuckingChanged(ducking) => self.soundboard.ducking = *ducking,
+                Change::SceneScopeChanged(routes, safe) => {
+                    (self.scene_routes, self.recall_safe) = (routes.clone(), safe.clone());
+                }
+                Change::HistoryChanged(undo, redo) => (self.undo, self.redo) = (undo.clone(), redo.clone()),
+                Change::BusChainSet(c) => match self.bus_chains.binary_search_by_key(&c.bus, |x| x.bus) {
+                    Ok(i) => self.bus_chains[i] = c.clone(),
+                    Err(i) => self.bus_chains.insert(i, c.clone()),
+                },
+                Change::BusChainRemoved { bus } => self.bus_chains.retain(|c| c.bus != *bus),
+                Change::EffectParamChanged { bus, key, id, value, text } => {
+                    let effect = self.bus_chains.iter_mut().find(|c| c.bus == *bus).and_then(|c| c.effect_mut(*key));
+                    if let Some(q) = effect.and_then(|e| e.plugin.params.iter_mut().find(|q| q.id == *id)) {
+                        q.value = *value;
+                        q.text = text.clone();
+                    }
+                }
             }
         }
     }
@@ -315,6 +371,11 @@ mod tests {
             scriptlet_chain: Vec::new(),
             tail: crate::TailState::default(),
             soundboard: crate::SoundboardState::default(),
+            scene_routes: Default::default(),
+            recall_safe: Default::default(),
+            undo: Default::default(),
+            redo: Default::default(),
+            bus_chains: Vec::new(),
         }
     }
 
@@ -551,6 +612,14 @@ mod tests {
         b.midi_monitor = vec![monitor_entry(5)];
         b.rigs = vec![crate::RigInfo { name: "Main".into(), bindings: 1, curves: 0, groups: 0 }];
         b.current_rig = Some("Main".into());
+        b.scene_routes = vec!["Verse".into()];
+        b.recall_safe = crate::RecallSafe { inputs: vec![1], outputs: vec![2, 3] };
+        b.undo = Some("route change".into());
+        b.redo = Some("rename".into());
+        let mut followed = a.clone();
+        followed.apply(&diff(&a, &b));
+        assert_eq!((followed.scene_routes, followed.recall_safe), (b.scene_routes.clone(), b.recall_safe.clone()));
+        assert_eq!((followed.undo, followed.redo), (b.undo.clone(), b.redo.clone()));
         let ea = postcard::to_allocvec(&a).unwrap();
         let eb = postcard::to_allocvec(&b).unwrap();
         // The fields added since are exactly the encoding's tail, in order,
@@ -568,6 +637,8 @@ mod tests {
             a.scriptlet_chain.clone(),
             a.tail,
             a.soundboard.clone(),
+            (a.scene_routes.clone(), a.recall_safe.clone(), a.undo.clone(), a.redo.clone()),
+            a.bus_chains.clone(),
         ))
         .unwrap();
         assert!(ea.ends_with(&tail), "the appended fields are the last bytes");
@@ -619,6 +690,33 @@ mod tests {
         let mut applied = c.clone();
         applied.apply(&changes);
         assert_eq!(applied, d);
+    }
+
+    #[test]
+    fn a_chain_is_sent_whole_when_it_changes_and_by_value_when_only_values_do() {
+        let effect = |key, gain| crate::ChainEffect { key, bypassed: false, plugin: plugin(1, gain) };
+        let mut a = state(vec![slot(1, true)], vec![]);
+        a.bus_chains = vec![BusChain { bus: 1, latency: 0, effects: vec![effect(0, 0.0), effect(1, 0.0)] }];
+        let mut b = a.clone();
+        b.bus_chains[0].effects[1] = effect(1, -6.0);
+        let check = |a: &State, b: &State, want: Vec<Change>| {
+            let changes = diff(a, b);
+            assert_eq!(changes, want);
+            let mut applied = a.clone();
+            applied.apply(&changes);
+            assert_eq!(&applied, b);
+        };
+        let value = Change::EffectParamChanged { bus: 1, key: 1, id: 1, value: -6.0, text: "-6.0 dB".into() };
+        check(&a, &b, vec![value]);
+        let mut moved = b.clone();
+        moved.bus_chains[0].effects.swap(0, 1);
+        check(&b, &moved, vec![Change::BusChainSet(moved.bus_chains[0].clone())]);
+        let mut bypassed = moved.clone();
+        bypassed.bus_chains[0].effects[0].bypassed = true;
+        check(&moved, &bypassed, vec![Change::BusChainSet(bypassed.bus_chains[0].clone())]);
+        let mut gone = bypassed.clone();
+        gone.bus_chains.clear();
+        check(&bypassed, &gone, vec![Change::BusChainRemoved { bus: 1 }]);
     }
 
     #[test]

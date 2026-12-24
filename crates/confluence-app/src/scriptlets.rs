@@ -196,6 +196,11 @@ mod tests {
             scriptlet_chain: chain.into_iter().map(String::from).collect(),
             tail: Default::default(),
             soundboard: Default::default(),
+            scene_routes: Default::default(),
+            recall_safe: Default::default(),
+            undo: Default::default(),
+            redo: Default::default(),
+            bus_chains: Vec::new(),
         }
     }
 

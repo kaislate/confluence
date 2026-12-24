@@ -37,7 +37,7 @@ impl Bay {
                 bay.motion.begin_frame(ui.ctx());
                 let skin = GearSkin::preset(bay.finish);
                 let unit = Unit {
-                    key: 7,
+                    key: (0, 7),
                     name: bay.effect.display,
                     vendor: bay.effect.vendor,
                     effect: Some(bay.effect),
@@ -46,6 +46,7 @@ impl Bay {
                     latency: 0,
                     has_editor: false,
                     editor_open: false,
+                    place: None,
                 };
                 let mut bench = Bench { skin: &skin, motion: &mut bay.motion, sample_rate: 48_000.0 };
                 let changes = show(ui, bay.width, &unit, bay.levels, &mut bay.memory, &mut bench);

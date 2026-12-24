@@ -45,7 +45,7 @@ struct Gallery {
 
 fn unit<'a>(key: u32, e: &'static confluence_builtin::EffectInfo, params: &'a [ParamState]) -> Unit<'a> {
     Unit {
-        key,
+        key: (0, key),
         name: e.display,
         vendor: e.vendor,
         effect: Some(e),
@@ -54,6 +54,7 @@ fn unit<'a>(key: u32, e: &'static confluence_builtin::EffectInfo, params: &'a [P
         latency: (e.latency)(48_000.0),
         has_editor: false,
         editor_open: false,
+        place: None,
     }
 }
 
@@ -146,7 +147,7 @@ fn a_plugins_faceplate() {
         let skin = GearSkin::preset(Finish::Graphite);
         paint::ground(ui.painter(), ui.ctx().content_rect(), &skin);
         let unit = Unit {
-            key: 0,
+            key: (0, 0),
             name: "Hall Example",
             vendor: "Some Vendor",
             effect: None,
@@ -155,6 +156,7 @@ fn a_plugins_faceplate() {
             latency: 512,
             has_editor: true,
             editor_open: false,
+            place: None,
         };
         let mut bench = Bench { skin: &skin, motion: &mut motion, sample_rate: 48_000.0 };
         faces::show(ui, 860.0, &unit, Levels { input: -12.0, output: -9.0 }, &mut memory, &mut bench);

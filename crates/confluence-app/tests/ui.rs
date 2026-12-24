@@ -1994,6 +1994,57 @@ fn an_effect_is_loaded_from_the_rack_and_its_knob_turns_the_engine() {
 }
 
 #[test]
+fn a_chain_is_built_bypassed_given_a_preset_and_undone_from_the_rack() {
+    let d = EngineDir::new("rack-chain");
+    let _engine = Engine::spawn(&d);
+    let mut c = client(&d);
+    let add = Command::AddBus { name: "FX".into(), channels: 2, first_input: None, first_output: None };
+    let Response::Added { ids, .. } = c.call(add).unwrap() else { panic!() };
+    let mut app = app_for(&d);
+    app.inspector_open = false;
+    let mut h = harness_fast(app);
+    pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+    h.get_by_label("Rack").click();
+    pump_until(&mut h, "the empty rack", LONG, |h| h.query_by_label("This rack is empty").is_some());
+    let chain = |h: &egui_kittest::Harness<'static, confluence_app::app::ConfluenceApp>| {
+        let chains = &h.state().state().unwrap().bus_chains;
+        chains.iter().filter(|c| c.bus == ids[0]).flat_map(|c| c.effects.clone()).collect::<Vec<_>>()
+    };
+    for (n, (search, name)) in [("compressor", "Compressor"), ("noise gate", "Noise Gate")].into_iter().enumerate() {
+        h.get_by(|n| n.placeholder() == Some("Search effects")).click();
+        h.step();
+        h.key_press_modifiers(eframe::egui::Modifiers::COMMAND, eframe::egui::Key::A);
+        h.step();
+        h.get_by(|n| n.placeholder() == Some("Search effects")).type_text(search);
+        settle(&mut h);
+        double_click(&mut h, &format!("Load {name}"));
+        pump_until(&mut h, "the effect", LONG, |h| chain(h).len() == n + 1);
+        settle(&mut h);
+    }
+    let first = chain(&h)[0].clone();
+    assert_eq!(first.plugin.info.name, "Compressor", "the second went after it");
+    h.get_by_label("Compressor on").click();
+    pump_until(&mut h, "the bypass", LONG, |h| chain(h)[0].bypassed);
+    // Its presets came with the engine.
+    pump_until(&mut h, "still", LONG, |h| h.query_by_label("Presets for Compressor").is_some());
+    settle(&mut h);
+    h.get_by_label("Presets for Compressor").click();
+    settle(&mut h);
+    let Response::EffectPresets(all) =
+        c.call(Command::ListEffectPresets { effect: Some("compressor".into()) }).unwrap()
+    else {
+        panic!()
+    };
+    h.get_by_label(&all[0].name).click();
+    pump_until(&mut h, "the preset's values", LONG, |h| chain(h)[0].plugin.params != first.plugin.params);
+    h.get_by_label("Clear the rack").click();
+    pump_until(&mut h, "an empty rack", LONG, |h| h.query_by_label("This rack is empty").is_some());
+    h.get_by_label("Undo").click();
+    pump_until(&mut h, "both back", LONG, |h| chain(h).len() == 2 && chain(h)[0].bypassed);
+    c.call(Command::Shutdown).unwrap();
+}
+
+#[test]
 fn the_inspector_opens_a_bus_in_the_rack() {
     let d = EngineDir::new("rack-open");
     let _engine = Engine::spawn(&d);
@@ -2031,4 +2082,119 @@ fn ctrl_and_a_number_open_the_screens_in_the_order_of_their_tabs() {
         assert_eq!(h.state().screen(), screen, "{name}");
     }
     client(&d).call(Command::Shutdown).unwrap();
+}
+
+#[test]
+fn a_route_is_undone_and_redone_and_a_safe_channel_survives_a_scene() {
+    let d = EngineDir::new("undo");
+    let _engine = Engine::spawn(&d);
+    let mut c = client(&d);
+    let (i, o) = add_vasio(&mut c, 1);
+    let mut h = harness_fast(app_for(&d));
+    let cell = "VASIO A in 1 → VASIO A out 2";
+    pump_until(&mut h, "the grid", LONG, |h| h.query_by_role_and_label(Role::Button, cell).is_some());
+    let routed = |c: &mut confluence_client::Client| engine_points(c).contains(&(i, o + 1));
+    h.get_by_role_and_label(Role::Button, cell).click();
+    settle(&mut h);
+    h.key_press(eframe::egui::Key::Space);
+    pump_until(&mut h, "the route", LONG, |_| routed(&mut c));
+    let undone = |h: &egui_kittest::Harness<'static, confluence_app::app::ConfluenceApp>| {
+        let s = h.state().state().unwrap();
+        (s.undo.is_some(), s.redo.is_some())
+    };
+    pump_until(&mut h, "something to undo", LONG, |h| undone(h) == (true, false));
+    h.key_press_modifiers(eframe::egui::Modifiers::COMMAND, eframe::egui::Key::Z);
+    pump_until(&mut h, "the route undone", LONG, |h| !routed(&mut c) && undone(h).1);
+    h.get_by_label("Redo").click();
+    pump_until(&mut h, "the route redone", LONG, |h| routed(&mut c) && undone(h) == (true, false));
+
+    // A scene without the route takes it away, unless its channel is safe.
+    let empty = confluence_api::Scene { name: "Bare".into(), morph_ms: 0, points: vec![], params: vec![] };
+    c.call(Command::PutFullScene { scene: empty }).unwrap();
+    pump_until(&mut h, "the channel", LONG, |h| h.query_by_label("VASIO A out 2").is_some());
+    h.get_by_label("VASIO A out 2").click_secondary();
+    pump_until(&mut h, "its menu", LONG, |h| h.query_by_label("Safe from scenes").is_some());
+    settle(&mut h);
+    h.get_by_label("Safe from scenes").click();
+    pump_until(&mut h, "the safe channel", LONG, |h| h.state().state().unwrap().recall_safe.outputs == [o + 1]);
+    c.call(Command::RecallScene { name: "Bare".into() }).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(routed(&mut c), "safe");
+    c.call(Command::SetRecallSafe { safe: Default::default() }).unwrap();
+    c.call(Command::RecallScene { name: "Bare".into() }).unwrap();
+    pump_until(&mut h, "the route gone", LONG, |_| !routed(&mut c));
+}
+
+#[test]
+fn a_zone_is_patched_copied_and_pasted_as_single_undo_steps() {
+    use eframe::egui::{Event, Key, Modifiers};
+    let d = EngineDir::new("zone");
+    let _engine = Engine::spawn(&d);
+    let mut c = client(&d);
+    let (i, o) = add_vasio(&mut c, 1);
+    let (i2, o2) = add_vasio(&mut c, 2);
+    let mut h = harness_fast(app_for(&d));
+    let first = "VASIO A in 1 → VASIO A out 1";
+    pump_until(&mut h, "the grid", LONG, |h| h.query_by_role_and_label(Role::Button, first).is_some());
+    h.get_by_role_and_label(Role::Button, first).click();
+    settle(&mut h);
+    // Shift and the arrows stretch the selection to 2 by 2; Space patches it.
+    for key in [Key::ArrowRight, Key::ArrowDown] {
+        h.key_press_modifiers(Modifiers::SHIFT, key);
+        settle(&mut h);
+    }
+    let zone = confluence_app::matrix::Selection::Zone { from: (i, o), to: (i + 1, o + 1) };
+    assert_eq!(h.state().selection(), zone);
+    h.key_press(Key::Space);
+    let sorted = |c: &mut confluence_client::Client| {
+        let mut p = engine_points(c);
+        p.sort_unstable();
+        p
+    };
+    let patched = vec![(i, o), (i + 1, o + 1)];
+    pump_until(&mut h, "the diagonal", LONG, |_| sorted(&mut c) == patched);
+    // Copied onto the other device.
+    h.event(Event::Copy);
+    settle(&mut h);
+    h.get_by_role_and_label(Role::Button, "VASIO B in 1 → VASIO B out 1").click();
+    settle(&mut h);
+    h.event(Event::Paste("anything".into()));
+    let both = vec![(i, o), (i + 1, o + 1), (i2, o2), (i2 + 1, o2 + 1)];
+    pump_until(&mut h, "the copy", LONG, |_| sorted(&mut c) == both);
+    let undo = |h: &egui_kittest::Harness<'static, confluence_app::app::ConfluenceApp>| h.state().state()?.undo.clone();
+    pump_until(&mut h, "the step", LONG, |h| undo(h).as_deref() == Some("Paste 2 routes"));
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+    pump_until(&mut h, "the paste undone at once", LONG, |_| sorted(&mut c) == patched);
+}
+
+#[test]
+fn the_palette_makes_a_route_from_its_two_names() {
+    use eframe::egui::{Key, Modifiers};
+    let d = EngineDir::new("palette");
+    let _engine = Engine::spawn(&d);
+    let mut c = client(&d);
+    let (i, o) = add_vasio(&mut c, 1);
+    let slot = slots(&mut c)[0].id;
+    let channel = Some(confluence_api::ChannelRef { input: true, index: 0 });
+    c.call(Command::SetSlotLabel { id: slot, channel, name: Some("Mic".into()) }).unwrap();
+    let mut h = harness_fast(app_for(&d));
+    pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+    h.key_press_modifiers(Modifiers::COMMAND, Key::K);
+    settle(&mut h);
+    h.get_by_label("Find or route").type_text("mic to vas 2 -6");
+    pump_until(&mut h, "the suggestion", LONG, |h| h.query_by_label("Route VASIO A Mic to VASIO A DAW in 2").is_some());
+    h.key_press(Key::Enter);
+    pump_until(&mut h, "the route", LONG, |h| h.state().point(i, o + 1).is_some_and(|p| p.gain_db == -6.0));
+    assert!(h.query_by_label("Find or route").is_none(), "closed");
+    // Screens too, and Escape leaves it.
+    h.key_press_modifiers(Modifiers::COMMAND, Key::K);
+    settle(&mut h);
+    h.get_by_label("Find or route").type_text("devi");
+    settle(&mut h);
+    h.key_press(Key::Enter);
+    pump_until(&mut h, "the Devices screen", LONG, |h| h.query_by_label("Find or route").is_none());
+    h.key_press_modifiers(Modifiers::COMMAND, Key::K);
+    settle(&mut h);
+    h.key_press(Key::Escape);
+    pump_until(&mut h, "it to close", LONG, |h| h.query_by_label("Find or route").is_none());
 }

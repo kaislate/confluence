@@ -24,6 +24,8 @@ fn main() {
 
 #[cfg(windows)]
 mod app {
+    mod effects;
+
     use std::error::Error;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,8 +34,8 @@ mod app {
     use std::time::{Duration, Instant};
 
     use confluence_api::{
-        BusRef, Command, DeviceInfo, EngineStatus, Event, PairedInfo, PairingInfo, PairingState, ParamState,
-        PluginInfo, Response, SlotHealth,
+        BusRef, Command, DeviceInfo, EffectSource, EngineStatus, Event, PairedInfo, PairingInfo, PairingState,
+        ParamState, PluginInfo, Response, SlotHealth,
     };
     use confluence_engine::clock::InternalClock;
     use confluence_engine::devices::{start_asio_master, DeviceManager, NetCtx};
@@ -41,8 +43,10 @@ mod app {
     use confluence_engine::journal::Journal;
     use confluence_engine::midi::{MidiEvent, MidiHub, WinmmProvider};
     use confluence_engine::plugins::{self, Scanner};
+    use confluence_engine::presets::{self, Presets};
     use confluence_engine::publish::{published_state, Publisher};
     use confluence_engine::rt::disable_power_throttling;
+    use confluence_engine::undo::{self, History, Put};
     use confluence_engine::{Engine, EngineConfig, PluginControl, PluginParts};
     use confluence_net::discovery::{Discovery, DnsSd, FakeDiscovery};
     use confluence_net::host::NetHost;
@@ -196,8 +200,14 @@ mod app {
         journal: Journal,
         devices: DeviceManager,
         publisher: Publisher,
+        /// What can be undone and redone (this run only).
+        history: History,
+        /// The command being remembered, until its change is published.
+        remembering: Vec<Remembering>,
         /// Where the start-up settings are kept.
         settings_file: PathBuf,
+        /// Effect and chain presets.
+        presets: Presets,
         /// What this run started with.
         running: confluence_api::EngineSettings,
         /// The device list, refreshed without the lock (enumeration is slow).
@@ -214,6 +224,24 @@ mod app {
         exe: PathBuf,
         /// MIDI inputs and feedback outputs (`None` with `--no-midi`).
         midi: Option<MidiHub>,
+    }
+
+    /// The desk before a command, kept by the thread that runs it: others may
+    /// publish meanwhile (a plugin loads without the lock).
+    struct Remembering {
+        thread: std::thread::ThreadId,
+        label: String,
+        reach: undo::Reach,
+        before: undo::Desk,
+    }
+
+    /// Adds this thread's command, if it runs one, to the history.
+    fn remember(s: &mut State) {
+        let me = std::thread::current().id();
+        let Some(i) = s.remembering.iter().position(|r| r.thread == me) else { return };
+        let r = s.remembering.swap_remove(i);
+        let after = undo::capture(&mut s.engine, r.reach);
+        s.history.record(r.label, r.before, after, r.reach, Instant::now());
     }
 
     /// A plugin as the engine controls it.
@@ -278,21 +306,10 @@ mod app {
         engine.slots().into_iter().find(|s| s.id == bus).map(|s| (s.first_output, s.outputs))
     }
 
-    /// `cmd` as the journal stores it: buses named by send column, not by id
-    /// (ids change between runs).
+    /// `cmd` as the journal stores it, once done (effects are already named by
+    /// send column and key: see [`effects::by_key`]).
     fn journal_form(engine: &Engine, cmd: &Command) -> Command {
-        let at = |bus: &BusRef| match engine.resolve_bus(bus).ok().and_then(|b| bus_place(engine, b)) {
-            Some((first, _)) => BusRef::At(first),
-            None => *bus,
-        };
         match cmd {
-            Command::UnloadPlugin { bus } => Command::UnloadPlugin { bus: at(bus) },
-            Command::SetParam { bus, param, value } => Command::SetParam { bus: at(bus), param: *param, value: *value },
-            Command::SetPluginState { bus, state } => Command::SetPluginState { bus: at(bus), state: state.clone() },
-            Command::LoadPlugin { bus, path, plugin_id } => {
-                Command::LoadPlugin { bus: at(bus), path: path.clone(), plugin_id: plugin_id.clone() }
-            }
-            Command::LoadBuiltin { bus, name } => Command::LoadBuiltin { bus: at(bus), name: name.clone() },
             // Slot ids change between runs: a colour is kept under its device.
             Command::SetSlotLabel { id, channel, name } => match engine.label_key(*id, *channel) {
                 Some(key) => Command::SetLabel { key, name: confluence_api::clean_label(name.as_deref()) },
@@ -304,7 +321,7 @@ mod app {
             },
             // The journal keeps what was captured, not the request to capture.
             Command::SaveScene { name, morph_ms } => match engine.scene(name.trim()) {
-                Some(scene) => Command::PutScene { scene: scene.clone() },
+                Some(scene) => engine.scene_record(scene),
                 None => Command::SaveScene { name: name.clone(), morph_ms: *morph_ms },
             },
             Command::SaveRig { name } => match engine.rig(name.trim()) {
@@ -323,77 +340,6 @@ mod app {
             },
             other => other.clone(),
         }
-    }
-
-    /// Replays a journaled `LoadPlugin` at start-up. A plugin that cannot be
-    /// loaded keeps its bus silent and stays in the journal.
-    fn replay_load(
-        engine: &mut Engine,
-        exe: &std::path::Path,
-        thread: &PluginThread,
-        bus: &BusRef,
-        path: &str,
-        id: &str,
-    ) {
-        let Ok(b) = engine.resolve_bus(bus) else { return };
-        let Some((_, channels)) = bus_place(engine, b) else { return };
-        let (rate, block) = (engine.config().sample_rate, engine.config().block as u32);
-        match open_plugin(exe, thread, path, id, rate, block, channels) {
-            Ok(plugin) => {
-                let _ = engine.set_plugin(b, Some(plugin));
-            }
-            Err(why) => {
-                eprintln!("confluence-engine: warning: plugin {id} could not be loaded: {why}");
-                let info = PluginInfo {
-                    path: path.to_string(),
-                    id: id.to_string(),
-                    name: id.to_string(),
-                    vendor: String::new(),
-                    version: String::new(),
-                };
-                let _ = engine.set_failed_plugin(b, info, why);
-            }
-        }
-    }
-
-    /// `LoadPlugin` over the pipe: the check and the load take seconds, so
-    /// they run without the lock.
-    fn load_plugin(state: &Mutex<State>, bus: &BusRef, path: &str, id: &str) -> Response {
-        let (exe, thread, rate, block, at, channels) = {
-            let s = lock(state);
-            let b = match s.engine.resolve_bus(bus) {
-                Ok(b) => b,
-                Err(e) => return Response::Error(e.to_string()),
-            };
-            let Some((at, channels)) = bus_place(&s.engine, b) else {
-                return Response::Error(format!("no slot with id {b}"));
-            };
-            let cfg = s.engine.config();
-            (s.exe.clone(), s.plugin_thread.clone(), cfg.sample_rate, cfg.block as u32, at, channels)
-        };
-        let opened = open_plugin(&exe, &thread, path, id, rate, block, channels);
-        let mut s = lock(state);
-        let plugin = match opened {
-            Ok(p) => p,
-            Err(e) => return Response::Error(e),
-        };
-        // The bus may have gone while the plugin was loading.
-        let b = match s.engine.resolve_bus(&BusRef::At(at)) {
-            Ok(b) => b,
-            Err(e) => {
-                thread.reclaim(plugin.1);
-                return Response::Error(e.to_string());
-            }
-        };
-        if let Err(e) = s.engine.set_plugin(b, Some(plugin)) {
-            return Response::Error(e.to_string());
-        }
-        let record = Command::LoadPlugin { bus: BusRef::At(at), path: path.to_string(), plugin_id: id.to_string() };
-        if let Err(e) = s.journal.append(&record) {
-            publish(&mut s);
-            return Response::Error(format!("applied but not saved: {e}"));
-        }
-        Response::Applied { version: publish(&mut s) }
     }
 
     /// MIDI each control tick: devices that came or went, messages received,
@@ -446,7 +392,9 @@ mod app {
     /// Adds what `published_state` does not know about: plugins.
     fn with_plugins(mut st: confluence_api::State, engine: &mut Engine, scanner: &Scanner) -> confluence_api::State {
         (st.plugins, st.bad_plugins) = scanner.list();
-        st.bus_plugins = engine.bus_plugins();
+        st.bus_chains = engine.bus_chains();
+        // Clients from before chains see each bus's first effect.
+        st.bus_plugins = st.bus_chains.iter().filter_map(|c| c.effects.first()).map(|e| e.plugin.clone()).collect();
         st.notices.extend(engine.plugin_notices());
         st.midi_inputs = engine.midi_inputs().to_vec();
         st.midi_bindings = engine.midi_bindings().to_vec();
@@ -466,6 +414,8 @@ mod app {
         st.scenes = engine.scene_infos();
         st.current_scene = engine.current_scene().map(String::from);
         st.morphing = engine.morphing();
+        st.scene_routes = engine.scene_routes();
+        st.recall_safe = engine.recall_safe().clone();
         st.soundboard = engine.soundboard_state();
         st
     }
@@ -571,12 +521,15 @@ mod app {
 
     /// Diffs the current state against the last published one; returns the version.
     fn publish(s: &mut State) -> u64 {
+        // First, so the version a reply names already says what undo would do.
+        remember(s);
         let health = health(s);
         let status = status(s, &health);
         let mut list = s.device_list.lock().map(|l| l.clone()).unwrap_or_default();
         list.extend(s.devices.net_devices());
         let now = published_state(&mut s.engine, &s.devices, &list, status);
-        let now = with_plugins(now, &mut s.engine, &s.scanner);
+        let mut now = with_plugins(now, &mut s.engine, &s.scanner);
+        (now.undo, now.redo) = (s.history.undo_label(), s.history.redo_label());
         s.publisher.publish(now)
     }
 
@@ -591,8 +544,149 @@ mod app {
         restart: Arc<AtomicBool>,
     }
 
+    impl Control {
+        /// Takes the last step back (or makes it again), published as one change.
+        fn step(&self, undo: bool) -> Response {
+            let Some(state) = self.state.upgrade() else {
+                return Response::Error("the engine is shutting down".into());
+            };
+            let Some((label, puts)) = lock(&state).history.take(undo) else {
+                return Response::Error(format!("there is nothing to {}", if undo { "undo" } else { "redo" }));
+            };
+            let mut failed: Vec<String> = Vec::new();
+            let mut note = |r: Response| {
+                if let Response::Error(e) = r {
+                    failed.push(e);
+                }
+            };
+            let mut rewrite = false;
+            for put in &puts {
+                let cmd = match put {
+                    // Loading a plugin or a clip is slow: done without the lock.
+                    Put::Run(
+                        c @ (Command::LoadPlugin { .. }
+                        | Command::InsertEffect { source: EffectSource::Plugin { .. }, .. }
+                        | Command::PutSoundPad { .. }),
+                    ) => {
+                        note(self.apply(c));
+                        continue;
+                    }
+                    Put::Run(c) => c.clone(),
+                    Put::RemoveBus(at) => {
+                        let s = lock(&state);
+                        match s.engine.resolve_bus(&BusRef::At(*at)) {
+                            Ok(id) => Command::RemoveSlot { id },
+                            // Gone already: which is what was asked.
+                            Err(_) => continue,
+                        }
+                    }
+                };
+                let mut s = lock(&state);
+                let State { engine, journal, .. } = &mut *s;
+                let cmd = effects::by_key(engine, &cmd);
+                let r = engine.handle(&cmd);
+                if matches!(r, Response::Ok | Response::SlotsAdded(_) | Response::EffectAdded { .. }) {
+                    rewrite |= matches!(cmd, Command::AddBus { .. } | Command::RemoveSlot { .. });
+                    if let Err(e) = journal.append(&journal_form(engine, &cmd)) {
+                        note(Response::Error(format!("applied but not saved: {e}")));
+                    }
+                }
+                note(r);
+            }
+            let mut s = lock(&state);
+            let State { engine, journal, .. } = &mut *s;
+            // As when a slot is removed by hand: its routes must not come back.
+            if rewrite {
+                if let Err(e) = journal.compact(&state_commands(engine)) {
+                    note(Response::Error(format!("applied but not saved: {e}")));
+                }
+            }
+            let version = publish(&mut s);
+            match failed.first() {
+                None => Response::Applied { version },
+                Some(e) => Response::Error(format!("not all of the {label} could be put back: {e}")),
+            }
+        }
+
+        /// Runs a batch's edits together: one lock, one published change.
+        fn batch(&self, commands: &[Command]) -> Response {
+            if commands.len() > confluence_api::MAX_BATCH {
+                return Response::Error(format!("a batch holds at most {} edits", confluence_api::MAX_BATCH));
+            }
+            if !commands.iter().all(Command::fits_batch) {
+                return Response::Error("a batch holds only routes, parameters, colours and names".into());
+            }
+            let Some(state) = self.state.upgrade() else {
+                return Response::Error("the engine is shutting down".into());
+            };
+            let mut s = lock(&state);
+            let State { engine, journal, .. } = &mut *s;
+            let mut failed = None;
+            for cmd in commands {
+                let cmd = &effects::by_key(engine, cmd);
+                let problem = match engine.handle(cmd) {
+                    Response::Error(e) => Some(e),
+                    _ => match journal.append(&journal_form(engine, cmd)) {
+                        Err(e) => Some(format!("applied but not saved: {e}")),
+                        Ok(()) => None,
+                    },
+                };
+                failed = failed.or(problem);
+            }
+            let version = publish(&mut s);
+            failed.map_or(Response::Applied { version }, Response::Error)
+        }
+
+        /// Runs a command and remembers how to take it back.
+        fn remembered(&self, cmd: &Command) -> Response {
+            if let Some(state) = self.state.upgrade() {
+                let mut s = lock(&state);
+                let reach = undo::reach(&s.engine, cmd);
+                let before = undo::capture(&mut s.engine, reach);
+                let thread = std::thread::current().id();
+                s.remembering.push(Remembering { thread, label: undo::label(cmd), reach, before });
+            }
+            let resp = self.apply(cmd);
+            if let Some(state) = self.state.upgrade() {
+                // Not published (it failed): nothing to remember.
+                let me = std::thread::current().id();
+                lock(&state).remembering.retain(|r| r.thread != me);
+            }
+            resp
+        }
+    }
+
     impl Service for Control {
         fn handle(&self, cmd: &Command) -> Response {
+            match cmd {
+                Command::Undo => return self.step(true),
+                Command::Redo => return self.step(false),
+                _ => {}
+            }
+            let forgets = self.state.upgrade().is_some_and(|state| undo::forgets(&lock(&state).engine, cmd));
+            if !forgets {
+                return if undo::undoable(cmd) { self.remembered(cmd) } else { self.apply(cmd) };
+            }
+            let resp = self.apply(cmd);
+            if let (Response::Applied { .. } | Response::Added { .. }, Some(state)) = (&resp, self.state.upgrade()) {
+                let mut s = lock(&state);
+                s.history.clear();
+                publish(&mut s);
+            }
+            resp
+        }
+
+        fn subscribe(&self, meters: bool) -> Option<(confluence_api::State, Receiver<Event>)> {
+            self.state.upgrade().map(|state| lock(&state).publisher.subscribe(meters))
+        }
+    }
+
+    impl Control {
+        /// Carries out a command.
+        fn apply(&self, cmd: &Command) -> Response {
+            if let Command::Batch { commands, .. } = cmd {
+                return self.batch(commands);
+            }
             if *cmd == Command::Shutdown {
                 self.shutdown.store(true, Ordering::SeqCst);
                 return Response::Ok;
@@ -637,7 +731,9 @@ mod app {
                         Err(e) => Response::Error(format!("applied but not saved: {e}")),
                     };
                 }
-                Command::LoadPlugin { bus, path, plugin_id } => return load_plugin(state, bus, path, plugin_id),
+                Command::LoadPlugin { bus, path, plugin_id } => {
+                    return effects::load_plugin(state, bus, path, plugin_id)
+                }
                 Command::ListDevices => {
                     return match DeviceManager::list_devices() {
                         Ok(mut d) => {
@@ -736,7 +832,11 @@ mod app {
                         }
                     };
                 }
-                _ => {}
+                _ => {
+                    if let Some(resp) = effects::command(state, cmd) {
+                        return resp;
+                    }
+                }
             }
             // Decoding a clip can take seconds: do it without the lock, so MIDI
             // and every other client keep being served.
@@ -752,6 +852,7 @@ mod app {
             };
             let mut s = lock(state);
             let State { engine, devices, journal, net_addr, .. } = &mut *s;
+            let cmd = &effects::by_key(engine, cmd);
             let mut resp = match pair_command(devices, cmd, net_addr) {
                 Some(resp) => resp,
                 None => match devices.handle(engine, cmd) {
@@ -779,7 +880,15 @@ mod app {
                     | Command::SetVirtual { .. }
                     | Command::SetEnabled { .. }
                     | Command::SetMaster { .. } => journal.compact(&state_commands(engine)),
-                    _ if cmd.is_mutation() => journal.append(&journal_form(engine, cmd)),
+                    _ if cmd.is_mutation() => {
+                        let mut saved = journal.append(&journal_form(engine, cmd));
+                        if let (Ok(()), Command::SaveScene { name, .. }) = (&saved, cmd) {
+                            if let Some(c) = engine.scene_effects_command(name.trim()) {
+                                saved = journal.append(&c);
+                            }
+                        }
+                        saved
+                    }
                     _ => Ok(()),
                 };
                 if let Err(e) = saved {
@@ -826,10 +935,6 @@ mod app {
                 }
             }
             resp
-        }
-
-        fn subscribe(&self, meters: bool) -> Option<(confluence_api::State, Receiver<Event>)> {
-            self.state.upgrade().map(|state| lock(&state).publisher.subscribe(meters))
         }
     }
 
@@ -948,6 +1053,7 @@ mod app {
         if let Err(e) = engine.open_scriptlets(&scriptlet_dir) {
             eprintln!("confluence-engine: warning: the scriptlet library could not be opened: {e}");
         }
+        let presets = Presets::new(journal_path.with_file_name(presets::DIR));
         let plugin_thread = PluginThread::start()?;
         let exe = std::env::current_exe()?;
         let replay = confluence_engine::journal::collapse_params(replay);
@@ -957,7 +1063,11 @@ mod app {
         for cmd in &replay {
             match cmd {
                 Command::LoadPlugin { bus, path, plugin_id } => {
-                    replay_load(&mut engine, &exe, &plugin_thread, bus, path, plugin_id)
+                    effects::replay_load(&mut engine, &exe, &plugin_thread, bus, path, plugin_id, None)
+                }
+                Command::InsertEffect { bus, position, source: EffectSource::Plugin { path, plugin_id }, key } => {
+                    let place = Some((*position, *key));
+                    effects::replay_load(&mut engine, &exe, &plugin_thread, bus, path, plugin_id, place)
                 }
                 // At start-up a recall lands at once: no morph before audio runs.
                 Command::RecallScene { name } => {
@@ -972,11 +1082,13 @@ mod app {
                     engine.handle(cmd);
                 }
             }
+            // The audio side does not run during replay: apply what each
+            // command queued for it, before the mailbox fills and drops (a
+            // dropped effect or clip would be missing, or silent), and take
+            // back what it replaced.
+            audio.drain_messages();
+            engine.drain_returns();
         }
-        // The audio side does not run during replay: apply what the replayed
-        // commands queued for it now, before the mailbox fills and drops
-        // (a dropped clip message leaves a pad that looks loaded and is silent).
-        audio.drain_messages();
         // Groups replay before the points they govern: a radio set may have
         // been left with several members on, so settle it once at the end.
         engine.settle_radios();
@@ -1052,7 +1164,10 @@ mod app {
             journal,
             devices,
             publisher,
+            history: History::default(),
+            remembering: Vec::new(),
             settings_file,
+            presets,
             running: confluence_api::EngineSettings {
                 rate: rate as u32,
                 block: block as u32,
@@ -1130,7 +1245,8 @@ mod app {
                 let mut s = lock(&state);
                 if s.publisher.has_meter_subscribers() {
                     let frame = s.engine.meter_frame();
-                    s.publisher.meters(frame);
+                    let effects = s.engine.effect_levels();
+                    s.publisher.meters(frame, effects);
                 }
             }
             if now < next_tick {

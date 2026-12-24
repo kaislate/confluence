@@ -15,7 +15,7 @@ use confluence_api::{
 };
 use confluence_core::gain::PointParams;
 
-use super::{BusPlugin, Engine, EngineError};
+use super::{Engine, EngineError};
 
 /// Most MIDI messages queued for the engine process before the oldest go.
 const MIDI_OUT_MAX: usize = 1024;
@@ -297,12 +297,16 @@ impl Engine {
             }
             Action::SetParam { bus_at, param, value } => {
                 let bus = self.resolve_bus(&BusRef::At(*bus_at)).map_err(|e| e.to_string())?;
-                let Some(BusPlugin::Loaded { control, .. }) = self.plugins.get_mut(&bus) else {
+                // The effect the action was made for, wherever it is in the chain now.
+                let key = self.plain_effect(bus).unwrap_or(0);
+                let Some(control) = self.control_mut(bus, key) else {
                     return Err(format!("no plugin on the bus at {bus_at}"));
                 };
                 control.set_param(*param, *value)?;
-                self.scenes.param_changed(bus, *param);
-                self.actions.journal.push(Command::SetParam { bus: BusRef::At(*bus_at), param: *param, value: *value });
+                self.scenes.param_changed(bus, key, *param);
+                if let Some(bus) = self.saved_ref(&BusRef::IdFx(bus, key)) {
+                    self.actions.journal.push(Command::SetParam { bus, param: *param, value: *value });
+                }
                 Ok(())
             }
             Action::RouteGain { input, output, gain_db } => {

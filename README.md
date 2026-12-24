@@ -10,7 +10,7 @@ Status: Milestone 0 in progress. Done so far:
 - VASIO, a virtual ASIO driver that connects DAWs to the engine;
 - VAIO, a virtual Windows playback device whose audio goes to the engine (test-signed for now);
 - a desktop window (matrix, devices, signal flow, pairing, settings), with four finishes;
-- insert buses that host CLAP and VST3 plugins and built-in effects, with delay compensation;
+- insert buses that run chains of up to eight CLAP and VST3 plugins and built-in effects, with bypass, presets and delay compensation;
 - scenes, MIDI control, Luau scripts, a soundboard, and encrypted network audio between paired engines.
 
 ## Build and test
@@ -27,7 +27,12 @@ Status: Milestone 0 in progress. Done so far:
 `confluence.exe` shows the matrix of a running engine:
 - click a cell to select it; Space or a double-click routes or unroutes it;
 - drag up or down (or use the wheel) on a route to change its gain, holding Shift for fine steps;
-- right-click a cell for mute, invert and remove.
+- right-click a cell for mute, invert and remove;
+- a routed cell fills with the level passing through it;
+- drag from an empty cell (or hold Ctrl and drag from any), or hold Shift and click or use the arrows, to select a zone. Ctrl+C, Ctrl+X and Ctrl+V copy, cut and paste its routes, Space patches it one to one, and its menu has more patterns; each is one step to undo;
+- Ctrl+K finds anything by name and makes routes: type `mic to stream`, `mic to stream -6`, `mute mic to stream` or `remove mic to stream`;
+- Ctrl+Z takes back the last change (routes, effects, buses, names, scenes, a recall) and Ctrl+Y makes it again; opening and closing devices is not undone, and clears the list;
+- the pills along the bottom are scenes: a click glides the whole mix there, making and removing routes as needed (a scene's menu can limit it to levels), and **Safe from scenes** in a channel's menu keeps that channel out of every recall;
 - with a cell selected: arrows move, `+`/`-` change gain by 1 dB (hold Alt for 0.1 dB), `M` mutes, `I` inverts, Delete removes.
 
 Click a slot's header to see its clock health. The **Rack** screen holds the effects of each insert bus: add a bus, drag an effect into it from the list on the left, and turn its knobs (hold Shift for fine steps, double-click for the default, click a value to type one). The **Devices** screen fills and switches devices, **Flow** draws the whole signal path and lists problems, and **Tools** opens the soundboard, actions and scripts. Ctrl+1 to Ctrl+6 switch screens. **Settings > Engine** sets the internal clock's sample rate and buffer; they apply when the engine restarts. If no engine is running, **Start engine** starts the one next to the window's executable. Closing the window never stops the audio.
@@ -68,6 +73,30 @@ A restore refuses while the engine runs, keeps the replaced files as `.previous`
     cargo run -p confluence-cli -- status    # master clock, rate, block, DSP load, xruns
 
 Front ends subscribe to the engine: they get a snapshot, then versioned change events and 10 Hz telemetry. `confluence-client`'s `StateStore` keeps a live local copy and reconnects by itself.
+
+### Effect chains and presets
+
+An insert bus runs up to eight effects in order, built-in ones and plugins in any mix. Each has a key that stays with it when it moves:
+
+    cargo run -p confluence-cli -- add-bus Voice 2                    # prints the bus's slot id, here 4
+    cargo run -p confluence-cli -- insert-effect 4 equalizer
+    cargo run -p confluence-cli -- insert-plugin 4 "C:\path\Verb.clap" com.example.verb --at 1
+    cargo run -p confluence-cli -- chain 4                            # the effects in order, with their keys
+    cargo run -p confluence-cli -- move-effect 4 1 2                  # the effect with key 1 to second place
+    cargo run -p confluence-cli -- bypass 4 1                         # and back with --off
+    cargo run -p confluence-cli -- set-param 4 0 80 --fx 0            # without --fx: the first effect
+    cargo run -p confluence-cli -- copy-effect 4 0 5                  # with its settings, to bus 5
+
+Presets are for one type of effect or for a whole chain. Some come with Confluence; yours are JSON files in `%LOCALAPPDATA%\Confluence\presets` (a backup does not include them):
+
+    cargo run -p confluence-cli -- presets equalizer
+    cargo run -p confluence-cli -- load-preset 4 "Voice Clarity" --fx 0
+    cargo run -p confluence-cli -- save-preset 4 "My voice" --fx 0
+    cargo run -p confluence-cli -- chain-presets
+    cargo run -p confluence-cli -- load-chain 4 "Voice Broadcast"
+    cargo run -p confluence-cli -- save-chain 4 "My chain"
+
+Bypassing, moving, adding and removing effects does not click, and a bypassed effect keeps its delay so the sound never shifts in time. An effect that crashes or cannot be loaded silences its bus until it is bypassed, removed or loaded again.
 
 ### Scriptlets
 

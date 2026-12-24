@@ -32,6 +32,12 @@ fn the_desk_in_pictures() {
         let _ = c.call(Command::SetPoint { input: i, output: o, gain_db: -6.0 * o as f32, mute: false, invert: false });
     }
 
+    for name in ["Verse", "Chorus"] {
+        let _ = c.call(Command::SaveScene { name: name.into(), morph_ms: 1500 });
+    }
+    let safe = confluence_api::RecallSafe { inputs: vec![1], outputs: vec![1] };
+    let _ = c.call(Command::SetRecallSafe { safe });
+
     for (finish, tag) in [(Finish::Graphite, "graphite"), (Finish::Silver, "silver"), (Finish::Broadcast, "broadcast")]
     {
         let mut app = app_for(&d);
@@ -75,6 +81,79 @@ fn the_desk_in_pictures() {
     settle(&mut h);
     h.snapshot("soundboard");
     let _errors = h.take_snapshot_results().into_inner();
+    // A clip playing: the cells it passes fill with its level.
+    let mut h = harness_sized(app_for(&d), 1100.0, 700.0);
+    pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+    let state = h.state().state().unwrap().clone();
+    let left = state.slots.iter().find(|x| x.name == "Soundboard").unwrap().first_input;
+    for (i, o, gain_db) in [(left, 0, 0.0), (left + 1, 1, -12.0), (left, 1, -30.0)] {
+        let _ = c.call(Command::SetPoint { input: i, output: o, gain_db, mute: false, invert: false });
+    }
+    let _ = c.call(Command::PlaySoundClip { id: state.soundboard.pads[0].id });
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    settle(&mut h);
+    h.snapshot("matrix-live");
+    let _errors = h.take_snapshot_results().into_inner();
+    // The palette over the matrix, and a zone selected.
+    let mut h = harness_sized(app_for(&d), 1100.0, 700.0);
+    pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+    settle(&mut h);
+    let at = "VASIO A in 1 \u{2192} VASIO A out 1";
+    h.get_by_label(at).click();
+    settle(&mut h);
+    for key in [eframe::egui::Key::ArrowRight, eframe::egui::Key::ArrowDown] {
+        h.key_press_modifiers(eframe::egui::Modifiers::SHIFT, key);
+        settle(&mut h);
+    }
+    h.snapshot("matrix-zone");
+    h.key_press_modifiers(eframe::egui::Modifiers::COMMAND, eframe::egui::Key::K);
+    settle(&mut h);
+    h.get_by_label("Find or route").type_text("vasio 1 to vas -6");
+    settle(&mut h);
+    settle(&mut h);
+    h.snapshot("palette");
+    let _errors = h.take_snapshot_results().into_inner();
+    let _ = c.call(Command::Shutdown);
+}
+
+/// A chain of effects on one bus: one bypassed, and the menu of presets open.
+#[test]
+#[ignore = "renders with the GPU; run on a workstation"]
+fn a_chain_in_pictures() {
+    let d = EngineDir::new("chain-shots");
+    let _engine = Engine::spawn(&d);
+    let mut c = client(&d);
+    for name in ["Voice", "Echoes"] {
+        let add = Command::AddBus { name: name.into(), channels: 2, first_input: None, first_output: None };
+        let Response::Added { ids, .. } = c.call(add).unwrap() else { panic!("{name}") };
+        if name == "Voice" {
+            for (i, effect) in ["noise-gate", "compressor", "tremolo"].into_iter().enumerate() {
+                let source = confluence_api::EffectSource::Builtin { name: effect.into() };
+                let bus = BusRef::Id(ids[0]);
+                let r = c.call(Command::InsertEffect { bus, position: 9, source, key: None }).unwrap();
+                assert!(matches!(r, Response::EffectAdded { .. }), "{r:?}");
+                if i == 1 {
+                    let bus = BusRef::IdFx(ids[0], 0);
+                    c.call(Command::SetEffectBypass { bus, bypass: true }).unwrap();
+                }
+            }
+        }
+    }
+    for (w, h_, tag) in [(1280.0, 860.0, "rack-chain"), (720.0, 560.0, "rack-chain-small")] {
+        let mut app = app_for(&d);
+        app.inspector_open = false;
+        let mut h = harness_sized(app, w, h_);
+        pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+        h.get_by_label("Rack").click();
+        settle(&mut h);
+        settle(&mut h);
+        h.snapshot(tag);
+        h.get_by_label("Presets for Compressor").click();
+        settle(&mut h);
+        settle(&mut h);
+        h.snapshot(format!("{tag}-presets"));
+        let _errors = h.take_snapshot_results().into_inner();
+    }
     let _ = c.call(Command::Shutdown);
 }
 

@@ -2,13 +2,16 @@
 //! along the top, a browser of effects on the left, and the selected bus's
 //! units in the middle, each with its own faceplate (see [`crate::faces`]).
 //!
-//! The middle is a list of units, whatever their number: today a bus holds
-//! one, and [`units`] is the only place that knows it.
+//! A bus runs its units from the top one down. An older engine's buses hold
+//! one unit each, and [`units`] is the only place that knows it.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use confluence_api::{LoadedPlugin, PluginInfo, SlotState, State};
+use confluence_api::{
+    BusRef, ChainPresetInfo, Command, EffectLevel, EffectPresetInfo, EffectSource, LoadedPlugin, PluginInfo, SlotState,
+    State, MAX_CHAIN,
+};
 use confluence_builtin::EffectInfo;
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, CursorIcon, DragAndDrop, Id, Layout, Pos2, Rect, ScrollArea, Sense,
@@ -17,12 +20,13 @@ use eframe::egui::{
 
 use crate::commands::Edit;
 use crate::faces::plan::Category;
-use crate::faces::{self, Bench, Change, Levels, Memory, Unit};
+use crate::faces::{self, Bench, Change, Grip, Levels, Memory, Place, Unit, CARRIED};
 use crate::flow::peak_db;
 use crate::gear::motion::Motion;
 use crate::gear::skins::{self, GearSkin, GREEN, RED};
 use crate::gear::{desk, paint};
 use crate::plugins::matches_filter;
+use crate::presets_menu::{self, PresetAct};
 
 /// The strip of buses along the top.
 const BUSES_H: f32 = 58.0;
@@ -33,6 +37,8 @@ const RACK_MIN: f32 = 400.0;
 /// The widest a unit is drawn; a wider rack stands in the middle.
 const UNIT_MAX: f32 = 1_060.0;
 const MARGIN: f32 = 14.0;
+/// The strip over a chain: how full it is, its presets.
+const CHAIN_H: f32 = 30.0;
 /// A row in the browser.
 const ROW_H: f32 = 42.0;
 
@@ -57,6 +63,24 @@ impl Pick {
         match self {
             Pick::Builtin(name) => Edit::LoadBuiltin { bus, name: (*name).to_string() },
             Pick::Plugin { path, id } => Edit::LoadPlugin { bus, path: path.clone(), plugin_id: id.clone() },
+        }
+    }
+
+    /// The edit that puts it into `bus`'s chain, `position` effects down.
+    pub fn insert(&self, bus: u32, position: usize) -> Edit {
+        let source = match self {
+            Pick::Builtin(name) => EffectSource::Builtin { name: (*name).to_string() },
+            Pick::Plugin { path, id } => EffectSource::Plugin { path: path.clone(), plugin_id: id.clone() },
+        };
+        Edit::Fx(Command::InsertEffect { bus: BusRef::Id(bus), position: position as u32, source, key: None })
+    }
+
+    /// Into the end of a chain, or in place of what an older engine's bus has.
+    fn add(&self, bus: u32, held: usize, chains: bool) -> Edit {
+        if chains {
+            self.insert(bus, held)
+        } else {
+            self.load(bus)
         }
     }
 }
@@ -84,7 +108,16 @@ pub struct RackState {
     pub waiting: bool,
     name: String,
     channels: u32,
-    memories: HashMap<u32, Memory>,
+    memories: HashMap<(u32, u32), Memory>,
+    /// The engine's presets, once asked for.
+    pub effect_presets: Vec<EffectPresetInfo>,
+    pub chain_presets: Vec<ChainPresetInfo>,
+    /// The lists above were asked for and still hold.
+    pub presets_known: bool,
+    /// The name a chain is being saved under.
+    naming: String,
+    /// Put the cursor into the browser's search.
+    seek: bool,
 }
 
 /// What the screen draws from.
@@ -93,6 +126,12 @@ pub struct Views<'a> {
     pub meters: Option<&'a confluence_api::MeterFrame>,
     /// Parameter edits the engine has not answered yet.
     pub pending: &'a HashMap<(u32, u32), f64>,
+    /// The same for one effect of a chain: by bus, key and parameter.
+    pub fx_pending: &'a HashMap<(u32, u32, u32), f64>,
+    /// The levels between the effects of a chain.
+    pub effect_levels: &'a [EffectLevel],
+    /// Whether a bus of this engine holds a chain.
+    pub chains: bool,
     /// The bus a plugin is being loaded into.
     pub loading: Option<u32>,
     pub palette: &'a [Color32],
@@ -111,9 +150,27 @@ pub fn shown_bus(asked: Option<u32>, buses: &[&SlotState]) -> Option<u32> {
     asked.filter(|id| buses.iter().any(|b| b.id == *id)).or_else(|| buses.first().map(|b| b.id))
 }
 
+/// An effect on a bus.
+#[derive(Clone, Copy)]
+pub struct Held<'a> {
+    /// Its key in the chain; `None` on an older engine.
+    pub key: Option<u32>,
+    pub bypassed: bool,
+    pub plugin: &'a LoadedPlugin,
+}
+
 /// The effects on a bus in the order they run.
-pub fn units(state: &State, bus: u32) -> Vec<&LoadedPlugin> {
-    state.bus_plugins.iter().filter(|p| p.bus == bus).collect()
+pub fn units(state: &State, bus: u32) -> Vec<Held<'_>> {
+    if let Some(c) = state.bus_chains.iter().find(|c| c.bus == bus) {
+        return c.effects.iter().map(|e| Held { key: Some(e.key), bypassed: e.bypassed, plugin: &e.plugin }).collect();
+    }
+    let first = state.bus_plugins.iter().filter(|p| p.bus == bus);
+    first.map(|plugin| Held { key: None, bypassed: false, plugin }).collect()
+}
+
+/// The type of effect a preset is for.
+fn preset_type(info: &PluginInfo) -> &str {
+    builtin_of(info).map_or(info.id.as_str(), |e| e.name)
 }
 
 /// The built-in effect a loaded plugin is, if it is one.
@@ -137,17 +194,17 @@ fn levels(meters: Option<&confluence_api::MeterFrame>, slot: &SlotState) -> Leve
 fn with_pending<'a>(
     p: &'a LoadedPlugin,
     effect: Option<&'static EffectInfo>,
-    pending: &HashMap<(u32, u32), f64>,
+    pending: impl Fn(u32) -> Option<f64>,
 ) -> Cow<'a, [confluence_api::ParamState]> {
-    if !p.params.iter().any(|q| pending.contains_key(&(p.bus, q.id))) {
+    if !p.params.iter().any(|q| pending(q.id).is_some()) {
         return Cow::Borrowed(&p.params);
     }
     let mut params = p.params.clone();
     for q in &mut params {
-        let Some(v) = pending.get(&(p.bus, q.id)).filter(|v| **v != q.value) else { continue };
-        q.value = *v;
+        let Some(v) = pending(q.id).filter(|v| *v != q.value) else { continue };
+        q.value = v;
         q.text = match effect.and_then(|e| e.params.iter().find(|s| s.id == q.id)) {
-            Some(s) => s.text(*v),
+            Some(s) => s.text(v),
             None => format!("{v:.2}"),
         };
     }
@@ -217,7 +274,12 @@ pub fn show(ui: &mut Ui, views: &Views, s: &GearSkin, st: &mut RackState, motion
     let area = ui.max_rect();
     let buses = buses(views.state);
     let bus = shown_bus(st.bus, &buses);
-    st.memories.retain(|id, _| buses.iter().any(|b| b.id == *id));
+    st.memories.retain(|(id, _), _| buses.iter().any(|b| b.id == *id));
+    if views.chains && views.editable && !st.presets_known {
+        st.presets_known = true;
+        actions.push(RackAction::Edit(Edit::Fx(Command::ListEffectPresets { effect: None })));
+        actions.push(RackAction::Edit(Edit::Fx(Command::ListChainPresets)));
+    }
     let both = split(area.width());
 
     let top = Rect::from_min_size(area.min, Vec2::new(area.width(), BUSES_H));
@@ -294,9 +356,20 @@ fn bus_strip(
                 for slot in buses {
                     let holds = units(views.state, slot.id);
                     let on = Some(slot.id) == bus;
-                    if bus_key(ui, slot, &holds, on, levels(views.meters, slot), views.palette, s, motion).clicked() {
+                    let key = bus_key(ui, slot, &holds, on, levels(views.meters, slot), views.palette, s, motion);
+                    if key.clicked() {
                         actions.push(RackAction::Select(slot.id));
                         st.browsing = false;
+                    }
+                    let end = holds.len();
+                    if let Some(pick) = released::<Pick>(&key) {
+                        actions.push(RackAction::Edit(pick.add(slot.id, end, views.chains)));
+                        actions.push(RackAction::Select(slot.id));
+                    }
+                    // A unit let go on another bus is copied there.
+                    if let Some(g) = released::<Grip>(&key).filter(|g| g.0 != slot.id) {
+                        actions.push(RackAction::Edit(copy(*g, slot.id, end)));
+                        actions.push(RackAction::Select(slot.id));
                     }
                 }
             });
@@ -321,7 +394,7 @@ fn open_tray(st: &mut RackState, buses: &[&SlotState]) {
 fn bus_key(
     ui: &mut Ui,
     slot: &SlotState,
-    holds: &[&LoadedPlugin],
+    holds: &[Held],
     on: bool,
     level: Levels,
     palette: &[Color32],
@@ -331,7 +404,7 @@ fn bus_key(
     let name = slot.label.as_deref().unwrap_or(&slot.name);
     let about = match holds {
         [] => "Empty".to_string(),
-        [one] => one.info.name.clone(),
+        [one] => one.plugin.info.name.clone(),
         many => format!("{} effects", many.len()),
     };
     let title = paint::font(ui.ctx(), "label-bold", 13.0);
@@ -344,7 +417,8 @@ fn bus_key(
     // The key stands proud; the selected one is pressed in and lit.
     let p = ui.painter();
     let round = CornerRadius::same(7);
-    let hover = if resp.hovered() { 0.10 } else { 0.0 };
+    let offered = resp.dnd_hover_payload::<Pick>().is_some() || resp.dnd_hover_payload::<Grip>().is_some();
+    let hover = if resp.hovered() || offered { 0.10 } else { 0.0 };
     paint::rounded_shade(p, r, 7.0, |q, _, _| {
         let k = ((q.y - r.top()) / r.height()).clamp(0.0, 1.0);
         let (a, b) = if on { (s.p3, s.p2) } else { (s.p1, s.p3) };
@@ -355,7 +429,7 @@ fn bus_key(
     p.rect_stroke(r, round, Stroke::new(if on { 1.6 } else { 1.0 }, edge), StrokeKind::Inside);
     let heard = level.input > faces::glass::PRESENT_DB || level.output > faces::glass::PRESENT_DB;
     let glow = motion.phosphor(Id::new(("rack-bus-lamp", slot.id)), if heard { 1.0 } else { 0.0 }, 0.25);
-    let fault = holds.iter().any(|u| u.status != confluence_api::PluginStatus::Running);
+    let fault = holds.iter().any(|u| u.plugin.status != confluence_api::PluginStatus::Running);
     let lamp = Pos2::new(r.left() + 15.0, r.center().y);
     let (colour, glow) = if fault { (RED, 1.0) } else { (GREEN, glow) };
     paint::led_glow(p, lamp, s, colour, glow);
@@ -420,7 +494,10 @@ fn browse(
         ui.new_child(UiBuilder::new().id_salt("rack-browser").max_rect(inner).layout(Layout::top_down(Align::Min)));
     ui.spacing_mut().item_spacing = Vec2::new(5.0, 6.0);
     let w = inner.width() - 8.0;
-    desk::field(&mut ui, &mut st.filter, "Search effects", w);
+    let search = desk::field(&mut ui, &mut st.filter, "Search effects", w);
+    if std::mem::take(&mut st.seek) {
+        search.request_focus();
+    }
     ui.allocate_ui(Vec2::new(w, 0.0), |ui| {
         paint::compact_pills(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -468,7 +545,8 @@ fn browse(
             for e in &entries {
                 if row(ui, e, w, target, s) {
                     if let Some(bus) = target {
-                        actions.push(RackAction::Edit(e.pick.load(bus.id)));
+                        let held = units(views.state, bus.id).len();
+                        actions.push(RackAction::Edit(e.pick.add(bus.id, held, views.chains)));
                         st.browsing = false;
                     }
                 }
@@ -487,7 +565,7 @@ fn row(ui: &mut Ui, e: &Entry, w: f32, target: Option<&SlotState>, s: &GearSkin)
     if resp.drag_started() || resp.dragged() {
         resp.dnd_set_drag_payload(e.pick.clone());
         ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
-        ui.ctx().data_mut(|d| d.insert_temp(Id::new("rack-carried"), (e.name.to_string(), e.accent)));
+        ui.ctx().data_mut(|d| d.insert_temp(Id::new(CARRIED), (e.name.to_string(), e.accent)));
     }
     if !ui.is_rect_visible(r) {
         return false;
@@ -517,7 +595,7 @@ fn row(ui: &mut Ui, e: &Entry, w: f32, target: Option<&SlotState>, s: &GearSkin)
     let pressed = resp.clicked() && !resp.clicked_by(egui::PointerButton::Primary);
     let hint = match target {
         Some(b) => format!(
-            "{}\n\nDouble-click to load it into {}, or drag it onto a rack.",
+            "{}\n\nDouble-click to add it to {}, or drag it onto a rack.",
             e.about,
             b.label.as_deref().unwrap_or(&b.name)
         ),
@@ -527,12 +605,12 @@ fn row(ui: &mut Ui, e: &Entry, w: f32, target: Option<&SlotState>, s: &GearSkin)
     resp.double_clicked() || pressed
 }
 
-/// The effect being dragged, under the pointer.
+/// The effect or unit being dragged, under the pointer.
 fn carried(ui: &Ui, s: &GearSkin) {
-    if !DragAndDrop::has_payload_of_type::<Pick>(ui.ctx()) {
+    if !dragging(ui) {
         return;
     }
-    let held = ui.ctx().data(|d| d.get_temp::<(String, Color32)>(Id::new("rack-carried")));
+    let held = ui.ctx().data(|d| d.get_temp::<(String, Color32)>(Id::new(CARRIED)));
     let (Some((name, accent)), Some(at)) = (held, ui.ctx().pointer_interact_pos()) else { return };
     let p = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, Id::new("rack-carried-layer")));
     let f = paint::font(ui.ctx(), "label-bold", 13.0);
@@ -545,6 +623,108 @@ fn carried(ui: &Ui, s: &GearSkin) {
         accent,
     );
     p.text(Pos2::new(r.left() + 20.0, r.center().y), Align2::LEFT_CENTER, name, f, s.ink);
+}
+
+/// Something is being dragged that a rack takes.
+fn dragging(ui: &Ui) -> bool {
+    DragAndDrop::has_payload_of_type::<Pick>(ui.ctx()) || DragAndDrop::has_payload_of_type::<Grip>(ui.ctx())
+}
+
+/// What was let go on `r`, if it is a `T`. (Asked for another type, egui
+/// throws the payload away.)
+fn released<T: std::any::Any + Send + Sync>(r: &egui::Response) -> Option<std::sync::Arc<T>> {
+    DragAndDrop::has_payload_of_type::<T>(&r.ctx).then(|| r.dnd_release_payload::<T>())?
+}
+
+fn copy(g: Grip, to: u32, position: usize) -> Edit {
+    let from = BusRef::IdFx(g.0, g.1);
+    Edit::Fx(Command::CopyEffect { from, to: BusRef::Id(to), position: position as u32 })
+}
+
+/// Between which units something let go at height `y` lands: how many of
+/// `plates` stay above it.
+fn landing(plates: &[Rect], y: f32) -> usize {
+    plates.iter().filter(|r| r.center().y < y).count()
+}
+
+/// Where the unit now `at` ends up when it is let go at `landing`; `None`:
+/// where it is.
+fn moved(at: usize, landing: usize) -> Option<usize> {
+    let to = if landing > at { landing - 1 } else { landing };
+    (to != at).then_some(to)
+}
+
+/// The levels into and out of the unit at `i` of a chain.
+fn unit_levels(views: &Views, bus: u32, holds: &[Held], i: usize, whole: Levels) -> Levels {
+    if holds.len() < 2 {
+        return whole;
+    }
+    let out = |h: &Held| {
+        let l = views.effect_levels.iter().find(|l| l.bus == bus && Some(l.key) == h.key);
+        l.map_or(Levels::SILENT.output, |l| confluence_api::byte_db(l.peak).max(Levels::SILENT.output))
+    };
+    Levels { input: if i == 0 { whole.input } else { out(&holds[i - 1]) }, output: out(&holds[i]) }
+}
+
+/// The strip over the units: how full the chain is, how much it delays, and
+/// its presets.
+#[allow(clippy::too_many_arguments)]
+fn chain_strip(
+    ui: &mut Ui,
+    r: Rect,
+    views: &Views,
+    bus: u32,
+    held: usize,
+    s: &GearSkin,
+    st: &mut RackState,
+    actions: &mut Vec<RackAction>,
+) {
+    let latency = views.state.bus_chains.iter().find(|c| c.bus == bus).map_or(0, |c| c.latency);
+    let mut text = format!("{held} OF {MAX_CHAIN}");
+    if latency > 0 {
+        let ms = f64::from(latency) * 1_000.0 / views.state.status.sample_rate.max(1.0);
+        text += &format!("  \u{b7}  {ms:.1} MS LATENCY");
+    }
+    let at = r.left_center() + Vec2::new(4.0, -2.0);
+    paint::etched_text(ui.painter(), at, Align2::LEFT_CENTER, &text, s, s.ground_ink, 10.0, true, 0.12, 0.7);
+    let mut ui = ui.new_child(UiBuilder::new().max_rect(r).layout(Layout::right_to_left(Align::Center)));
+    ui.spacing_mut().item_spacing.x = 6.0;
+    paint::compact_pills(&mut ui, |ui| {
+        let clear = ui.add_enabled_ui(held > 0, |ui| paint::pill_labeled(ui, "Clear", "Clear the rack", s)).inner;
+        if clear.clicked() && held > 0 {
+            actions.push(RackAction::Edit(Edit::Fx(Command::ClearChain { bus: BusRef::Id(bus) })));
+        }
+        let pill = paint::pill_labeled(ui, "Rack presets", "Rack presets", s);
+        let items: Vec<_> = st
+            .chain_presets
+            .iter()
+            .map(|p| presets_menu::Item { name: &p.name, factory: p.factory, about: p.effects.join(" \u{2192} ") })
+            .collect();
+        let act = presets_menu::show(&pill, &items, held > 0, &mut st.naming);
+        let bus = BusRef::Id(bus);
+        actions.extend(act.map(|a| {
+            RackAction::Edit(Edit::Fx(match a {
+                PresetAct::Load(name) => Command::LoadChainPreset { bus, name },
+                PresetAct::Save(name) => Command::SaveChainPreset { bus, name },
+                PresetAct::Delete(name) => Command::DeleteChainPreset { name },
+            }))
+        }));
+    });
+}
+
+/// The free place under the last unit; true when it was pressed.
+fn free_place(ui: &mut Ui, w: f32, s: &GearSkin, wanted: bool) -> bool {
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 46.0), Sense::click());
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Add an effect"));
+    let r = r.shrink2(Vec2::new(faces::EAR + 14.0, 6.0));
+    let lit = wanted || resp.hovered() || resp.has_focus();
+    let ink = if lit { faces::on_ground(s.accent, s) } else { s.text(s.ground_ink, 0.30) };
+    let corners = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
+    ui.painter().extend(egui::Shape::dashed_line(&corners, Stroke::new(1.0, ink), 6.0, 5.0));
+    let f = paint::font(ui.ctx(), "label-bold", 12.0);
+    let text = s.text(s.ground_ink, if lit { 0.95 } else { 0.6 });
+    ui.painter().text(r.center(), Align2::CENTER_CENTER, "+ Effect", f, text);
+    resp.clicked()
 }
 
 /// The selected bus's rack: its units one under the other between two rails.
@@ -566,13 +746,23 @@ fn rack_column(
         return;
     };
     let mut ui = ui.new_child(UiBuilder::new().id_salt(("rack-bay", slot.id)).max_rect(bay));
+    let holds = units(views.state, slot.id);
     let w = (bay.width() - 2.0 * 6.0).min(UNIT_MAX);
     let left = bay.center().x - w / 2.0;
-    let cabinet = Rect::from_min_max(Pos2::new(left - 6.0, bay.top()), Pos2::new(left + w + 6.0, bay.bottom()));
+    let mut cabinet = Rect::from_min_max(Pos2::new(left - 6.0, bay.top()), Pos2::new(left + w + 6.0, bay.bottom()));
+    if views.chains {
+        let strip = Rect::from_min_size(cabinet.min, Vec2::new(cabinet.width(), CHAIN_H - 4.0));
+        chain_strip(&mut ui, strip, views, slot.id, holds.len(), s, st, actions);
+        cabinet.min.y += CHAIN_H;
+    }
     paint::recess(ui.painter(), cabinet, s, 8);
     rails(ui.painter(), cabinet, s);
-    let dragged = DragAndDrop::has_payload_of_type::<Pick>(ui.ctx());
-    let holds = units(views.state, slot.id);
+    let dragged = dragging(&ui);
+    let own = DragAndDrop::payload::<Grip>(ui.ctx()).filter(|g| g.0 == slot.id);
+    // A unit moved within its rack always fits.
+    let full = views.chains && holds.len() >= MAX_CHAIN && own.is_none();
+    let mut plates = Vec::with_capacity(holds.len());
+    let pointer = ui.ctx().pointer_interact_pos();
     let level = levels(views.meters, slot);
     let loading = views.loading == Some(slot.id);
     let inside = cabinet.shrink2(Vec2::new(6.0, 6.0));
@@ -584,24 +774,50 @@ fn rack_column(
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
         .show(&mut list, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
-            for u in &holds {
+            // Something held near an edge brings on what is beyond it.
+            if let Some(at) = pointer.filter(|at| dragged && cabinet.contains(*at)) {
+                let near = |d: f32| (1.0 - d / 48.0).clamp(0.0, 1.0);
+                let pull = near(at.y - cabinet.top()) - near(cabinet.bottom() - at.y);
+                if pull != 0.0 {
+                    ui.scroll_with_delta(Vec2::new(0.0, pull * 14.0));
+                    ui.ctx().request_repaint();
+                }
+            }
+            for (i, h) in holds.iter().enumerate() {
+                let u = h.plugin;
                 let effect = builtin_of(&u.info);
+                let pending = |param: u32| match h.key {
+                    Some(key) => views.fx_pending.get(&(u.bus, key, param)).copied(),
+                    None => views.pending.get(&(u.bus, param)).copied(),
+                };
+                let kind = preset_type(&u.info);
+                let place = h.key.map(|_| Place {
+                    at: i,
+                    of: holds.len(),
+                    bypassed: h.bypassed,
+                    presets: st.effect_presets.iter().filter(|p| p.effect == kind).collect(),
+                });
                 let unit = Unit {
-                    key: u.bus,
+                    key: (u.bus, h.key.unwrap_or(0)),
                     name: &u.info.name,
                     vendor: &u.info.vendor,
                     effect,
-                    params: with_pending(u, effect, views.pending),
+                    params: with_pending(u, effect, pending),
                     status: &u.status,
                     latency: u.latency,
                     has_editor: u.has_editor,
                     editor_open: u.editor_open,
+                    place,
                 };
                 let mut bench = Bench { skin: s, motion, sample_rate: views.state.status.sample_rate as f32 };
                 let memory = st.memories.entry(unit.key).or_default();
+                let top = ui.cursor().top();
+                let level = unit_levels(views, u.bus, &holds, i, level);
                 for change in faces::show(ui, w, &unit, level, memory, &mut bench) {
-                    actions.push(RackAction::Edit(edit(u.bus, change)));
+                    actions.extend(edit(u, h.key, i, change).map(RackAction::Edit));
                 }
+                let bottom = ui.min_rect().bottom();
+                plates.push(Rect::from_min_max(Pos2::new(left, top), Pos2::new(left + w, bottom)));
             }
             if loading {
                 blank(ui, w, 86.0, "Loading\u{2026}", "", s, false);
@@ -609,35 +825,85 @@ fn rack_column(
                 let what =
                     "Double-click an effect in the browser, or drag it here. Until then audio passes straight through.";
                 blank(ui, w, 150.0, "This rack is empty", what, s, dragged);
+            } else if views.chains && holds.len() < MAX_CHAIN && free_place(ui, w, s, dragged && own.is_none()) {
+                // Shown beside the rack, or in its place when it is narrow.
+                st.browsing = true;
+                st.seek = true;
             }
         });
-    // The whole cabinet takes a drop. A bus holds one effect today, so what
-    // is dropped takes the place of what is there.
+    // The whole cabinet takes a drop, between the units it is let go at. On an
+    // older engine it takes the place of what is there.
     let over = ui.interact(cabinet, Id::new(("rack-drop", slot.id)), Sense::hover());
     if dragged && over.contains_pointer() {
         let lit = faces::on_ground(s.accent, s);
         ui.painter().rect_stroke(cabinet, CornerRadius::same(8), Stroke::new(2.0, lit), StrokeKind::Inside);
-        if !holds.is_empty() {
+        let lands = pointer.map(|at| landing(&plates, at.y));
+        let stays = own.as_ref().is_some_and(|g| {
+            let at = holds.iter().position(|h| h.key == Some(g.1));
+            at.zip(lands).is_some_and(|(at, to)| moved(at, to).is_none())
+        });
+        if let Some(i) = lands.filter(|_| views.chains && !full && !stays && !plates.is_empty()) {
+            let y = plates.get(i).map_or_else(|| plates[i - 1].bottom() + 3.0, |r| r.top() - 3.0);
+            let p = ui.painter().with_clip_rect(cabinet.shrink(2.0));
+            let line = [Pos2::new(left + 4.0, y), Pos2::new(left + w - 4.0, y)];
+            p.line_segment(line, Stroke::new(7.0, paint::alpha(lit, 0.28)));
+            p.line_segment(line, Stroke::new(2.5, lit));
+        }
+        let why = match (views.chains, full) {
+            (true, true) => Some("This rack is full"),
+            (false, _) if !holds.is_empty() => Some("Drop to replace what is loaded"),
+            _ => None,
+        };
+        if let Some(why) = why {
             let note =
                 Rect::from_center_size(Pos2::new(cabinet.center().x, cabinet.bottom() - 24.0), Vec2::new(250.0, 28.0));
             paint::floating(ui.painter(), note, s, 8);
             let f = paint::font(ui.ctx(), "label-bold", 12.0);
-            ui.painter().text(note.center(), Align2::CENTER_CENTER, "Drop to replace what is loaded", f, s.ink);
+            ui.painter().text(note.center(), Align2::CENTER_CENTER, why, f, s.ink);
         }
     }
-    if let Some(pick) = over.dnd_release_payload::<Pick>() {
-        actions.push(RackAction::Edit(pick.load(slot.id)));
+    let to = pointer.map_or(holds.len(), |at| landing(&plates, at.y));
+    if let Some(pick) = released::<Pick>(&over).filter(|_| !full) {
+        actions.push(RackAction::Edit(if views.chains { pick.insert(slot.id, to) } else { pick.load(slot.id) }));
+    }
+    if let Some(g) = released::<Grip>(&over) {
+        let at = holds.iter().position(|h| g.0 == slot.id && h.key == Some(g.1));
+        if let Some(position) = at.and_then(|at| moved(at, to)) {
+            let bus = BusRef::IdFx(g.0, g.1);
+            actions.push(RackAction::Edit(Edit::Fx(Command::MoveEffect { bus, position: position as u32 })));
+        }
     }
 }
 
-/// What a change on a unit's faceplate asks of the engine.
-fn edit(bus: u32, change: Change) -> Edit {
-    match change {
+/// What a change on a unit's faceplate asks of the engine: on unit `u` with
+/// key `key`, the one at `at` in its chain.
+fn edit(u: &LoadedPlugin, key: Option<u32>, at: usize, change: Change) -> Option<Edit> {
+    let bus = u.bus;
+    if let Some(key) = key {
+        let fx = BusRef::IdFx(bus, key);
+        return Some(Edit::Fx(match change {
+            Change::Set { param, value } => return Some(Edit::SetFxParam { bus, key, param, value }),
+            Change::ShowEditor => Command::ShowEditor { bus: fx },
+            Change::HideEditor => Command::HideEditor { bus: fx },
+            Change::Unload => Command::UnloadPlugin { bus: fx },
+            Change::Bypass(bypass) => Command::SetEffectBypass { bus: fx, bypass },
+            Change::Move(to) => Command::MoveEffect { bus: fx, position: to as u32 },
+            Change::Duplicate => return Some(copy(Grip(bus, key), bus, at + 1)),
+            Change::Preset(PresetAct::Load(name)) => Command::LoadEffectPreset { bus: fx, name },
+            Change::Preset(PresetAct::Save(name)) => Command::SaveEffectPreset { bus: fx, name },
+            Change::Preset(PresetAct::Delete(name)) => {
+                Command::DeleteEffectPreset { effect: preset_type(&u.info).to_string(), name }
+            }
+        }));
+    }
+    Some(match change {
         Change::Set { param, value } => Edit::SetParam { bus, param, value },
         Change::ShowEditor => Edit::ShowEditor { bus },
         Change::HideEditor => Edit::HideEditor { bus },
         Change::Unload => Edit::UnloadPlugin { bus },
-    }
+        // Only a unit in a chain is offered these.
+        Change::Bypass(_) | Change::Move(_) | Change::Duplicate | Change::Preset(_) => return None,
+    })
 }
 
 /// The cabinet's two rails, with a square hole every rack step.
@@ -777,6 +1043,11 @@ mod tests {
             scriptlet_chain: Vec::new(),
             tail: Default::default(),
             soundboard: Default::default(),
+            undo: None,
+            redo: None,
+            recall_safe: Default::default(),
+            scene_routes: Default::default(),
+            bus_chains: Vec::new(),
         }
     }
 
@@ -798,12 +1069,21 @@ mod tests {
         rack: RackState,
         motion: Motion,
         pending: HashMap<(u32, u32), f64>,
+        fx_pending: HashMap<(u32, u32, u32), f64>,
+        chains: bool,
         done: Vec<RackAction>,
     }
 
     fn harness(state: State, size: Vec2) -> Harness<'static, Bay> {
-        let bay =
-            Bay { state, rack: RackState::default(), motion: Motion::default(), pending: HashMap::new(), done: vec![] };
+        let bay = Bay {
+            state,
+            rack: RackState::default(),
+            motion: Motion::default(),
+            pending: HashMap::new(),
+            fx_pending: HashMap::new(),
+            chains: false,
+            done: vec![],
+        };
         let mut ready = false;
         let mut h = Harness::builder().with_size(size).with_step_dt(1.0 / 60.0).build_ui_state(
             move |ui, b: &mut Bay| {
@@ -817,6 +1097,9 @@ mod tests {
                     state: &b.state,
                     meters: None,
                     pending: &b.pending,
+                    fx_pending: &b.fx_pending,
+                    effect_levels: &[],
+                    chains: b.chains,
                     loading: None,
                     palette: &[Color32::RED, Color32::GREEN],
                     builtins: true,
@@ -894,8 +1177,8 @@ mod tests {
     fn a_knob_stays_where_it_was_put_until_the_engine_answers() {
         let p = loaded(1, "compressor");
         let e = builtin_of(&p.info);
-        assert!(matches!(with_pending(&p, e, &HashMap::from([((2, 0), -40.0)])), Cow::Borrowed(_)), "another bus");
-        let params = with_pending(&p, e, &HashMap::from([((1, 0), -40.0)]));
+        assert!(matches!(with_pending(&p, e, |_| None), Cow::Borrowed(_)));
+        let params = with_pending(&p, e, |id| (id == 0).then_some(-40.0));
         assert_eq!((params[0].value, params[0].text.as_str()), (-40.0, "-40.0 dB"));
         assert_eq!(params[1], p.params[1]);
     }
@@ -986,6 +1269,153 @@ mod tests {
             for name in ["Unload Parametric EQ", "Low Cut", "Output"] {
                 let r = h.get_by_label(name).rect();
                 assert!(r.left() > browser && r.right() < w, "{w}: {name} at {r:?}");
+            }
+        }
+    }
+
+    fn chained(names: &[&str]) -> State {
+        let mut s = state(&["A", "B"]);
+        let effects = names.iter().enumerate().map(|(i, n)| confluence_api::ChainEffect {
+            key: i as u32 * 10,
+            bypassed: false,
+            plugin: loaded(1, n),
+        });
+        s.bus_chains = vec![confluence_api::BusChain { bus: 1, latency: 480, effects: effects.collect() }];
+        s.bus_plugins = vec![loaded(1, names[0])];
+        s
+    }
+
+    fn chain_harness(names: &[&str], size: Vec2) -> Harness<'static, Bay> {
+        let mut h = harness(chained(names), size);
+        h.state_mut().chains = true;
+        h.run_steps(3);
+        h.state_mut().done.clear(); // the lists of presets were asked for
+        h
+    }
+
+    fn fx(c: Command) -> RackAction {
+        RackAction::Edit(Edit::Fx(c))
+    }
+
+    fn drag_to(h: &mut Harness<'static, Bay>, from: Pos2, to: Pos2) {
+        h.drag_at(from);
+        h.run_steps(2);
+        for i in 1..=6 {
+            h.hover_at(from + (to - from) * (i as f32 / 6.0));
+            h.run_steps(1);
+        }
+        h.drop_at(to);
+        h.run_steps(3);
+    }
+
+    #[test]
+    fn what_is_let_go_lands_between_the_units() {
+        let r = |y: f32| Rect::from_min_size(Pos2::new(0.0, y), Vec2::new(10.0, 100.0));
+        let plates = [r(0.0), r(100.0), r(200.0)];
+        assert_eq!([-5.0, 60.0, 149.0, 151.0, 900.0].map(|y| landing(&plates, y)), [0, 1, 1, 2, 3]);
+        assert_eq!([0, 1].map(|to| moved(0, to)), [None, None], "above or below itself is where it is");
+        assert_eq!((moved(0, 2), moved(0, 3), moved(2, 0), moved(2, 2)), (Some(1), Some(2), Some(0), None));
+    }
+
+    #[test]
+    fn a_chains_units_are_moved_bypassed_and_turned_by_their_key() {
+        let mut h = chain_harness(&["tuner", "limiter"], Vec2::new(1_100.0, 1_000.0));
+        let grab = |h: &Harness<'static, Bay>, n: &str| h.get_by_label(n).rect().left_center() + Vec2::new(60.0, 0.0);
+        let (tuner, limiter) = (grab(&h, "Tuner faceplate"), grab(&h, "Limiter faceplate"));
+        drag_to(&mut h, limiter, tuner);
+        assert_eq!(h.state().done, [fx(Command::MoveEffect { bus: BusRef::IdFx(1, 10), position: 0 })]);
+        h.state_mut().done.clear();
+        h.get_by_label("Limiter on").click();
+        h.run_steps(3);
+        let bypass = Command::SetEffectBypass { bus: BusRef::IdFx(1, 10), bypass: true };
+        assert_eq!(h.state().done, [fx(bypass)]);
+        h.state_mut().done.clear();
+        // Let go on another bus: a copy.
+        let bus = h.get_by_label("Bus B").rect().center();
+        drag_to(&mut h, tuner, bus);
+        let copy = Command::CopyEffect { from: BusRef::IdFx(1, 0), to: BusRef::Id(2), position: 0 };
+        assert_eq!(h.state().done, [fx(copy), RackAction::Select(2)]);
+    }
+
+    #[test]
+    fn an_effect_is_dropped_between_two_and_a_full_rack_takes_none() {
+        let mut h = chain_harness(&["tuner", "limiter"], Vec2::new(1_100.0, 1_000.0));
+        let from = h.get_by_label("Load Noise Gate").rect().center();
+        let above_limiter = h.get_by_label("Limiter faceplate").rect().center();
+        drag_to(&mut h, from, above_limiter);
+        let source = EffectSource::Builtin { name: "noise-gate".into() };
+        let insert = Command::InsertEffect { bus: BusRef::Id(1), position: 1, source, key: None };
+        assert_eq!(h.state().done, [fx(insert)]);
+        let mut h = chain_harness(&["tuner"; MAX_CHAIN], Vec2::new(1_100.0, 1_000.0));
+        let to = h.get_all_by_label("Tuner faceplate").next().unwrap().rect().center();
+        drag_to(&mut h, from, to);
+        assert!(h.state().done.is_empty(), "{:?}", h.state().done);
+    }
+
+    #[test]
+    fn presets_are_loaded_saved_and_deleted_from_the_plate() {
+        let mut h = chain_harness(&["tuner", "limiter"], Vec2::new(1_100.0, 1_000.0));
+        let preset =
+            |effect: &str, name: &str, factory| EffectPresetInfo { effect: effect.into(), name: name.into(), factory };
+        h.state_mut().rack.effect_presets =
+            vec![preset("limiter", "Loud", true), preset("limiter", "Mine", false), preset("tuner", "Low", true)];
+        let bus = BusRef::IdFx(1, 10);
+        let open = |h: &mut Harness<'static, Bay>| {
+            h.get_by_label("Presets for Limiter").click();
+            h.run_steps(4);
+        };
+        open(&mut h);
+        assert!(h.query_by_label("Low").is_none(), "another effect's");
+        h.get_by_label("Loud").click();
+        h.run_steps(4);
+        open(&mut h);
+        h.get_by_label("Delete preset Mine").click();
+        h.run_steps(4);
+        open(&mut h);
+        h.get_by(|n| n.placeholder() == Some("Save as\u{2026}")).click();
+        h.run_steps(2);
+        h.get_by(|n| n.placeholder() == Some("Save as\u{2026}")).type_text("Hot");
+        h.run_steps(3);
+        h.get_by_label("Save preset").click();
+        h.run_steps(4);
+        let want = [
+            Command::LoadEffectPreset { bus, name: "Loud".into() },
+            Command::DeleteEffectPreset { effect: "limiter".into(), name: "Mine".into() },
+            Command::SaveEffectPreset { bus, name: "Hot".into() },
+        ];
+        assert_eq!(h.state().done, want.map(fx));
+    }
+
+    #[test]
+    fn each_unit_of_a_chain_shows_its_own_levels() {
+        let s = chained(&["tuner", "limiter"]);
+        let effect_levels = [(0, 128), (10, 64)].map(|(key, peak)| EffectLevel { bus: 1, key, peak });
+        let views = Views {
+            state: &s,
+            meters: None,
+            pending: &HashMap::new(),
+            fx_pending: &HashMap::new(),
+            effect_levels: &effect_levels,
+            chains: true,
+            loading: None,
+            palette: &[],
+            builtins: true,
+            editable: true,
+        };
+        let whole = Levels { input: -3.0, output: -4.0 };
+        let holds = units(&s, 1);
+        assert_eq!(unit_levels(&views, 1, &holds, 0, whole), Levels { input: -3.0, output: -48.0 });
+        assert_eq!(unit_levels(&views, 1, &holds, 1, whole), Levels { input: -48.0, output: -72.0 });
+        assert_eq!(unit_levels(&views, 1, &holds[..1], 0, whole), whole, "a lone effect puts out what the bus does");
+    }
+
+    #[test]
+    fn a_chains_plates_keep_their_pills_inside_at_every_width() {
+        for w in [480.0, 720.0, 900.0, 1_280.0] {
+            let h = chain_harness(&["limiter", "tuner"], Vec2::new(w, 1_200.0));
+            for name in ["Limiter on", "Presets for Limiter", "More for Limiter", "Rack presets", "Clear the rack"] {
+                let r = h.get_by_label(name).rect();
+                assert!(r.left() > 0.0 && r.right() < w, "{w}: {name} at {r:?}");
             }
         }
     }
