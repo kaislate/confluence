@@ -1,0 +1,54 @@
+name: installer
+# Builds the installer, then installs and removes it on the runner, which is
+# thrown away afterwards. The result is unsigned: signing needs the owner's
+# certificate, which never comes here.
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+  pull_request:
+    paths:
+      - tools/**
+      - .github/workflows/installer.yml
+      - crates/confluence-vasio/**
+      - crates/*/build.rs
+      - crates/confluence-app/assets/confluence.ico
+permissions:
+  contents: read
+jobs:
+  installer:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show
+      - name: Inno Setup
+        shell: pwsh
+        run: |
+          $setup = "$env:RUNNER_TEMP\inno.exe"
+          curl.exe -sSfL -o $setup https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe
+          if ($LASTEXITCODE -ne 0) { throw 'the download failed' }
+          $sum = (Get-FileHash $setup -Algorithm SHA256).Hash
+          if ($sum -ne '8a5a6711c3766a6e5fb74f280ba0e3551e719ce94538d901fdbd1f8f9920b3f0') { throw "not the file expected: $sum" }
+          $p = Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/ALLUSERS', "/DIR=`"$env:RUNNER_TEMP\inno`"" -PassThru -Wait
+          if ($p.ExitCode -ne 0) { throw "Inno Setup did not install ($($p.ExitCode))" }
+      - name: package
+        shell: pwsh
+        run: ./tools/package.ps1 -AllowUnsigned -Installer -Iscc "$env:RUNNER_TEMP\inno\ISCC.exe"
+      - name: install, look, remove
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem dist -Filter 'Confluence-*-setup-unsigned.exe' | Select-Object -First 1
+          ./tools/installer/test-installer.ps1 -Setup $setup.FullName -ThisMachineIsDisposable -Logs "$env:RUNNER_TEMP\logs"
+      - name: logs of a failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: installer-logs
+          path: ${{ runner.temp }}/logs
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        with:
+          name: confluence-unsigned
+          path: |
+            dist/*.zip
+            dist/*.exe

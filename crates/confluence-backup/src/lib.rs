@@ -1,11 +1,12 @@
 //! Backup and restore of a whole Confluence setup.
 //!
-//! A setup is two files in the data directory (`%LOCALAPPDATA%\Confluence` by
+//! A setup is in the data directory (`%LOCALAPPDATA%\Confluence` by
 //! default): `devices.json`, the device bindings and positions, and
 //! `journal.bin`, the engine's state as replayed commands - routes, buses,
 //! plugins, scenes (with their routes and parameters), scripts, MIDI bindings,
-//! colours and labels. A bundle holds both in one versioned JSON file, so a
-//! person can look inside it; the journal is binary and therefore base64.
+//! colours and labels - and `presets`, the effect and chain presets saved by
+//! name. A bundle holds them in one versioned JSON file, so a person can look
+//! inside it; the journal is binary and therefore base64.
 //!
 //! Restoring validates the whole bundle before touching anything, previews the
 //! difference with [`restore`]'s dry run, and replaces the files through a
@@ -18,7 +19,7 @@
 //! up, because the engine saves its own state over the files on exit. The
 //! engine's journal lock is the check, so it need not cooperate.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
@@ -37,6 +38,14 @@ pub const DEVICES_FORMAT: u64 = 2;
 /// The files a bundle holds.
 pub const DEVICES_FILE: &str = "devices.json";
 pub const JOURNAL_FILE: &str = "journal.bin";
+
+/// The folder of saved presets, and the folders in it (see
+/// `crates/confluence-engine/src/presets.rs`).
+pub const PRESETS_DIR: &str = "presets";
+const PRESET_KINDS: [&str; 2] = ["effects", "chains"];
+
+/// Preset files by path within [`PRESETS_DIR`]: `effects/warm-1a2b.json`.
+pub type PresetFiles = BTreeMap<String, Value>;
 
 /// Where a restore stages the new files before committing them.
 const STAGING_DIR: &str = "restore-staging";
@@ -70,12 +79,16 @@ pub struct Bundle {
     pub devices: Option<Value>,
     /// `journal.bin`, base64 (it is binary).
     pub journal: String,
+    /// Every preset file. `None` in a bundle from before presets were part of
+    /// one: restoring it leaves the presets alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presets: Option<PresetFiles>,
 }
 
 impl Bundle {
     /// A bundle of `devices` and `journal`, in this build's format.
     pub fn new(devices: Option<Value>, journal: &[u8]) -> Bundle {
-        Bundle { format: BUNDLE_FORMAT, devices, journal: base64_encode(journal) }
+        Bundle { format: BUNDLE_FORMAT, devices, journal: base64_encode(journal), presets: None }
     }
 
     /// Reads a bundle and checks all of it (format, base64, every journal
@@ -115,6 +128,12 @@ impl Bundle {
                 }
             }
         }
+        // These become file names: nothing may name a file anywhere else.
+        for (path, preset) in self.presets.iter().flatten() {
+            if !preset_path(path) || !preset.is_object() {
+                return Err(BackupError::Corrupt(format!("{path:?} is not a preset")));
+            }
+        }
         Ok(())
     }
 
@@ -129,6 +148,7 @@ impl Bundle {
 pub struct BackupSummary {
     pub devices: usize,
     pub journal_bytes: usize,
+    pub presets: usize,
 }
 
 /// A setup as the diff compares it: its devices, routes, scene and script
@@ -140,6 +160,8 @@ pub struct SavedState {
     pub routes: usize,
     pub scenes: BTreeSet<String>,
     pub scripts: BTreeSet<String>,
+    /// The names of the saved presets. `None`: the bundle says nothing of them.
+    pub presets: Option<BTreeSet<String>>,
     pub journal_bytes: usize,
     /// What a person should know about how this was read (an unreadable file
     /// counted as empty, the engine running while it was read).
@@ -190,6 +212,8 @@ pub struct Diff {
     pub scenes_after: BTreeSet<String>,
     pub scripts_before: BTreeSet<String>,
     pub scripts_after: BTreeSet<String>,
+    pub presets_before: BTreeSet<String>,
+    pub presets_after: BTreeSet<String>,
     pub journal_before: usize,
     pub journal_after: usize,
     pub notes: Vec<String>,
@@ -204,6 +228,7 @@ impl Diff {
             && self.routes_before == self.routes_after
             && self.scenes_before == self.scenes_after
             && self.scripts_before == self.scripts_after
+            && self.presets_before == self.presets_after
     }
 
     /// The human diff `restore --dry-run` prints.
@@ -238,6 +263,7 @@ impl Diff {
         ));
         lines.extend(set_lines("scenes", &self.scenes_before, &self.scenes_after));
         lines.extend(set_lines("scripts", &self.scripts_before, &self.scripts_after));
+        lines.extend(set_lines("presets", &self.presets_before, &self.presets_after));
         lines.push(format!(
             "journal: {} -> {} bytes{}",
             self.journal_before,
@@ -259,7 +285,8 @@ pub enum RestoreOutcome {
     Restored(Diff),
 }
 
-/// Writes `devices.json` and `journal.bin` from `data_dir` into `file`.
+/// Writes `devices.json`, `journal.bin` and the presets from `data_dir` into
+/// `file`.
 ///
 /// Safe while the engine runs: `devices.json` is replaced atomically by the
 /// engine and the journal is append-only, so the copy is a valid earlier
@@ -284,12 +311,14 @@ pub fn backup(data_dir: &Path, file: &Path) -> Result<BackupSummary, BackupError
         Err(e) => return Err(e.into()),
     };
     let journal = journal_prefix(&journal)?;
-    let bundle = Bundle::new(devices, journal);
+    let presets = read_presets(data_dir)?;
+    let bundle = Bundle { presets: Some(presets), ..Bundle::new(devices, journal) };
     let text = serde_json::to_string_pretty(&bundle)?;
     write_atomic(file, text.as_bytes())?;
     Ok(BackupSummary {
         devices: device_entries(bundle.devices.as_ref()).map(|d| d.len()).unwrap_or(0),
         journal_bytes: journal.len(),
+        presets: bundle.presets.as_ref().map_or(0, |p| p.len()),
     })
 }
 
@@ -316,7 +345,8 @@ pub fn read_saved(data_dir: &Path) -> Result<SavedState, BackupError> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(e.into()),
     };
-    Ok(state_of(devices.as_ref(), &journal, notes))
+    let presets = read_presets(data_dir)?;
+    Ok(SavedState { presets: Some(preset_names(&presets)), ..state_of(devices.as_ref(), &journal, notes) })
 }
 
 /// The setup a checked bundle holds.
@@ -329,6 +359,7 @@ pub fn bundle_state(bundle: &Bundle) -> Result<SavedState, BackupError> {
         routes: summary.routes.len(),
         scenes: summary.scenes,
         scripts: summary.scripts,
+        presets: bundle.presets.as_ref().map(preset_names),
         journal_bytes: journal.len(),
         notes: Vec::new(),
     })
@@ -350,6 +381,9 @@ pub fn diff(before: &SavedState, after: &SavedState) -> Diff {
         scenes_after: after.scenes.clone(),
         scripts_before: before.scripts.clone(),
         scripts_after: after.scripts.clone(),
+        presets_before: before.presets.clone().unwrap_or_default(),
+        // What a bundle does not mention stays as it is.
+        presets_after: after.presets.clone().or_else(|| before.presets.clone()).unwrap_or_default(),
         journal_before: before.journal_bytes,
         journal_after: after.journal_bytes,
         notes,
@@ -375,8 +409,51 @@ pub fn restore(data_dir: &Path, file: &Path, dry_run: bool) -> Result<RestoreOut
     }
     let journal = bundle.journal_bytes()?;
     let devices = bundle.devices.as_ref().map(serde_json::to_string_pretty).transpose()?;
-    write_restore(data_dir, devices.as_deref(), &journal)?;
+    write_restore(data_dir, devices.as_deref(), &journal, bundle.presets.as_ref())?;
     Ok(RestoreOutcome::Restored(d))
+}
+
+/// A path a preset may have in a bundle: one of the two folders, then a plain
+/// file name.
+fn preset_path(path: &str) -> bool {
+    let Some((kind, name)) = path.split_once('/') else { return false };
+    let plain = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    PRESET_KINDS.contains(&kind)
+        && name.strip_suffix(".json").is_some_and(|stem| !stem.is_empty() && stem.chars().all(plain))
+}
+
+/// The preset files in `data_dir`. One that is not JSON, or has a name the
+/// engine would not give it, is not a preset: the engine ignores it as well.
+fn read_presets(data_dir: &Path) -> Result<PresetFiles, BackupError> {
+    let mut out = PresetFiles::new();
+    for kind in PRESET_KINDS {
+        let entries = match std::fs::read_dir(data_dir.join(PRESETS_DIR).join(kind)) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let path = format!("{kind}/{}", entry.file_name().to_string_lossy());
+            if !preset_path(&path) || !entry.file_type()?.is_file() {
+                continue;
+            }
+            match serde_json::from_slice::<Value>(&std::fs::read(entry.path())?) {
+                Ok(v) if v.is_object() => out.insert(path, v),
+                _ => continue,
+            };
+        }
+    }
+    Ok(out)
+}
+
+/// What to call each preset in a diff: "Warm (effect)".
+fn preset_names(presets: &PresetFiles) -> BTreeSet<String> {
+    let name = |(path, v): (&String, &Value)| {
+        let kind = if path.starts_with("chains/") { "chain" } else { "effect" };
+        format!("{} ({kind})", v.get("name").and_then(Value::as_str).unwrap_or(path))
+    };
+    presets.iter().map(name).collect()
 }
 
 fn state_of(devices: Option<&Value>, journal: &[u8], mut notes: Vec<String>) -> SavedState {
@@ -393,6 +470,7 @@ fn state_of(devices: Option<&Value>, journal: &[u8], mut notes: Vec<String>) -> 
         routes: summary.routes.len(),
         scenes: summary.scenes,
         scripts: summary.scripts,
+        presets: None,
         journal_bytes: journal.len(),
         notes,
     }
@@ -640,21 +718,32 @@ fn previous_path(target: &Path) -> PathBuf {
 }
 
 /// Writes the new files in `data_dir/restore-staging`, then moves them in.
-fn write_restore(data_dir: &Path, devices: Option<&str>, journal: &[u8]) -> Result<(), BackupError> {
+fn write_restore(
+    data_dir: &Path,
+    devices: Option<&str>,
+    journal: &[u8],
+    presets: Option<&PresetFiles>,
+) -> Result<(), BackupError> {
     std::fs::create_dir_all(data_dir)?;
     let staging = data_dir.join(STAGING_DIR);
     if staging.exists() {
         std::fs::remove_dir_all(&staging)?;
     }
     std::fs::create_dir(&staging)?;
-    let result = stage_and_commit(data_dir, &staging, devices, journal);
+    let result = stage_and_commit(data_dir, &staging, devices, journal, presets);
     // Whatever is left in staging is not part of the setup: the next restore
     // clears it too.
     let _ = std::fs::remove_dir_all(&staging);
     result
 }
 
-fn stage_and_commit(data_dir: &Path, staging: &Path, devices: Option<&str>, journal: &[u8]) -> Result<(), BackupError> {
+fn stage_and_commit(
+    data_dir: &Path,
+    staging: &Path,
+    devices: Option<&str>,
+    journal: &[u8],
+    presets: Option<&PresetFiles>,
+) -> Result<(), BackupError> {
     let staged_journal = staging.join(JOURNAL_FILE);
     write_synced(&staged_journal, journal)?;
     let mut ops = Vec::new();
@@ -666,6 +755,16 @@ fn stage_and_commit(data_dir: &Path, staging: &Path, devices: Option<&str>, jour
         ops.push(Op::Remove { target: data_dir.join(DEVICES_FILE) });
     }
     ops.push(Op::Replace { staged: staged_journal, target: data_dir.join(JOURNAL_FILE) });
+    if let Some(presets) = presets {
+        let staged = staging.join(PRESETS_DIR);
+        for kind in PRESET_KINDS {
+            std::fs::create_dir_all(staged.join(kind))?;
+        }
+        for (path, preset) in presets {
+            write_synced(&staged.join(path), &serde_json::to_vec_pretty(preset)?)?;
+        }
+        ops.push(Op::Replace { staged, target: data_dir.join(PRESETS_DIR) });
+    }
     commit(&ops)?;
     Ok(())
 }
@@ -686,7 +785,7 @@ fn commit(ops: &[Op]) -> std::io::Result<()> {
         let previous = if target.exists() {
             let previous = previous_path(&target);
             if previous.exists() {
-                if let Err(e) = std::fs::remove_file(&previous) {
+                if let Err(e) = remove(&previous) {
                     rollback(&done);
                     return Err(e);
                 }
@@ -710,9 +809,17 @@ fn commit(ops: &[Op]) -> std::io::Result<()> {
     Ok(())
 }
 
+fn remove(path: &Path) -> std::io::Result<()> {
+    if path.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    }
+}
+
 fn rollback(done: &[(PathBuf, Option<PathBuf>)]) {
     for (target, previous) in done.iter().rev() {
-        let _ = std::fs::remove_file(target);
+        let _ = remove(target);
         if let Some(previous) = previous {
             let _ = std::fs::rename(previous, target);
         }
@@ -974,6 +1081,7 @@ mod tests {
             routes: 3,
             scenes: ["Intro", "Verse"].map(String::from).into_iter().collect(),
             scripts: ["mute"].map(String::from).into_iter().collect(),
+            presets: None,
             journal_bytes: 100,
             notes: vec!["old note".into()],
         };
@@ -986,6 +1094,7 @@ mod tests {
             routes: 5,
             scenes: ["Intro", "Chorus"].map(String::from).into_iter().collect(),
             scripts: ["mute", "pad"].map(String::from).into_iter().collect(),
+            presets: None,
             journal_bytes: 250,
             notes: Vec::new(),
         };
@@ -1036,7 +1145,7 @@ mod tests {
 
         let file = dir.path().join("setup.confluence.json");
         let summary = backup(&data, &file).unwrap();
-        assert_eq!(summary, BackupSummary { devices: 1, journal_bytes: journal.len() });
+        assert_eq!(summary, BackupSummary { devices: 1, journal_bytes: journal.len(), presets: 0 });
         assert!(file.exists());
 
         // Change the setup, then restore the backup over it.
@@ -1055,6 +1164,75 @@ mod tests {
         assert_eq!(previous, json!({ "devices": [] }));
         assert_eq!(std::fs::read(data.join(format!("{JOURNAL_FILE}.previous"))).unwrap(), journal_of(&[point(9, 9)]));
         assert!(!data.join(STAGING_DIR).exists(), "nothing staged is left");
+    }
+
+    #[test]
+    fn presets_are_backed_up_and_the_replaced_ones_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("Confluence");
+        let presets = data.join(PRESETS_DIR);
+        std::fs::create_dir_all(presets.join("effects")).unwrap();
+        std::fs::create_dir_all(presets.join("chains")).unwrap();
+        let warm = json!({ "format": 1, "name": "Warm", "values": [[3, 0.1]] });
+        std::fs::write(presets.join("effects/warm-1a.json"), warm.to_string()).unwrap();
+        std::fs::write(presets.join("chains/voice-2b.json"), json!({ "name": "Voice" }).to_string()).unwrap();
+        std::fs::write(presets.join("effects/broken.json"), "{ nope").unwrap();
+        std::fs::write(presets.join("effects/notes.txt"), "mine").unwrap();
+        let file = dir.path().join("setup.json");
+        assert_eq!(backup(&data, &file).unwrap().presets, 2, "only what the engine would read");
+
+        std::fs::remove_file(presets.join("effects/warm-1a.json")).unwrap();
+        std::fs::write(presets.join("effects/cold-3c.json"), json!({ "name": "Cold" }).to_string()).unwrap();
+        let RestoreOutcome::Restored(d) = restore(&data, &file, false).unwrap() else { panic!("not a restore") };
+        assert!(!d.is_empty());
+        let text = d.render();
+        assert!(text.contains("+ Warm (effect)") && text.contains("- Cold (effect)"), "{text}");
+        assert_eq!(read_presets(&data).unwrap()["effects/warm-1a.json"], warm);
+        assert!(!presets.join("effects/cold-3c.json").exists());
+        let kept = data.join(format!("{PRESETS_DIR}.previous"));
+        assert!(kept.join("effects/cold-3c.json").exists());
+        assert!(kept.join("effects/notes.txt").exists(), "nothing of the person's is lost");
+        // Again, over the last one's `.previous`.
+        restore(&data, &file, false).unwrap();
+        assert!(kept.join("effects/warm-1a.json").exists());
+    }
+
+    #[test]
+    fn a_bundle_from_before_presets_leaves_them_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("Confluence");
+        let one = data.join(PRESETS_DIR).join("effects/warm-1a.json");
+        std::fs::create_dir_all(one.parent().unwrap()).unwrap();
+        std::fs::write(&one, json!({ "name": "Warm" }).to_string()).unwrap();
+        let file = dir.path().join("setup.json");
+        std::fs::write(&file, json!({ "format": 1, "journal": "" }).to_string()).unwrap();
+        let RestoreOutcome::Restored(d) = restore(&data, &file, false).unwrap() else { panic!("not a restore") };
+        assert!(d.render().contains("presets: Warm (effect) (unchanged)"), "{}", d.render());
+        assert!(one.exists());
+    }
+
+    #[test]
+    fn a_bundle_cannot_write_anywhere_but_the_preset_folders() {
+        let bad = [
+            "../evil.json",
+            "effects/../../evil.json",
+            "effects/..json",
+            "effects/a/b.json",
+            "effects/C:x.json",
+            "effects\\a.json",
+            "/effects/a.json",
+            "effects/a.exe",
+            "effects/.json",
+            "other/a.json",
+            "a.json",
+        ];
+        for path in bad {
+            let presets = Some(PresetFiles::from([(path.to_string(), json!({}))]));
+            let bundle = Bundle { presets, ..Bundle::new(None, &[]) };
+            assert!(matches!(bundle.check(), Err(BackupError::Corrupt(_))), "{path}");
+        }
+        let odd = Some(PresetFiles::from([("effects/a.json".to_string(), json!(3))]));
+        assert!(Bundle { presets: odd, ..Bundle::new(None, &[]) }.check().is_err());
     }
 
     #[test]

@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 use confluence_api::{BusRef, Command, DeviceKind, EffectSource, Response};
 use confluence_client::Client;
 
+use crate::wires::WireKey;
+
 /// Gain changes to one point are sent at most this often.
 pub const GAIN_INTERVAL: Duration = Duration::from_millis(30);
 /// How long a connection attempt waits for the engine's pipe.
@@ -175,6 +177,9 @@ pub enum Edit {
     /// Save the engine's state and stop it, so it can be started again: the
     /// only recovery for a master clock driver reset.
     RestartEngine,
+    /// Save the engine's state and stop it for good. Closing the window does
+    /// not: the sound outlives it.
+    StopEngine,
     /// A custom name for a slot's device (`channel: None`) or one channel.
     SetSlotLabel {
         id: u32,
@@ -261,6 +266,7 @@ enum MergeKey {
     Color(u32),
     SoundPad(u32),
     Ducking,
+    Wire(WireKey),
 }
 
 impl Edit {
@@ -326,6 +332,7 @@ impl Edit {
             Edit::SetMaster { pos } => Command::SetMaster { pos: *pos },
             Edit::ClearClip => Command::ClearClip,
             Edit::RestartEngine => Command::RestartEngine,
+            Edit::StopEngine => Command::Shutdown,
             Edit::SetSlotLabel { id, channel, name } => {
                 Command::SetSlotLabel { id: *id, channel: *channel, name: name.clone() }
             }
@@ -380,6 +387,7 @@ impl Edit {
         match self {
             Edit::EditSoundPad { pad } => return Some(MergeKey::SoundPad(pad.id)),
             Edit::SetDucking { .. } => return Some(MergeKey::Ducking),
+            Edit::Fx(c) => return WireKey::of(c).map(MergeKey::Wire),
             _ => {}
         }
         match *self {
@@ -444,6 +452,7 @@ impl Outbox {
                 | MergeKey::Color(_)
                 | MergeKey::SoundPad(_)
                 | MergeKey::Ducking => e.merge_key() == Some(k),
+                MergeKey::Wire(k) => matches!(e.merge_key(), Some(MergeKey::Wire(o)) if o.same_thing(&k)),
             };
             if let Some(last) = self.queue.iter_mut().rev().find(|e| about(e)) {
                 if last.merge_key() == Some(k) {

@@ -444,6 +444,9 @@ mod tests {
             undo: Default::default(),
             redo: Default::default(),
             bus_chains: Vec::new(),
+            bus_controls: Vec::new(),
+            control_bindings: Vec::new(),
+            control_learning: None,
         }
     }
 
@@ -466,6 +469,31 @@ mod tests {
         server.stop();
     }
 
+    /// An event a client's version does not have would end its subscription.
+    #[test]
+    fn an_older_meter_subscriber_is_not_sent_newer_events() {
+        let name = unique_name("oldmeters");
+        let service = Arc::new(Streaming { publisher: Mutex::new(crate::publish::Publisher::new(empty_state())) });
+        let server = PipeServer::start(&name, service.clone()).unwrap();
+        let mut pipe = std::fs::OpenOptions::new().read(true).write(true).open(pipe_path(&name)).unwrap();
+        let version = 31;
+        write_frame(&mut pipe, &Envelope { version, id: 1, body: Command::SubscribeMeters }).unwrap();
+        let mut next = || confluence_api::read_frame::<_, Envelope<Response>>(&mut pipe).unwrap().unwrap().body;
+        assert!(matches!(next(), Response::Snapshot(_)));
+        {
+            let mut p = service.publisher.lock().unwrap();
+            let levels = vec![confluence_api::EffectLevel { bus: 1, key: 0, peak: 9 }];
+            let moved = vec![confluence_api::ModulatedParam { bus: 1, key: 0, param: 0, value: 1.0 }];
+            for _ in 0..2 {
+                p.meters(Default::default(), levels.clone(), moved.clone());
+            }
+        }
+        for _ in 0..2 {
+            assert!(matches!(next(), Response::Event(Event::Meters(_))), "nothing in between");
+        }
+        server.stop();
+    }
+
     #[test]
     fn an_older_subscriber_never_gets_an_event_it_cannot_read() {
         let levels = vec![confluence_api::EffectLevel { bus: 0, key: 1, peak: 9 }];
@@ -480,7 +508,7 @@ mod tests {
             assert!(matches!(first.body, Response::Snapshot(_)), "{first:?}");
 
             // The levels go out first, so they would arrive first.
-            svc.publisher.lock().unwrap().meters(Default::default(), levels.clone());
+            svc.publisher.lock().unwrap().meters(Default::default(), levels.clone(), Vec::new());
             let mut next = empty_state();
             next.notices = vec!["hello".into()];
             svc.publisher.lock().unwrap().publish(next);

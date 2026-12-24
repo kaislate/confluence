@@ -1,44 +1,25 @@
 //! How a parameter lies along its knob's travel, and how a typed value is
 //! read. Pure: no painting, no input.
 
+use confluence_api::travel::Travel;
 use confluence_api::ParamState;
-
-/// A range at least this many times its own bottom turns logarithmically:
-/// frequencies, times and ratios, where doubling is a step the ear hears.
-const LOG_RATIO: f64 = 10.0;
 
 /// The most stops drawn round a stepped knob.
 const MAX_NOTCHES: usize = 24;
 
 /// Whether `p` turns on a logarithmic travel.
 pub fn is_log(p: &ParamState) -> bool {
-    !p.stepped && p.min > 0.0 && p.max / p.min >= LOG_RATIO
-}
-
-/// Whether there is any range to turn through (a plugin may report none).
-fn turns(p: &ParamState) -> bool {
-    p.max > p.min
+    Travel::of(p).is_log()
 }
 
 /// Where `value` is along the travel of `p`, 0..1.
 pub fn position(p: &ParamState, value: f64) -> f32 {
-    if !turns(p) || !value.is_finite() {
-        return 0.0;
-    }
-    let v = value.clamp(p.min, p.max);
-    let t = if is_log(p) { (v / p.min).ln() / (p.max / p.min).ln() } else { (v - p.min) / (p.max - p.min) };
-    t.clamp(0.0, 1.0) as f32
+    Travel::of(p).position(value)
 }
 
 /// The value at `at` (0..1) along the travel of `p`; whole for a stepped one.
 pub fn value(p: &ParamState, at: f32) -> f64 {
-    if !turns(p) {
-        return p.min;
-    }
-    let t = at.clamp(0.0, 1.0) as f64;
-    let v = if is_log(p) { p.min * (p.max / p.min).powf(t) } else { p.min + (p.max - p.min) * t };
-    let v = if p.stepped { v.round() } else { v };
-    v.clamp(p.min, p.max)
+    Travel::of(p).value(at)
 }
 
 /// Where the value arc starts: at zero for a range with zero inside it, at

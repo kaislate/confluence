@@ -7,7 +7,7 @@ use confluence_api::{ParamState, PluginInfo};
 use confluence_builtin::Instance;
 use confluence_core::processor::Processor;
 
-use super::PluginControl;
+use super::{ParamRange, PluginControl};
 
 /// The control half of a built-in effect loaded on a bus.
 pub struct BuiltinControl {
@@ -38,6 +38,16 @@ impl PluginControl for BuiltinControl {
 
     fn set_param(&mut self, id: u32, value: f64) -> Result<(), String> {
         self.instance.set_param(id, value)
+    }
+
+    fn param(&self, id: u32) -> Option<ParamRange> {
+        let (spec, value) = self.instance.param(id)?;
+        let (min, max, stepped, read_only) = (spec.min, spec.max, spec.stepped, spec.read_only);
+        Some(ParamRange { value, min, max, stepped, read_only })
+    }
+
+    fn modulate(&mut self, id: u32, value: Option<f64>) -> Result<(), String> {
+        self.instance.modulate(id, value)
     }
 
     fn poll(&mut self) -> bool {

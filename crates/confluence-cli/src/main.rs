@@ -470,6 +470,10 @@ enum Kind {
     Vaio,
     NetOut,
     NetIn,
+    /// A VBAN stream to an address (not encrypted).
+    VbanOut,
+    /// A VBAN stream from an address (not encrypted).
+    VbanIn,
 }
 
 impl From<Kind> for DeviceKind {
@@ -484,6 +488,8 @@ impl From<Kind> for DeviceKind {
             Kind::Vaio => DeviceKind::Vaio,
             Kind::NetOut => DeviceKind::NetSend,
             Kind::NetIn => DeviceKind::NetReceive,
+            Kind::VbanOut => DeviceKind::VbanSend,
+            Kind::VbanIn => DeviceKind::VbanReceive,
         }
     }
 }
@@ -975,6 +981,7 @@ fn render(resp: &Response) -> String {
             .map(|r| format!("{}  {:?}  {}  peer {}", r.address, r.state, r.fingerprint, hex(&r.peer)))
             .collect::<Vec<_>>()
             .join("\n"),
+        Response::FoundPeers(found) => render_peers(&found.iter().map(|f| f.peer.clone()).collect::<Vec<_>>()),
         Response::Paired(p) if p.is_empty() => "no paired peers".into(),
         Response::Paired(p) => {
             p.iter().map(|r| format!("{}  {}", hex(&r.peer), r.address)).collect::<Vec<_>>().join("\n")
@@ -1118,7 +1125,13 @@ fn data_dir(arg: Option<std::path::PathBuf>) -> std::path::PathBuf {
 fn backup(file: &std::path::Path, dir: Option<std::path::PathBuf>) -> ExitCode {
     match confluence_backup::backup(&data_dir(dir), file) {
         Ok(s) => {
-            println!("backed up to {} ({} devices, {} journal bytes)", file.display(), s.devices, s.journal_bytes);
+            println!(
+                "backed up to {} ({} devices, {} journal bytes, {} presets)",
+                file.display(),
+                s.devices,
+                s.journal_bytes,
+                s.presets
+            );
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -1193,6 +1206,19 @@ fn render_change(c: &Change) -> String {
         Change::EffectParamChanged { bus, key, id, text, .. } => {
             format!("bus #{bus} effect {key}: parameter {id} = {text}")
         }
+        Change::BusControlsSet(c) => format!(
+            "bus #{}: {} macros linked, {} modulators",
+            c.bus,
+            c.macros.iter().filter(|m| !m.links.is_empty()).count(),
+            c.modulators.iter().flatten().count()
+        ),
+        Change::BusControlsRemoved { bus } => format!("bus #{bus}: no macros or modulators"),
+        Change::MacroMoved { bus, index, value } => format!("bus #{bus}: macro {} at {value:.2}", index + 1),
+        Change::ControlBindingsChanged(bindings, learning) => format!(
+            "MIDI: {} controls on effects and macros{}",
+            bindings.len(),
+            if learning.is_some() { ", learning" } else { "" }
+        ),
         Change::BusPluginRemoved { bus } => format!("bus #{bus}: plugin removed"),
         Change::MidiChanged(inputs, bindings, learning) => format!(
             "MIDI: {} inputs, {} bindings{}",
@@ -1252,7 +1278,7 @@ fn render_change(c: &Change) -> String {
 /// One line per change; telemetry is shown separately (once a second).
 fn render_event(e: &Event) -> Option<String> {
     match e {
-        Event::Meters(_) | Event::EffectMeters(_) => None,
+        Event::Meters(_) | Event::EffectMeters(_) | Event::Modulated(_) => None,
         Event::Changed { version, changes } => {
             Some(changes.iter().map(|c| format!("v{version}  {}", render_change(c))).collect::<Vec<_>>().join("\n"))
         }
@@ -1507,6 +1533,11 @@ v7  slot #3 removed"
             cli.command.to_command(),
             Command::AddDevice { kind: DeviceKind::NetReceive, name: "Lilith/Main".into() }
         );
+        let cli = Cli::try_parse_from(["confluence-cli", "add-device", "vban-in", "10.0.0.2/Mix:2"]).unwrap();
+        assert_eq!(
+            cli.command.to_command(),
+            Command::AddDevice { kind: DeviceKind::VbanReceive, name: "10.0.0.2/Mix:2".into() }
+        );
         assert_eq!(render_peers(&[]), "no other engines found");
         let lilith = confluence_api::Peer { name: "Lilith".into(), address: "192.168.50.12".into(), port: 6990 };
         assert_eq!(render_peers(&[lilith]), "Lilith  192.168.50.12:6990");
@@ -1568,6 +1599,9 @@ v7  slot #3 removed"
             undo: Default::default(),
             redo: Default::default(),
             bus_chains: Vec::new(),
+            bus_controls: Vec::new(),
+            control_bindings: Vec::new(),
+            control_learning: None,
         };
         let text = render_midi(&st);
         assert!(text.contains("nanoKONTROL2"), "{text}");

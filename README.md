@@ -39,6 +39,8 @@ Click a slot's header to see its clock health. The **Rack** screen holds the eff
 
 **Stage** plays a setlist (made in **Tools > Actions**), large enough to read from two metres away: the song and part, the time since the part began, the output levels and what comes next. Space, Right or Page Down goes to the next part, Left or Page Up goes back, 1 to 9 jump to a part of the song, and so does a click. In full screen (F11) nothing else is shown; Esc leaves it.
 
+The engine keeps the sound running after the window closes. **Settings > Engine > Stop engine** (two presses) or **Stop the audio and quit** in the tray menu stops it, with everything saved for the next start.
+
 A tray icon shows the window, recalls scenes and quits. **Settings > Tray and hotkeys** can make closing the window hide it there instead (off by default), and binds global hotkeys, which work in every program: show or hide the window, recall a scene, next or previous setlist part, play a soundboard pad, mute the selected route. It says so when another program already has the keys.
 
 `--skin <folder>` loads a skin: a `skin.toml` (colours, slot colours, sizes) plus PNG images for the background, panels, cells and slot bands. Anything a skin leaves out uses the built-in look, and problems show as warnings rather than errors.
@@ -63,13 +65,13 @@ A saved device that is missing at startup keeps its channels as an OFFLINE slot,
 
 ### Backup and restore
 
-The whole setup - devices, routes, buses, plugins, scenes, scripts, MIDI bindings - is two files in `%LOCALAPPDATA%\Confluence`. A backup puts both in one versioned JSON bundle:
+The whole setup - devices, routes, buses, plugins, scenes, scripts, MIDI bindings - is two files in `%LOCALAPPDATA%\Confluence`, and your effect and chain presets a folder next to them. A backup puts it all in one versioned JSON bundle:
 
     cargo run -p confluence-cli -- backup my-setup.json
     cargo run -p confluence-cli -- restore my-setup.json --dry-run   # the diff, nothing written
     cargo run -p confluence-cli -- restore my-setup.json             # stop the engine first
 
-A restore refuses while the engine runs, keeps the replaced files as `.previous`, and never leaves a half-written setup (both files are staged first, and a failure rolls back). `--data-dir` points either command at another data directory. The pairing identity and paired peers are not in the bundle: they belong to the machine.
+A restore refuses while the engine runs, keeps the replaced files as `.previous`, and never leaves a half-written setup (everything is staged first, and a failure rolls back). `--data-dir` points either command at another data directory. The pairing identity and paired peers are not in the bundle: they belong to the machine.
 
 ### Watching the engine
 
@@ -102,6 +104,16 @@ Presets are for one type of effect or for a whole chain. Some come with Confluen
 
 Bypassing, moving, adding and removing effects does not click, and a bypassed effect keeps its delay so the sound never shifts in time. An effect that crashes or cannot be loaded silences its bus until it is bypassed, removed or loaded again.
 
+### Macros, modulators and MIDI
+
+Every insert bus has eight macros and up to four modulators, on the plate over its rack (the **Macros** button shows and hides it). Right-click any knob on an effect to:
+
+- link it to a **macro**, one knob that moves several parameters. Right-click the macro to name it and to set how far each parameter goes;
+- let a **modulator** move it: an LFO, an envelope that follows the sound, or a step sequencer. The knob keeps your setting; a dot on its ring shows where it is now;
+- **learn a MIDI control**: choose it, then move a knob or fader on your controller. Macros learn the same way, and so does an effect's **On** button.
+
+A small number on a knob says which macro moves it. All of this can be undone, and comes back when the engine starts again.
+
 ### Scriptlets
 
 Scriptlets are small Luau MIDI processors chained on the MIDI input path. Each file in `%LOCALAPPDATA%\Confluence\scriptlets` returns a table with a manifest and a `process(event)` function; the chain, edited in the Scriptlets window, runs every MIDI input event through them in order. The folder starts with `transpose.luau` and `filter.luau`; a changed file reloads by itself, and a failing scriptlet passes nothing on and is reported without stopping MIDI.
@@ -122,11 +134,18 @@ The client connects to the `name` in the reply, sets the stream's `client_active
 
 ### Network audio
 
-Engines on this machine can stream to each other out of the box (`net-out` / `net-in` devices, and `peers` lists what is found). Listening is bound to `127.0.0.1` by default. To reach another computer, turn on **Settings > Engine > Reach other computers** and restart the engine (or start it with `--net-bind 0.0.0.0`), on both. Then pair the two on the **Pairing** screen: audio between paired engines is encrypted. A stream added by address to an engine that is not paired is neither encrypted nor authenticated, so use those only on a network you trust.
+Engines on this machine can stream to each other out of the box (`net-out` / `net-in` devices, and `peers` lists what is found). Listening is bound to `127.0.0.1` by default. To reach another computer, turn on **Settings > Engine > Reach other computers** and restart the engine (or start it with `--net-bind 0.0.0.0`), on both. While that is on, engines on the same LAN find each other: each announces its computer's name, its port and its key fingerprint. Then pair the two on the **Pairing** screen: audio between paired engines is encrypted. A stream added by address to an engine that is not paired is neither encrypted nor authenticated, so use those only on a network you trust.
+
+Up to 8 VBAN streams can be received and 8 sent, to work with other programs and devices that speak VBAN: 1 to 8 channels, 16/24/32-bit or float, 44.1 to 192 kHz. Add one in the Network section of the Devices screen, or from the command line:
+
+    cargo run -p confluence-cli -- add-device vban-in 192.168.1.20/Stream1:2            # from this address, port 6980
+    cargo run -p confluence-cli -- add-device vban-out 192.168.1.20:6980/Mix:2:s24:48000
+
+**VBAN is not encrypted and not authenticated.** Packets are taken only from the address you give, but anyone on the network can listen in or pretend to be that address.
 
 ## VASIO (virtual ASIO for DAWs)
 
-`confluence_vasio.dll` gives DAWs eight ASIO drivers, "Confluence VASIO A" to "H" (1 to 8 on the command line). Register it once from an **administrator** terminal (`regsvr32 /u` removes it):
+`confluence_vasio.dll` gives DAWs eight ASIO drivers, "Confluence VASIO A" to "H" (1 to 8 on the command line). The installer registers them (`pwsh tools/package.ps1 -AllowUnsigned -Installer` makes one; see `tools/PACKAGING.md`). From a build of your own, register them once from an **administrator** terminal (`regsvr32 /u` removes them):
 
     cargo build --release -p confluence-vasio
     regsvr32 "<full path>\confluence_vasio.dll"

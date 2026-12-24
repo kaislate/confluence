@@ -6,10 +6,13 @@ use std::io::{self, Read, Write};
 use serde::{Deserialize, Serialize};
 
 pub mod chain;
+pub mod macros;
 pub mod positions;
 mod state;
 pub mod taper;
+pub mod travel;
 pub use chain::*;
+pub use macros::*;
 pub use positions::*;
 pub use state::diff;
 
@@ -57,6 +60,11 @@ pub enum Capability {
     SceneRoutes,
     /// Chains of effects on insert buses, per-effect bypass, and presets.
     EffectChains,
+    /// Macros and modulators on insert buses, and MIDI controls bound to
+    /// effect parameters, macros and bypass.
+    Macros,
+    /// Engines found on the LAN with their fingerprints, and VBAN streams.
+    NetworkReach,
 }
 
 impl Capability {
@@ -79,6 +87,8 @@ impl Capability {
             Capability::EngineSettings => 29,
             Capability::History | Capability::SceneRoutes => 30,
             Capability::EffectChains => 31,
+            Capability::Macros => 32,
+            Capability::NetworkReach => 32,
         }
     }
 }
@@ -101,16 +111,45 @@ pub fn shape(resp: Response, version: u16) -> Response {
         // subscription: send only what this client knows.
         Response::Event(Event::Changed { version: v, mut changes }) => {
             changes.retain(|c| c.since() <= version);
+            for c in &mut changes {
+                match c {
+                    Change::PositionsChanged(p) => known_positions(p, version),
+                    Change::DevicesChanged(d) => known_devices(d, version),
+                    _ => {}
+                }
+            }
             Response::Event(Event::Changed { version: v, changes })
         }
-        // An older client ignores the chains at the end of the state, but they
-        // count towards the frame size it accepts: do not send them.
-        Response::Snapshot(mut st) if version < Capability::EffectChains.since() => {
-            st.bus_chains.clear();
+        Response::Devices(mut d) => {
+            known_devices(&mut d, version);
+            Response::Devices(d)
+        }
+        // An older client ignores what the state has at its end that it does
+        // not know, but it counts towards the frame size it accepts: do not
+        // send it.
+        Response::Snapshot(mut st) if version < 32 => {
+            known_positions(&mut st.positions, version);
+            known_devices(&mut st.devices, version);
+            if version < Capability::EffectChains.since() {
+                st.bus_chains.clear();
+            }
+            st.bus_controls.clear();
+            st.control_bindings.clear();
+            st.control_learning = None;
             Response::Snapshot(st)
         }
         other => other,
     }
+}
+
+/// Leaves out positions a client at `version` cannot name.
+fn known_positions(positions: &mut Vec<PositionState>, version: u16) {
+    positions.retain(|p| p.pos.group.since() <= version);
+}
+
+/// Leaves out devices of a kind a client at `version` cannot decode.
+fn known_devices(devices: &mut Vec<DeviceInfo>, version: u16) {
+    devices.retain(|d| d.kind.since() <= version);
 }
 
 /// What an engine says about itself when a client introduces itself.
@@ -642,6 +681,57 @@ pub enum Command {
     DeleteChainPreset {
         name: String,
     },
+    /// Turns macro `index` of a bus to `value` (0..=1, clamped), and every
+    /// parameter linked to it along.
+    SetMacro {
+        bus: BusRef,
+        index: u8,
+        value: f32,
+    },
+    /// Names a macro (`None`: by its number again) and says what it moves; its
+    /// value and the parameters stay where they are. A parameter has one macro:
+    /// another one's link to it goes. Links to effects or parameters that are
+    /// not there are left out.
+    EditMacro {
+        bus: BusRef,
+        index: u8,
+        name: Option<String>,
+        links: Vec<MacroLink>,
+    },
+    /// Stores a whole macro, its value included, without moving any parameter
+    /// (the journal's form).
+    PutMacro {
+        bus: BusRef,
+        index: u8,
+        to: Macro,
+    },
+    /// Puts a modulator in place `index` of a bus, or changes the one there
+    /// (one that changes keeps running), or takes it away with `None`. Links
+    /// to effects or parameters that are not there are left out.
+    PutModulator {
+        bus: BusRef,
+        index: u8,
+        to: Option<Modulator>,
+    },
+    /// The next control change binds that control to `target`; `None` stops
+    /// waiting. Only one thing waits at a time: this ends a [`Command::LearnMidi`]
+    /// or [`Command::LearnSoundMidi`], and they end this.
+    LearnControl {
+        target: Option<ControlTarget>,
+    },
+    /// Binds a control to a parameter, a macro or a bypass. A control moves one
+    /// thing: this replaces its binding to anything else, a route included.
+    SetControlBinding {
+        binding: ControlBinding,
+    },
+    /// Removes the binding made with [`Command::SetControlBinding`] or
+    /// [`Command::LearnControl`].
+    RemoveControlBinding {
+        control: MidiControl,
+    },
+    /// Lists the engines found on the LAN with their key fingerprints (not
+    /// saved). Replies [`Response::FoundPeers`].
+    ListFoundPeers,
 }
 
 /// Channels a scene recall leaves alone: their routes keep their values, and
@@ -1167,6 +1257,10 @@ impl Command {
                 | Command::SetSlotLabel { .. }
                 | Command::SetLabel { .. }
                 | Command::SetEffectBypass { .. }
+                | Command::SetMacro { .. }
+                | Command::EditMacro { .. }
+                | Command::PutMacro { .. }
+                | Command::PutModulator { .. }
         )
     }
 
@@ -1224,6 +1318,12 @@ impl Command {
                 | Command::PutSceneEffects { .. }
                 | Command::LoadEffectPreset { .. }
                 | Command::LoadChainPreset { .. }
+                | Command::SetMacro { .. }
+                | Command::EditMacro { .. }
+                | Command::PutMacro { .. }
+                | Command::PutModulator { .. }
+                | Command::SetControlBinding { .. }
+                | Command::RemoveControlBinding { .. }
         )
     }
 }
@@ -1360,6 +1460,15 @@ pub struct Peer {
     pub port: u16,
 }
 
+/// An engine found on the LAN, as it described itself: nothing of it is
+/// proved until both ends have compared fingerprints in a pairing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FoundPeer {
+    pub peer: Peer,
+    /// The fingerprint its pairing request must show.
+    pub fingerprint: String,
+}
+
 /// Kinds of device the engine can open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DeviceKind {
@@ -1384,9 +1493,27 @@ pub enum DeviceKind {
     /// Loopback capture of a Windows playback endpoint: what apps play to it
     /// becomes engine inputs. `name` is the endpoint's friendly name.
     WasapiLoopback,
+    /// A VBAN stream taken from one address (not encrypted).
+    /// `<ip>[:<listen port>]/<stream>[:<channels>]`; the port is 6980 unless
+    /// given, and the sample rate and type follow the sender.
+    VbanReceive,
+    /// A VBAN stream sent to one address (not encrypted).
+    /// `<ip>[:port]/<stream>[:<channels>[:<type>[:<rate>]]]`: type `s16`,
+    /// `s24`, `s32` or `f32` (default `s16`), rate in Hz (default: the
+    /// engine's).
+    VbanSend,
 }
 
 impl DeviceKind {
+    /// The API version that introduced it (see [`shape`]).
+    pub fn since(self) -> u16 {
+        match self {
+            DeviceKind::VbanReceive | DeviceKind::VbanSend => 32,
+            // Every other kind is older than what `shape` ever had to filter.
+            _ => 13,
+        }
+    }
+
     /// Prefix used in device bindings (`asio:<name>`).
     pub fn prefix(self) -> &'static str {
         match self {
@@ -1399,6 +1526,8 @@ impl DeviceKind {
             DeviceKind::NetSend => "net-out",
             DeviceKind::NetReceive => "net-in",
             DeviceKind::WasapiLoopback => "wasapi-loop",
+            DeviceKind::VbanReceive => "vban-in",
+            DeviceKind::VbanSend => "vban-out",
         }
     }
 
@@ -1414,6 +1543,8 @@ impl DeviceKind {
             DeviceKind::NetSend,
             DeviceKind::NetReceive,
             DeviceKind::WasapiLoopback,
+            DeviceKind::VbanReceive,
+            DeviceKind::VbanSend,
         ]
         .into_iter()
         .find(|k| k.prefix() == p)
@@ -1560,6 +1691,8 @@ pub enum Response {
     EffectPresets(Vec<EffectPresetInfo>),
     /// The reply to [`Command::ListChainPresets`]: factory presets first.
     ChainPresets(Vec<ChainPresetInfo>),
+    /// The reply to [`Command::ListFoundPeers`], sorted by name.
+    FoundPeers(Vec<FoundPeer>),
 }
 
 /// Live engine numbers: in snapshots and in every telemetry event.
@@ -1871,6 +2004,17 @@ pub struct State {
     /// The chain of each insert bus that has effects, sorted by bus id.
     #[serde(default)]
     pub bus_chains: Vec<BusChain>,
+    /// The macros and modulators of each insert bus that has any set, sorted by
+    /// bus id. One that is not here is as [`BusControls::new`] makes it.
+    #[serde(default)]
+    pub bus_controls: Vec<BusControls>,
+    /// The MIDI controls bound to parameters, macros and bypass (those bound to
+    /// routes are in `midi_bindings`).
+    #[serde(default)]
+    pub control_bindings: Vec<ControlBinding>,
+    /// What [`Command::LearnControl`] waits to bind.
+    #[serde(default)]
+    pub control_learning: Option<ControlTarget>,
 }
 
 /// One difference between two published states.
@@ -1953,6 +2097,22 @@ pub enum Change {
         value: f64,
         text: String,
     },
+    /// A bus's macros or modulators changed other than by a macro's value
+    /// (sent whole).
+    BusControlsSet(BusControls),
+    /// A bus's macros and modulators are all blank again, or it is gone.
+    BusControlsRemoved {
+        bus: u32,
+    },
+    /// Only a macro's value changed.
+    MacroMoved {
+        bus: u32,
+        index: u8,
+        value: f32,
+    },
+    /// The controls bound to parameters, macros and bypass, and what waits to
+    /// be bound.
+    ControlBindingsChanged(Vec<ControlBinding>, Option<ControlTarget>),
 }
 
 impl Change {
@@ -1969,6 +2129,10 @@ impl Change {
             Change::SoundPadsChanged(..) | Change::SoundPlayingChanged(..) | Change::DuckingChanged(..) => 27,
             Change::SceneScopeChanged(..) | Change::HistoryChanged(..) => 30,
             Change::BusChainSet(..) | Change::BusChainRemoved { .. } | Change::EffectParamChanged { .. } => 31,
+            Change::BusControlsSet(..)
+            | Change::BusControlsRemoved { .. }
+            | Change::MacroMoved { .. }
+            | Change::ControlBindingsChanged(..) => 32,
             // Every other change is in the oldest supported client's enum.
             _ => 13,
         }
@@ -2016,13 +2180,16 @@ pub enum Event {
     Telemetry { status: EngineStatus, health: Vec<SlotHealth> },
     /// With every `Meters`, while a bus runs more than one effect (since API 32).
     EffectMeters(Vec<EffectLevel>),
+    /// Where the modulators have every parameter they move, with every
+    /// `Meters` while there are any, then once more with none (since API 32).
+    Modulated(Vec<ModulatedParam>),
 }
 
 impl Event {
     /// The API version that introduced it: an older client cannot decode it.
     pub fn since(&self) -> u16 {
         match self {
-            Event::EffectMeters(_) => 32,
+            Event::EffectMeters(_) | Event::Modulated(_) => 32,
             _ => 13,
         }
     }
@@ -2504,6 +2671,10 @@ mod tests {
         assert_eq!(b[0], 3, "after Telemetry");
         assert_eq!(postcard::from_bytes::<Event>(&b).unwrap(), e);
         assert_eq!((e.since(), Event::Meters(MeterFrame::default()).since()), (32, 13));
+        let e = Event::Modulated(vec![ModulatedParam { bus: 1, key: 2, param: 3, value: -4.5 }]);
+        let b = postcard::to_allocvec(&e).unwrap();
+        assert_eq!((b[0], e.since()), (4, 32), "after EffectMeters");
+        assert_eq!(postcard::from_bytes::<Event>(&b).unwrap(), e);
     }
 
     #[test]
@@ -2792,6 +2963,9 @@ mod tests {
             undo: Default::default(),
             redo: Default::default(),
             bus_chains: Vec::new(),
+            bus_controls: Vec::new(),
+            control_bindings: Vec::new(),
+            control_learning: None,
         };
         let mut b = a.clone();
         b.rigs = vec![RigInfo { name: "Main".into(), bindings: 2, curves: 1, groups: 0 }];
@@ -2848,6 +3022,9 @@ mod tests {
             undo: Default::default(),
             redo: Default::default(),
             bus_chains: Vec::new(),
+            bus_controls: Vec::new(),
+            control_bindings: Vec::new(),
+            control_learning: None,
         };
         let mut b = a.clone();
         let control = MidiControl { device: "Pad".into(), channel: 1, cc: 7 };
@@ -3249,5 +3426,141 @@ b", "", 0
         assert_eq!(shape(event(changes.to_vec()), 30), event(Vec::new()), "a v30 client cannot decode them");
         assert_eq!(shape(event(changes.to_vec()), 31), event(changes.to_vec()));
         assert_eq!(Capability::EffectChains.since(), 31);
+    }
+
+    /// One of everything a bus's macros and modulators can hold.
+    fn some_controls() -> BusControls {
+        let link = MacroLink { key: 1, param: 2, from: 1.0, to: 0.25 };
+        let sources = [
+            ModSource::Lfo { shape: LfoShape::RandomHold, rate_hz: 2.0, phase: 0.25 },
+            ModSource::Envelope { attack_ms: 5.0, release_ms: 200.0, sensitivity_db: 12.0 },
+            ModSource::Steps { steps: vec![0.0, 1.0, 0.5], rate_hz: 4.0, smoothing: 0.5 },
+        ];
+        let mut c = BusControls::new(3);
+        c.macros[1] = Macro { name: Some("Air".into()), value: 0.5, links: vec![link] };
+        for (place, source) in c.modulators.iter_mut().zip(sources) {
+            *place = Some(Modulator { on: true, source, links: vec![ModLink { key: 1, param: 2, depth: -0.5 }] });
+        }
+        c
+    }
+
+    #[test]
+    fn macro_commands_are_appended_in_order_and_round_trip() {
+        let last = postcard::to_allocvec(&Command::DeleteChainPreset { name: String::new() }).unwrap()[0];
+        let (bus, effect) = (BusRef::At(8), BusRef::AtFx(8, 1));
+        let c = some_controls();
+        let control = MidiControl { device: "Pad".into(), channel: 1, cc: 7 };
+        let target = ControlTarget::Param { effect, param: 2 };
+        // Each with whether it is part of the saved state, and may be in a batch.
+        let all = [
+            (Command::SetMacro { bus, index: 1, value: 0.5 }, true, true),
+            (Command::EditMacro { bus, index: 1, name: None, links: c.macros[1].links.clone() }, true, true),
+            (Command::PutMacro { bus, index: 1, to: c.macros[1].clone() }, true, true),
+            (Command::PutModulator { bus, index: 2, to: c.modulators[2].clone() }, true, true),
+            (Command::LearnControl { target: Some(target) }, false, false),
+            (Command::SetControlBinding { binding: ControlBinding { control: control.clone(), target } }, true, false),
+            (Command::RemoveControlBinding { control }, true, false),
+        ];
+        for (i, (c, saved, batch)) in all.iter().enumerate() {
+            let b = postcard::to_allocvec(c).unwrap();
+            assert_eq!(b[0], last + 1 + i as u8, "appended in order: {c:?}");
+            assert_eq!(&postcard::from_bytes::<Command>(&b).unwrap(), c);
+            assert_eq!((c.is_mutation(), c.fits_batch()), (*saved, *batch), "{c:?}");
+        }
+        // These are journaled: what each encodes as is for good.
+        let byte = |t: ControlTarget| postcard::to_allocvec(&t).unwrap()[0];
+        let targets = [target, ControlTarget::Macro { bus, index: 0 }, ControlTarget::Bypass { effect }];
+        assert_eq!(targets.map(byte), [0, 1, 2]);
+        assert_eq!(LfoShape::ALL.map(|s| postcard::to_allocvec(&s).unwrap()[0]), [0, 1, 2, 3, 4]);
+        let sources: Vec<u8> =
+            c.modulators.iter().flatten().map(|m| postcard::to_allocvec(&m.source).unwrap()[0]).collect();
+        assert_eq!(sources, [0, 1, 2]);
+    }
+
+    #[test]
+    fn macro_changes_and_the_capability_are_appended_and_only_for_clients_that_know_them() {
+        let e = Change::EffectParamChanged { bus: 1, key: 0, id: 0, value: 0.0, text: String::new() };
+        let last = postcard::to_allocvec(&e).unwrap()[0];
+        let changes = [
+            Change::BusControlsSet(some_controls()),
+            Change::BusControlsRemoved { bus: 1 },
+            Change::MacroMoved { bus: 1, index: 2, value: 0.5 },
+            Change::ControlBindingsChanged(Vec::new(), Some(ControlTarget::Macro { bus: BusRef::Id(1), index: 0 })),
+        ];
+        for (i, c) in changes.iter().enumerate() {
+            let b = postcard::to_allocvec(c).unwrap();
+            assert_eq!(b[0], last + 1 + i as u8);
+            assert_eq!(&postcard::from_bytes::<Change>(&b).unwrap(), c);
+            assert_eq!(c.since(), 32);
+        }
+        let event = |changes| Response::Event(Event::Changed { version: 7, changes });
+        assert_eq!(shape(event(changes.to_vec()), 31), event(Vec::new()), "a v31 client cannot decode them");
+        assert_eq!(shape(event(changes.to_vec()), 32), event(changes.to_vec()));
+        let chains = postcard::to_allocvec(&Capability::EffectChains).unwrap()[0];
+        assert_eq!(postcard::to_allocvec(&Capability::Macros).unwrap()[0], chains + 1);
+        assert_eq!((Capability::Macros.since(), API_VERSION), (32, 32), "in the version not released yet");
+    }
+
+    #[test]
+    fn network_reach_is_appended_and_kept_from_older_clients() {
+        let first = |b: Vec<u8>| b[0];
+        let control = MidiControl { device: String::new(), channel: 1, cc: 0 };
+        let last = first(postcard::to_allocvec(&Command::RemoveControlBinding { control }).unwrap());
+        assert_eq!(first(postcard::to_allocvec(&Command::ListFoundPeers).unwrap()), last + 1);
+        assert!(!Command::ListFoundPeers.is_mutation());
+        let last = first(postcard::to_allocvec(&Response::ChainPresets(Vec::new())).unwrap());
+        let found = Response::FoundPeers(vec![FoundPeer {
+            peer: Peer { name: "Lilith".into(), address: "192.168.50.12".into(), port: 6990 },
+            fingerprint: "0102 0304".into(),
+        }]);
+        let b = postcard::to_allocvec(&found).unwrap();
+        assert_eq!(b[0], last + 1);
+        assert_eq!(postcard::from_bytes::<Response>(&b).unwrap(), found);
+        let last = first(postcard::to_allocvec(&Capability::Macros).unwrap());
+        assert_eq!(first(postcard::to_allocvec(&Capability::NetworkReach).unwrap()), last + 1);
+        let last = first(postcard::to_allocvec(&DeviceKind::WasapiLoopback).unwrap());
+        for (i, k) in [DeviceKind::VbanReceive, DeviceKind::VbanSend].into_iter().enumerate() {
+            assert_eq!(first(postcard::to_allocvec(&k).unwrap()), last + 1 + i as u8);
+            assert_eq!(DeviceKind::from_prefix(k.prefix()), Some(k));
+            assert!(k.since() == 32 && PosGroup::for_kind(k).since() == 32);
+        }
+        assert_eq!(Capability::NetworkReach.since(), 32);
+
+        let device = |kind| DeviceInfo { kind, name: "x".into(), inputs: 2, outputs: 0 };
+        let devices = |with: bool| {
+            let mut d = vec![device(DeviceKind::NetReceive)];
+            d.extend(with.then(|| device(DeviceKind::VbanReceive)));
+            d
+        };
+        let positions = |with: bool| -> Vec<PositionState> {
+            all_positions()
+                .into_iter()
+                .filter(|p| with || p.group.since() < 32)
+                .map(|pos| PositionState {
+                    pos,
+                    status: PositionStatus::Empty,
+                    device: None,
+                    shape: None,
+                    daw: None,
+                    master: false,
+                    color: None,
+                    slots: Vec::new(),
+                })
+                .collect()
+        };
+        assert_eq!(positions(true).len(), positions(false).len() + 16);
+        let all = |with| {
+            [
+                Response::Devices(devices(with)),
+                Response::Event(Event::Changed {
+                    version: 1,
+                    changes: vec![Change::PositionsChanged(positions(with)), Change::DevicesChanged(devices(with))],
+                }),
+            ]
+        };
+        for (new, old) in all(true).into_iter().zip(all(false)) {
+            assert_eq!(shape(new.clone(), 32), new);
+            assert_eq!(shape(new, 31), old, "one unknown name would fail the whole frame");
+        }
     }
 }

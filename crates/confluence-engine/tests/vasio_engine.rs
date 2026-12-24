@@ -149,9 +149,9 @@ fn the_position_shows_the_program_using_vasio() {
             break;
         }
     }
-    // The test binary has no version resource: the DLL names it by its file.
-    let exe = std::env::current_exe().unwrap().file_stem().unwrap().to_string_lossy().into_owned();
-    assert_eq!(seen, Some(exe));
+    // The engine's build script gives this test binary the engine's version
+    // details too: the DLL names a program by its description.
+    assert_eq!(seen.as_deref(), Some("Confluence audio engine"));
     assert_eq!(position(&devices, &engine).status, confluence_api::PositionStatus::On { online: true });
     daw.stop();
     clock.stop();

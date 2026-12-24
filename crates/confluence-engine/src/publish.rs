@@ -8,7 +8,8 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::mpsc::TrySendError;
 
 use confluence_api::{
-    diff, Command, DeviceInfo, EffectLevel, EngineStatus, Event, MeterFrame, Response, SlotHealth, State,
+    diff, Command, DeviceInfo, EffectLevel, EngineStatus, Event, MeterFrame, ModulatedParam, Response, SlotHealth,
+    State,
 };
 
 use crate::devices::DeviceManager;
@@ -22,11 +23,13 @@ pub struct Publisher {
     version: u64,
     /// Each subscriber's queue, and whether it asked for meters.
     subscribers: Vec<(SyncSender<Event>, bool)>,
+    /// The last meters came with modulated parameters.
+    modulating: bool,
 }
 
 impl Publisher {
     pub fn new(initial: State) -> Self {
-        Publisher { last: State { version: 0, ..initial }, version: 0, subscribers: Vec::new() }
+        Publisher { last: State { version: 0, ..initial }, version: 0, subscribers: Vec::new(), modulating: false }
     }
 
     pub fn version(&self) -> u64 {
@@ -63,9 +66,12 @@ impl Publisher {
 
     /// Sends a meter frame to the subscribers that asked for meters. A full
     /// queue skips this frame for that subscriber; it is not dropped for it.
-    pub fn meters(&mut self, frame: MeterFrame, effects: Vec<EffectLevel>) {
+    pub fn meters(&mut self, frame: MeterFrame, effects: Vec<EffectLevel>, modulated: Vec<ModulatedParam>) {
         let chains = (!effects.is_empty()).then_some(Event::EffectMeters(effects));
-        for event in std::iter::once(Event::Meters(frame)).chain(chains) {
+        // Once more when it stops, so nobody goes on drawing it.
+        let was = std::mem::replace(&mut self.modulating, !modulated.is_empty());
+        let modulated = (was || self.modulating).then_some(Event::Modulated(modulated));
+        for event in std::iter::once(Event::Meters(frame)).chain(chains).chain(modulated) {
             self.subscribers.retain(|(tx, meters)| {
                 !*meters || !matches!(tx.try_send(event.clone()), Err(TrySendError::Disconnected(_)))
             });
@@ -136,6 +142,9 @@ pub fn published_state(
         undo: Default::default(),
         redo: Default::default(),
         bus_chains: Vec::new(),
+        bus_controls: Vec::new(),
+        control_bindings: Vec::new(),
+        control_learning: None,
     }
 }
 
@@ -194,6 +203,9 @@ mod tests {
             undo: Default::default(),
             redo: Default::default(),
             bus_chains: Vec::new(),
+            bus_controls: Vec::new(),
+            control_bindings: Vec::new(),
+            control_learning: None,
         }
     }
 
@@ -208,7 +220,7 @@ mod tests {
             .try_iter()
             .filter_map(|e| match e {
                 Event::Changed { version, .. } => Some(version),
-                Event::Telemetry { .. } | Event::Meters(_) | Event::EffectMeters(_) => None,
+                Event::Telemetry { .. } | Event::Meters(_) | Event::EffectMeters(_) | Event::Modulated(_) => None,
             })
             .collect();
         assert_eq!(versions, vec![1, 2]);
@@ -222,6 +234,20 @@ mod tests {
         let events: Vec<Event> = rx.try_iter().collect();
         assert_eq!(events.len(), 1);
         assert!(matches!(&events[0], Event::Changed { version: 1, changes } if changes.len() == 3));
+    }
+
+    #[test]
+    fn modulated_parameters_are_sent_while_there_are_any_and_once_more() {
+        let mut p = Publisher::new(state(vec![]));
+        let (_, plain) = p.subscribe(false);
+        let (_, rx) = p.subscribe(true);
+        let at = |value| vec![ModulatedParam { bus: 1, key: 0, param: 2, value }];
+        for modulated in [vec![], at(0.5), at(0.6), vec![], vec![]] {
+            p.meters(MeterFrame::default(), Vec::new(), modulated);
+        }
+        let sent: Vec<_> = rx.try_iter().filter(|e| !matches!(e, Event::Meters(_))).collect();
+        assert_eq!(sent, [at(0.5), at(0.6), vec![]].map(Event::Modulated));
+        assert!(plain.try_iter().next().is_none(), "only for those who asked for meters");
     }
 
     #[test]

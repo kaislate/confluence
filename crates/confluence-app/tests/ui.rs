@@ -6,7 +6,7 @@ mod support;
 
 use std::time::Duration;
 
-use confluence_api::{Command, DeviceKind, Response, SoundPad};
+use confluence_api::{BusRef, Command, DeviceKind, Response, SoundPad};
 use eframe::egui::accesskit::Role;
 use egui_kittest::kittest::{NodeT, Queryable};
 use support::*;
@@ -448,6 +448,57 @@ fn an_insert_bus_is_added_routed_and_cannot_loop() {
     c.call(Command::Shutdown).unwrap();
 }
 
+/// From the menu of a knob to the engine and back: a macro moves it, a
+/// modulator goes round it, and one undo takes the modulator away.
+#[test]
+fn a_knob_is_linked_to_a_macro_and_a_modulator_on_the_rack() {
+    let d = EngineDir::new("macros");
+    let _engine = Engine::spawn(&d);
+    let mut c = client(&d);
+    let add = Command::AddBus { name: "Voice".into(), channels: 2, first_input: None, first_output: None };
+    let Response::Added { ids, .. } = c.call(add).unwrap() else { panic!() };
+    let bus = ids[0];
+    c.call(Command::LoadBuiltin { bus: BusRef::Id(bus), name: "limiter".into() }).unwrap();
+    let state = || match client(&d).call(Command::Subscribe).unwrap() {
+        Response::Snapshot(s) => s,
+        other => panic!("{other:?}"),
+    };
+    let ceiling = || state().bus_chains[0].effects[0].plugin.params[1].clone();
+    let before = ceiling();
+    let mut h = harness_sized(app_for(&d), 1_280.0, 900.0);
+    pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+    h.get_by_label("Rack").click();
+    pump_until(&mut h, "the macros", LONG, |h| h.query_by_label("Macro 1").is_some());
+    let pick = |h: &mut egui_kittest::Harness<'static, confluence_app::app::ConfluenceApp>, menu: &str, item: &str| {
+        settle(h);
+        h.get_by_label("Ceiling").click_secondary();
+        settle(h);
+        h.get_by_label_contains(menu).click();
+        settle(h);
+        h.get_by_role_and_label(Role::Button, item).click();
+        settle(h);
+    };
+    pick(&mut h, "Macro \u{23f5}", "Macro 2");
+    pump_until(&mut h, "the link", LONG, |_| {
+        state().bus_controls.first().is_some_and(|b| b.macros[1].links.len() == 1)
+    });
+    assert_eq!(ceiling().value, before.value, "linking moves nothing");
+    h.get_by_label("Macro 2").focus();
+    settle(&mut h);
+    for _ in 0..5 {
+        h.key_press(eframe::egui::Key::ArrowDown);
+        settle(&mut h);
+    }
+    pump_until(&mut h, "the parameter to follow", LONG, |_| ceiling().value < before.value);
+    pick(&mut h, "Modulate \u{23f5}", "New LFO");
+    pump_until(&mut h, "the modulator", LONG, |_| state().bus_controls[0].modulators[0].is_some());
+    pump_until(&mut h, "its tile", LONG, |h| h.query_by_label("Modulator 1: LFO").is_some());
+    h.key_press_modifiers(eframe::egui::Modifiers::COMMAND, eframe::egui::Key::Z);
+    pump_until(&mut h, "one undo", LONG, |_| state().bus_controls[0].modulators[0].is_none());
+    assert_eq!(state().bus_controls[0].macros[1].links.len(), 1, "the macro stays");
+    c.call(Command::Shutdown).unwrap();
+}
+
 #[test]
 fn a_plugin_is_loaded_from_the_picker_and_its_gain_set() {
     use eframe::egui::accesskit::{Action as AkAction, ActionData, ActionRequest};
@@ -781,6 +832,33 @@ fn an_empty_network_slot_is_filled_from_its_picker() {
     h.get_by(|n| n.placeholder() == Some("Address (ip:port)")).type_text("127.0.0.1:9");
     h.get_by_label("Send here").click();
     pump_until(&mut h, "a send slot", LONG, |_| slots(&mut c).iter().any(|s| s.device.starts_with("net-out:")));
+    c.call(Command::Shutdown).unwrap();
+}
+
+#[test]
+fn a_vban_stream_is_added_from_the_network_section_and_shown_as_not_encrypted() {
+    let d = EngineDir::new("vban");
+    let _engine = Engine::spawn(&d);
+    let mut c = client(&d);
+    let mut h = harness_sized(app_for(&d), 1600.0, 1000.0);
+    pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+    h.get_by_label("Devices").click();
+    pump_until(&mut h, "VBAN OUT 1", LONG, |h| h.query_by_label_contains("VBAN OUT 1 · click").is_some());
+    h.get_by_label_contains("VBAN OUT 1 · click").scroll_to_me();
+    settle(&mut h);
+    h.get_by_label_contains("VBAN OUT 1 · click").click();
+    pump_until(&mut h, "the form", LONG, |h| h.query_by_label("Send as 24-bit").is_some());
+    h.get_by_label("Send as 24-bit").click();
+    settle(&mut h);
+    assert!(h.query_by_label_contains("Not encrypted").is_some());
+    h.get_by(|n| n.placeholder() == Some("Send to (IP address)")).click();
+    settle(&mut h);
+    h.get_by(|n| n.placeholder() == Some("Send to (IP address)")).type_text("127.0.0.1");
+    settle(&mut h);
+    h.get_by_label("Send stream").click();
+    let device = "vban-out:127.0.0.1:6980/Stream1:2:s24";
+    pump_until(&mut h, "the slot", LONG, |_| slots(&mut c).iter().any(|s| s.device == device && s.outputs == 2));
+    pump_until(&mut h, "its card", LONG, |h| h.query_by_label("Turn off VBAN OUT 1").is_some());
     c.call(Command::Shutdown).unwrap();
 }
 
@@ -1953,6 +2031,37 @@ fn engine_settings_are_kept_and_offer_the_restart_that_applies_them() {
         let Ok(mut c) = confluence_client::Client::connect(&d.pipe, Duration::from_millis(200)) else { return false };
         matches!(c.call(Command::Status), Ok(Response::Status(s)) if s.block == 128)
     });
+}
+
+#[test]
+fn stopping_the_engine_takes_two_presses() {
+    let d = EngineDir::new("engine-stop");
+    let mut engine = Engine::spawn(&d);
+    let mut h = harness_sized(app_for(&d), 1300.0, 1900.0);
+    pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+    h.get_by_label("Settings").click();
+    pump_until(&mut h, "the button", LONG, |h| h.query_by_label("Stop the engine").is_some());
+    settle(&mut h);
+    h.get_by_label("Stop the engine").click();
+    pump_until(&mut h, "the question", LONG, |h| h.query_by_label("Press again to stop the engine").is_some());
+    let mut c = confluence_client::Client::connect(&d.pipe, Duration::from_secs(2)).unwrap();
+    assert!(matches!(c.call(Command::Status), Ok(Response::Status(_))), "one press changes nothing");
+    h.get_by_label("Press again to stop the engine").click();
+    pump_until(&mut h, "the engine gone", LONG, |_| engine.ended());
+    pump_until(&mut h, "no more Live", LONG, |h| h.query_by_label("Live").is_none());
+}
+
+#[test]
+fn the_tray_can_stop_the_engine_on_the_way_out() {
+    let d = EngineDir::new("tray-stop");
+    let mut engine = Engine::spawn(&d);
+    let mut app = app_for(&d);
+    let (link, windows) = confluence_app::tray::Link::detached();
+    app.set_tray(link);
+    let mut h = harness_sized(app, 1300.0, 900.0);
+    pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+    windows.send(confluence_app::tray::Event::StopAndQuit).unwrap();
+    pump_until(&mut h, "the engine gone", LONG, |_| engine.ended());
 }
 
 /// The value of parameter `id` of the effect on `bus`, as the engine has it.

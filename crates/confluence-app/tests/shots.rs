@@ -235,6 +235,74 @@ fn a_chain_in_pictures() {
     let _ = c.call(Command::Shutdown);
 }
 
+/// A bus's macros, modulators and MIDI marks, with each kind of modulator open
+/// and the menu a knob is linked from.
+#[test]
+#[ignore = "renders with the GPU; run on a workstation"]
+fn the_macros_in_pictures() {
+    use confluence_api::{LfoShape, Macro, MacroLink, ModLink, ModSource, Modulator};
+    let d = EngineDir::new("macro-shots");
+    let _engine = Engine::spawn(&d);
+    let mut c = client(&d);
+    let add = Command::AddBus { name: "Voice".into(), channels: 2, first_input: None, first_output: None };
+    let Response::Added { ids, .. } = c.call(add).unwrap() else { panic!() };
+    let bus = BusRef::Id(ids[0]);
+    for effect in ["compressor", "morphing-ladder"] {
+        let source = confluence_api::EffectSource::Builtin { name: effect.into() };
+        c.call(Command::InsertEffect { bus, position: 9, source, key: None }).unwrap();
+    }
+    let link = |key, param| MacroLink { key, param, from: 0.0, to: 1.0 };
+    let mut ok = |command: Command| {
+        let r = c.call(command).unwrap();
+        assert!(!matches!(r, Response::Error { .. }), "{r:?}");
+    };
+    let to = Macro { name: Some("Squash".into()), value: 0.6, links: vec![link(0, 0), link(0, 1), link(1, 0)] };
+    ok(Command::PutMacro { bus, index: 0, to });
+    let to = Macro { name: Some("Air".into()), value: 0.25, links: vec![link(1, 1)] };
+    ok(Command::PutMacro { bus, index: 1, to });
+    let tie = |key, param, depth| ModLink { key, param, depth };
+    let sources = [
+        ModSource::Lfo { shape: LfoShape::Triangle, rate_hz: 0.05, phase: 0.2 },
+        ModSource::Envelope { attack_ms: 30.0, release_ms: 250.0, sensitivity_db: 6.0 },
+        ModSource::Steps { steps: vec![0.1, 0.8, 0.4, 1.0, 0.2, 0.6, 0.9, 0.3], rate_hz: 0.1, smoothing: 0.3 },
+    ];
+    for (i, source) in sources.into_iter().enumerate() {
+        let links = vec![tie(1, i as u32, 0.3), tie(0, 2 + i as u32, -0.4)];
+        ok(Command::PutModulator { bus, index: i as u8, to: Some(Modulator { on: i != 1, source, links }) });
+    }
+    let control = confluence_api::MidiControl { device: "Keys".into(), channel: 1, cc: 21 };
+    let target = confluence_api::ControlTarget::Macro { bus, index: 0 };
+    ok(Command::SetControlBinding { binding: confluence_api::ControlBinding { control, target } });
+    for (finish, w, h_, tag) in [
+        (Finish::Graphite, 1280.0, 860.0, "macros-graphite"),
+        (Finish::Silver, 1280.0, 860.0, "macros-silver"),
+        (Finish::Graphite, 760.0, 720.0, "macros-narrow"),
+    ] {
+        let mut app = app_for(&d);
+        app.set_finish(finish);
+        app.inspector_open = false;
+        let mut h = harness_sized(app, w, h_);
+        pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+        h.get_by_label("Rack").click();
+        settle(&mut h);
+        settle(&mut h);
+        h.snapshot(tag);
+        for (i, kind) in ["LFO", "Envelope", "Steps"].into_iter().enumerate() {
+            h.get_by_label(&format!("Modulator {}: {kind}", i + 1)).click();
+            settle(&mut h);
+            settle(&mut h);
+            h.snapshot(format!("{tag}-{}", kind.to_lowercase()));
+        }
+        if tag == "macros-graphite" {
+            h.get_by_label("Squash").click_secondary();
+            settle(&mut h);
+            h.snapshot(format!("{tag}-menu"));
+        }
+        let _errors = h.take_snapshot_results().into_inner();
+    }
+    let _ = c.call(Command::Shutdown);
+}
+
 /// The Rack screen with an effect on each bus, in two finishes.
 #[test]
 #[ignore = "renders with the GPU; run on a workstation"]

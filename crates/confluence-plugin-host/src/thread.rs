@@ -168,6 +168,8 @@ impl PluginThread {
             editor_open: loaded.editor_open,
             edited: Vec::new(),
             host_sets: Vec::new(),
+            modulated: Vec::new(),
+            quiet: Vec::new(),
             texts_stale: Vec::new(),
         };
         Ok((link, loaded.processor))
@@ -224,6 +226,11 @@ pub struct PluginLink {
     edited: Vec<(u32, f64)>,
     /// Values the host sent recently: a report of one of them is an echo.
     host_sets: Vec<(u32, f64, std::time::Instant)>,
+    /// Parameters moved away from their values for now, and where they are.
+    modulated: Vec<(u32, f64)>,
+    /// Parameters that were, until recently: the plugin may still report where
+    /// it was moved to.
+    quiet: Vec<(u32, std::time::Instant)>,
     /// Parameters whose text changed again while a text was being asked for.
     texts_stale: Vec<u32>,
 }
@@ -242,24 +249,64 @@ impl PluginLink {
         &self.params
     }
 
-    /// Sends a new value (clamped to the parameter's range) to the plugin.
+    /// Sends a new value (clamped to the parameter's range) to the plugin. One
+    /// that is being modulated is only noted: the modulation goes on from it.
     pub fn set_param(&mut self, id: u32, value: f64) -> Result<(), String> {
-        let name = self.info.name.clone();
-        let Some(p) = self.params.iter_mut().find(|p| p.id == id) else {
+        let v = self.fit(id, value)?;
+        if !self.modulated.iter().any(|(q, _)| *q == id) {
+            self.send(id, v)?;
+        }
+        if let Some(p) = self.params.iter_mut().find(|p| p.id == id) {
+            p.value = v;
+        }
+        self.refresh_text(id);
+        Ok(())
+    }
+
+    /// Moves a parameter to `value` for now: [`params`](Self::params) goes on
+    /// saying what it was set to, which `None` puts back.
+    pub fn modulate(&mut self, id: u32, value: Option<f64>) -> Result<(), String> {
+        let place = self.modulated.iter().position(|(q, _)| *q == id);
+        match (value, place) {
+            (Some(value), place) => {
+                let v = self.fit(id, value)?;
+                self.send(id, v)?;
+                match place {
+                    Some(i) => self.modulated[i].1 = v,
+                    None => self.modulated.push((id, v)),
+                }
+            }
+            (None, Some(i)) => {
+                if let Some(own) = self.params.iter().find(|p| p.id == id).map(|p| p.value) {
+                    self.send(id, own)?;
+                }
+                self.modulated.swap_remove(i);
+                self.quiet.push((id, std::time::Instant::now()));
+            }
+            (None, None) => {}
+        }
+        Ok(())
+    }
+
+    /// `value` as parameter `id` can take it, if it can be set at all.
+    fn fit(&self, id: u32, value: f64) -> Result<f64, String> {
+        let name = &self.info.name;
+        let Some(p) = self.params.iter().find(|p| p.id == id) else {
             return Err(format!("{name} has no parameter {id}"));
         };
         if p.read_only {
             return Err(format!("{name}'s {} cannot be set", p.name));
         }
-        let mut v = value.clamp(p.min, p.max);
-        if p.stepped {
-            v = v.round();
-        }
-        self.params_tx.try_send((id, v)).map_err(|_| format!("{name} is not taking changes this fast"))?;
-        p.value = v;
+        let v = value.clamp(p.min, p.max);
+        Ok(if p.stepped { v.round() } else { v })
+    }
+
+    /// Queues a value for the audio side.
+    fn send(&mut self, id: u32, v: f64) -> Result<(), String> {
+        let sent = self.params_tx.try_send((id, v));
+        sent.map_err(|_| format!("{} is not taking changes this fast", self.info.name))?;
         self.host_sets.retain(|(_, _, at)| at.elapsed() < ECHO_WINDOW);
         self.host_sets.push((id, v, std::time::Instant::now()));
-        self.refresh_text(id);
         Ok(())
     }
 
@@ -291,7 +338,12 @@ impl PluginLink {
         }
         let mut changed = Vec::new();
         self.host_sets.retain(|(_, _, at)| at.elapsed() < ECHO_WINDOW);
+        self.quiet.retain(|(_, at)| at.elapsed() < ECHO_WINDOW);
         while let Some((id, value)) = self.reported_rx.try_recv() {
+            // Not the user's doing, whatever the plugin made of the value sent.
+            if self.modulated.iter().any(|(q, _)| *q == id) || self.quiet.iter().any(|(q, _)| *q == id) {
+                continue;
+            }
             let echo = self
                 .host_sets
                 .iter()
@@ -380,6 +432,10 @@ impl PluginLink {
                 p.value = value;
             }
             self.refresh_text(id);
+        }
+        // The state moved these back: they go on from where they were.
+        for (id, at) in self.modulated.clone() {
+            self.send(id, at)?;
         }
         Ok(())
     }

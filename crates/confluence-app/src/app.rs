@@ -26,6 +26,7 @@ use crate::notify::Notes;
 use crate::pending::Pending;
 use crate::shell;
 use crate::skin::Look;
+use crate::wires::WireKey;
 use crate::zone::Zone;
 
 /// eframe storage key for the inspector's open state.
@@ -244,6 +245,8 @@ pub struct ConfluenceApp {
     xruns: (u64, Option<Instant>),
     /// When a restart was asked for: its controls wait while it happens.
     restart_at: Option<Instant>,
+    /// The snapshot count then: a later one comes from the engine that is back.
+    restart_snapshots: u64,
     /// The store's snapshot count last handled (see `fresh_snapshot`).
     snapshots_seen: u64,
     /// Whether live health graphs are on screen (telemetry repaints at full rate).
@@ -271,6 +274,8 @@ pub struct ConfluenceApp {
     param_pending: HashMap<(u32, u32), f64>,
     /// The same for the effects of a chain: by bus, key and parameter.
     fx_pending: HashMap<(u32, u32, u32), f64>,
+    /// Edits of macros and modulators the engine has not answered yet.
+    wires_pending: std::collections::BTreeMap<WireKey, Command>,
     /// A bus whose plugin is being loaded.
     plugin_loading: Option<u32>,
     scene_bar: crate::scenes::SceneBar,
@@ -310,6 +315,8 @@ pub struct ConfluenceApp {
     hidden: bool,
     /// It was in the tray for this whole frame: nothing is drawn.
     asleep: bool,
+    /// Quit was chosen along with stopping the engine, then.
+    stopping: Option<Instant>,
     /// Quit was chosen: closing closes.
     quitting: bool,
     hotkeys: crate::hotkeys::Editor,
@@ -403,6 +410,7 @@ impl ConfluenceApp {
             inspector_open: true,
             xruns: (0, None),
             restart_at: None,
+            restart_snapshots: 0,
             snapshots_seen: 0,
             graphs_live,
             meters_live,
@@ -420,6 +428,7 @@ impl ConfluenceApp {
             picker: None,
             param_pending: HashMap::new(),
             fx_pending: HashMap::new(),
+            wires_pending: Default::default(),
             plugin_loading: None,
             scene_bar: crate::scenes::SceneBar::default(),
             actions_open: false,
@@ -444,6 +453,7 @@ impl ConfluenceApp {
             tray_icon: None,
             hidden: false,
             asleep: false,
+            stopping: None,
             quitting: false,
             hotkeys: crate::hotkeys::Editor::default(),
             bound: HashMap::new(),
@@ -479,6 +489,11 @@ impl ConfluenceApp {
                 self.fx_pending.insert((bus, key, param), value);
             }
             Edit::ShowEditor { .. } | Edit::Fx(Command::ShowEditor { .. }) => allow_engine_to_the_front(),
+            Edit::Fx(ref c) => {
+                if let Some(k) = WireKey::of(c) {
+                    self.wires_pending.insert(k, c.clone());
+                }
+            }
             _ => {}
         }
         if let Some(bus) = loads_into(&edit) {
@@ -645,6 +660,11 @@ impl ConfluenceApp {
                 self.fx_pending.remove(&(*bus, *key, *param));
             }
         }
+        if let Edit::Fx(c) = edit {
+            if let Some(k) = WireKey::of(c).filter(|k| self.wires_pending.get(k) == Some(c)) {
+                self.wires_pending.remove(&k);
+            }
+        }
         if loads_into(edit).is_some_and(|bus| self.plugin_loading == Some(bus)) {
             self.plugin_loading = None;
         }
@@ -705,7 +725,11 @@ impl ConfluenceApp {
         }
         if let Edit::RestartEngine = edit {
             self.restart_at = Some(now);
+            self.restart_snapshots = self.view.snapshots;
             self.notes.info("Restarting the engine…".to_string(), now);
+        }
+        if let Edit::StopEngine = edit {
+            self.notes.info("The engine stopped. Everything is saved for the next start.".to_string(), now);
         }
     }
 
@@ -754,6 +778,12 @@ impl ConfluenceApp {
                 Event::Quit => {
                     self.quitting = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Event::StopAndQuit => {
+                    if self.live() {
+                        self.send(Edit::StopEngine);
+                    }
+                    self.stopping = Some(now);
                 }
                 Event::Icon(up) => {
                     self.tray_icon = Some(up);
@@ -839,6 +869,15 @@ impl ConfluenceApp {
     /// The engine's news, the outcome of edits, and restarts.
     fn housekeeping(&mut self, ctx: &egui::Context, now: Instant) {
         self.view = self.store.view();
+        // Quit once the engine has stopped, or after a while if it will not.
+        if let Some(t) = self.stopping {
+            if !self.live() || now.saturating_duration_since(t) >= Duration::from_secs(5) {
+                self.stopping = None;
+                self.quitting = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
         for o in self.worker.outcomes() {
             self.on_outcome(o, now);
         }
@@ -863,10 +902,11 @@ impl ConfluenceApp {
             }
             ctx.request_repaint_after(Duration::from_millis(250));
         }
-        // An engine live well after a restart was asked for is back (or never
-        // left): stop saying it is restarting.
+        // The engine that answers now is the new one, not the old one taking
+        // its time to stop; or it never stopped: no longer restarting.
         if let Some(t) = self.restart_at {
-            if self.live() && now.saturating_duration_since(t) >= Duration::from_secs(2) {
+            let back = self.view.snapshots > self.restart_snapshots;
+            if self.live() && (back || now.saturating_duration_since(t) >= RESTART_WAIT) {
                 self.restart_at = None;
             }
         }
@@ -1502,6 +1542,9 @@ impl ConfluenceApp {
                     meters: view.meters.as_ref(),
                     pending: &self.param_pending,
                     fx_pending: &self.fx_pending,
+                    wires_pending: &self.wires_pending,
+                    macros: view.capabilities.contains(&Capability::Macros),
+                    modulated: &view.modulated,
                     effect_levels: &view.effect_levels,
                     chains: view.capabilities.contains(&Capability::EffectChains),
                     loading: self.plugin_loading,
@@ -1641,7 +1684,8 @@ impl ConfluenceApp {
             let wait = if self.pairing_state.error.is_some() { Duration::from_secs(5) } else { Duration::from_secs(1) };
             self.pairing_state.next_refresh = Some(now + wait);
             if view.state.is_some() {
-                for cmd in [Command::Identity, Command::ListPairings, Command::ListPaired] {
+                let found = view.capabilities.contains(&Capability::NetworkReach).then_some(Command::ListFoundPeers);
+                for cmd in [Command::Identity, Command::ListPairings, Command::ListPaired].into_iter().chain(found) {
                     self.pairing_state.outstanding += 1;
                     self.send(Edit::Pairing(cmd));
                 }

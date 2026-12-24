@@ -304,6 +304,8 @@ impl Engine {
     /// moving, saving or reporting its parameters.
     fn effect_gone(&mut self, bus: u32, key: u32) {
         self.scenes.effect_changed(bus, key);
+        self.macros.effect_gone(bus, key);
+        self.midi.effect_gone(bus, key);
         self.plugin_notices.remove(&(bus, key));
         if let Some((at, _)) = self.bus_place(bus) {
             self.edits_held.retain(|(a, k, _), _| (*a, *k) != (at, key));
@@ -345,8 +347,7 @@ impl Engine {
     /// Takes every effect off a bus.
     pub fn clear_chain(&mut self, r: &BusRef) -> Result<(), EngineError> {
         let bus = self.resolve_bus(r)?;
-        let keys: Vec<u32> = self.chains.get(&bus).map_or(Vec::new(), |c| c.effects.iter().map(|e| e.key).collect());
-        for key in keys {
+        for key in self.effect_keys(bus) {
             self.remove_effect(bus, key, false)?;
         }
         self.scenes.mix_changed();
@@ -406,6 +407,20 @@ impl Engine {
 
     fn effect_mut(&mut self, bus: u32, key: u32) -> Option<&mut EffectSlot> {
         self.chains.get_mut(&bus)?.effects.iter_mut().find(|e| e.key == key)
+    }
+
+    pub(super) fn effect_plugin(&mut self, bus: u32, key: u32) -> Option<&mut EffectPlugin> {
+        self.effect_mut(bus, key).map(|e| &mut e.plugin)
+    }
+
+    /// The keys of a bus's effects, in order.
+    pub(super) fn effect_keys(&self, bus: u32) -> Vec<u32> {
+        self.chains.get(&bus).map_or(Vec::new(), |c| c.effects.iter().map(|e| e.key).collect())
+    }
+
+    /// Whether an effect is bypassed, if it is there.
+    pub(super) fn is_bypassed(&self, bus: u32, key: u32) -> Option<bool> {
+        self.chains.get(&bus)?.effects.iter().find(|e| e.key == key).map(|e| e.bypassed)
     }
 
     /// The control of an effect that is loaded.
@@ -507,8 +522,7 @@ impl Engine {
     /// [`effect_setup`](Self::effect_setup) of every effect of a bus, in order.
     pub fn chain_setup(&mut self, r: &BusRef) -> Result<Vec<EffectSetup>, String> {
         let bus = self.resolve_bus(r).map_err(|e| e.to_string())?;
-        let keys: Vec<u32> = self.chains.get(&bus).map_or(Vec::new(), |c| c.effects.iter().map(|e| e.key).collect());
-        Ok(keys.into_iter().filter_map(|key| self.setup_of(bus, key)).collect())
+        Ok(self.effect_keys(bus).into_iter().filter_map(|key| self.setup_of(bus, key)).collect())
     }
 
     fn setup_of(&mut self, bus: u32, key: u32) -> Option<EffectSetup> {
@@ -746,6 +760,8 @@ impl Engine {
     /// A bus's chain is gone with its slot.
     pub(super) fn forget_chain(&mut self, bus: u32) {
         self.chains.remove(&bus);
+        self.macros.forget_bus(bus);
+        self.midi.forget_bus(bus);
         self.plugin_notices.retain(|(b, _), _| *b != bus);
     }
 

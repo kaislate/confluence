@@ -15,11 +15,14 @@ fn main() -> eframe::Result {
     let skin = flag(&args, "--skin").map(PathBuf::from);
     let engine_exe = std::env::current_exe().map(|p| engine_next_to(&p)).unwrap_or_else(|_| PathBuf::from(ENGINE_EXE));
     let config = AppConfig { engine_args: engine_args(&pipe, &default_pipe), pipe, engine_exe, skin };
+    confluence_client::running::mark();
+    let icon = egui::IconData { rgba: confluence_app::tray::icon(256), width: 256, height: 256 };
     let options = eframe::NativeOptions {
         persist_window: true,
         // The app draws its own title bar (spec: round 4 §7).
         viewport: egui::ViewportBuilder::default()
             .with_title("Confluence")
+            .with_icon(icon)
             .with_inner_size([1100.0, 700.0])
             .with_min_inner_size([720.0, 420.0])
             .with_decorations(false),

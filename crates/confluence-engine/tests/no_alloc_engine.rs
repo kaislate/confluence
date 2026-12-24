@@ -306,6 +306,52 @@ fn drain_bookkeeping_does_not_allocate() {
 /// Everything that can happen to a chain while it plays: effects joining,
 /// moving, bypassed, replaced and leaving, all of them real built-ins, and a
 /// rack drained with changes still waiting.
+/// Macros and modulators move parameters between blocks; the audio side
+/// measures what the envelope follower follows.
+#[test]
+fn modulation_does_not_allocate_on_the_audio_side() {
+    use confluence_api::{BusRef, LfoShape, MacroLink, ModLink, ModSource, Modulator, Response};
+
+    let mut cfg = EngineConfig::new(48_000.0, 256);
+    cfg.max_inputs = 16;
+    cfg.max_outputs = 16;
+    let (mut engine, mut audio) = Engine::new(cfg);
+    let spec = BusSpec { name: "FX".into(), channels: 2, first_input: Some(8), first_output: Some(8) };
+    let bus = BusRef::Id(engine.add_bus(&spec).unwrap());
+    let sources = [
+        ModSource::Lfo { shape: LfoShape::Sine, rate_hz: 5.0, phase: 0.0 },
+        ModSource::Envelope { attack_ms: 5.0, release_ms: 50.0, sensitivity_db: 6.0 },
+        ModSource::Steps { steps: vec![0.0, 1.0], rate_hz: 8.0, smoothing: 0.2 },
+    ];
+    let mut setup = vec![
+        Command::SetPoint { input: 0, output: 8, gain_db: 0.0, mute: false, invert: false },
+        Command::LoadBuiltin { bus, name: "equalizer".into() },
+        Command::EditMacro {
+            bus,
+            index: 0,
+            name: None,
+            links: vec![MacroLink { key: 0, param: 0, from: 0.0, to: 1.0 }],
+        },
+    ];
+    setup.extend(sources.into_iter().enumerate().map(|(i, source)| {
+        let links = vec![ModLink { key: 0, param: 1 + i as u32, depth: 0.5 }];
+        Command::PutModulator { bus, index: i as u8, to: Some(Modulator { on: true, source, links }) }
+    }));
+    for c in &setup {
+        let r = engine.handle(c);
+        assert!(!matches!(r, Response::Error(_)), "{c:?}: {r:?}");
+    }
+    for n in 0..100 {
+        engine.handle(&Command::SetMacro { bus, index: 0, value: n as f32 / 100.0 });
+        engine.tick();
+        assert_no_alloc(|| {
+            audio.inputs_mut().channel_mut(0).fill(0.5);
+            audio.process_block(n as f64 * 0.005);
+        });
+    }
+    assert_eq!(engine.modulated_params().len(), 3);
+}
+
 #[test]
 fn chain_changes_do_not_allocate() {
     use confluence_api::{BusRef, EffectSource, Response};

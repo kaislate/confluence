@@ -16,6 +16,8 @@ pub enum Event {
     Show,
     Do(Action),
     Quit,
+    /// Stop the engine too.
+    StopAndQuit,
     /// The icon is in the tray, or could not be put there.
     Icon(bool),
     /// What Windows said to each wanted chord.
@@ -44,6 +46,7 @@ pub enum Entry {
 
 const SHOW: usize = 1;
 const QUIT: usize = 2;
+const STOP: usize = 3;
 const FIRST_SCENE: usize = 100;
 
 /// `text` as a menu shows it: `&` would underline a letter, a tab would push
@@ -63,7 +66,15 @@ pub fn menu(w: &Wanted) -> Vec<Entry> {
             out.extend(w.scenes.iter().enumerate().map(scene));
         }
     }
-    out.extend([Entry::Rule, Entry::Item(QUIT, "Quit (audio keeps running)".into(), false)]);
+    if w.live {
+        out.extend([
+            Entry::Rule,
+            Entry::Item(QUIT, "Quit (audio keeps running)".into(), false),
+            Entry::Item(STOP, "Stop the audio and quit".into(), false),
+        ]);
+    } else {
+        out.extend([Entry::Rule, Entry::Item(QUIT, "Quit".into(), false)]);
+    }
     out
 }
 
@@ -72,6 +83,7 @@ pub fn chosen(w: &Wanted, id: usize) -> Option<Event> {
     match id {
         SHOW => Some(Event::Show),
         QUIT => Some(Event::Quit),
+        STOP => Some(Event::StopAndQuit),
         _ => {
             let (name, _) = w.scenes.get(id.checked_sub(FIRST_SCENE)?)?;
             Some(Event::Do(Action::Scene(name.clone())))
@@ -658,12 +670,13 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(items.len(), 4);
+        assert_eq!(items.len(), 5);
         assert_eq!(chosen(&w, items[0].0), Some(Event::Show));
         assert!(items[1].2 && !items[2].2, "the current scene is ticked");
         assert_eq!(items[2].1, "Q&&A late");
         assert_eq!(chosen(&w, items[2].0), Some(Event::Do(Action::Scene("Q&A\tlate".into()))), "its real name");
         assert_eq!(chosen(&w, items[3].0), Some(Event::Quit));
+        assert_eq!(chosen(&w, items[4].0), Some(Event::StopAndQuit));
         assert_eq!(chosen(&w, 0), None, "nothing chosen");
         assert_eq!(chosen(&w, 5000), None);
     }
@@ -688,6 +701,54 @@ mod tests {
             let amber = px.chunks(4).any(|p| p[3] > 200 && p[0] > p[2].saturating_add(80));
             assert!(blue && amber, "{n}: both streams");
         }
+    }
+
+    /// The drawing as an `.ico`: what Explorer, the taskbar and the installer
+    /// show. The small sizes are plain bitmaps, the big one a PNG.
+    fn ico() -> Vec<u8> {
+        let images: Vec<(usize, Vec<u8>)> = [16usize, 20, 24, 32, 40, 48, 64, 256]
+            .into_iter()
+            .map(|n| {
+                let px = icon(n);
+                if n == 256 {
+                    let mut png = std::io::Cursor::new(Vec::new());
+                    let img = image::RgbaImage::from_raw(256, 256, px).unwrap();
+                    img.write_to(&mut png, image::ImageFormat::Png).unwrap();
+                    return (n, png.into_inner());
+                }
+                let mut bmp = Vec::new();
+                // BITMAPINFOHEADER; the height counts the (empty) mask too.
+                for v in [40, n as u32, 2 * n as u32, 1 | 32 << 16, 0, 0, 0, 0, 0, 0] {
+                    bmp.extend(v.to_le_bytes());
+                }
+                for row in px.chunks(n * 4).rev() {
+                    bmp.extend(row.chunks(4).flat_map(|p| [p[2], p[1], p[0], p[3]]));
+                }
+                bmp.extend(vec![0; n.div_ceil(32) * 4 * n]);
+                (n, bmp)
+            })
+            .collect();
+        let mut out = vec![0, 0, 1, 0, images.len() as u8, 0];
+        let mut at = 6 + 16 * images.len();
+        for (n, data) in &images {
+            let side = (*n % 256) as u8;
+            out.extend([side, side, 0, 0, 1, 0, 32, 0]);
+            out.extend((data.len() as u32).to_le_bytes());
+            out.extend((at as u32).to_le_bytes());
+            at += data.len();
+        }
+        out.extend(images.into_iter().flat_map(|(_, data)| data));
+        out
+    }
+
+    /// `UPDATE_ICON=1` writes the file anew after the drawing changed.
+    #[test]
+    fn the_program_icon_is_the_same_drawing() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/confluence.ico");
+        if std::env::var_os("UPDATE_ICON").is_some() {
+            std::fs::write(path, ico()).unwrap();
+        }
+        assert!(std::fs::read(path).unwrap() == ico(), "assets/confluence.ico is not the drawing in tray.rs");
     }
 
     #[test]

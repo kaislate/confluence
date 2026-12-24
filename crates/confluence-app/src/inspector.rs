@@ -549,6 +549,10 @@ fn slot_panel(
         return;
     }
     note(ui, &format!("Device: {}", if slot.device.is_empty() { "—" } else { slot.device.as_str() }));
+    let vban = slot.device.starts_with("vban-");
+    if vban {
+        ui.label(RichText::new("Not encrypted: anyone on the network can listen in or send in its place").color(warn));
+    }
     note(ui, &format!("Role: {:?}", slot.role));
     if slot.online {
         note(ui, "Online");
@@ -577,10 +581,8 @@ fn slot_panel(
                 ui.label(format!("{} unreadable packets dropped", n.malformed));
             }
             if n.mismatched > 0 {
-                let s = format!(
-                    "{} packets at another sample rate or block size dropped: remove the stream and add it again",
-                    n.mismatched
-                );
+                let then = if vban { "the stream follows by itself" } else { "remove the stream and add it again" };
+                let s = format!("{} packets at another sample rate or block size dropped: {then}", n.mismatched);
                 ui.label(RichText::new(s).color(warn));
             }
             if n.silent_ms > 1000 {
@@ -916,6 +918,9 @@ mod tests {
             undo: Default::default(),
             redo: Default::default(),
             bus_chains: Vec::new(),
+            bus_controls: Vec::new(),
+            control_bindings: Vec::new(),
+            control_learning: None,
         };
         assert_eq!(routes_of(&state, &a), 2, "0→2 (its input) and 1→1 (both)");
         assert_eq!(routes_of(&state, &b), 2, "0→2 (its output) and 3→3");
@@ -991,6 +996,9 @@ mod display_tests {
                 undo: Default::default(),
                 redo: Default::default(),
                 bus_chains: Vec::new(),
+                bus_controls: Vec::new(),
+                control_bindings: Vec::new(),
+                control_learning: None,
             }),
             conn: ConnState::Live,
             status: None,
@@ -999,6 +1007,7 @@ mod display_tests {
             snapshots: 1,
             meters: None,
             effect_levels: Vec::new(),
+            modulated: Vec::new(),
             capabilities: Vec::new(),
         }
     }

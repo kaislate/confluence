@@ -473,7 +473,7 @@ fn engine_pane(
         sw,
         &mut next.lan,
         "Reach other computers",
-        "Pairing and network audio on your LAN. Audio is encrypted only between paired engines.",
+        "Finds engines on your LAN, and carries audio. Only audio between paired engines is encrypted.",
         skin,
     );
     if next != saved {
@@ -489,6 +489,34 @@ fn engine_pane(
         }
         child.label(egui::RichText::new("Audio stops for a few seconds.").color(ink));
     }
+    stop_button(
+        ui,
+        Rect::from_min_size(body.min + Vec2::new(0.0, 146.0), Vec2::new(body.width(), paint::PILL_H)),
+        skin,
+    )
+    .then(|| edits.push(Edit::StopEngine));
+}
+
+/// Stops the engine, at the right end of `at`. It ends the sound, so the first
+/// press only asks; a second one within a few seconds does it.
+fn stop_button(ui: &mut egui::Ui, at: Rect, skin: &GearSkin) -> bool {
+    const ASKS: f64 = 4.0;
+    let id = egui::Id::new("stop engine asked");
+    let now = ui.input(|i| i.time);
+    let asked = ui.data(|d| d.get_temp::<f64>(id)).is_some_and(|t| now - t < ASKS);
+    let mut child =
+        ui.new_child(egui::UiBuilder::new().max_rect(at).layout(egui::Layout::right_to_left(Align::Center)));
+    let (text, name) =
+        if asked { ("Stop the sound?", "Press again to stop the engine") } else { ("Stop engine", "Stop the engine") };
+    let pressed = paint::pill_lit(&mut child, text, name, asked, skin).clicked();
+    if asked {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+    }
+    if pressed {
+        // A second press answers: the next one asks again.
+        ui.data_mut(|d| d.insert_temp(id, if asked { -ASKS } else { now }));
+    }
+    pressed && asked
 }
 
 fn names_pane(ui: &mut egui::Ui, r: Rect, prefs: &mut ViewPrefs, skin: &GearSkin) {

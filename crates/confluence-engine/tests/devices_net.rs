@@ -16,6 +16,9 @@ use confluence_engine::{Engine, EngineConfig};
 use confluence_net::discovery::FakeDiscovery;
 use confluence_net::host::{NetHost, SendSpec};
 
+/// Tests that play audio in real time take turns.
+static AUDIO: Mutex<()> = Mutex::new(());
+
 fn loopback(port: u16) -> SocketAddr {
     (Ipv4Addr::LOCALHOST, port).into()
 }
@@ -164,6 +167,7 @@ fn run(engines: &mut [&mut Engine], ms: u64) {
 
 #[test]
 fn audio_routed_to_a_send_stream_plays_from_the_other_engines_receive_stream() {
+    let _turn = AUDIO.lock().unwrap_or_else(|p| p.into_inner());
     use confluence_provider_asio::fake::FakeProbe;
     let (pa, pb) = (Arc::new(FakeProbe::default()), Arc::new(FakeProbe::default()));
     let peers = Arc::new(Mutex::new(Vec::new()));
@@ -209,4 +213,102 @@ fn audio_routed_to_a_send_stream_plays_from_the_other_engines_receive_stream() {
     assert!(last.iter().all(|&s| s.abs() < 1e-3), "channel 1 is silent: {:?}", &last[..4]);
     clock_a.stop();
     clock_b.stop();
+}
+
+/// A free UDP port on loopback (taken again just after).
+fn free_port() -> u16 {
+    std::net::UdpSocket::bind(loopback(0)).unwrap().local_addr().unwrap().port()
+}
+
+fn slot(e: &Engine, device: &str) -> confluence_api::SlotState {
+    e.slots().into_iter().find(|s| s.device == device).unwrap()
+}
+
+/// Closes and opens again what asked for it, as the engine's own loop does.
+fn recover(devices: &mut DeviceManager, engine: &mut Engine) {
+    for pos in devices.take_recovery_requests(Instant::now()) {
+        devices.set_enabled(engine, pos, false).unwrap();
+        devices.set_enabled(engine, pos, true).unwrap();
+    }
+}
+
+#[test]
+fn vban_streams_carry_routed_audio_at_the_engines_rate_and_at_others() {
+    let _turn = AUDIO.lock().unwrap_or_else(|p| p.into_inner());
+    let probe = Arc::new(confluence_provider_asio::fake::FakeProbe::default());
+    let peers = Arc::new(Mutex::new(Vec::new()));
+    let (mut e, audio) = Engine::new(EngineConfig::new(48_000.0, 256));
+    let mut d = DeviceManager::new(None)
+        .with_asio_opener(fake_asio(vec![("fake:v", probe.clone())]))
+        .with_net(net(NetHost::start(loopback(0), 1).unwrap(), &peers));
+    d.add(&mut e, DeviceKind::Asio, "fake:v").unwrap();
+    let dev_in = e.slots().iter().find(|s| s.name == "fake:v in").unwrap().first_input;
+    let dev_out = e.slots().iter().find(|s| s.name == "fake:v out").unwrap().first_output;
+    let port = free_port();
+    let formats = [("Same", "2:s24:48000", 48_000), ("Low", "8:f32:44100", 44_100), ("High", "2:s16:96000", 96_000)];
+    for (stream, format, _) in formats {
+        // The device's input 1 (0.25) goes to channel 2 of each stream.
+        let send = format!("127.0.0.1:{port}/{stream}:{format}");
+        d.add(&mut e, DeviceKind::VbanSend, &send).unwrap();
+        let first = slot(&e, &format!("vban-out:{send}")).first_output;
+        route(&mut e, dev_in, first + 1, true);
+        d.add(&mut e, DeviceKind::VbanReceive, &format!("127.0.0.1:{port}/{stream}:2")).unwrap();
+    }
+    let clock = InternalClock::start(audio, 48_000.0).unwrap();
+    // The two at other rates are opened again at their sender's.
+    let rates = |d: &DeviceManager| -> Vec<u32> {
+        d.bindings().iter().filter(|b| b.kind == DeviceKind::VbanReceive).filter_map(|b| b.rate).collect()
+    };
+    wait_until("the senders' rates to be followed", || {
+        e.tick();
+        recover(&mut d, &mut e);
+        let mut now = rates(&d);
+        now.sort_unstable();
+        now == [44_100, 48_000, 96_000]
+    });
+    run(&mut [&mut e], 1500); // the streams settle
+    for (stream, _, rate) in formats {
+        let first = slot(&e, &format!("vban-in:127.0.0.1:{port}/{stream}:2")).first_input;
+        for (channel, level) in [(1, 0.25), (0, 0.0)] {
+            route(&mut e, first + channel, dev_out, true);
+            run(&mut [&mut e], 200);
+            let last = probe.last_output.lock().unwrap().clone();
+            let steady = last.iter().all(|&s| (s - level).abs() < 2e-3);
+            assert!(steady, "{stream} at {rate}, channel {}: {:?}", channel + 1, &last[..4]);
+            route(&mut e, first + channel, dev_out, false);
+        }
+    }
+    clock.stop();
+}
+
+#[test]
+fn vban_beyond_this_computer_stays_closed_while_the_switch_is_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("devices.json");
+    let peers = Arc::new(Mutex::new(Vec::new()));
+    let port = free_port();
+    let near = format!("127.0.0.1:{port}/Near:2");
+    {
+        let (mut e, _audio) = Engine::new(EngineConfig::new(48_000.0, 256));
+        let mut d =
+            DeviceManager::open_file(path.clone()).0.with_net(net(NetHost::start(loopback(0), 1).unwrap(), &peers));
+        for kind in [DeviceKind::VbanReceive, DeviceKind::VbanSend] {
+            let err = d.add(&mut e, kind, "192.0.2.1/Far:2").unwrap_err();
+            assert!(err.contains("turn it on in Settings"), "{err}");
+        }
+        assert!(e.slots().is_empty(), "a refused stream leaves nothing behind");
+        d.add(&mut e, DeviceKind::VbanReceive, &near).unwrap();
+        let taken = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, port));
+        assert!(taken.is_err(), "it listens on loopback");
+    }
+    // One saved while the switch was on comes back offline, and is explained.
+    let saved = std::fs::read_to_string(&path).unwrap().replace("127.0.0.1", "192.0.2.1");
+    std::fs::write(&path, saved).unwrap();
+    let (mut e, _audio) = Engine::new(EngineConfig::new(48_000.0, 256));
+    let mut d = DeviceManager::open_file(path).0.with_net(net(NetHost::start(loopback(0), 1).unwrap(), &peers));
+    assert_eq!(d.restore(&mut e).len(), 1);
+    assert!(!e.slots()[0].online);
+    assert!(!d.retry_offline_net(&mut e));
+    assert!(d.notices().iter().any(|n| n.contains("Reach other computers")), "{:?}", d.notices());
+    std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).expect("nothing listens");
 }
