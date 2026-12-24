@@ -45,7 +45,8 @@ fn next_change(sub: &mut Subscription) -> (u64, Vec<Change>) {
             | Event::Meters(_)
             | Event::EffectMeters(_)
             | Event::Modulated(_)
-            | Event::EffectLoads(_) => {}
+            | Event::EffectLoads(_)
+            | Event::Notes(_) => {}
         }
     }
 }

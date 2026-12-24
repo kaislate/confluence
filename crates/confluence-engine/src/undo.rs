@@ -3,14 +3,15 @@
 //! pasted block of routes all come back whole, whatever they moved.
 //!
 //! The desk is taken as the journal's own records, one per thing that can
-//! change, so putting a thing back is running its record. Devices are not part
-//! of it: opening and closing drivers is not something to do on Ctrl+Z.
+//! change, so putting a thing back is running its record. Of the devices only
+//! one that was taken away is part of it (the engine process adds it): opening
+//! and closing drivers is not something to do on Ctrl+Z otherwise.
 
 use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use confluence_api::{BusRef, Command, EffectSource, MidiControl};
+use confluence_api::{BusRef, Command, EffectSource, MidiControl, PosId};
 
 use crate::engine::Engine;
 
@@ -24,6 +25,8 @@ const RUN: Duration = Duration::from_millis(900);
 /// name before what refers to it.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Item {
+    /// The device at a position. First: its routes need its channels.
+    Device(PosId),
     /// An insert bus, by its first send column.
     Bus(u32),
     /// Its whole chain of effects, with their insides.
@@ -39,6 +42,8 @@ pub enum Item {
     Macro(u32, u8),
     /// A modulator, by its bus and index.
     Modulator(u32, u8),
+    /// Which notes a bus plays.
+    Notes(u32),
     Color(String),
     Label(String),
     Point(u32, u32),
@@ -73,6 +78,11 @@ pub enum Reach {
     /// A bus made by the command, with its effects: it has this slot id or a
     /// later one.
     Made(u32),
+    /// Two buses an effect goes between, by first send column.
+    Between(u32, u32),
+    /// The bus an effect leaves, by first send column, and the one made for
+    /// it: it has the slot id `made` or a later one.
+    Out { of: u32, made: u32 },
 }
 
 /// True for commands whose effect can be taken back.
@@ -81,21 +91,20 @@ pub fn undoable(cmd: &Command) -> bool {
         // Moving through a show, and what is played, is performance: not a change to the desk.
         Command::SetSongPart { .. } => false,
         Command::AddBus { .. } | Command::Batch { .. } => true,
-        // A bus only (a device's channels are gone with it): see `forgets`.
-        Command::RemoveSlot { .. } => true,
+        // A bus, or a device at a position: see `forgets`.
+        Command::RemoveSlot { .. } | Command::ClearPosition { .. } => true,
+        Command::ExtractEffect { .. } | Command::MoveEffectTo { .. } => true,
         Command::SpliceEffect { .. } | Command::HealBus { .. } | Command::CloneBus { .. } => true,
         c => c.is_mutation(),
     }
 }
 
 /// True for commands after which older steps make no sense: they name channels
-/// that belong to something else now.
+/// that belong to something else now. Taking a device away is not one of them
+/// if it can be put back on its channels: ask the devices first.
 pub fn forgets(engine: &Engine, cmd: &Command) -> bool {
     match cmd {
-        Command::AddDevice { .. }
-        | Command::FillPosition { .. }
-        | Command::ClearPosition { .. }
-        | Command::SetVirtual { .. } => true,
+        Command::AddDevice { .. } | Command::FillPosition { .. } | Command::SetVirtual { .. } => true,
         Command::RemoveSlot { id } => !engine.slots().iter().any(|s| s.id == *id && s.is_bus()),
         _ => false,
     }
@@ -116,6 +125,16 @@ pub fn reach(engine: &Engine, cmd: &Command) -> Reach {
         | Command::LoadChainPreset { bus, .. } => *bus,
         Command::SpliceEffect { .. } | Command::CloneBus { .. } => return Reach::Made(engine.next_slot_id()),
         Command::RemoveSlot { id } => BusRef::Id(*id),
+        Command::ExtractEffect { effect, .. } => {
+            let made = engine.next_slot_id();
+            return engine.bus_column(effect).map_or(Reach::Made(made), |of| Reach::Out { of, made });
+        }
+        Command::MoveEffectTo { effect, to, .. } => {
+            return match (engine.bus_column(effect), engine.bus_column(to)) {
+                (Some(a), Some(b)) if a != b => Reach::Between(a, b),
+                _ => Reach::Desk,
+            };
+        }
         _ => return Reach::Desk,
     };
     engine.bus_column(&bus).map_or(Reach::Desk, Reach::Bus)
@@ -142,23 +161,27 @@ pub fn capture(engine: &mut Engine, reach: Reach) -> Desk {
             Command::SetPoint { input: p.input, output: p.output, gain_db: p.gain_db, mute: p.mute, invert: p.invert },
         );
     }
-    match reach {
+    // The buses whose effects are taken with their insides.
+    let made = |engine: &Engine, from: u32| -> Vec<u32> {
+        engine.slots().iter().filter(|s| s.is_bus() && s.id >= from).map(|s| s.first_output).collect()
+    };
+    let whole = match reach {
+        Reach::Desk => None,
+        Reach::Bus(at) => Some(vec![at]),
+        Reach::Made(from) => Some(made(engine, from)),
+        Reach::Between(a, b) => Some(vec![a, b]),
+        Reach::Out { of, made: from } => Some([vec![of], made(engine, from)].concat()),
+    };
+    match whole {
         // The effects' own records hold their parameters.
-        Reach::Bus(at) => {
-            for c in engine.plugin_commands_of(Some(at)) {
-                put(Item::Chain(at), c);
-            }
-        }
-        Reach::Made(from) => {
-            let made: Vec<u32> =
-                engine.slots().iter().filter(|s| s.is_bus() && s.id >= from).map(|s| s.first_output).collect();
-            for at in made {
+        Some(buses) => {
+            for at in buses {
                 for c in engine.plugin_commands_of(Some(at)) {
                     put(Item::Chain(at), c);
                 }
             }
         }
-        Reach::Desk => {
+        None => {
             for c in engine.quick_effect_commands() {
                 let item = match c {
                     Command::SetParam { bus: BusRef::AtFx(at, key), param, .. } => Item::Param(at, key, param),
@@ -172,6 +195,7 @@ pub fn capture(engine: &mut Engine, reach: Reach) -> Desk {
     }
     let rest = [
         engine.macro_commands(),
+        engine.note_commands(),
         engine.scene_commands(),
         engine.midi_commands(),
         engine.control_commands(),
@@ -202,6 +226,7 @@ fn item_of(c: &Command) -> Option<Item> {
         Command::SetMidiBinding { binding: b } => Item::Binding(b.device.clone(), b.channel, b.cc),
         Command::PutMacro { bus: BusRef::At(at), index, .. } => Item::Macro(*at, *index),
         Command::PutModulator { bus: BusRef::At(at), index, .. } => Item::Modulator(*at, *index),
+        Command::SetNoteInput { bus: BusRef::At(at), .. } => Item::Notes(*at),
         Command::SetControlBinding { binding: b } => match b.target.place().bus() {
             BusRef::At(at) => Item::Control(at, b.control.clone()),
             _ => return None,
@@ -227,11 +252,13 @@ fn removal(item: &Item) -> Option<Command> {
     Some(match item.clone() {
         // Bus ids change: the engine process turns this into its id.
         Item::Bus(_) => return None,
+        Item::Device(pos) => Command::ClearPosition { pos },
         Item::Chain(at) => Command::ClearChain { bus: BusRef::At(at) },
         // They went with their effect.
         Item::Order(_) | Item::Bypass(..) | Item::Param(..) => return None,
         Item::Macro(at, index) => Command::PutMacro { bus: BusRef::At(at), index, to: Default::default() },
         Item::Modulator(at, index) => Command::PutModulator { bus: BusRef::At(at), index, to: None },
+        Item::Notes(at) => Command::SetNoteInput { bus: BusRef::At(at), input: None },
         Item::Control(_, control) => Command::RemoveControlBinding { control },
         Item::Color(key) => Command::SetColor { key, color: None },
         Item::Label(key) => Command::SetLabel { key, name: None },
@@ -365,16 +392,30 @@ impl Step {
             let bus_gone = before.contains_key(&Item::Bus(at)) != after.contains_key(&Item::Bus(at));
             let own = |i: &Item| match i {
                 Item::Bus(b) | Item::Chain(b) => *b == at,
-                Item::Macro(b, _) | Item::Modulator(b, _) | Item::Control(b, _) => *b == at,
+                Item::Macro(b, _) | Item::Modulator(b, _) | Item::Control(b, _) | Item::Notes(b) => *b == at,
                 Item::Point(..) | Item::Pad(_) => bus_gone,
                 _ => false,
             };
             before.retain(|i, _| own(i));
             after.retain(|i, _| own(i));
         }
+        // An effect that goes to another bus takes along what the scenes and
+        // the action lists say about it.
+        let named = |i: &Item| matches!(i, Item::Scene(_) | Item::ActionList(_));
+        let bus_of = |i: &Item| match i {
+            Item::Bus(b) | Item::Chain(b) | Item::Notes(b) => Some(*b),
+            Item::Macro(b, _) | Item::Modulator(b, _) | Item::Control(b, _) => Some(*b),
+            _ => None,
+        };
+        if let Reach::Between(a, b) = reach {
+            let own = |i: &Item| named(i) || bus_of(i).is_some_and(|at| at == a || at == b);
+            before.retain(|i, _| own(i));
+            after.retain(|i, _| own(i));
+        }
         // The same for a bus that was made: what is its own is on it, and the
         // routes that went are the ones that moved through it.
-        if let Reach::Made(_) = reach {
+        if let Reach::Made(_) | Reach::Out { .. } = reach {
+            let from = if let Reach::Out { of, .. } = reach { Some(of) } else { None };
             let made = |i: &Item| match i {
                 Item::Bus(b) => !before.contains_key(&Item::Bus(*b)),
                 _ => false,
@@ -396,9 +437,9 @@ impl Step {
             };
             let gone: Vec<Item> = before.keys().filter(|i| !after.contains_key(i)).cloned().collect();
             let own = |item: &Item| match item {
-                Item::Bus(b) | Item::Chain(b) | Item::Macro(b, _) | Item::Modulator(b, _) => on(b),
                 Item::Point(i, o) => touches(i, o) || gone.contains(item),
-                _ => false,
+                i if from.is_some() && named(i) => true,
+                i => bus_of(i).is_some_and(|b| on(&b) || from == Some(b)),
             };
             before.retain(|i, _| own(i));
             after.retain(|i, _| own(i));
@@ -538,7 +579,10 @@ pub fn label(cmd: &Command) -> String {
         Command::UnloadPlugin { .. } => "effect removal".into(),
         Command::SetParam { .. } => "effect setting".into(),
         Command::InsertEffect { .. } | Command::CopyEffect { .. } => "new effect".into(),
-        Command::MoveEffect { .. } => "effect move".into(),
+        Command::MoveEffect { .. } | Command::MoveEffectTo { .. } => "effect move".into(),
+        Command::ExtractEffect { name, .. } => named("extraction of", name),
+        Command::SetNoteInput { .. } => "keys of a bus".into(),
+        Command::ClearPosition { .. } => "device removal".into(),
         Command::SetEffectBypass { .. } => "effect bypass".into(),
         Command::ClearChain { .. } => "removal of all effects".into(),
         Command::LoadEffectPreset { name, .. } | Command::LoadChainPreset { name, .. } => named("preset", name),
@@ -582,20 +626,28 @@ mod tests {
     /// An engine with its history, run the way the engine process does it.
     struct Bench {
         engine: Engine,
-        _audio: crate::audio::AudioEngine,
+        audio: crate::audio::AudioEngine,
         history: History,
         now: Instant,
     }
 
     impl Bench {
         fn new() -> Bench {
-            let (engine, _audio) = Engine::new(EngineConfig::new(48_000.0, 64));
-            Bench { engine, _audio, history: History::default(), now: Instant::now() }
+            let (engine, audio) = Engine::new(EngineConfig::new(48_000.0, 64));
+            Bench { engine, audio, history: History::default(), now: Instant::now() }
         }
 
         /// Runs `cmd` a while after the one before it.
         fn run(&mut self, cmd: Command) {
             self.run_after(cmd, 5_000);
+        }
+
+        /// Lets the audio side do what it was told.
+        fn play(&mut self) {
+            for _ in 0..40 {
+                self.audio.process_block(0.0);
+                self.engine.tick();
+            }
         }
 
         fn run_after(&mut self, cmd: Command, ms: u64) {
@@ -944,6 +996,121 @@ mod tests {
         b.step(true);
         let left: Vec<_> = b.engine.settled_points().iter().map(|p| (p.input, p.output)).collect();
         assert_eq!(left, [(0, 1), (3, 4)]);
+    }
+
+    #[test]
+    fn taking_an_effect_to_another_bus_goes_back_and_forth_exactly() {
+        use confluence_api::{ControlBinding, ControlTarget, MacroLink, MidiControl};
+        let mut b = Bench::new();
+        let (first, other) = (BusRef::At(0), BusRef::At(4));
+        let add = |name: &str, channels, at| Command::AddBus {
+            name: name.into(),
+            channels,
+            first_input: Some(at),
+            first_output: Some(at),
+        };
+        let insert = |bus, name: &str| Command::InsertEffect {
+            bus,
+            position: 9,
+            source: EffectSource::Builtin { name: name.into() },
+            key: None,
+        };
+        let eq = BusRef::AtFx(0, 1);
+        let links =
+            |param, keys: &[u32]| keys.iter().map(|k| MacroLink { key: *k, param, from: 0.0, to: 1.0 }).collect();
+        let edit = |index: u8, keys: &[u32]| Command::EditMacro {
+            bus: first,
+            index,
+            name: None,
+            links: links(index.into(), keys),
+        };
+        let control = MidiControl { device: "Keys".into(), channel: 1, cc: 20 };
+        for c in [
+            add("One", 2, 0),
+            add("Two", 2, 4),
+            add("Mono", 1, 8),
+            insert(first, "compressor"),
+            insert(first, "limiter"),
+            insert(other, "tremolo"),
+            point(20, 0, 0.0, false),
+            point(0, 100, -3.0, false),
+            Command::SetParam { bus: eq, param: 0, value: 7.0 },
+            Command::SetEffectBypass { bus: eq, bypass: true },
+            edit(0, &[1]),
+            edit(1, &[0, 1]),
+            Command::SetControlBinding {
+                binding: ControlBinding { control, target: ControlTarget::Param { effect: eq, param: 0 } },
+            },
+            Command::SaveScene { name: "Verse".into(), morph_ms: 0 },
+        ] {
+            b.run(c);
+        }
+        let mut desks = vec![b.desk()];
+        let mut go = |b: &mut Bench, c: Command| {
+            b.run(c);
+            b.play(); // what moves has arrived
+            desks.push(b.desk());
+        };
+        go(&mut b, Command::MoveEffectTo { effect: eq, to: other, position: 0 });
+        let there = BusRef::AtFx(4, 1);
+        go(&mut b, Command::MoveEffectTo { effect: there, to: BusRef::At(8), position: 0 });
+        let mono = BusRef::AtFx(8, 0);
+        assert_eq!(b.engine.effect_setup(&mono).unwrap().values[0], (0, 7.0), "made again with its settings");
+        go(&mut b, Command::MoveEffectTo { effect: mono, to: first, position: 0 });
+        let extract = |effect| Command::ExtractEffect {
+            effect,
+            routes: vec![(0, 100)],
+            from: vec![],
+            to: vec![],
+            name: "Own".into(),
+        };
+        go(&mut b, extract(BusRef::At(0)));
+        go(&mut b, Command::MoveEffect { bus: BusRef::At(4), position: 3 });
+        assert_eq!(b.history.undo_label().as_deref(), Some("extraction of Own"), "a move to where it is is no step");
+        desks.pop();
+        for _ in 0..2 {
+            for (i, want) in desks.iter().enumerate().rev().skip(1) {
+                assert!(b.step(true));
+                b.play();
+                assert_eq!(&b.desk(), want, "back to {i}");
+            }
+            for (i, want) in desks.iter().enumerate().skip(1) {
+                assert!(b.step(false));
+                b.play();
+                assert_eq!(&b.desk(), want, "forth to {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_note_input_goes_back_and_forth_and_comes_back_with_its_bus() {
+        use confluence_api::NoteInput;
+        let mut b = Bench::new();
+        let bus = BusRef::At(0);
+        let set = |input| Command::SetNoteInput { bus, input };
+        let split = NoteInput { high: 59, transpose: -12, ..Default::default() };
+        let mut desks = vec![b.desk()];
+        for c in [
+            Command::AddBus { name: "Bass".into(), channels: 2, first_input: Some(0), first_output: Some(0) },
+            set(Some(split.clone())),
+            set(Some(NoteInput { off: true, ..split.clone() })),
+            set(None),
+            set(Some(split)),
+        ] {
+            b.run(c);
+            desks.push(b.desk());
+        }
+        let id = b.engine.resolve_bus(&bus).unwrap();
+        b.run(Command::RemoveSlot { id });
+        assert!(b.engine.note_commands().is_empty());
+        for want in desks.iter().rev() {
+            assert!(b.step(true));
+            assert_eq!(&b.desk(), want);
+        }
+        for want in &desks[1..] {
+            assert!(b.step(false));
+            assert_eq!(&b.desk(), want);
+        }
     }
 
     #[test]

@@ -20,7 +20,7 @@ fn test_plugin() -> PathBuf {
 }
 
 #[test]
-fn scanning_the_file_lists_both_test_plugins() {
+fn scanning_the_file_lists_the_test_plugins() {
     let found = plugins::describe(&engine(), &test_plugin()).unwrap();
     let names: Vec<&str> = found.iter().map(|p| p.name.as_str()).collect();
     assert_eq!(
@@ -31,7 +31,9 @@ fn scanning_the_file_lists_both_test_plugins() {
             "Confluence Test Exit",
             "Confluence Test Plain",
             "Confluence Test Echo",
-            "Confluence Test Stuck"
+            "Confluence Test Stuck",
+            "Confluence Test Synth",
+            "Confluence Test Raw Synth"
         ]
     );
     assert!(found.iter().all(|p| p.vendor == "Confluence" && p.path.ends_with("confluence_test_plugin.dll")));
@@ -65,7 +67,7 @@ fn the_scanner_finds_clap_files_and_vst3_bundles_and_lists_bad_ones() {
     let deadline = Instant::now() + Duration::from_secs(30);
     let (found, bad) = loop {
         let (found, bad) = scanner.list();
-        if found.len() == 6 && bad.len() == 2 {
+        if found.len() == 8 && bad.len() == 2 {
             break (found, bad);
         }
         assert!(Instant::now() < deadline, "scan did not finish: {found:?} {bad:?}");

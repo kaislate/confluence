@@ -310,6 +310,56 @@ mod tests {
         assert!(fs::metadata(&path).unwrap().len() > 0, "not truncated");
     }
 
+    /// The bytes an engine before instruments (API 32) wrote, not made by this
+    /// build: they mean what they meant, and new commands go after them.
+    #[test]
+    fn a_journal_from_before_instruments_still_replays() {
+        use confluence_api::{Action, ActionList, Trigger};
+        let records: [&[u8]; 4] = [
+            // SetPoint 0 to 8 at -6 dB, inverted
+            &[1, 1, 0, 0, 8, 0, 0, 0xC0, 0xC0, 0, 1],
+            // AddBus "FX" of 2 channels at 8 and 8
+            &[1, 2, 11, 2, b'F', b'X', 2, 1, 8, 1, 8],
+            // PutActionList "A" on marker "M": wait 100 ms
+            &[1, 3, 63, 1, b'A', 2, 1, b'M', 1, 4, 100],
+            // InsertEffect on the bus at 8, last: the built-in "eq", key 3
+            &[1, 4, 97, 1, 8, 9, 0, 2, b'e', b'q', 1, 3],
+        ];
+        let want = vec![
+            Command::SetPoint { input: 0, output: 8, gain_db: -6.0, mute: false, invert: true },
+            Command::AddBus { name: "FX".into(), channels: 2, first_input: Some(8), first_output: Some(8) },
+            Command::PutActionList {
+                list: ActionList {
+                    name: "A".into(),
+                    trigger: Trigger::Marker("M".into()),
+                    actions: vec![Action::Wait { ms: 100 }],
+                },
+            },
+            Command::InsertEffect {
+                bus: confluence_api::BusRef::At(8),
+                position: 9,
+                source: confluence_api::EffectSource::Builtin { name: "eq".into() },
+                key: Some(3),
+            },
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.bin");
+        let mut f = File::create(&path).unwrap();
+        for r in records {
+            f.write_all(&(r.len() as u32).to_le_bytes()).unwrap();
+            f.write_all(r).unwrap();
+        }
+        drop(f);
+        let newer = Command::SetNoteInput { bus: confluence_api::BusRef::At(8), input: Some(Default::default()) };
+        {
+            let (mut j, replay) = Journal::open(&path).unwrap();
+            assert_eq!(replay, want);
+            j.append(&newer).unwrap();
+        }
+        let (_, replay) = Journal::open(&path).unwrap();
+        assert_eq!(replay, [want, vec![newer]].concat());
+    }
+
     /// The journal keeps its own format version, so an API bump does not stop
     /// an older engine from reading it (rolling back must not lose routes).
     #[test]

@@ -4,6 +4,7 @@
 
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use confluence_api::{BusRef, Command, EffectSource, PluginInfo, Response};
 use confluence_engine::{load_builtin, EffectSetup, Ends, Engine, PluginParts};
@@ -180,6 +181,10 @@ pub fn patch(state: &Mutex<State>, cmd: &Command) -> Option<Response> {
             splice(state, Ends { routes, from, to }, source, name)
         }
         Command::CloneBus { bus, name } => clone_bus(state, bus, name),
+        Command::ExtractEffect { effect, routes, from, to, name } => {
+            extract(state, effect, Ends { routes, from, to }, name)
+        }
+        Command::MoveEffectTo { effect, to, position } => move_to(state, effect, to, *position),
         _ => return None,
     };
     let (mut s, made) = match done {
@@ -192,18 +197,27 @@ pub fn patch(state: &Mutex<State>, cmd: &Command) -> Option<Response> {
     let version = publish(&mut s);
     Some(match (saved, made) {
         (Err(e), _) => Response::Error(format!("applied but not saved: {e}")),
-        (Ok(()), Some(id)) => Response::Added { ids: vec![id], version },
-        (Ok(()), None) => Response::Applied { version },
+        (Ok(()), Made::Bus(id)) => Response::Added { ids: vec![id], version },
+        (Ok(()), Made::Effect(key)) => Response::EffectAdded { key, version },
+        (Ok(()), Made::Nothing) => Response::Applied { version },
     })
 }
 
-/// The lock a change was made under, and the bus it made.
-type Patched<'a> = Result<(MutexGuard<'a, State>, Option<u32>), String>;
+/// What a change made that has an id now.
+enum Made {
+    Nothing,
+    Bus(u32),
+    /// An effect in a chain, by its key.
+    Effect(u32),
+}
+
+/// The lock a change was made under, and what it made.
+type Patched<'a> = Result<(MutexGuard<'a, State>, Made), String>;
 
 fn heal<'a>(state: &'a Mutex<State>, bus: &BusRef) -> Patched<'a> {
     let mut s = lock(state);
     s.engine.heal_bus(bus)?;
-    Ok((s, None))
+    Ok((s, Made::Nothing))
 }
 
 fn splice<'a>(state: &'a Mutex<State>, ends: Ends, source: &EffectSource, name: &str) -> Patched<'a> {
@@ -219,7 +233,7 @@ fn splice<'a>(state: &'a Mutex<State>, ends: Ends, source: &EffectSource, name: 
     });
     let ((), parts) = loader.keep(parts, fits)?;
     let id = s.engine.splice(ends, name, parts)?;
-    Ok((s, Some(id)))
+    Ok((s, Made::Bus(id)))
 }
 
 fn clone_bus<'a>(state: &'a Mutex<State>, bus: &BusRef, name: &str) -> Patched<'a> {
@@ -254,7 +268,95 @@ fn clone_bus<'a>(state: &'a Mutex<State>, bus: &BusRef, name: &str) -> Patched<'
         insert(&mut s.engine, to, u32::MAX, parts, &setup)?;
     }
     s.engine.apply_chain_controls(&to, &controls)?;
-    Ok((s, Some(id)))
+    Ok((s, Made::Bus(id)))
+}
+
+/// How long an effect may take to reach the bus it was last moved to.
+const ARRIVES: Duration = Duration::from_millis(500);
+
+/// The lock, once the effect may leave its bus (again).
+fn ready<'a>(state: &'a Mutex<State>, effect: &BusRef) -> MutexGuard<'a, State> {
+    let give_up = Instant::now() + ARRIVES;
+    loop {
+        let mut s = lock(state);
+        if !s.engine.is_arriving(effect) || Instant::now() > give_up {
+            return s;
+        }
+        drop(s);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The effect `r` names, loaded for a bus of `channels`; and how the journal
+/// names it: other effects may come and go meanwhile.
+fn load_again(
+    state: &Mutex<State>,
+    r: &BusRef,
+    channels: u32,
+) -> Result<(PluginParts, BusRef, String, Loader), String> {
+    let (loader, setup, name) = {
+        let mut s = lock(state);
+        let name = s.engine.saved_ref(r).ok_or("the bus has no such effect")?;
+        (Loader::sized(&s, channels), s.engine.effect_setup(r)?, name)
+    };
+    let parts = loader.open(&setup.source())?;
+    Ok((parts, name, setup.effect_type().to_string(), loader))
+}
+
+/// Whether the effect that was loaded again is still there.
+fn unchanged(s: &mut State, name: &BusRef, kind: &str) -> Result<(), String> {
+    match s.engine.effect_setup(name)?.effect_type() == kind {
+        true => Ok(()),
+        false => Err("the effect was replaced while it was loading".into()),
+    }
+}
+
+fn extract<'a>(state: &'a Mutex<State>, effect: &BusRef, ends: Ends, name: &str) -> Patched<'a> {
+    let width = {
+        let mut s = ready(state, effect);
+        let width = s.engine.extract_width(effect, ends)?;
+        if s.engine.moves_as_is(effect, width)? {
+            let id = s.engine.extract(effect, ends, name, None)?;
+            return Ok((s, Made::Bus(id)));
+        }
+        width
+    };
+    let (parts, effect, kind, loader) = load_again(state, effect, width)?;
+    let mut s = lock(state);
+    let fits = unchanged(&mut s, &effect, &kind).and_then(|()| match s.engine.extract_width(&effect, ends)? == width {
+        true => Ok(()),
+        false => Err("the routes changed while the effect was loading".into()),
+    });
+    let ((), parts) = loader.keep(parts, fits)?;
+    let id = s.engine.extract(&effect, ends, name, Some(parts))?;
+    Ok((s, Made::Bus(id)))
+}
+
+fn move_to<'a>(state: &'a Mutex<State>, effect: &BusRef, to: &BusRef, position: u32) -> Patched<'a> {
+    let place = |s: &State| -> Result<(u32, u32), String> {
+        let bus = s.engine.resolve_bus(to).map_err(|e| e.to_string())?;
+        bus_place(&s.engine, bus).ok_or_else(|| "the bus is gone".into())
+    };
+    let (at, width) = {
+        let mut s = ready(state, effect);
+        let (at, width) = place(&s)?;
+        let here = s.engine.bus_column(effect) == Some(at);
+        if here || s.engine.moves_as_is(effect, width)? {
+            let key = s.engine.move_effect_to(effect, to, position, None)?;
+            return Ok((s, Made::Effect(key)));
+        }
+        s.engine.check_room(to).map_err(|e| e.to_string())?;
+        (at, width)
+    };
+    let (parts, effect, kind, loader) = load_again(state, effect, width)?;
+    let mut s = lock(state);
+    let fits = unchanged(&mut s, &effect, &kind).and_then(|()| match place(&s)? == (at, width) {
+        true => Ok(()),
+        false => Err("the bus changed while the effect was loading".into()),
+    });
+    let ((), parts) = loader.keep(parts, fits)?;
+    let key = s.engine.move_effect_to(&effect, to, position, Some(parts))?;
+    Ok((s, Made::Effect(key)))
 }
 
 /// What a change did, with the lock it was made under: nothing else may be
@@ -410,7 +512,8 @@ pub fn by_key(engine: &Engine, cmd: &Command) -> Command {
         | Command::SetMacro { bus, .. }
         | Command::EditMacro { bus, .. }
         | Command::PutMacro { bus, .. }
-        | Command::PutModulator { bus, .. } => {
+        | Command::PutModulator { bus, .. }
+        | Command::SetNoteInput { bus, .. } => {
             if let Some((at, _)) = engine.resolve_bus(bus).ok().and_then(|b| bus_place(engine, b)) {
                 *bus = BusRef::At(at);
             }

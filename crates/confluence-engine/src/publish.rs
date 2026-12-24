@@ -8,8 +8,8 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::mpsc::TrySendError;
 
 use confluence_api::{
-    diff, Command, DeviceInfo, EffectLevel, EffectLoad, EngineStatus, Event, MeterFrame, ModulatedParam, Response,
-    SlotHealth, State,
+    diff, Command, DeviceInfo, EffectLevel, EffectLoad, EngineStatus, Event, HeldNotes, MeterFrame, ModulatedParam,
+    Response, SlotHealth, State,
 };
 
 use crate::devices::DeviceManager;
@@ -20,12 +20,18 @@ pub const SUBSCRIBER_QUEUE: usize = 256;
 
 /// One meter frame: the channels, inside the chains, the moved parameters.
 type Levels = (MeterFrame, Vec<EffectLevel>, Vec<ModulatedParam>);
+struct Subscriber {
+    queue: SyncSender<Event>,
+    /// It asked for meters.
+    meters: bool,
+    /// The notes it was last told.
+    notes: Vec<HeldNotes>,
+}
 
 pub struct Publisher {
     last: State,
     version: u64,
-    /// Each subscriber's queue, and whether it asked for meters.
-    subscribers: Vec<(SyncSender<Event>, bool)>,
+    subscribers: Vec<Subscriber>,
     /// The last meters came with modulated parameters.
     modulating: bool,
     /// The meters last sent: the same again is not sent. Forgotten when
@@ -87,32 +93,49 @@ impl Publisher {
     pub fn subscribe(&mut self, meters: bool) -> (State, Receiver<Event>) {
         let (tx, rx) = sync_channel(SUBSCRIBER_QUEUE);
         (self.levels, self.loads) = (None, None);
-        self.subscribers.push((tx, meters));
+        self.subscribers.push(Subscriber { queue: tx, meters, notes: Vec::new() });
         (self.last.clone(), rx)
     }
 
     /// Whether anyone asked for meters (only then are they measured out).
     pub fn has_meter_subscribers(&self) -> bool {
-        self.subscribers.iter().any(|(_, m)| *m)
+        self.subscribers.iter().any(|s| s.meters)
     }
 
     /// Sends a meter frame to the subscribers that asked for meters. A full
     /// queue skips this frame for that subscriber; it is not dropped for it.
-    /// Levels that did not change (silence, mostly) are not sent again.
-    pub fn meters(&mut self, frame: MeterFrame, effects: Vec<EffectLevel>, modulated: Vec<ModulatedParam>) {
+    /// Levels that did not change (silence, mostly) are not sent again, and the
+    /// notes of the buses only go to one that was told others last.
+    pub fn meters(
+        &mut self,
+        frame: MeterFrame,
+        effects: Vec<EffectLevel>,
+        modulated: Vec<ModulatedParam>,
+        notes: &[HeldNotes],
+    ) {
         let now = (frame, effects, modulated);
-        if self.levels.as_ref() == Some(&now) {
-            return;
+        if self.levels.as_ref() != Some(&now) {
+            let (frame, effects, modulated) = now.clone();
+            let all = self.levels(frame, effects, modulated);
+            self.levels = all.then_some(now);
         }
-        let (frame, effects, modulated) = now.clone();
-        self.levels = Some(now);
+        for s in self.subscribers.iter_mut().filter(|s| s.meters && s.notes != notes) {
+            // No room: with the next frame.
+            if s.queue.try_send(Event::Notes(notes.to_vec())).is_ok() {
+                s.notes = notes.to_vec();
+            }
+        }
+    }
+
+    /// Whether everybody who asked for meters had room for these.
+    fn levels(&mut self, frame: MeterFrame, effects: Vec<EffectLevel>, modulated: Vec<ModulatedParam>) -> bool {
         let chains = (!effects.is_empty()).then_some(Event::EffectMeters(effects));
         // Once more when it stops, so nobody goes on drawing it.
         let was = std::mem::replace(&mut self.modulating, !modulated.is_empty());
         let modulated = (was || self.modulating).then_some(Event::Modulated(modulated));
         let mut missed = false;
         for event in std::iter::once(Event::Meters(frame)).chain(chains).chain(modulated) {
-            self.subscribers.retain(|(tx, meters)| match if *meters { tx.try_send(event.clone()) } else { Ok(()) } {
+            self.subscribers.retain(|s| match if s.meters { s.queue.try_send(event.clone()) } else { Ok(()) } {
                 Ok(()) => true,
                 Err(TrySendError::Full(_)) => {
                     missed = true;
@@ -121,9 +144,7 @@ impl Publisher {
                 Err(TrySendError::Disconnected(_)) => false,
             });
         }
-        if missed {
-            self.levels = None;
-        }
+        !missed
     }
 
     /// What the effects cost, to those who asked for meters, when it changed.
@@ -133,9 +154,8 @@ impl Publisher {
         }
         let event = Event::EffectLoads(loads.clone());
         self.loads = Some(loads);
-        self.subscribers.retain(|(tx, meters)| {
-            !*meters || !matches!(tx.try_send(event.clone()), Err(TrySendError::Disconnected(_)))
-        });
+        self.subscribers
+            .retain(|s| !s.meters || !matches!(s.queue.try_send(event.clone()), Err(TrySendError::Disconnected(_))));
     }
 
     /// Ends every subscription (at shutdown).
@@ -149,7 +169,7 @@ impl Publisher {
 
     /// Sends to every subscriber; a full queue or a vanished receiver drops it.
     fn send(&mut self, event: &Event) {
-        self.subscribers.retain(|(tx, _)| tx.try_send(event.clone()).is_ok());
+        self.subscribers.retain(|s| s.queue.try_send(event.clone()).is_ok());
     }
 }
 
@@ -206,6 +226,7 @@ pub fn published_state(
         control_bindings: Vec::new(),
         control_learning: None,
         library: Default::default(),
+        playing: Default::default(),
     }
 }
 
@@ -268,6 +289,7 @@ mod tests {
             control_bindings: Vec::new(),
             control_learning: None,
             library: Default::default(),
+            playing: Default::default(),
         }
     }
 
@@ -286,7 +308,8 @@ mod tests {
                 | Event::Meters(_)
                 | Event::EffectMeters(_)
                 | Event::Modulated(_)
-                | Event::EffectLoads(_) => None,
+                | Event::EffectLoads(_)
+                | Event::Notes(_) => None,
             })
             .collect();
         assert_eq!(versions, vec![1, 2]);
@@ -309,7 +332,7 @@ mod tests {
         let (_, rx) = p.subscribe(true);
         let at = |value| vec![ModulatedParam { bus: 1, key: 0, param: 2, value }];
         for modulated in [vec![], at(0.5), at(0.6), vec![], vec![]] {
-            p.meters(MeterFrame::default(), Vec::new(), modulated);
+            p.meters(MeterFrame::default(), Vec::new(), modulated, &[]);
         }
         let sent: Vec<_> = rx.try_iter().filter(|e| !matches!(e, Event::Meters(_))).collect();
         assert_eq!(sent, [at(0.5), at(0.6), vec![]].map(Event::Modulated));
@@ -322,12 +345,12 @@ mod tests {
         let (_, rx) = p.subscribe(true);
         let at = |x| MeterFrame { inputs: vec![[x, x]], ..MeterFrame::default() };
         for x in [0, 0, 9, 9, 0] {
-            p.meters(at(x), Vec::new(), Vec::new());
+            p.meters(at(x), Vec::new(), Vec::new(), &[]);
         }
         let sent: Vec<Event> = rx.try_iter().collect();
         assert_eq!(sent, [at(0), at(9), at(0)].map(Event::Meters));
         let (_, new) = p.subscribe(true);
-        p.meters(at(0), Vec::new(), Vec::new());
+        p.meters(at(0), Vec::new(), Vec::new(), &[]);
         assert_eq!(new.try_iter().count(), 1, "the new one has not seen it");
     }
 
@@ -337,11 +360,11 @@ mod tests {
         let (_, rx) = p.subscribe(true);
         let at = |x| MeterFrame { inputs: vec![[x, x]], ..MeterFrame::default() };
         for i in 0..=SUBSCRIBER_QUEUE {
-            p.meters(at((i % 2) as u8 + 1), Vec::new(), Vec::new());
+            p.meters(at((i % 2) as u8 + 1), Vec::new(), Vec::new(), &[]);
         }
-        p.meters(at(7), Vec::new(), Vec::new());
+        p.meters(at(7), Vec::new(), Vec::new(), &[]);
         assert!(!rx.try_iter().any(|e| e == Event::Meters(at(7))), "there was no room for it");
-        p.meters(at(7), Vec::new(), Vec::new());
+        p.meters(at(7), Vec::new(), Vec::new(), &[]);
         assert_eq!(rx.try_iter().collect::<Vec<_>>(), [Event::Meters(at(7))]);
     }
 
@@ -362,6 +385,26 @@ mod tests {
         let events: Vec<Event> = rx.try_iter().collect();
         assert!(matches!(&events[..], [Event::Changed { changes, .. }] if changes.len() == 1), "{events:?}");
         assert_eq!(p.state().plugins, [plugin]);
+    }
+
+    #[test]
+    fn notes_are_sent_when_they_change_and_to_whoever_comes_later() {
+        let mut p = Publisher::new(state(vec![]));
+        let (_, plain) = p.subscribe(false);
+        let (_, rx) = p.subscribe(true);
+        let at = |held| vec![HeldNotes { bus: 1, held, last: 60, played: 1 }];
+        let notes = |rx: &Receiver<Event>| -> Vec<Vec<HeldNotes>> {
+            let only = |e| if let Event::Notes(n) = e { Some(n) } else { None };
+            rx.try_iter().filter_map(only).collect()
+        };
+        for held in [vec![], at(1), at(1), at(0), at(0)] {
+            p.meters(MeterFrame::default(), Vec::new(), Vec::new(), &held);
+        }
+        assert_eq!(notes(&rx), [at(1), at(0)]);
+        let (_, late) = p.subscribe(true);
+        p.meters(MeterFrame::default(), Vec::new(), Vec::new(), &at(0));
+        assert_eq!((notes(&rx), notes(&late)), (vec![], vec![at(0)]));
+        assert!(plain.try_iter().next().is_none(), "only for those who asked for meters");
     }
 
     #[test]

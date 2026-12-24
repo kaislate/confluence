@@ -91,6 +91,7 @@ fn state(buses: &[&str]) -> State {
         control_bindings: Vec::new(),
         control_learning: None,
         library: Default::default(),
+        playing: Default::default(),
     }
 }
 

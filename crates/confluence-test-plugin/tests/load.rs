@@ -4,7 +4,9 @@
 use clack_extensions::params::{ParamInfoBuffer, PluginParams};
 use clack_host::events::event_types::ParamValueEvent;
 use clack_host::prelude::*;
-use confluence_test_plugin::{Entry, CRASH_ID, ECHO_ID, EXIT_ID, GAIN_ID, PARAM_GAIN, PLAIN_ID, STUCK_ID};
+use confluence_test_plugin::{
+    Entry, CRASH_ID, ECHO_ID, EXIT_ID, GAIN_ID, PARAM_GAIN, PLAIN_ID, RAW_SYNTH_ID, STUCK_ID, SYNTH_ID,
+};
 
 struct Shared;
 impl SharedHandler<'_> for Shared {
@@ -25,7 +27,7 @@ fn entry() -> PluginEntry {
 }
 
 #[test]
-fn both_plugins_are_listed() {
+fn every_plugin_is_listed() {
     let entry = entry();
     let factory = entry.get_plugin_factory().unwrap();
     let found: Vec<(String, String)> = factory
@@ -41,6 +43,8 @@ fn both_plugins_are_listed() {
             (PLAIN_ID.to_string(), "Confluence Test Plain".to_string()),
             (ECHO_ID.to_string(), "Confluence Test Echo".to_string()),
             (STUCK_ID.to_string(), "Confluence Test Stuck".to_string()),
+            (SYNTH_ID.to_string(), "Confluence Test Synth".to_string()),
+            (RAW_SYNTH_ID.to_string(), "Confluence Test Raw Synth".to_string()),
         ]
     );
 }

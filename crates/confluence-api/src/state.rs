@@ -156,6 +156,9 @@ pub fn diff(old: &State, new: &State) -> Vec<Change> {
     if old.library != new.library {
         out.push(Change::LibraryChanged(new.library.clone()));
     }
+    if old.playing != new.playing {
+        out.push(Change::PlayingChanged(new.playing.clone()));
+    }
     out
 }
 
@@ -336,6 +339,7 @@ impl State {
                     self.control_learning = *learning;
                 }
                 Change::LibraryChanged(l) => self.library = l.clone(),
+                Change::PlayingChanged(p) => self.playing = p.clone(),
             }
         }
     }
@@ -424,6 +428,7 @@ mod tests {
             control_bindings: Vec::new(),
             control_learning: None,
             library: Default::default(),
+            playing: Default::default(),
         }
     }
 
@@ -546,6 +551,23 @@ mod tests {
     }
 
     #[test]
+    fn changes_of_what_plays_are_found_and_applied() {
+        let a = state(vec![slot(1, true)], vec![]);
+        let mut b = a.clone();
+        let input = crate::NoteInput { low: 60, ..Default::default() };
+        b.playing.instruments = vec![(1, 0)];
+        b.playing.inputs = vec![crate::BusNotes { bus: 1, input: input.clone() }];
+        let changes = diff(&a, &b);
+        assert_eq!(changes, vec![Change::PlayingChanged(b.playing.clone())]);
+        let mut applied = a.clone();
+        applied.apply(&changes);
+        assert_eq!(applied, b);
+        assert!(applied.playing.is_instrument(1, 0) && !applied.playing.is_instrument(1, 1));
+        assert!(applied.playing.plays(1) && !applied.playing.plays(2));
+        assert_eq!((applied.playing.input(1), applied.playing.input(2)), (Some(&input), None));
+    }
+
+    #[test]
     fn action_and_monitor_changes_are_found_and_applied() {
         let a = state(vec![slot(1, true)], vec![]);
         let mut b = a.clone();
@@ -665,10 +687,11 @@ mod tests {
         b.undo = Some("route change".into());
         b.redo = Some("rename".into());
         b.library = crate::LibraryStatus { revision: 4, kept: 2, ..Default::default() };
+        b.playing = crate::Playing { instruments: vec![(1, 2)], ..Default::default() };
         let mut followed = a.clone();
         followed.apply(&diff(&a, &b));
         assert_eq!((followed.scene_routes, followed.recall_safe), (b.scene_routes.clone(), b.recall_safe.clone()));
-        assert_eq!(followed.library, b.library);
+        assert_eq!((followed.library, followed.playing), (b.library.clone(), b.playing.clone()));
         assert_eq!((followed.undo, followed.redo), (b.undo.clone(), b.redo.clone()));
         let ea = postcard::to_allocvec(&a).unwrap();
         let eb = postcard::to_allocvec(&b).unwrap();
@@ -690,7 +713,7 @@ mod tests {
             (a.scene_routes.clone(), a.recall_safe.clone(), a.undo.clone(), a.redo.clone()),
             a.bus_chains.clone(),
             (a.bus_controls.clone(), a.control_bindings.clone(), a.control_learning),
-            a.library.clone(),
+            (a.library.clone(), a.playing.clone()),
         ))
         .unwrap();
         assert!(ea.ends_with(&tail), "the appended fields are the last bytes");

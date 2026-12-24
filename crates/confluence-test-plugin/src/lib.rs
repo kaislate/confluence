@@ -13,6 +13,9 @@
 //!   exit code 0 when created (a check must not mistake that for success).
 //! - **Confluence Test Stuck** (`dev.confluence.test.stuck`): the gain plugin,
 //!   but opening its editor asks something first and waits for the answer.
+//! - **Confluence Test Synth** (`dev.confluence.test.synth`): an instrument,
+//!   see [`synth`]. **Confluence Test Raw Synth** (`dev.confluence.test.synth.raw`)
+//!   takes raw MIDI only, runs late, and has a side input.
 
 use std::ffi::CStr;
 use std::fmt::Write as _;
@@ -36,6 +39,7 @@ use clack_plugin::stream::{InputStream, OutputStream};
 
 #[cfg(windows)]
 pub mod gui;
+pub mod synth;
 
 pub const GAIN_ID: &str = "dev.confluence.test.gain";
 pub const CRASH_ID: &str = "dev.confluence.test.crash";
@@ -48,6 +52,10 @@ pub const ECHO_ID: &str = "dev.confluence.test.echo";
 pub const EXIT_ID: &str = "dev.confluence.test.exit";
 /// The gain plugin whose editor waits for an answer to a message box.
 pub const STUCK_ID: &str = "dev.confluence.test.stuck";
+/// An instrument.
+pub const SYNTH_ID: &str = "dev.confluence.test.synth";
+/// The instrument, taking raw MIDI only, running late and with a side input.
+pub const RAW_SYNTH_ID: &str = "dev.confluence.test.synth.raw";
 /// Gain in dB, −60…+12.
 pub const PARAM_GAIN: u32 = 1;
 /// 0 or 1: at 1, processing fails.
@@ -356,11 +364,13 @@ pub struct Factory {
     plain: PluginDescriptor,
     echo: PluginDescriptor,
     stuck: PluginDescriptor,
+    synth: PluginDescriptor,
+    raw_synth: PluginDescriptor,
 }
 
 impl PluginFactoryImpl for Factory {
     fn plugin_count(&self) -> u32 {
-        6
+        8
     }
 
     fn plugin_descriptor(&self, index: u32) -> Option<&PluginDescriptor> {
@@ -371,6 +381,8 @@ impl PluginFactoryImpl for Factory {
             3 => Some(&self.plain),
             4 => Some(&self.echo),
             5 => Some(&self.stuck),
+            6 => Some(&self.synth),
+            7 => Some(&self.raw_synth),
             _ => None,
         }
     }
@@ -390,7 +402,19 @@ impl PluginFactoryImpl for Factory {
                 },
             )
         };
-        if plugin_id.to_bytes() == GAIN_ID.as_bytes() {
+        let synth = |descriptor, raw| {
+            PluginInstance::new::<synth::TestSynth>(
+                host_info,
+                descriptor,
+                move |_host| Ok(synth::SynthShared::new(raw)),
+                |_host, shared| Ok(synth::SynthMain { shared }),
+            )
+        };
+        if plugin_id.to_bytes() == SYNTH_ID.as_bytes() {
+            Some(synth(&self.synth, false))
+        } else if plugin_id.to_bytes() == RAW_SYNTH_ID.as_bytes() {
+            Some(synth(&self.raw_synth, true))
+        } else if plugin_id.to_bytes() == GAIN_ID.as_bytes() {
             Some(gain(&self.gain, true, false, false))
         } else if plugin_id.to_bytes() == PLAIN_ID.as_bytes() {
             Some(gain(&self.plain, false, false, false))
@@ -425,7 +449,7 @@ pub struct Entry {
 
 impl clack_plugin::entry::Entry for Entry {
     fn new(_bundle_path: Option<&CStr>) -> Result<Self, EntryLoadError> {
-        use clack_plugin::plugin::features::{AUDIO_EFFECT, STEREO, UTILITY};
+        use clack_plugin::plugin::features::{AUDIO_EFFECT, INSTRUMENT, STEREO, UTILITY};
         // Test hook: a slow load, which then leaves a mark (a load that was
         // stopped part-way never does).
         if let Ok(ms) = std::env::var(SLOW_LOAD_ENV) {
@@ -456,6 +480,14 @@ impl clack_plugin::entry::Entry for Entry {
                     .with_vendor("Confluence")
                     .with_version("1.0.0")
                     .with_features([AUDIO_EFFECT, STEREO]),
+                synth: PluginDescriptor::new(SYNTH_ID, "Confluence Test Synth")
+                    .with_vendor("Confluence")
+                    .with_version("1.0.0")
+                    .with_features([INSTRUMENT, STEREO]),
+                raw_synth: PluginDescriptor::new(RAW_SYNTH_ID, "Confluence Test Raw Synth")
+                    .with_vendor("Confluence")
+                    .with_version("1.0.0")
+                    .with_features([INSTRUMENT, STEREO]),
                 exit: PluginDescriptor::new(EXIT_ID, "Confluence Test Exit")
                     .with_vendor("Confluence")
                     .with_version("1.0.0")

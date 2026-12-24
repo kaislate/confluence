@@ -186,6 +186,84 @@ impl Macros {
         }
     }
 
+    /// Whether the macros and modulators that move an effect find a place on
+    /// the bus `to`.
+    pub(super) fn has_room(&self, (bus, key): (u32, u32), to: u32) -> Result<(), String> {
+        let Some(from) = self.buses.get(&bus).map(|h| &h.controls) else { return Ok(()) };
+        let there = self.buses.get(&to).map(|h| &h.controls);
+        let macros = from.macros.iter().filter(|m| m.links.iter().any(|l| l.key == key)).count();
+        let modulators = from.modulators.iter().flatten().filter(|m| m.links.iter().any(|l| l.key == key)).count();
+        let used = |c: &BusControls| c.macros.iter().filter(|m| **m != Macro::default()).count();
+        if macros + there.map_or(0, used) > MACROS {
+            return Err("the bus has no macro free for those that move this effect".into());
+        }
+        if modulators + there.map_or(0, |c| c.modulators.iter().flatten().count()) > MAX_MODULATORS {
+            return Err("the bus has no modulator free for those that move this effect".into());
+        }
+        Ok(())
+    }
+
+    /// An effect is on another bus now, by bus id and key: what moves it goes
+    /// along, at the same index if that is free. What also moves something
+    /// that stays is there twice, each with its own links. Returns the macros
+    /// that went whole, as (index, new index).
+    pub(super) fn effect_renamed(&mut self, from: (u32, u32), to: (u32, u32)) -> Vec<(u8, u8)> {
+        for place in self.moved.keys().filter(|(b, k, _)| (*b, *k) == from).copied().collect::<Vec<_>>() {
+            if let Some(v) = self.moved.remove(&place) {
+                self.moved.insert((to.0, to.1, place.2), v);
+            }
+        }
+        let Some(old) = self.buses.get_mut(&from.0) else { return Vec::new() };
+        let mut macros: Vec<(usize, Macro, bool)> = Vec::new();
+        for (i, m) in old.controls.macros.iter_mut().enumerate() {
+            let mut links: Vec<MacroLink> = m.links.extract_if(.., |l| l.key == from.1).collect();
+            if links.is_empty() {
+                continue;
+            }
+            links.iter_mut().for_each(|l| l.key = to.1);
+            let whole = m.links.is_empty();
+            macros.push((i, Macro { links, ..m.clone() }, whole));
+            if whole {
+                *m = Macro::default();
+            }
+        }
+        let mut modulators: Vec<(usize, Modulator, Run)> = Vec::new();
+        for (i, place) in old.controls.modulators.iter_mut().enumerate() {
+            let Some(m) = place else { continue };
+            let mut links: Vec<_> = m.links.extract_if(.., |l| l.key == from.1).collect();
+            if links.is_empty() {
+                continue;
+            }
+            links.iter_mut().for_each(|l| l.key = to.1);
+            modulators.push((i, Modulator { links, ..m.clone() }, old.runs[i]));
+            if m.links.is_empty() {
+                *place = None;
+            }
+        }
+        if macros.is_empty() && modulators.is_empty() {
+            return Vec::new();
+        }
+        let new = self.held(to.0);
+        let mut went = Vec::new();
+        for (i, m, whole) in macros {
+            let all = &mut new.controls.macros;
+            let free = |all: &[Macro], i: usize| all.get(i).is_some_and(|m| *m == Macro::default());
+            let Some(at) = std::iter::once(i).chain(0..MACROS).find(|at| free(all, *at)) else { continue };
+            all[at] = m;
+            if whole {
+                went.push((i as u8, at as u8));
+            }
+        }
+        for (i, m, run) in modulators {
+            let all = &mut new.controls.modulators;
+            let free = |i: &usize| all.get(*i).is_some_and(Option::is_none);
+            let Some(at) = std::iter::once(i).chain(0..MAX_MODULATORS).find(free) else { continue };
+            all[at] = Some(m);
+            new.runs[at] = run;
+        }
+        went
+    }
+
     fn held(&mut self, bus: u32) -> &mut Held {
         self.buses.entry(bus).or_insert_with(|| Held {
             controls: BusControls::new(bus),

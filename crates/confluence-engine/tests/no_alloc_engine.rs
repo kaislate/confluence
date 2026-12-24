@@ -403,3 +403,87 @@ fn chain_changes_do_not_allocate() {
     // Compressor's predecessor, the shifter, and the four cleared or replaced.
     assert_eq!(engine.take_returned_processors().len(), 5);
 }
+
+/// An effect goes from bus to bus on the audio thread itself.
+#[test]
+fn taking_an_effect_to_another_bus_does_not_allocate() {
+    use confluence_api::{BusRef, EffectSource, Response};
+
+    let mut cfg = EngineConfig::new(48_000.0, 256);
+    cfg.max_inputs = 16;
+    cfg.max_outputs = 16;
+    let (mut engine, mut audio) = Engine::new(cfg);
+    let mut bus = |name: &str, at| {
+        let spec = BusSpec { name: name.into(), channels: 2, first_input: Some(at), first_output: Some(at) };
+        engine.add_bus(&spec).unwrap()
+    };
+    let (one, two) = (bus("One", 8), bus("Two", 10));
+    for (input, output) in [(0, 8), (8, 10), (10, 1)] {
+        engine.handle(&Command::SetPoint { input, output, gain_db: 0.0, mute: false, invert: false });
+    }
+    let insert = |bus, name: &str| Command::InsertEffect {
+        bus: BusRef::Id(bus),
+        position: 9,
+        source: EffectSource::Builtin { name: name.into() },
+        key: None,
+    };
+    let go = |bus, key, to| Command::MoveEffectTo { effect: BusRef::IdFx(bus, key), to: BusRef::Id(to), position: 0 };
+    let steps: Vec<Vec<Command>> = vec![
+        vec![insert(one, "limiter"), insert(one, "equalizer"), insert(two, "drive")],
+        vec![go(one, 0, two)],
+        vec![go(one, 1, two)],
+        vec![go(two, 1, one), Command::SetEffectBypass { bus: BusRef::IdFx(one, 0), bypass: true }],
+        // The bus it leaves goes at once.
+        vec![go(two, 2, one), Command::RemoveSlot { id: two }],
+    ];
+    let mut n = 0;
+    for step in steps {
+        for c in &step {
+            let r = engine.handle(c);
+            assert!(!matches!(r, Response::Error(_)), "{c:?}: {r:?}");
+        }
+        engine.tick();
+        assert_no_alloc(|| {
+            for _ in 0..60 {
+                audio.process_block(n as f64 * 0.005);
+                n += 1;
+            }
+        });
+    }
+    engine.tick();
+    assert_eq!(engine.bus_chains()[0].effects.len(), 2);
+    assert_eq!(engine.take_returned_processors().len(), 1, "only the removed bus's own");
+}
+
+/// Panic stops a clip that would go on for ever, and drops nothing on the way.
+#[test]
+fn panic_silences_the_soundboard_without_allocating() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("clip.wav");
+    write_wav(&path, 48_000, 4096);
+    let mut cfg = EngineConfig::new(48_000.0, 256);
+    cfg.max_inputs = 16;
+    cfg.max_outputs = 16;
+    let (mut engine, mut audio) = Engine::new(cfg);
+    let mut pad = confluence_api::SoundPad::new("Loop", path.to_str().unwrap());
+    pad.mode = confluence_api::PlayMode::Loop;
+    engine.handle(&Command::LoadSoundClip { pad: Box::new(pad) });
+    engine.handle(&Command::SetPoint { input: 16, output: 0, gain_db: 0.0, mute: false, invert: false });
+    let id = engine.soundboard_pads()[0].id;
+    engine.handle(&Command::PlaySoundClip { id });
+    engine.tick();
+    let peak = |audio: &mut confluence_engine::AudioEngine| {
+        let mut peak = 0.0f32;
+        assert_no_alloc(|| {
+            for _ in 0..40 {
+                audio.process_block(0.0);
+                peak = audio.outputs().channel(0).iter().fold(0.0, |m, x| m.max(x.abs()));
+            }
+        });
+        peak
+    };
+    assert!(peak(&mut audio) > 0.0, "it plays");
+    assert_eq!(engine.handle(&Command::Panic), confluence_api::Response::Ok);
+    engine.tick();
+    assert_eq!(peak(&mut audio), 0.0);
+}

@@ -72,6 +72,11 @@ impl Widgets {
         out.into_iter().collect()
     }
 
+    /// Whether a control moves others along.
+    pub(super) fn leads(&self, control: &MidiControl) -> bool {
+        self.groups.iter().any(|g| g.member(control).is_some())
+    }
+
     /// Replaces every curve and group (a rig recall).
     pub(super) fn replace(&mut self, curves: Vec<MidiCurve>, groups: Vec<WidgetGroup>) {
         self.curves = curves.into_iter().map(|c| (c.control, c.curve)).collect();
