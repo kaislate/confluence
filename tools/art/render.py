@@ -18,9 +18,10 @@ sys.dont_write_bytecode = True
 
 import gear  # noqa: E402
 import effects  # noqa: E402
+import kinds  # noqa: E402
 import studio  # noqa: E402
 
-SCENES = {**effects.SCENES, **gear.SCENES}
+SCENES = {**effects.SCENES, **gear.SCENES, **kinds.SCENES}
 
 
 def main():
