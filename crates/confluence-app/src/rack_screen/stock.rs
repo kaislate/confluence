@@ -1,9 +1,9 @@
 //! What the gallery offers: the built-in effects and the plugins the engine
 //! found, how a search finds them, and what is remembered of their use.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use confluence_api::{EffectSource, PluginInfo, State};
+use confluence_api::{Command, EffectSource, LibraryPlugin, PluginInfo, State};
 use confluence_builtin::EffectInfo;
 use eframe::egui::{self, Color32};
 use serde::{Deserialize, Serialize};
@@ -30,7 +30,8 @@ pub trait Library {
     fn uses(&self, key: &str) -> u32;
     /// The effect was put into a rack.
     fn used(&mut self, key: &str);
-    /// The user's own shelves: each a name and what is on it.
+    /// The user's own shelves: each a name and what is on it, by key or by
+    /// file (all that is in it).
     fn shelves(&self) -> Vec<(String, Vec<String>)>;
     /// Whether the plugin is offered at all.
     fn offers(&self, _plugin: &PluginInfo) -> bool {
@@ -92,6 +93,95 @@ impl Library for LocalLibrary {
     fn shelves(&self) -> Vec<(String, Vec<String>)> {
         self.shelves.iter().map(|(n, k)| (n.clone(), k.clone())).collect()
     }
+}
+
+/// The plugin library's stars and shelves for plugins, the preferences' for
+/// the built-in effects, and what was used from both.
+pub struct Stock<'a> {
+    local: &'a mut LocalLibrary,
+    /// The engine's library, once it answered.
+    library: Option<&'a confluence_api::Library>,
+    by_file: HashMap<&'a str, &'a LibraryPlugin>,
+    /// The engine keeps a library.
+    known: bool,
+    /// What to tell the engine.
+    pub commands: Vec<Command>,
+}
+
+/// The file in a plugin's key; `None` for a built-in's.
+fn file_of(key: &str) -> Option<&str> {
+    key.rsplit_once('#').map(|(path, _)| path)
+}
+
+impl<'a> Stock<'a> {
+    pub fn new(local: &'a mut LocalLibrary, library: Option<&'a confluence_api::Library>, known: bool) -> Stock<'a> {
+        let by_file = library.iter().flat_map(|l| &l.plugins).map(|p| (p.path.as_str(), p)).collect();
+        Stock { local, library, by_file, known, commands: Vec::new() }
+    }
+
+    fn entry(&self, key: &str) -> Option<&'a LibraryPlugin> {
+        self.by_file.get(file_of(key)?).copied()
+    }
+}
+
+impl Library for Stock<'_> {
+    fn stamp(&self) -> u64 {
+        self.local.stamp() ^ self.library.map_or(0, |l| l.revision.rotate_left(32) ^ stars(l))
+    }
+
+    fn starred(&self, key: &str) -> bool {
+        self.entry(key).is_some_and(|p| p.star) || self.local.starred(key)
+    }
+
+    fn star(&mut self, key: &str, on: bool) {
+        match self.entry(key) {
+            Some(p) => {
+                // One starred before there was a library has its star here.
+                self.local.star(key, false);
+                self.commands.push(Command::StarPlugins { paths: vec![p.path.clone()], on });
+            }
+            None => self.local.star(key, on),
+        }
+    }
+
+    fn recent(&self) -> Vec<String> {
+        self.local.recent()
+    }
+
+    fn uses(&self, key: &str) -> u32 {
+        self.local.uses(key).saturating_add(self.entry(key).map_or(0, |p| p.projects))
+    }
+
+    fn used(&mut self, key: &str) {
+        self.local.used(key);
+    }
+
+    fn shelves(&self) -> Vec<(String, Vec<String>)> {
+        let mut out = self.local.shelves();
+        if let Some(l) = self.library {
+            for s in &l.shelves {
+                let on = s.plugins.iter().filter_map(|i| l.plugins.get(*i as usize));
+                out.push((s.name.clone(), on.map(|p| p.path.clone()).collect()));
+            }
+        }
+        out
+    }
+
+    fn can_open(&self) -> bool {
+        self.known
+    }
+
+    fn open_library(&mut self, ctx: &egui::Context) {
+        crate::library::ask_open(ctx);
+    }
+}
+
+fn stars(l: &confluence_api::Library) -> u64 {
+    l.plugins
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.star)
+        .fold(0, |h, (i, _)| h ^ (i as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15))
 }
 
 /// One effect the gallery offers.
@@ -432,7 +522,11 @@ pub fn find(items: &[Item], asked: &Asked, library: &dyn Library) -> Vec<usize> 
             .filter(|i| items[*i].category == Some(*c) && (!asked.few || !items[*i].is_plugin() || known(*i)))
             .collect(),
         Place::Plugins => every.filter(|i| items[*i].is_plugin()).collect(),
-        Place::Own(name) => library.shelves().iter().find(|s| &s.0 == name).map(|s| listed(&s.1)).unwrap_or_default(),
+        Place::Own(name) => {
+            let on: HashSet<String> =
+                library.shelves().into_iter().filter(|s| &s.0 == name).flat_map(|s| s.1).collect();
+            every.filter(|i| on.contains(&keys[*i]) || file_of(&keys[*i]).is_some_and(|f| on.contains(f))).collect()
+        }
     };
     if let Some(m) = &asked.maker {
         out.retain(|i| items[*i].by() == m);
@@ -515,6 +609,37 @@ mod tests {
 
     fn names<'a>(items: &[Item<'a>], asked: &Asked, l: &LocalLibrary) -> Vec<&'a str> {
         find(items, asked, l).into_iter().map(|i| items[i].name).collect()
+    }
+
+    #[test]
+    fn the_library_says_what_is_starred_shelved_and_used() {
+        use confluence_api::{Library as Files, LibraryShelf};
+        let found = [plugin("Plate Room", "Acme"), plugin("Tape Echo", "Acme")];
+        let of = |p: &PluginInfo, star, projects| LibraryPlugin {
+            path: p.path.clone(),
+            star,
+            projects,
+            ..Default::default()
+        };
+        let files = Files {
+            plugins: vec![of(&found[0], true, 7), of(&found[1], false, 0)],
+            shelves: vec![LibraryShelf { name: "Vocals".into(), plugins: vec![1] }],
+            ..Default::default()
+        };
+        let all = items(&found);
+        let key = |i: usize| Item::plugin(&found[i]).key();
+        let mut local = LocalLibrary::default();
+        local.star(&key(1), true);
+        let mut s = Stock::new(&mut local, Some(&files), true);
+        assert!(s.starred(&key(0)) && s.starred(&key(1)) && s.can_open());
+        assert_eq!((s.uses(&key(0)), s.uses(&key(1))), (7, 0));
+        let on = find(&all, &ask(Place::Own("Vocals".into()), ""), &s);
+        assert_eq!(on.iter().map(|i| all[*i].name).collect::<Vec<_>>(), ["Tape Echo"]);
+        // The engine keeps a plugin's star, the preferences a built-in's.
+        s.star(&key(1), false);
+        s.star("tuner", true);
+        assert!(!s.starred(&key(1)) && s.starred("tuner"));
+        assert_eq!(s.commands, [Command::StarPlugins { paths: vec![found[1].path.clone()], on: false }]);
     }
 
     #[test]

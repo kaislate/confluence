@@ -121,6 +121,13 @@ impl LibraryUi {
         self.lib.as_ref()
     }
 
+    /// Stars were given or taken elsewhere: shown before the engine answers.
+    pub fn starred(&mut self, paths: &[String], on: bool) {
+        for p in self.lib.iter_mut().flat_map(|l| &mut l.plugins).filter(|p| paths.contains(&p.path)) {
+            p.star = on;
+        }
+    }
+
     /// Another engine, or the same one restarted: everything is asked again.
     pub fn forget_answers(&mut self) {
         (self.asked, self.heard, self.outstanding) = (None, None, 0);
