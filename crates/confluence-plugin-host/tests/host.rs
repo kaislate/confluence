@@ -194,6 +194,31 @@ fn requests_are_answered_promptly() {
     assert!(started.elapsed() < Duration::from_millis(1000), "100 round trips took {:?}", started.elapsed());
 }
 
+#[test]
+fn a_modulated_parameter_keeps_its_value_and_is_not_an_edit() {
+    let t = PluginThread::start().unwrap();
+    let (mut link, mut p) = t.load(source(), confluence_test_plugin::ECHO_ID, RATE, BLOCK, 2).unwrap();
+    let gain = |db: f32| 10f32.powf(db / 20.0);
+    let hears = |p: &mut dyn Processor, db: f32| {
+        let got = run(p, 2, 1.0)[0];
+        assert!((got - gain(db)).abs() < 1e-3, "{got} is not {db} dB");
+    };
+    link.set_param(PARAM_GAIN, -6.0).unwrap();
+    hears(p.as_mut(), -6.0);
+    link.modulate(PARAM_GAIN, Some(-20.0)).unwrap();
+    hears(p.as_mut(), -20.0); // and the plugin reports it
+    link.poll();
+    assert_eq!(link.params()[0].value, -6.0);
+    link.set_param(PARAM_GAIN, -3.0).unwrap();
+    hears(p.as_mut(), -20.0);
+    link.modulate(PARAM_GAIN, None).unwrap();
+    hears(p.as_mut(), -3.0);
+    link.poll();
+    assert_eq!(link.params()[0].value, -3.0);
+    assert!(link.take_edited().is_empty(), "none of it was the user's doing");
+    assert!(link.modulate(PARAM_PEAK, Some(0.5)).is_err(), "read-only");
+}
+
 /// A plugin that reports the host's own changes back: a late report of an
 /// older value must not overwrite the newer one, nor count as an edit.
 #[test]

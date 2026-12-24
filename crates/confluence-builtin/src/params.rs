@@ -3,6 +3,7 @@
 //! side (which draws and sets them) and the audio thread (which reads them)
 //! through atomics, so neither ever locks.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use confluence_api::{ParamState, PluginInfo};
@@ -276,6 +277,9 @@ pub struct Instance {
     vendor: &'static str,
     latency: u32,
     values: std::sync::Arc<ParamValues>,
+    /// The user's value of every parameter that is being moved away from it for
+    /// now, by id: the shared cell holds where it is instead.
+    moved: BTreeMap<u32, f32>,
 }
 
 impl Instance {
@@ -286,7 +290,7 @@ impl Instance {
         latency: u32,
         values: std::sync::Arc<ParamValues>,
     ) -> Self {
-        Instance { name, display, vendor, latency, values }
+        Instance { name, display, vendor, latency, values, moved: BTreeMap::new() }
     }
 
     /// Its registry name (what [`crate::create`] takes).
@@ -312,17 +316,57 @@ impl Instance {
     }
 
     pub fn params(&self) -> Vec<ParamState> {
-        self.values.states()
+        let mut all = self.values.states();
+        for q in &mut all {
+            if let (Some(v), Some(spec)) = (self.moved.get(&q.id), self.values.spec(q.id)) {
+                *q = spec.state(f64::from(*v));
+            }
+        }
+        all
+    }
+
+    /// A parameter's description and the user's value of it.
+    pub fn param(&self, id: u32) -> Option<(&'static ParamSpec, f64)> {
+        let spec = self.values.spec(id)?;
+        Some((spec, self.moved.get(&id).map_or_else(|| self.values.get(id), |v| f64::from(*v))))
     }
 
     pub fn set_param(&mut self, id: u32, value: f64) -> Result<(), String> {
+        if let (Some(v), Some(spec)) = (self.moved.get_mut(&id), self.values.spec(id)) {
+            // Whoever moves it goes on from here.
+            *v = spec.clamp(value) as f32;
+            return Ok(());
+        }
         self.values.set(id, value)
+    }
+
+    /// Moves a parameter to `value` for now: what [`params`](Self::params) and
+    /// the saved state say of it stays the user's value, which `None` puts back.
+    pub fn modulate(&mut self, id: u32, value: Option<f64>) -> Result<(), String> {
+        match value {
+            Some(value) => {
+                let own = self.values.get(id) as f32;
+                self.values.set(id, value)?;
+                self.moved.entry(id).or_insert(own);
+            }
+            None => {
+                if let Some(own) = self.moved.remove(&id) {
+                    self.values.set(id, f64::from(own))?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The whole state: its effect's identity, its parameter layout and every
     /// value.
     pub fn save_state(&mut self) -> Vec<u8> {
-        let values = self.values.values();
+        let mut values = self.values.values();
+        for (id, own) in &self.moved {
+            if let Some(v) = values.get_mut(*id as usize) {
+                *v = *own;
+            }
+        }
         let mut out = Vec::with_capacity(4 + 8 + 8 + 2 + values.len() * 4);
         out.extend_from_slice(&STATE_MAGIC);
         out.extend_from_slice(&name_hash(self.name).to_le_bytes());
@@ -366,7 +410,18 @@ impl Instance {
             b.copy_from_slice(chunk);
             values.push(f32::from_le_bytes(b));
         }
-        self.values.set_values(&values)
+        // A parameter that is being moved stays where it is: the state's value
+        // is the user's, for whoever moves it to go on from.
+        let mut held = Vec::with_capacity(self.moved.len());
+        for id in self.moved.keys() {
+            held.push((*id, self.values.get(*id)));
+        }
+        self.values.set_values(&values)?;
+        for (id, at) in held {
+            self.moved.insert(id, self.values.get(id) as f32);
+            self.values.set(id, at)?;
+        }
+        Ok(())
     }
 }
 
@@ -393,6 +448,29 @@ mod tests {
         assert_eq!((v.get(2), SPECS[2].text(v.get(2))), (0.0, "0%".to_string()));
         assert!(v.set(9, 1.0).is_err(), "no such parameter");
         assert_eq!(SPECS[0].clamp(f64::NAN), 0.0, "a NaN becomes the default");
+    }
+
+    #[test]
+    fn a_moved_parameter_keeps_the_users_value() {
+        let values = std::sync::Arc::new(ParamValues::new(SPECS));
+        let mut i = Instance::new("t", "T", "V", 0, values.clone());
+        i.set_param(0, -6.0).unwrap();
+        let state = i.save_state();
+        i.modulate(0, Some(3.0)).unwrap();
+        i.modulate(0, Some(4.0)).unwrap();
+        assert_eq!(values.get(0), 4.0, "what the audio side reads");
+        assert_eq!((i.params()[0].value, i.param(0).unwrap().1), (-6.0, -6.0));
+        assert_eq!(i.params()[0].text, "-6.0 dB");
+        assert_eq!(i.save_state(), state, "nothing of it is saved");
+        // Set, or loaded, while it is moved: the user's value changes, not where it is.
+        i.set_param(0, -9.0).unwrap();
+        assert_eq!((values.get(0), i.params()[0].value), (4.0, -9.0));
+        i.load_state(&state).unwrap();
+        assert_eq!((values.get(0), i.params()[0].value), (4.0, -6.0));
+        i.modulate(0, None).unwrap();
+        assert_eq!((values.get(0), i.params()[0].value), (-6.0, -6.0));
+        assert!(i.modulate(9, Some(1.0)).is_err(), "no such parameter");
+        assert!(i.modulate(1, None).is_ok(), "it was not moved");
     }
 
     #[test]
