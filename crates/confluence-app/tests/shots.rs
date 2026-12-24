@@ -620,11 +620,35 @@ fn the_shell_in_pictures() {
         let name = format!("picker-{tag}");
         if wanted(&name) {
             let mut h = open(finish, 1200.0, 800.0, Screen::Devices, false);
-            h.get_by_label("NET OUT 2 \u{b7} click to choose a device").click();
+            let bay = "WIN OUT 3 \u{b7} click to choose a device";
+            h.get_by_label(bay).scroll_to_me();
+            settle(&mut h);
+            h.get_by_label(bay).click();
             for _ in 0..4 {
                 h.step();
             }
             shot(&mut h, &name);
+        }
+        // What the pointer does: a unit's menu, and each kind of thing hovered.
+        let name = format!("touch-menu-{tag}");
+        if wanted(&name) {
+            let mut h = open(finish, 1200.0, 800.0, Screen::Devices, false);
+            h.get_by_label("Menu of VASIO A").click();
+            for _ in 0..4 {
+                h.step();
+            }
+            h.get_by_label("Rename channels\u{2026}").hover();
+            settle(&mut h);
+            shot(&mut h, &name);
+        }
+        for (what, label) in [("unit", "Channels of VASIO A"), ("tab", "Flow"), ("scene", "Scene Verse")] {
+            let name = format!("touch-{what}-{tag}");
+            if wanted(&name) && finish == Finish::Graphite {
+                let mut h = open(finish, 1200.0, 800.0, Screen::Devices, false);
+                h.get_by_label(label).hover();
+                settle(&mut h);
+                shot(&mut h, &name);
+            }
         }
         let name = format!("palette-{tag}");
         if wanted(&name) {

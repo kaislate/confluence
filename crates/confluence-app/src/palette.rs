@@ -7,9 +7,8 @@ use eframe::egui::{self, Align2, Color32, Id, Key, Pos2, Rect, Sense, Vec2, Widg
 use crate::app::Screen;
 use crate::commands::Edit;
 use crate::gear::icons::{self, Icon};
-use crate::gear::lit::{self, Batch, Material};
-use crate::gear::paint;
 use crate::gear::skins::{GearSkin, OLED_CYAN};
+use crate::gear::{desk, lit, motion, paint};
 use crate::matrix::Selection;
 use crate::names;
 use crate::theme::clamp_gain;
@@ -361,6 +360,8 @@ fn icon_of(act: &Act) -> Icon {
         Act::Routes { .. } => Icon::Flow,
         Act::AddEffect { .. } => Icon::Chip,
         Act::Select(_) => Icon::Devices,
+        Act::Send(Edit::Undo) => Icon::Undo,
+        Act::Send(Edit::Redo) => Icon::Swap,
         Act::Send(_) => Icon::Play,
     }
 }
@@ -403,7 +404,8 @@ pub fn show(
         let h = 74.0 + rows.max(1) as f32 * ROW_H + 12.0;
         let (r, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
         paint::floating(ui.painter(), r, skin, 14);
-        lit::light(ctx, Pos2::new(r.center().x, r.top() + 36.0), 60.0, OLED_CYAN, 0.35, w * 0.6);
+        // The search glass lights the plate under it.
+        lit::light(ctx, Pos2::new(r.left() + 40.0, r.top() + 70.0), 60.0, OLED_CYAN, 0.45, w * 0.7);
         let well = Rect::from_min_size(r.min + Vec2::splat(14.0), Vec2::new(w - 28.0, 44.0));
         paint::oled_well(ui.painter(), well, skin);
         let glass = Rect::from_center_size(Pos2::new(well.left() + 21.0, well.center().y), Vec2::splat(17.0));
@@ -454,24 +456,10 @@ pub fn show(
             let resp = ui.interact(row, Id::new(("palette-row", k)), Sense::click());
             resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &it.title));
             let on = k == p.at;
-            if on {
-                let bar = Rect::from_min_size(row.min + Vec2::new(5.0, 8.0), Vec2::new(3.0, row.height() - 16.0));
-                if lit::on(ctx) {
-                    let mut b = Batch::new();
-                    let face = paint::mix(skin.p1, skin.accent, 0.20);
-                    b.shadow(row, 8.0, 5.0, Vec2::new(1.0, 3.0), 0.6);
-                    b.slab(row, 8.0, 3.0, 2.5, Material::coat(face));
-                    b.glow(bar, 1.5, 12.0, skin.accent, 0.6);
-                    b.lamp(bar, 1.5, 1.0, 1.0, Material::plastic(skin.accent), skin.accent, 0.9, 1.0);
-                    b.paint(ui.painter());
-                    lit::light(ctx, bar.center(), 18.0, skin.accent, 0.5, 130.0);
-                } else {
-                    ui.painter().rect_filled(row, 7.0, paint::alpha(skin.accent, 0.22));
-                    ui.painter().rect_filled(bar, 2.0, skin.accent);
-                }
-            } else if resp.hovered() {
-                ui.painter().rect_filled(row, 7.0, paint::alpha(skin.ink, 0.07));
-            }
+            let t = motion::touch(&resp);
+            let chosen = motion::spring(ctx, resp.id.with("chosen"), if on { 1.0 } else { 0.0 }, motion::SETTLE);
+            desk::glow_row(ui.painter(), row, skin, 0.7 * t.hover, chosen.clamp(0.0, 1.0));
+            let row = row.translate(Vec2::new(4.0 * t.hover.max(chosen), t.press));
             let note = ui.painter().text(
                 row.right_center() - Vec2::new(12.0, 0.0),
                 Align2::RIGHT_CENTER,

@@ -7,7 +7,7 @@ use eframe::egui::{self, Align, Align2, Color32, Id, Pos2, Rect, Sense, Vec2, Wi
 use crate::commands::Edit;
 use crate::gear::icons::{self, Icon};
 use crate::gear::lit::{self, Batch, Material};
-use crate::gear::motion::Motion;
+use crate::gear::motion::{self, Motion};
 use crate::gear::oled_meter::{self, Chan, Geom, Group, MeterLook, MeterStyle};
 use crate::gear::paint;
 use crate::gear::skins::{Finish, GearSkin};
@@ -91,7 +91,7 @@ pub fn screen(
     finish: &mut Finish,
     reduce: &mut bool,
     prefs: &mut ViewPrefs,
-    _motion: &mut Motion,
+    motion: &mut Motion,
     tail: TailState,
     engine: Option<&EngineView>,
     master: &str,
@@ -116,6 +116,8 @@ pub fn screen(
         resp.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, i == current, format!("{name} section")));
         let p = ui.painter();
         let on = i == current;
+        let hover = if on { 0.0 } else { motion::touch(&resp).hover };
+        let r = r.translate(Vec2::new(2.0 * hover, 0.0));
         if lit::on(ui.ctx()) {
             let mut b = Batch::new();
             if on {
@@ -125,8 +127,11 @@ pub fn screen(
                 b.glow(bar, 1.5, 12.0, skin.accent, 0.6);
                 b.lamp(bar, 1.5, 1.0, 1.0, Material::plastic(skin.accent), skin.accent, 0.9, 1.0);
                 lit::light(ui.ctx(), bar.center(), 18.0, skin.accent, 0.5, 120.0);
-            } else if resp.hovered() {
+            } else if hover > 0.01 {
+                b.fade(hover);
+                b.glow(r, 8.0, 9.0, skin.accent, 0.28);
                 b.key(r, 8.0, 3.0, 1.6, Material::coat(paint::mix(skin.p2, skin.p3, 0.5)), 0.1);
+                lit::light(ui.ctx(), r.left_center(), 16.0, skin.accent, 0.35 * hover, 120.0);
             }
             b.paint(p);
         } else if on || resp.hovered() {
@@ -151,7 +156,8 @@ pub fn screen(
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(content));
     egui::ScrollArea::vertical().id_salt("settings-scroll").auto_shrink([false, false]).show(&mut child, |ui| {
         let width = (ui.available_width() - 20.0).min(1240.0);
-        ui.add_space(18.0);
+        // The panes glide up into place one after the other.
+        ui.add_space(18.0 + 40.0 * (1.0 - motion.arrival(0)));
         let section = |ui: &mut egui::Ui, index: usize, r: Rect| {
             if scroll_to && index == current {
                 ui.scroll_to_rect(r, Some(Align::TOP));
@@ -164,10 +170,12 @@ pub fn screen(
         let size = Vec2::new(w, 130.0);
         let rows = Finish::all().len().div_ceil(per_row) as f32;
         let h = 52.0 + rows * (size.y + TILE_GAP);
+        ui.set_opacity(motion.arrival(0));
         let r = pane(ui, width, h, "FINISH", "The look of the whole app.", skin);
         section(ui, 0, r);
         finish_tiles(ui, r, per_row, size, finish, skin);
         // Lighting: the same knob in each.
+        ui.set_opacity(motion.arrival(2));
         let r = pane(ui, width, 196.0, "LIGHTING", "How surfaces are drawn.", skin);
         lighting_tiles(ui, r, &mut prefs.lighting, skin);
         // Meters: the styles, peak line and clip.
@@ -175,10 +183,12 @@ pub fn screen(
         let size = Vec2::new(w, 160.0);
         let rows = MeterStyle::all().len().div_ceil(per_row) as f32;
         let h = 52.0 + rows * (size.y + TILE_GAP) + 36.0;
+        ui.set_opacity(motion.arrival(4));
         let r = pane(ui, width, h, "METERS", "Click a style. The peak line and clip show on the meters.", skin);
         section(ui, 1, r);
         meter_tiles(ui, r, per_row, size, &mut prefs.meter, skin);
         // Names and Motion: side by side on wide screens.
+        ui.set_opacity(motion.arrival(6));
         let half = if two { (width - 16.0) / 2.0 } else { width };
         let (names, motion_r) = if two {
             let (row, _) = ui.allocate_exact_size(Vec2::new(width, NAMES_H), Sense::hover());
@@ -198,6 +208,7 @@ pub fn screen(
         names_pane(ui, names, prefs, skin);
         motion_pane(ui, motion_r, reduce, skin);
         // Devices: which sections the Devices screen shows.
+        ui.set_opacity(1.0);
         let bays = crate::bays::Bay::all();
         let per_row = if two { 3 } else { 2 };
         let rows = bays.len().div_ceil(per_row);
@@ -318,9 +329,9 @@ fn tile(ui: &mut egui::Ui, r: Rect, id: Id, label: &str, selected: bool, skin: &
     if lit::on(ui.ctx()) {
         let mut b = Batch::new();
         // Its light is round the tile, never over it: it goes under.
-        if selected || resp.hovered() {
-            b.glow(r, 12.0, 14.0, skin.accent, if selected { 0.55 } else { 0.18 });
-        }
+        let hover = motion::touch(&resp).hover;
+        b.glow(r, 12.0, 14.0 + 6.0 * hover, skin.accent, if selected { 0.55 } else { 0.42 * hover });
+        lit::light(ui.ctx(), r.center_bottom(), 30.0, skin.accent, 0.45 * hover, r.width());
         b.recess(r, 12.0, 3.5, Material::coat(paint::mix(skin.ground, skin.bed, 0.6)));
         b.paint(p);
         if selected {

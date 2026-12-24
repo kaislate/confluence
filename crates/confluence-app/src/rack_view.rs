@@ -17,10 +17,10 @@ use crate::devices_screen::{
 };
 use crate::gear::icons::Icon;
 use crate::gear::lit::{self, Batch, Material};
-use crate::gear::motion::{Motion, PHOSPHOR_TAU, POP, SETTLE};
+use crate::gear::motion::{Curve, Motion, PHOSPHOR_TAU, POP, SETTLE};
 use crate::gear::oled_meter::{self, Geom, MeterStyle};
-use crate::gear::paint;
 use crate::gear::skins::{self, GearSkin};
+use crate::gear::{desk, paint};
 use crate::picture;
 use crate::prefs::ViewPrefs;
 use crate::rack::{self, SectionSize};
@@ -125,15 +125,21 @@ pub fn show_sections(
     prefs: &mut ViewPrefs,
     actions: &mut Vec<ScreenAction>,
 ) {
+    // A newly opened screen's plates and units come up one after the other.
+    let mut order = 0;
     for sec in &sections(positions, &prefs.layout) {
         if prefs.layout.hidden_sections.contains(sec.bay.title()) {
             continue;
         }
         let size = size_of(prefs, sec.bay);
         let full_w = ui.available_width();
+        let come = motion.arrival(order);
+        order += 2;
+        ui.set_opacity(come);
+        let rise = Vec2::new(0.0, 34.0 * (1.0 - come));
         let Some((unit_h, bay_h)) = size.heights() else {
             let (band, _) = ui.allocate_exact_size(Vec2::new(full_w, HEAD_H + SECTION_GAP), Sense::hover());
-            let plate = Rect::from_min_size(Pos2::new(left, band.top()), Vec2::new(width, HEAD_H));
+            let plate = Rect::from_min_size(Pos2::new(left, band.top()) + rise, Vec2::new(width, HEAD_H));
             paint::panel_lifted(&ui.painter_at(plate.expand(40.0)), plate, base, None, 0.0, 10);
             header(ui, plate, sec, size, base, motion, prefs);
             continue;
@@ -155,7 +161,7 @@ pub fn show_sections(
 
         let plate_h = HEAD_H + plan.height + PAD + 3.0;
         let (band, _) = ui.allocate_exact_size(Vec2::new(full_w, plate_h + SECTION_GAP), Sense::hover());
-        let plate = Rect::from_min_size(Pos2::new(left, band.top()), Vec2::new(width, plate_h));
+        let plate = Rect::from_min_size(Pos2::new(left, band.top()) + rise, Vec2::new(width, plate_h));
         let bed = Rect::from_min_size(plate.min + Vec2::new(PAD, HEAD_H + 1.0), Vec2::new(bed_w, plan.height));
         let to_bed = |r: &Rect| r.translate(bed.min.to_vec2());
         // Room for the plate's light and shadow (clipped close, their corners show square).
@@ -174,7 +180,10 @@ pub fn show_sections(
         let pointer = ui.input(|i| i.pointer.latest_pos());
         let mut held = None;
         let placed: Vec<(&PositionState, Rect)> = units.iter().copied().zip(plan.units.iter().map(to_bed)).collect();
-        for &(p, slot) in &placed {
+        for (k, &(p, slot)) in placed.iter().enumerate() {
+            let come = motion.arrival(order - 1 + k);
+            ui.set_opacity(come);
+            let slot = slot.translate(Vec2::new(0.0, 46.0 * (1.0 - come)));
             if carried.as_ref().is_some_and(|d| d.pos == p.pos) {
                 held = Some((p, slot));
                 continue;
@@ -183,7 +192,12 @@ pub fn show_sections(
             let tid = Id::new(("tray-at", p.pos.to_string()));
             let rel = slot.min - bed.min;
             let x = motion.spring(tid.with("x"), rel.x, SETTLE);
-            let y = motion.spring(tid.with("y"), rel.y, SETTLE);
+            let y = if come < 1.0 {
+                motion.snap(tid.with("y"), rel.y, SETTLE);
+                rel.y
+            } else {
+                motion.spring(tid.with("y"), rel.y, SETTLE)
+            };
             let at = Rect::from_min_size(bed.min + Vec2::new(x, y), slot.size());
             let resp = unit(ui, at, p, size, v, base, palette, st, motion, prefs, actions);
             if resp.drag_started() {
@@ -198,6 +212,8 @@ pub fn show_sections(
                 st.tray_drag = Some(TrayDrag { pos: p.pos, group, grab: from - at.min, order });
             }
         }
+        ui.set_opacity(1.0);
+        order += placed.len().min(3);
         // The carried unit: lifted, shadowed, under the pointer, kept inside its section.
         if let (Some((p, slot)), Some(d)) = (held, carried) {
             let to = pointer.map_or(slot.min, |ptr| ptr - d.grab);
@@ -331,7 +347,9 @@ fn header(
         );
     }
     let total = sec.trays().count();
-    let count = format!("{} of {total} in use", used.len());
+    // The figure rolls to what it is now.
+    let n = motion.spring(resp.id.with("used"), used.len() as f32, SETTLE).round();
+    let count = format!("{n:.0} of {total} in use");
     let at = Pos2::new(mark.x - 16.0, y);
     let c = paint::etched_text(&p, at, Align2::RIGHT_CENTER, &count, base, base.ink, 11.0, false, 0.02, 0.66);
     let names = || {
@@ -355,15 +373,17 @@ fn header(
     if resp.clicked() {
         prefs.layout.section_sizes.insert(bay.title().to_string(), size.next());
     }
-    resp.context_menu(|ui| {
-        for s in [SectionSize::Full, SectionSize::Compact, SectionSize::Collapsed] {
-            let word = s.word();
-            let label = format!("{}{}", word[..1].to_uppercase(), &word[1..]);
-            if ui.radio(size == s, label).clicked() {
-                prefs.layout.section_sizes.insert(bay.title().to_string(), s);
-                ui.close();
+    egui::Popup::context_menu(&resp).frame(desk::menu_frame()).show(|ui| {
+        desk::unfold(ui, |ui| {
+            for s in [SectionSize::Full, SectionSize::Compact, SectionSize::Collapsed] {
+                let word = s.word();
+                let label = format!("{}{}", word[..1].to_uppercase(), &word[1..]);
+                if desk::item(ui, None, &label, size == s).clicked() {
+                    prefs.layout.section_sizes.insert(bay.title().to_string(), s);
+                    ui.close();
+                }
             }
-        }
+        })
     });
 }
 
@@ -549,9 +569,24 @@ fn unit(
     let online = !off && f.led != Some(skins::RED);
     let mut painter = ui.painter_at(r.expand(36.0));
     if off {
-        painter.set_opacity(0.8);
+        painter.multiply_opacity(0.8);
+    }
+    // Under the pointer it lifts, its edge lights in its colour and the light
+    // falls on its neighbours; switched on, a light runs over it.
+    let m = m.translate(Vec2::new(0.0, -2.0 * lift));
+    if lit::on(ui.ctx()) && lift > 0.01 {
+        let mut b = Batch::new();
+        b.glow(m, 9.0, 16.0, colour, if off { 0.15 } else { 0.45 } * lift);
+        b.paint(&painter);
+        lit::light(ui.ctx(), m.center_bottom(), 34.0, colour, 0.45 * lift, m.width() * 0.8);
     }
     paint::panel_lifted(&painter, m, &skin, (!off).then_some(colour), lift, 9);
+    let t = if online { motion.tween_from(id.with("woke"), 0.0, 1.0, Curve::Linear, 0.7) } else { 1.0 };
+    if t < 1.0 {
+        let at = Pos2::new(m.left() + m.width() * (1.3 * t - 0.15), m.center().y);
+        let k = (std::f32::consts::PI * t).sin();
+        lit::light(ui.ctx(), at, 34.0, paint::mix(colour, Color32::WHITE, 0.5), 1.5 * k, m.height() * 1.4);
+    }
 
     // Along the top: LED, tag, pills, keys.
     let row = if compact { m.center().y } else { m.top() + 15.0 };
@@ -752,9 +787,9 @@ fn unit(
     }
     // The unit's menu opens from its key, and from anywhere on it.
     let mut items = |ui: &mut egui::Ui| menu_items(ui, p, palette, colour, custom.clone(), off, now, st, actions, r);
-    egui::Popup::menu(&menu).show(&mut items);
+    egui::Popup::menu(&menu).frame(desk::menu_frame()).show(|ui| desk::unfold(ui, &mut items));
     for part in std::iter::once(&resp).chain(&parts) {
-        part.context_menu(&mut items);
+        egui::Popup::context_menu(part).frame(desk::menu_frame()).show(|ui| desk::unfold(ui, &mut items));
     }
     if resp.clicked() {
         if ui.input(|i| i.modifiers.command) && !virt {
@@ -859,11 +894,11 @@ fn menu_items(
     anchor: Rect,
 ) {
     let slot = p.slots.first().copied();
-    if slot.is_some() && ui.button("Rename\u{2026}").clicked() {
+    if slot.is_some() && desk::item(ui, Some(Icon::Tag), "Rename\u{2026}", false).clicked() {
         st.renaming = Some((p.pos, custom.clone().unwrap_or_default()));
         ui.close();
     }
-    if slot.is_some() && ui.button("Rename channels\u{2026}").clicked() {
+    if slot.is_some() && desk::item(ui, Some(Icon::Meter), "Rename channels\u{2026}", false).clicked() {
         st.channels_of = Some(p.pos);
         st.channel_drafts.clear();
         ui.close();
@@ -964,23 +999,25 @@ fn menu_items(
             }
         });
     }
-    if p.pos.group == PosGroup::Asio && !p.master && ui.button("Make master").clicked() {
+    if p.pos.group == PosGroup::Asio && !p.master && desk::item(ui, Some(Icon::Clock), "Make master", false).clicked() {
         actions.push(ScreenAction::Edit(Edit::SetMaster { pos: Some(p.pos) }));
         ui.close();
     }
-    if !off && ui.button("Clear clips").clicked() {
+    if !off && desk::item(ui, Some(Icon::Light), "Clear clips", false).clicked() {
         actions.push(ScreenAction::Edit(Edit::ClearClip));
         ui.close();
     }
     ui.separator();
     let virt = p.pos.group.is_virtual();
     if off {
-        if ui.button("Turn on").clicked() {
+        if desk::item(ui, Some(Icon::Power), "Turn on", false).clicked() {
             st.just_filled.insert(p.pos);
             actions.push(ScreenAction::Edit(switch_edit(p, true)));
             ui.close();
         }
-    } else if (!p.master || virt) && ui.button(if virt { "Turn off\u{2026}" } else { "Turn off" }).clicked() {
+    } else if (!p.master || virt)
+        && desk::item(ui, Some(Icon::Power), if virt { "Turn off\u{2026}" } else { "Turn off" }, false).clicked()
+    {
         if virt {
             st.confirm = Some(Confirm { pos: p.pos, clear: false, at: now });
         } else {
@@ -989,11 +1026,11 @@ fn menu_items(
         ui.close();
     }
     if !virt {
-        if ui.button("Swap device\u{2026}").clicked() {
+        if desk::item(ui, Some(Icon::Swap), "Swap device\u{2026}", false).clicked() {
             st.open_picker(p.pos, true, anchor);
             ui.close();
         }
-        if ui.button("Clear\u{2026}").clicked() {
+        if desk::item(ui, Some(Icon::Close), "Clear\u{2026}", false).clicked() {
             st.confirm = Some(Confirm { pos: p.pos, clear: true, at: now });
             ui.close();
         }

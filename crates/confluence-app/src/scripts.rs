@@ -5,6 +5,7 @@ use confluence_api::{ScriptStatus, State};
 use eframe::egui::{self, RichText, TextEdit, WidgetInfo, WidgetType};
 
 use crate::commands::Edit;
+use crate::gear::desk;
 
 /// What a new script starts from.
 pub const EXAMPLE: &str = r#"-- Runs for every MIDI message. m.kind is "cc", "note_on", "note_off" or
@@ -101,7 +102,7 @@ pub fn show(ui: &mut egui::Ui, state: &State, w: &mut ScriptsUi, editable: bool)
         let saved = w.opened.as_ref().and_then(|n| state.scripts.iter().find(|s| &s.name == n));
         ui.horizontal(|ui| {
             ui.label("Name");
-            ui.add(TextEdit::singleline(&mut w.name).desired_width(160.0));
+            ui.add(TextEdit::singleline(&mut w.name).margin(desk::FIELD).desired_width(160.0));
             let name = w.name.trim().to_string();
             let problem = save_problem(state, w.opened.as_deref(), &name, &w.source);
             let ok = problem.is_none();

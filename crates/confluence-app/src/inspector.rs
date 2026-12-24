@@ -155,6 +155,60 @@ fn colour_of(state: &State, look: &Look, slot: &SlotState) -> Color32 {
     }
 }
 
+/// The device that is inspected: its picture in its colour, how it is, and
+/// its loudest channel each way.
+pub fn slot_head(ui: &mut egui::Ui, view: &StoreView, look: &Look, id: u32, skin: &GearSkin, motion: &mut Motion) {
+    let Some(state) = &view.state else { return };
+    let Some(slot) = state.slots.iter().find(|s| s.id == id) else { return };
+    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 138.0), egui::Sense::hover());
+    if !ui.is_rect_visible(r) {
+        return;
+    }
+    let p = ui.painter();
+    let colour = colour_of(state, look, slot);
+    let pic = Rect::from_min_size(r.min + Vec2::new(0.0, 4.0), Vec2::new(r.width(), 88.0));
+    let power = if slot.online { 1.0 } else { 0.15 };
+    crate::picture::window(p, pic, 9.0, crate::picture::key_of_slot(&slot.device), colour, power);
+    let led = if slot.online { crate::gear::skins::GREEN } else { crate::gear::skins::AMBER };
+    let word = match (slot.role == ClockRole::Master, slot.online) {
+        (_, false) => "OFFLINE",
+        (true, _) => "MASTER CLOCK",
+        _ => "ONLINE",
+    };
+    let f = paint::font(ui.ctx(), "label-bold", 10.0);
+    let g = p.layout_no_wrap(word.into(), f, Color32::WHITE);
+    let tag = Rect::from_min_size(pic.min + Vec2::splat(7.0), Vec2::new(g.size().x + 27.0, 18.0));
+    p.rect_filled(tag, 9.0, Color32::from_black_alpha(190));
+    paint::led_glow(p, Pos2::new(tag.left() + 11.0, tag.center().y), skin, led, 0.9);
+    p.galley(Pos2::new(tag.left() + 20.0, tag.center().y - g.size().y / 2.0), g, Color32::WHITE);
+    // Its loudest channel each way, in a slot under the picture.
+    let ways = [(true, slot.first_input, slot.inputs), (false, slot.first_output, slot.outputs)];
+    let used = ways.iter().filter(|w| w.2 > 0).count().max(1) as f32;
+    let w = (r.width() - 12.0 * (used - 1.0)) / used;
+    let mut x = r.left();
+    for (is_input, first, n) in ways.into_iter().filter(|w| w.2 > 0) {
+        let all = (first..first + n).map(|ch| level(view, is_input, ch));
+        let (db, clip) = all.fold((SILENT_DB, false), |(a, c), (db, clip)| (a.max(db), c || clip));
+        let (now, hold) = motion.ppm(egui::Id::new(("inspector-device", is_input)), db);
+        let (now, hold) = (paint::meter_frac(now), paint::meter_frac(hold));
+        let text = format!("{} {n}", if is_input { "IN" } else { "OUT" });
+        let f = paint::font(ui.ctx(), "label-bold", 10.0);
+        let ink = skin.text(skin.ground_ink, 0.75);
+        p.text(Pos2::new(x + 1.0, pic.bottom() + 16.0), Align2::LEFT_CENTER, text, f, ink);
+        let well = Rect::from_min_size(Pos2::new(x, pic.bottom() + 25.0), Vec2::new(w, 14.0));
+        paint::oled_well(p, well, skin);
+        let run = well.shrink2(Vec2::new(5.0, 4.0));
+        let mut m = egui::epaint::Mesh::default();
+        oled_meter::led_run(&mut m, run, (run.width() / 5.0) as usize, now, hold, clip, false);
+        p.add(egui::Shape::mesh(m));
+        if now > 0.02 {
+            let at = Pos2::new(run.left() + run.width() * now, run.center().y);
+            lit::light(ui.ctx(), at, 14.0, oled_meter::led_color(now), 0.45 * now, 90.0);
+        }
+        x += w + 12.0;
+    }
+}
+
 /// The two ends of a route as they are now: what each is, and its level.
 /// Nothing is drawn of an end that is not there.
 pub fn route_head(
@@ -596,7 +650,7 @@ fn rigs(ui: &mut egui::Ui, state: &State, actions: &mut Vec<Action>) {
     let id = egui::Id::new("new-rig-name");
     let mut name: String = ui.memory(|m| m.data.get_temp(id).unwrap_or_default());
     ui.horizontal(|ui| {
-        ui.add(TextEdit::singleline(&mut name).hint_text("Rig name").desired_width(120.0));
+        ui.add(TextEdit::singleline(&mut name).margin(desk::FIELD).hint_text("Rig name").desired_width(120.0));
         let trimmed = name.trim().to_string();
         let save = ui.add_enabled(!trimmed.is_empty(), desk::key("Save rig").small());
         if save.clicked() {
@@ -744,14 +798,10 @@ fn lens(ui: &mut egui::Ui, c: Color32, chosen: bool) -> egui::Response {
     let p = ui.painter();
     if lit::on(ui.ctx()) {
         let mut b = lit::Batch::new();
-        let k = if chosen {
-            1.0
-        } else if resp.hovered() {
-            0.5
-        } else {
-            0.14
-        };
-        paint::lit_led(&mut b, r.center(), 8.0, c, k);
+        let t = crate::gear::motion::touch(&resp);
+        let k = if chosen { 1.0 } else { 0.14 + 0.6 * t.hover };
+        paint::lit_led(&mut b, r.center(), 8.0 + 1.2 * t.hover - 0.8 * t.press, c, k);
+        lit::light(ui.ctx(), r.center(), 16.0, c, 0.5 * t.hover, 90.0);
         b.paint(p);
         if chosen {
             lit::light(ui.ctx(), r.center(), 16.0, c, 0.6, 80.0);

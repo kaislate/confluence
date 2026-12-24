@@ -14,11 +14,11 @@ use eframe::egui::{
 
 use crate::commands::Edit;
 use crate::file_dialog::{Ask, FileDialog};
-use crate::gear::desk;
 use crate::gear::icons::{self, Icon};
 use crate::gear::lit::{self, Batch, Material};
 use crate::gear::paint::{self, mix};
 use crate::gear::skins::{self, palette_color, GearSkin, DEVICE_PALETTE};
+use crate::gear::{desk, motion};
 
 /// The longest name an editor accepts, in characters.
 pub const NAME_LIMIT: usize = MAX_SOUND_NAME;
@@ -267,18 +267,19 @@ fn pad_key(ui: &mut egui::Ui, pad: &SoundPad, playing: bool, selected: bool, s: 
     }
     let p = ui.painter();
     let c = pad_color(pad);
-    let on = ui.ctx().animate_bool_with_time(resp.id.with("on"), playing, 0.12);
-    let down = if resp.is_pointer_button_down_on() { 1.0 } else { 0.0 };
-    let press = ui.ctx().animate_value_with_time(resp.id.with("press"), down, 0.07);
-    let r = r.shrink(4.0).translate(Vec2::new(0.0, 1.5 * press));
-    let k = 0.16 + 0.10 * f32::from(u8::from(resp.hovered())) + 0.75 * on;
+    let on = motion::spring(ui.ctx(), resp.id.with("on"), if playing { 1.0 } else { 0.0 }, motion::SETTLE);
+    let on = on.clamp(0.0, 1.0);
+    let motion::Touch { hover, press } = motion::touch(&resp);
+    let r = r.shrink(5.0).translate(Vec2::new(0.0, 2.5 * press - 2.0 * hover));
+    let k = 0.16 + 0.30 * hover + 0.75 * on;
     // Dark enough at rest for white lettering on any colour.
-    let face = mix(mix(c, Color32::BLACK, 0.55), c, 0.35 * on);
+    let face = mix(mix(c, Color32::BLACK, 0.55), c, 0.35 * on.max(0.6 * hover));
     if lit::on(ui.ctx()) {
         let mut b = Batch::new();
         b.recess(r.expand(3.0), 13.0, 3.5, Material::coat(skins::shift(s.ground, -0.45)));
-        b.glow(r, 10.0, 18.0, c, 0.12 + 0.6 * on);
-        b.shadow(r, 10.0, 7.0 * (1.0 - 0.7 * press), Vec2::new(2.0, 4.0), 0.8);
+        b.glow(r, 10.0, 18.0, c, 0.12 + 0.35 * hover + 0.6 * on);
+        let up = 1.0 + 0.6 * hover - 0.7 * press;
+        b.shadow(r, 10.0, 7.0 * up, Vec2::new(2.0, 4.0) * up, 0.8);
         b.lamp(
             r,
             10.0,
@@ -290,7 +291,7 @@ fn pad_key(ui: &mut egui::Ui, pad: &SoundPad, playing: bool, selected: bool, s: 
             1.0,
         );
         b.paint(p);
-        lit::light(ui.ctx(), r.center(), 30.0, c, 0.20 + 0.7 * on, 170.0);
+        lit::light(ui.ctx(), r.center(), 30.0, c, 0.20 + 0.35 * hover + 0.7 * on, 170.0);
     } else {
         p.rect_filled(r, 10.0, face);
     }
@@ -330,7 +331,7 @@ fn pads(
         if add.inner.clicked() {
             sb.dialog.open(Ask::Clips, ui.ctx());
         }
-        ui.add(TextEdit::singleline(&mut sb.filter).hint_text("Filter").desired_width(110.0));
+        ui.add(TextEdit::singleline(&mut sb.filter).margin(desk::FIELD).hint_text("Filter").desired_width(110.0));
         let cats = categories(&board.pads);
         if !cats.is_empty() {
             if ui.selectable_label(sb.category.is_none(), "All").clicked() {
@@ -507,7 +508,8 @@ fn editor(
             ui.end_row();
             ui.label("Shortcut");
             let mut sc = draft.shortcut.clone().unwrap_or_default();
-            if ui.add(TextEdit::singleline(&mut sc).desired_width(64.0).hint_text("key")).changed() {
+            if ui.add(TextEdit::singleline(&mut sc).margin(desk::FIELD).desired_width(64.0).hint_text("key")).changed()
+            {
                 draft.shortcut = (!sc.trim().is_empty()).then(|| sc.trim().to_string());
                 changed = true;
             }
@@ -530,13 +532,16 @@ fn editor(
             });
             ui.end_row();
             ui.label("Name");
-            changed |= ui.add(TextEdit::singleline(&mut draft.name).char_limit(NAME_LIMIT)).changed();
+            changed |=
+                ui.add(TextEdit::singleline(&mut draft.name).margin(desk::FIELD).char_limit(NAME_LIMIT)).changed();
             ui.end_row();
             ui.label("Category");
-            changed |= ui.add(TextEdit::singleline(&mut draft.category).char_limit(MAX_SOUND_CATEGORY)).changed();
+            changed |= ui
+                .add(TextEdit::singleline(&mut draft.category).margin(desk::FIELD).char_limit(MAX_SOUND_CATEGORY))
+                .changed();
             ui.end_row();
             ui.label("Emoji");
-            changed |= ui.add(TextEdit::singleline(&mut draft.emoji).desired_width(48.0)).changed();
+            changed |= ui.add(TextEdit::singleline(&mut draft.emoji).margin(desk::FIELD).desired_width(48.0)).changed();
             ui.end_row();
             ui.label("Image");
             ui.horizontal(|ui| {

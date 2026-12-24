@@ -38,10 +38,12 @@ pub enum Icon {
     Warning,
     Info,
     Play,
+    Close,
+    Undo,
 }
 
 impl Icon {
-    pub const ALL: [Icon; 33] = [
+    pub const ALL: [Icon; 35] = [
         Icon::Matrix,
         Icon::Rack,
         Icon::Devices,
@@ -75,6 +77,8 @@ impl Icon {
         Icon::Warning,
         Icon::Info,
         Icon::Play,
+        Icon::Close,
+        Icon::Undo,
     ];
 }
 
@@ -299,6 +303,14 @@ pub fn draw(p: &Painter, r: Rect, icon: Icon, ink: Color32) {
         Icon::Play => {
             let pts = [(0.24, 0.1), (0.88, 0.5), (0.24, 0.9)].map(|(x, y)| k.at(x, y));
             p.add(Shape::convex_polygon(pts.to_vec(), ink, Stroke::NONE));
+        }
+        Icon::Close => {
+            k.line(&[(0.18, 0.18), (0.82, 0.82)]);
+            k.line(&[(0.82, 0.18), (0.18, 0.82)]);
+        }
+        Icon::Undo => {
+            k.arc(0.52, 0.56, 0.34, -140.0, 120.0);
+            k.line(&[(0.22, 0.08), (0.24, 0.36), (0.52, 0.34)]);
         }
     }
 }

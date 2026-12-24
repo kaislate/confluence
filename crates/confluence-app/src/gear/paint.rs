@@ -509,16 +509,33 @@ pub fn oled_text(p: &Painter, pos: Pos2, text: &str, size: f32, color: Color32) 
     p.text(pos, Align2::LEFT_CENTER, text, f, color);
 }
 
+/// [`oled_text`] no wider than `room`: smaller where it has to be, and cut
+/// with an ellipsis where that is not enough.
+pub fn oled_fit(p: &Painter, pos: Pos2, text: &str, size: f32, color: Color32, room: f32) {
+    let width = |t: &str, size: f32| p.layout_no_wrap(t.to_string(), font(p.ctx(), "oled", size), color).size().x;
+    if width(text, size) <= room {
+        return oled_text(p, pos, text, size, color);
+    }
+    let at = (size * room / width(text, size)).floor().max((size * 0.7).round());
+    let mut text = text.to_string();
+    while width(&text, at) > room && text.chars().count() > 2 {
+        text.truncate(text.trim_end_matches('\u{2026}').char_indices().last().map_or(0, |(i, _)| i));
+        text.push('\u{2026}');
+    }
+    oled_text(p, pos, &text, at, color);
+}
+
 /// An OLED screen in a ringed well: line 1 at 24 px, line 2 at 16 px.
 pub fn oled(p: &Painter, r: Rect, s: &GearSkin, line1: &str, line2: &str, color: Color32) {
     oled_well(p, r, s);
     let p = p.with_clip_rect(r.shrink(2.0));
     let x = r.left() + 10.0;
+    let room = r.width() - 18.0;
     if line2.is_empty() {
-        oled_text(&p, Pos2::new(x, r.center().y), line1, OLED_L, color);
+        oled_fit(&p, Pos2::new(x, r.center().y), line1, OLED_L, color, room);
     } else {
-        oled_text(&p, Pos2::new(x, r.top() + 15.0), line1, OLED_L, color);
-        oled_text(&p, Pos2::new(x, r.bottom() - 11.0), line2, OLED_S, alpha(color, 0.82));
+        oled_fit(&p, Pos2::new(x, r.top() + 15.0), line1, OLED_L, color, room);
+        oled_fit(&p, Pos2::new(x, r.bottom() - 11.0), line2, OLED_S, alpha(color, 0.82), room);
     }
 }
 

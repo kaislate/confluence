@@ -166,7 +166,7 @@ pub fn summary(a: &Action) -> String {
 }
 
 fn number(ui: &mut egui::Ui, text: &mut String, hint: &str, width: f32) -> egui::Response {
-    ui.add(TextEdit::singleline(text).hint_text(hint).desired_width(width))
+    ui.add(TextEdit::singleline(text).margin(desk::FIELD).hint_text(hint).desired_width(width))
 }
 
 fn trigger_form(ui: &mut egui::Ui, w: &mut ActionsUi) {

@@ -14,7 +14,7 @@ use eframe::egui::{
 
 use super::icons::{self, Icon};
 use super::lit::{self, Batch, Material};
-use super::{paint, skins};
+use super::{motion, paint, skins};
 
 /// Size of section titles and scale figures.
 pub const SMALL: f32 = 10.5;
@@ -45,16 +45,18 @@ fn header(ui: &mut Ui, title: &str, sense: Sense, open: Option<bool>) -> Respons
     }
     let s = super::skin(ui.ctx());
     let p = ui.painter();
-    let hot = open.is_some() && (resp.hovered() || resp.has_focus());
+    let hot = if open.is_some() { motion::touch(&resp).hover } else { 0.0 };
     if lit::on(ui.ctx()) {
         let mut b = Batch::new();
-        let face = paint::mix(s.ground, s.p2, if hot { 0.75 } else { 0.45 });
-        b.slab(r, 7.0, 2.0, 1.6, Material { grain: 0.4, ..Material::coat(face) });
+        let face = paint::mix(s.ground, s.p2, 0.45 + 0.30 * hot);
+        b.glow(r, 7.0, 9.0, s.accent, 0.30 * hot);
+        b.slab(r, 7.0, 2.0, 1.6 + 1.2 * hot, Material { grain: 0.4, ..Material::coat(face) });
         b.paint(p);
+        lit::light(ui.ctx(), Pos2::new(r.right() - 13.0, r.center().y), 16.0, s.accent, 0.35 * hot, 150.0);
     } else {
-        p.rect_filled(r, 7.0, paint::alpha(s.ground_ink, if hot { 0.10 } else { 0.05 }));
+        p.rect_filled(r, 7.0, paint::alpha(s.ground_ink, 0.05 + 0.05 * hot));
     }
-    let ink = s.text(s.ground_ink, if hot { 1.0 } else { 0.78 });
+    let ink = s.text(s.ground_ink, 0.78 + 0.22 * hot);
     let mut x = r.left() + 9.0;
     if let Some(icon) = icon_of(title) {
         let at = Rect::from_center_size(Pos2::new(x + 6.0, r.center().y), Vec2::splat(13.0));
@@ -76,13 +78,12 @@ fn header(ui: &mut Ui, title: &str, sense: Sense, open: Option<bool>) -> Respons
     p.galley(Pos2::new(x, r.center().y - g.size().y / 2.0), g, ink);
     if let Some(open) = open {
         let c = Pos2::new(r.right() - 13.0, r.center().y);
+        // The chevron turns as the section opens.
+        let turn = motion::spring(ui.ctx(), resp.id.with("turn"), if open { 1.0 } else { 0.0 }, motion::POP);
+        let rot = egui::emath::Rot2::from_angle(turn * std::f32::consts::FRAC_PI_2);
         let k = 3.6;
-        let pts = if open {
-            [Vec2::new(-k, -k * 0.5), Vec2::new(0.0, k * 0.5), Vec2::new(k, -k * 0.5)]
-        } else {
-            [Vec2::new(-k * 0.5, -k), Vec2::new(k * 0.5, 0.0), Vec2::new(-k * 0.5, k)]
-        };
-        p.add(egui::Shape::line(pts.map(|d| c + d).to_vec(), Stroke::new(1.6, ink)));
+        let pts = [Vec2::new(-k * 0.5, -k), Vec2::new(k * 0.5, 0.0), Vec2::new(-k * 0.5, k)];
+        p.add(egui::Shape::line(pts.map(|d| c + rot * d).to_vec(), Stroke::new(1.6, ink)));
     }
     resp
 }
@@ -129,7 +130,14 @@ pub fn fold<R>(ui: &mut Ui, title: &str, open: bool, add: impl FnOnce(&mut Ui) -
     resp.widget_info(|| WidgetInfo::selected(WidgetType::CollapsingHeader, enabled, is, title));
     is.then(|| {
         ui.add_space(2.0);
-        add(ui)
+        // What is in it comes up as it opens.
+        let t = motion::opening(ui.ctx(), resp.id.with("body"), 0.26);
+        let id = ui.id().with(("fold", title));
+        ui.scope_builder(egui::UiBuilder::new().id_salt(id), |ui| {
+            ui.set_opacity(t);
+            add(ui)
+        })
+        .inner
     })
 }
 
@@ -193,9 +201,8 @@ impl Widget for Key {
             return resp;
         }
         let p = ui.painter();
-        let down = if resp.is_pointer_button_down_on() { 1.0 } else { 0.0 };
-        let press = ui.ctx().animate_value_with_time(resp.id.with("press"), down, 0.08);
-        let r = r.translate(Vec2::new(0.0, press));
+        let motion::Touch { hover, press } = motion::touch(&resp);
+        let r = r.translate(Vec2::new(0.0, 1.3 * press - 0.8 * hover));
         let glow = self.lit.filter(|_| enabled);
         if lit::on(ui.ctx()) {
             let mut b = Batch::new();
@@ -204,15 +211,18 @@ impl Widget for Key {
             if let Some(c) = glow {
                 lit::light(ui.ctx(), r.center(), 22.0, c, 0.5, r.width().max(70.0) * 1.3);
             }
+            // Under the pointer it spills light on what is round it.
+            let c = glow.unwrap_or(s.accent);
+            lit::light(ui.ctx(), r.center_bottom(), 16.0, c, 0.30 * hover, r.width().max(60.0) * 1.2);
         } else {
-            let k = if resp.hovered() { 0.18 } else { 0.10 };
+            let k = 0.10 + 0.08 * hover;
             p.rect_filled(r, 8.0, glow.unwrap_or(paint::alpha(s.ink, k)));
             p.rect_stroke(r, 8.0, Stroke::new(1.0, paint::alpha(s.ink, 0.25)), egui::StrokeKind::Inside);
         }
         let ink = match glow {
             Some(c) => skins::ink_on(c),
             None if !enabled => paint::alpha(s.ink, 0.40),
-            None => s.text(s.ink, if resp.hovered() { 1.0 } else { 0.86 }),
+            None => s.text(s.ink, 0.86 + 0.14 * hover),
         };
         if resp.has_focus() {
             let ring = Stroke::new(1.5, paint::alpha(s.accent, 0.9));
@@ -238,10 +248,13 @@ pub fn latch(ui: &mut Ui, label: &str, on: bool, tone: Option<Color32>) -> Respo
     resp
 }
 
+/// Round the text in a field.
+pub const FIELD: egui::Margin = egui::Margin::symmetric(10, 4);
+
 /// A one-line text field in the desk's metrics (the pill's height and radius,
 /// the app's type). `hint` shows while it is empty.
 pub fn field(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> Response {
-    ui.add(egui::TextEdit::singleline(text).hint_text(hint).margin(egui::Margin::symmetric(10, 4)).desired_width(width))
+    ui.add(egui::TextEdit::singleline(text).hint_text(hint).margin(FIELD).desired_width(width))
 }
 
 /// The fader's height, and half its cap's width.
@@ -307,8 +320,8 @@ fn fader_face(ui: &Ui, resp: &Response, x0: f32, x1: f32, pos: f32, marks: &[(f3
     let x = x0 + (x1 - x0) * pos.clamp(0.0, 1.0);
     let slot = Rect::from_min_max(Pos2::new(x0 - 5.0, y - 4.0), Pos2::new(x1 + 5.0, y + 4.0));
     let run = Rect::from_min_max(Pos2::new(x0 - 3.0, y - 2.0), Pos2::new(x.max(x0 - 1.0), y + 2.0));
-    let hot = resp.hovered() || resp.dragged() || resp.has_focus();
-    let cap = Rect::from_center_size(Pos2::new(x, y), Vec2::new(CAP * 2.0, FADER_H - 5.0));
+    let hot = motion::touch(resp).hover;
+    let cap = Rect::from_center_size(Pos2::new(x, y), Vec2::new(CAP * 2.0, FADER_H - 5.0) * (1.0 + 0.05 * hot));
     let k = if ui.is_enabled() { 1.0 } else { 0.25 };
     // Ticks beside the slot, where the scale's figures stand.
     for (at, _) in marks {
@@ -330,8 +343,9 @@ fn fader_face(ui: &Ui, resp: &Response, x0: f32, x1: f32, pos: f32, marks: &[(f3
     b.glow(run, 2.0, 11.0, s.accent, 0.55 * k);
     let tube = Material::plastic(paint::mix(s.accent, Color32::BLACK, 0.2));
     b.lamp(run, 2.0, 1.4, 1.2, tube, s.accent, 0.8 * k, 1.0);
-    b.shadow(cap, 4.0, 11.0, Vec2::new(3.0, 7.0), 0.95);
-    let metal = if hot { Color32::from_rgb(0xdc, 0xde, 0xe4) } else { Color32::from_rgb(0xb8, 0xbb, 0xc4) };
+    b.shadow(cap, 4.0, 11.0 + 4.0 * hot, Vec2::new(3.0, 7.0 + 2.0 * hot), 0.95);
+    b.glow(cap, 4.0, 12.0, s.accent, 0.35 * hot * k);
+    let metal = paint::mix(Color32::from_rgb(0xb8, 0xbb, 0xc4), Color32::from_rgb(0xe4, 0xe6, 0xec), hot);
     b.key(cap, 4.0, 4.0, 9.0, Material { rough: 0.3, ..Material::brushed(metal) }, 0.55);
     b.paint(p);
     let mut b = Batch::new();
@@ -340,7 +354,7 @@ fn fader_face(ui: &Ui, resp: &Response, x0: f32, x1: f32, pos: f32, marks: &[(f3
     b.lamp(line, 1.2, 0.8, 0.8, Material::plastic(s.accent), s.accent, 1.0 * k, 1.0);
     b.glow(line, 1.2, 7.0, s.accent, 0.5 * k);
     b.paint(p);
-    lit::light(ui.ctx(), Pos2::new(x, y), 16.0, s.accent, 0.40 * k, 90.0);
+    lit::light(ui.ctx(), Pos2::new(x, y), 16.0, s.accent, (0.40 + 0.35 * hot) * k, 90.0 + 50.0 * hot);
 }
 
 /// How far in from a slider's ends its cap's centre stops (egui's own
@@ -353,21 +367,153 @@ pub fn cap_inset(slider_height: f32, v: &egui::Visuals) -> f32 {
     }
 }
 
-/// The plate under a floating window's contents: call it first in the window
-/// titled `title`. It has the window's size as of the last frame.
-pub fn window_plate(ui: &Ui, title: &str) {
-    if !lit::on(ui.ctx()) {
+/// The plate anything that floats stands on: a menu, a tool window.
+pub fn plate(p: &egui::Painter, r: Rect, radius: u8) {
+    paint::floating(&p.with_clip_rect(r.expand(70.0)), r, &super::skin(p.ctx()), radius);
+}
+
+/// A tool's window: a plate with its pictogram and name along the top, moved
+/// by any part that is not a control. `at` staggers the ones open together.
+#[allow(clippy::too_many_arguments)]
+pub fn window<R>(
+    ctx: &egui::Context,
+    title: &str,
+    icon: Icon,
+    open: &mut bool,
+    at: usize,
+    size: Vec2,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> Option<R> {
+    let id = Id::new(("tool-window", title));
+    let room = ctx.content_rect();
+    // Under the rail, and never taller than the window it floats in.
+    let from = room.min + Vec2::new(28.0 + 26.0 * at as f32, 72.0 + 26.0 * at as f32);
+    let most = Vec2::new(room.width() - 40.0, (room.height() - 150.0).max(160.0));
+    let last = ctx.memory(|m| m.area_rect(id));
+    let mut close = false;
+    let shown = egui::Window::new(title)
+        .id(id)
+        .title_bar(false)
+        .frame(egui::Frame::NONE.inner_margin(egui::Margin { left: 18, right: 18, top: 12, bottom: 18 }))
+        .default_pos(from)
+        .default_size(size.min(most))
+        .max_size(most)
+        .show(ctx, |ui| {
+            let s = super::skin(ui.ctx());
+            let t = motion::opening(ui.ctx(), id, 0.42);
+            if let Some(r) = last {
+                plate(ui.painter(), r, 14);
+                if t < 1.0 {
+                    // A light runs along its top as it opens.
+                    let k = (std::f32::consts::PI * t).sin();
+                    let at = Pos2::new(r.left() + r.width() * t, r.top() + 20.0);
+                    lit::light(ui.ctx(), at, 40.0, paint::mix(s.accent, Color32::WHITE, 0.5), 1.1 * k, 260.0);
+                }
+            }
+            let (head, name) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::hover());
+            name.widget_info(|| WidgetInfo::labeled(WidgetType::Window, true, title));
+            let p = ui.painter();
+            let y = head.center().y - 1.0;
+            let ink = if s.light() { s.text(s.ink, 0.9) } else { s.accent };
+            icons::draw(p, Rect::from_center_size(Pos2::new(head.left() + 9.0, y), Vec2::splat(17.0)), icon, ink);
+            let left = Pos2::new(head.left() + 27.0, y);
+            paint::etched_text(p, left, egui::Align2::LEFT_CENTER, title, &s, s.ink, 15.0, true, 0.03, 1.0);
+            let shut = Rect::from_center_size(Pos2::new(head.right() - 11.0, y), Vec2::splat(22.0));
+            close = paint::icon_key(ui, shut, Icon::Close, &format!("Close {title}"), &s, None).clicked();
+            ui.add_space(4.0);
+            add(ui)
+        });
+    if close {
+        *open = false;
+    }
+    shown.and_then(|r| r.inner)
+}
+
+/// The frame a menu made with [`unfold`] is given: its plate is drawn there.
+pub fn menu_frame() -> egui::Frame {
+    egui::Frame::NONE.inner_margin(8)
+}
+
+/// What is in a menu, on a plate that unfolds from its top as it opens. Call
+/// it first in a popup with [`menu_frame`].
+pub fn unfold<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let id = ui.id().with("unfold");
+    let t = motion::opening(ui.ctx(), id, 0.20);
+    let size = ui.ctx().data(|d| d.get_temp::<Vec2>(id));
+    let at = ui.max_rect().min;
+    if let Some(size) = size {
+        let whole = Rect::from_min_size(at, size).expand(8.0);
+        let r = Rect::from_min_size(whole.min, Vec2::new(whole.width(), whole.height() * (0.25 + 0.75 * t)));
+        plate(ui.painter(), r, 11);
+        ui.set_min_width(size.x);
+        if t < 1.0 {
+            let s = super::skin(ui.ctx());
+            let edge = Pos2::new(r.center().x, r.bottom());
+            lit::light(ui.ctx(), edge, 26.0, s.accent, 0.9 * (1.0 - t), r.width());
+            ui.set_clip_rect(ui.clip_rect().intersect(r));
+        }
+    }
+    ui.spacing_mut().item_spacing.y = 2.0;
+    let out = add(ui);
+    let now = ui.min_rect().size();
+    if size != Some(now) {
+        ui.ctx().data_mut(|d| d.insert_temp(id, now));
+        ui.ctx().request_repaint();
+    }
+    out
+}
+
+/// A row of a menu: under the pointer it lights and its words move over.
+/// `on` marks what is chosen now.
+pub fn item(ui: &mut Ui, icon: Option<Icon>, label: &str, on: bool) -> Response {
+    let s = super::skin(ui.ctx());
+    let g =
+        ui.painter().layout_no_wrap(label.to_string(), paint::font(ui.ctx(), "label-bold", 12.5), Color32::PLACEHOLDER);
+    let w = (g.size().x + 54.0).max(ui.min_rect().width()).max(140.0);
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 27.0), Sense::click());
+    let enabled = ui.is_enabled();
+    resp.widget_info(|| WidgetInfo::selected(WidgetType::Button, enabled, on, label));
+    if !ui.is_rect_visible(r) {
+        return resp;
+    }
+    let t = motion::touch(&resp);
+    let p = ui.painter();
+    glow_row(p, r, &s, t.hover, if on { 1.0 } else { 0.0 });
+    let r = r.translate(Vec2::new(3.0 * t.hover, t.press));
+    let ink = if enabled { s.text(s.ink, 0.80 + 0.20 * t.hover) } else { paint::alpha(s.ink, 0.35) };
+    if let Some(icon) = icon {
+        let tint = if on || (t.hover > 0.5 && !s.light()) { paint::mix(s.accent, ink, 0.2) } else { ink };
+        let at = Rect::from_center_size(Pos2::new(r.left() + 16.0, r.center().y), Vec2::splat(14.0));
+        icons::draw(p, at, icon, tint);
+    }
+    p.galley(Pos2::new(r.left() + 32.0, r.center().y - g.size().y / 2.0), g, ink);
+    resp
+}
+
+/// The body of a row in a list: raised and lit along its edge by `hover`, and
+/// with a lamp at its left by `on`.
+pub fn glow_row(p: &egui::Painter, r: Rect, s: &super::skins::GearSkin, hover: f32, on: f32) {
+    let k = hover.max(on).clamp(0.0, 1.0);
+    if k < 0.01 {
         return;
     }
-    let Some(r) = ui.ctx().memory(|m| m.area_rect(Id::new(title))) else { return };
-    let p = ui.painter().with_clip_rect(r.expand(60.0));
-    let s = super::skin(ui.ctx());
-    paint::floating(&p, r, &s, 12);
-    let mut b = Batch::new();
-    for c in [r.left_bottom() + Vec2::new(9.0, -9.0), r.right_bottom() + Vec2::new(-9.0, -9.0)] {
-        b.screw(c, 3.2, 0.6 + c.x * 0.01);
+    let bar = Rect::from_min_size(r.min + Vec2::new(4.0, 7.0), Vec2::new(3.0, r.height() - 14.0));
+    if !lit::on(p.ctx()) {
+        p.rect_filled(r, 7.0, paint::alpha(s.accent, 0.10 * hover + 0.12 * on));
+        p.rect_filled(bar, 1.5, paint::alpha(s.accent, k));
+        return;
     }
-    b.paint(&p);
+    let mut b = Batch::new();
+    b.fade(k);
+    b.shadow(r, 8.0, 6.0, Vec2::new(1.0, 3.0), 0.5);
+    let face = paint::mix(s.p1, s.accent, 0.10 + 0.08 * on);
+    b.slab(r, 8.0, 3.0, 1.0 + 2.0 * k, Material { rough: 0.3, ..Material::coat(face) });
+    b.fade(1.0);
+    b.glow(bar, 1.5, 12.0, s.accent, 0.6 * k);
+    b.fade(k);
+    b.lamp(bar, 1.5, 1.0, 1.0, Material::plastic(s.accent), s.accent, 0.9 * k, 1.0);
+    b.paint(p);
+    lit::light(p.ctx(), bar.center(), 18.0, s.accent, 0.5 * k, 130.0);
 }
 
 #[cfg(test)]
@@ -463,6 +609,54 @@ mod tests {
         h.run();
         assert!(h.query_by_label("a fader").is_none());
         assert!(h.query_by_label("the log").is_none());
+    }
+
+    #[test]
+    fn a_tool_window_has_its_name_and_a_key_that_closes_it() {
+        let mut h = Harness::builder().with_size([700.0, 500.0]).build_ui_state(
+            |ui, open: &mut bool| {
+                if *open {
+                    window(ui.ctx(), "Scripts", Icon::Tools, open, 0, Vec2::new(300.0, 200.0), |ui| {
+                        ui.label("inside");
+                    });
+                }
+            },
+            true,
+        );
+        h.run();
+        assert!(h.get_by_label("inside").rect().top() > 72.0, "under the rail");
+        h.get_by_label("Close Scripts").click();
+        h.run();
+        assert!(!*h.state());
+        assert!(h.query_by_label("inside").is_none());
+    }
+
+    #[test]
+    fn a_menu_unfolds_and_its_rows_take_clicks() {
+        let mut h = Harness::builder().with_size([400.0, 300.0]).build_ui_state(
+            |ui, picked: &mut Option<&'static str>| {
+                let key = ui.add(key("More"));
+                egui::Popup::menu(&key).frame(menu_frame()).show(|ui| {
+                    unfold(ui, |ui| {
+                        for name in ["Rename", "Clear"] {
+                            if item(ui, None, name, false).clicked() {
+                                *picked = Some(name);
+                            }
+                        }
+                    })
+                });
+            },
+            None,
+        );
+        h.run();
+        h.get_by_label("More").click();
+        h.run();
+        let (a, b) = (h.get_by_label("Rename").rect(), h.get_by_label("Clear").rect());
+        assert_eq!(a.width(), b.width(), "rows are as wide as the menu");
+        h.get_by_label("Clear").click();
+        h.run();
+        assert_eq!(*h.state(), Some("Clear"));
+        assert!(h.query_by_label("Rename").is_none(), "and it closes");
     }
 
     #[test]

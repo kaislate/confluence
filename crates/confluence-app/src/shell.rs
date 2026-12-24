@@ -12,9 +12,9 @@ use eframe::egui::{self, Align2, Color32, Id, Pos2, Rect, Sense, Vec2, WidgetInf
 use crate::app::Screen;
 use crate::gear::icons::{self, Icon};
 use crate::gear::lit::{self, Batch, Cable, Material};
-use crate::gear::motion::{Curve, Motion, ENTER, PHOSPHOR_TAU, SETTLE};
-use crate::gear::paint;
+use crate::gear::motion::{self, Curve, Motion, ENTER, PHOSPHOR_TAU, POP, SETTLE};
 use crate::gear::skins::{self, GearSkin, AMBER, GREEN, RED};
+use crate::gear::{desk, paint};
 use crate::notify::{Note, INFO_FOR};
 
 /// Heights of the rail and the scene rail.
@@ -226,14 +226,14 @@ pub fn window_buttons(ui: &mut egui::Ui, s: &GearSkin, maximized: bool) -> Optio
         let p = ui.painter();
         let hover = resp.hovered();
         let close = action == WindowAction::Close;
-        if hover && lit::on(ui.ctx()) {
+        let touch = motion::touch(&resp);
+        if touch.hover > 0.01 && lit::on(ui.ctx()) {
             let mut b = Batch::new();
-            let pressed = if resp.is_pointer_button_down_on() { 1.0 } else { 0.0 };
-            paint::lit_key(&mut b, r.shrink2(Vec2::new(3.0, 2.0)), 7.0, s, pressed, close.then_some(red));
+            b.fade(touch.hover);
+            paint::lit_key(&mut b, r.shrink2(Vec2::new(3.0, 2.0)), 7.0, s, touch.press, close.then_some(red));
             b.paint(p);
-            if close {
-                lit::light(ui.ctx(), r.center(), 20.0, red, 0.5, 90.0);
-            }
+            let c = if close { red } else { s.accent };
+            lit::light(ui.ctx(), r.center(), 20.0, c, if close { 0.6 } else { 0.3 } * touch.hover, 100.0);
         } else if hover {
             let fill = if close { red } else { paint::alpha(ink, 0.12) };
             p.rect_filled(r, egui::CornerRadius::same(7), fill);
@@ -463,13 +463,21 @@ fn instruments_width(f: &RailFit) -> f32 {
 pub fn tools_menu(ui: &mut egui::Ui, s: &GearSkin, tools: Vec<(&mut bool, &str)>, short: bool) {
     let any = tools.iter().any(|(open, _)| **open);
     let pill = rail_latch(ui, s, "Tools", Icon::Tools, any, short);
-    egui::Popup::menu(&pill).show(|ui| {
-        ui.set_min_width(150.0);
-        for (open, label) in tools {
-            if ui.selectable_label(*open, label).clicked() {
-                *open = !*open;
+    egui::Popup::menu(&pill).frame(desk::menu_frame()).show(|ui| {
+        desk::unfold(ui, |ui| {
+            for (open, label) in tools {
+                let icon = match label.trim_end_matches('\u{2026}') {
+                    "Soundboard" => Icon::Pads,
+                    "Actions" => Icon::Key,
+                    "Scripts" => Icon::Tag,
+                    "Scriptlets" => Icon::Chip,
+                    _ => Icon::Search,
+                };
+                if desk::item(ui, Some(icon), label, *open).clicked() {
+                    *open = !*open;
+                }
             }
-        }
+        })
     });
 }
 
@@ -488,18 +496,20 @@ pub fn rail_latch(ui: &mut egui::Ui, s: &GearSkin, label: &str, icon: Icon, on: 
     }
     let p = ui.painter();
     let k = ui.ctx().animate_bool_with_time(resp.id.with("latch"), on, 0.12);
-    let down = if resp.is_pointer_button_down_on() { 1.0 } else { 0.0 };
-    let press = ui.ctx().animate_value_with_time(resp.id.with("press"), down, 0.08).max(0.5 * k);
-    let r = r.translate(Vec2::new(0.0, press));
+    let touch = motion::touch(&resp);
+    let (hover, press) = (touch.hover, touch.press.max(0.5 * k));
+    let r = r.translate(Vec2::new(0.0, press - hover));
     let lamp = Rect::from_center_size(Pos2::new(r.center().x, r.bottom() - 4.5), Vec2::new(r.width() - 16.0, 2.4));
     if lit::on(ui.ctx()) {
         let mut b = Batch::new();
         paint::lit_key(&mut b, r, 7.0, s, press, None);
+        // The lamp warms as the pointer comes on it.
+        let k = k.max(0.45 * hover);
         b.glow(lamp, 1.2, 9.0, s.accent, 0.5 * k);
         let glass = Material::plastic(paint::mix(skins::shift(s.p3, -0.4), s.accent, 0.7 * k));
         b.lamp(lamp, 1.2, 0.8, 0.6, glass, s.accent, 0.9 * k, 1.0);
         b.paint(p);
-        lit::light(ui.ctx(), lamp.center(), 14.0, s.accent, 0.4 * k, 70.0);
+        lit::light(ui.ctx(), lamp.center(), 14.0, s.accent, 0.4 * k + 0.2 * hover, 90.0);
     } else {
         p.rect_filled(r, 7.0, paint::alpha(s.ink, if resp.hovered() { 0.14 } else { 0.08 }));
         p.rect_filled(lamp, 1.0, paint::alpha(s.accent, k));
@@ -512,6 +522,14 @@ pub fn rail_latch(ui: &mut egui::Ui, s: &GearSkin, label: &str, icon: Icon, on: 
         p.galley(Pos2::new(r.left() + 28.0, y - word.size().y / 2.0), word, ink);
     }
     resp
+}
+
+fn one(on: bool) -> f32 {
+    if on {
+        1.0
+    } else {
+        0.0
+    }
 }
 
 /// The screens' tabs: keys in one recessed housing, the current one lit from
@@ -552,10 +570,10 @@ pub fn segmented(
         if resp.clicked() {
             *screen = which;
         }
-        let press =
-            motion.spring(resp.id.with("press"), if resp.is_pointer_button_down_on() { 1.0 } else { 0.0 }, SETTLE);
-        let glow = motion.spring(resp.id.with("glow"), if on { 1.0 } else { 0.0 }, SETTLE).clamp(0.0, 1.0);
-        let k = k.translate(Vec2::new(0.0, press));
+        let press = motion.spring(resp.id.with("press"), one(resp.is_pointer_button_down_on()), POP);
+        let hover = motion.spring(resp.id.with("hover"), one(resp.hovered() || resp.has_focus()), SETTLE);
+        let glow = motion.spring(resp.id.with("glow"), one(on), SETTLE).clamp(0.0, 1.0);
+        let k = k.translate(Vec2::new(0.0, 1.5 * press - 1.2 * hover));
         if lit {
             b.shadow(k, 7.0, 5.0, Vec2::new(1.5, 3.0) * (1.0 - 0.7 * press), 0.7);
             let up = 3.0 * (1.0 - 0.7 * press);
@@ -565,8 +583,17 @@ pub fn segmented(
                 b.lamp(k, 7.0, 4.0, up, Material::plastic(face), s.accent, 0.30 * glow, 1.0);
                 lit::light(ui.ctx(), k.center(), 28.0, s.accent, 0.55 * glow, 150.0);
             } else {
-                let face = paint::mix(s.p1, s.p2, 0.5);
+                // Under the pointer it is lit from below, and lights its neighbours.
+                b.glow(k, 7.0, 10.0, s.accent, 0.40 * hover);
+                let face = paint::mix(paint::mix(s.p1, s.p2, 0.5), s.accent, 0.12 * hover);
                 b.key(k, 7.0, 4.0, up, Material { metal: 0.15, rough: 0.34, grain: 0.0, ..Material::coat(face) }, 0.12);
+                lit::light(ui.ctx(), k.center_bottom(), 18.0, s.accent, 0.45 * hover, 120.0);
+            }
+            // A light runs over the key that has just been chosen.
+            let t = if on { motion.tween_from(resp.id.with("glint"), 0.0, 1.0, Curve::Linear, 0.5) } else { 1.0 };
+            if t < 1.0 {
+                let at = Pos2::new(k.left() + k.width() * (1.4 * t - 0.2), k.center().y);
+                lit::light(ui.ctx(), at, 16.0, Color32::WHITE, 1.8 * (std::f32::consts::PI * t).sin(), 90.0);
             }
         } else {
             let face = paint::mix(paint::mix(s.p1, s.p2, 0.5), s.accent, glow);
@@ -693,6 +720,8 @@ pub fn engine_cluster(
     }
     // DSP: what it took lately, and now.
     let load = st.dsp_load.clamp(0.0, 1.0);
+    // The figure rolls to what it is now.
+    let rolled = motion.spring(Id::new("rail-dsp-roll"), (load * 100.0).round(), SETTLE);
     let label = format!("DSP {:.0}%", st.dsp_load * 100.0);
     let dr = Rect::from_min_size(Pos2::new(x, glass.top()), Vec2::new(DSP_W - 10.0, glass.height()));
     let dsp = ui.interact(dr, Id::new("rail-dsp-load"), Sense::hover());
@@ -721,7 +750,7 @@ pub fn engine_cluster(
         mesh.add_colored_rect(bar((area.height() * v).max(1.0)), c);
     }
     p.add(egui::Shape::mesh(mesh));
-    let said = format!("{:.0}%", st.dsp_load * 100.0);
+    let said = format!("{rolled:.0}%");
     paint::oled_text(&p, Pos2::new(area.right() + 5.0, glass.center().y), &said, 17.0, dsp_warn.unwrap_or(s.oled));
     x += DSP_W - 26.0;
     rule(x - 9.0);
