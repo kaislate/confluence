@@ -7,16 +7,17 @@ use std::sync::OnceLock;
 
 use clack_extensions::gui::{GuiApiType, GuiConfiguration, GuiSize, PluginGuiImpl, Window};
 use clack_plugin::prelude::*;
-use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::core::{w, HSTRING, PCWSTR};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, DrawTextW, EndPaint, DT_CENTER, DT_SINGLELINE, DT_VCENTER, PAINTSTRUCT,
+    BeginPaint, CreateSolidBrush, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect, SelectObject, SetBkMode,
+    SetTextColor, DT_CENTER, DT_SINGLELINE, DT_VCENTER, HDC, PAINTSTRUCT, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowLongPtrW, PostMessageW, RegisterClassW,
-    SetWindowLongPtrW, ShowWindow, GWLP_USERDATA, SW_HIDE, SW_SHOW, WINDOW_EX_STYLE, WM_LBUTTONDOWN, WM_PAINT,
-    WM_RBUTTONDOWN, WM_USER, WNDCLASSW, WS_CHILD, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowLongPtrW, MessageBoxW, PostMessageW,
+    RegisterClassW, SetWindowLongPtrW, ShowWindow, GWLP_USERDATA, MB_OK, SW_HIDE, SW_SHOW, WINDOW_EX_STYLE,
+    WM_LBUTTONDOWN, WM_PAINT, WM_RBUTTONDOWN, WM_USER, WNDCLASSW, WS_CHILD, WS_VISIBLE,
 };
 
 use crate::{GainMain, GainShared};
@@ -27,6 +28,9 @@ pub const EDITOR_SIZE: (u32, u32) = (320, 180);
 pub const EDITOR_CLICK_GAIN: f64 = -12.0;
 /// The text the editor shows (tests look for its window by it).
 pub const EDITOR_TEXT: &str = "Confluence Test Gain";
+
+/// What the plugin that waits for an answer asks.
+pub const QUESTION: &str = "Confluence Test Question";
 
 /// The editor window while it exists.
 #[derive(Default)]
@@ -49,6 +53,30 @@ fn class() -> PCWSTR {
         unsafe { RegisterClassW(&wc) };
     });
     name
+}
+
+/// A face that is not easily mistaken for another: teal to violet, and three
+/// round knobs of different colours.
+fn draw_face(dc: HDC, r: &RECT) {
+    let color = |r: i32, g: i32, b: i32| COLORREF((r | g << 8 | b << 16) as u32);
+    // SAFETY: drawing on the given device context with brushes of our own.
+    unsafe {
+        for y in (0..r.bottom).step_by(4) {
+            let brush = CreateSolidBrush(color(20 + y / 2, 120 - y / 3, 130 + y / 3));
+            FillRect(dc, &RECT { left: 0, top: y, right: r.right, bottom: y + 4 }, brush);
+            let _ = DeleteObject(brush.into());
+        }
+        for (i, knob) in [color(250, 190, 40), color(240, 80, 90), color(90, 230, 150)].into_iter().enumerate() {
+            let brush = CreateSolidBrush(knob);
+            let old = SelectObject(dc, brush.into());
+            let x = 40 + i as i32 * 90;
+            let _ = Ellipse(dc, x, 20, x + 56, 76);
+            SelectObject(dc, old);
+            let _ = DeleteObject(brush.into());
+        }
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, color(255, 255, 255));
+    }
 }
 
 unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -75,6 +103,7 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 let dc = BeginPaint(hwnd, &mut ps);
                 let mut rect = Default::default();
                 let _ = GetClientRect(hwnd, &mut rect);
+                draw_face(dc, &rect);
                 let mut text: Vec<u16> = EDITOR_TEXT.encode_utf16().collect();
                 DrawTextW(dc, &mut text, &mut rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                 let _ = EndPaint(hwnd, &ps);
@@ -124,6 +153,10 @@ impl PluginGuiImpl for GainMain<'_> {
     }
 
     fn set_parent(&self, window: Window) -> Result<(), PluginError> {
+        if self.shared.asks {
+            // SAFETY: a message box of its own, as a licence dialog is.
+            unsafe { MessageBoxW(None, w!("Is there a licence?"), &HSTRING::from(QUESTION), MB_OK) };
+        }
         let parent = window.as_win32_hwnd().ok_or(PluginError::Message("not a Win32 window"))?;
         // SAFETY: the host's window outlives this child (destroy comes first).
         let hwnd = unsafe {

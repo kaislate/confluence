@@ -175,3 +175,24 @@ fn an_editor_change_right_after_a_host_change_is_kept() {
     assert_eq!(link.take_edited(), vec![(PARAM_GAIN, -12.0)]);
     link.hide_editor();
 }
+
+#[test]
+fn an_editor_is_photographed_soon_after_it_opens_and_as_it_closes() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let t = PluginThread::start_with_photos(tx).unwrap();
+    let (mut link, _p) = load(&t, GAIN_ID);
+    link.show_editor("Confluence Test Gain — a photo").unwrap();
+    link.hide_editor();
+    assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "closed again before it had drawn itself");
+
+    let opened = Instant::now();
+    link.show_editor("Confluence Test Gain — a photo").unwrap();
+    let first = rx.recv_timeout(Duration::from_secs(10)).expect("a photo");
+    assert!(opened.elapsed() >= Duration::from_millis(1_400));
+    assert_eq!(first.id, GAIN_ID);
+    assert!(first.picture.width >= 320 && !first.picture.is_flat());
+    assert!(rx.recv_timeout(Duration::from_millis(500)).is_err(), "one is enough while it is open");
+    link.hide_editor();
+    let last = rx.recv_timeout(Duration::from_secs(5)).expect("a photo of it closing");
+    assert_eq!((last.picture.width, last.picture.height), (first.picture.width, first.picture.height));
+}

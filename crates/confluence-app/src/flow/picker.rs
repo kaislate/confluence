@@ -13,7 +13,7 @@ use super::art;
 use super::model::node_name;
 use super::patch::Jack;
 use super::pen::Pen;
-use crate::faces::picture::Portrait;
+use crate::faces::picture::{maker_color, Portrait};
 use crate::faces::plan::Category;
 use crate::faces::Carried;
 use crate::gear::lit::Batch;
@@ -75,6 +75,8 @@ struct Entry {
     about: String,
     art: String,
     colour: Color32,
+    /// Set for a plugin: it is shown by its photo.
+    who: Option<Portrait>,
 }
 
 /// The first free position for a device of this kind.
@@ -113,6 +115,7 @@ fn entries(
                 about: "Stereo, empty: add effects later".into(),
                 art: "bus".into(),
                 colour: skins::OLED_CYAN,
+                who: None,
             });
         }
         // What is on the bench can be connected or put in between.
@@ -130,6 +133,7 @@ fn entries(
                         about: if s.is_bus() { "Bus on the bench".into() } else { "On the bench".into() },
                         art: art::device_key(state, s).into(),
                         colour: skins::palette_color(palette, s.id),
+                        who: None,
                         name,
                     });
                 }
@@ -149,6 +153,7 @@ fn entries(
             about: e.description.into(),
             art: e.name.into(),
             colour: p.accent,
+            who: None,
         });
         add(c.title(), list.collect());
     }
@@ -156,8 +161,9 @@ fn entries(
         choice: Choice::Effect(Pick::Plugin { path: p.path.clone(), id: p.id.clone() }, p.name.clone()),
         name: p.name.clone(),
         about: p.vendor.clone(),
-        art: art::plugin_key(&p.path).into(),
-        colour: Color32::from_rgb(0x9a, 0xc4, 0xd8),
+        art: String::new(),
+        colour: maker_color(&p.vendor),
+        who: Some(Portrait::plugin(&p.path, &p.id, &p.name, &p.vendor)),
     });
     add("Plugins", plugins.collect());
     add("Buses", buses);
@@ -187,6 +193,7 @@ fn entries(
                 about: format!("Add as {}", pos.label()),
                 art: art.into(),
                 colour: skins::AMBER,
+                who: None,
             });
         }
         add("Devices", list);
@@ -314,7 +321,7 @@ pub fn show(
                         DragAndDrop::set_payload(ui.ctx(), pick.clone());
                         let who = match pick {
                             Pick::Builtin(n) => confluence_builtin::effect(n).map(Portrait::effect),
-                            Pick::Plugin { path, .. } => Some(Portrait::plugin(path, name, "")),
+                            Pick::Plugin { .. } => e.who.clone(),
                         };
                         if let Some(mut who) = who {
                             who.accent = e.colour;
@@ -348,7 +355,10 @@ fn row(pen: &Pen, r: Rect, e: &Entry, on: f32, gleam: f32) {
     b.pane(r, 7.0, tone, 0.9, e.colour, 0.10 + 1.1 * on, gleam);
     b.paint(pen.p);
     let pic = Rect::from_min_size(r.min + Vec2::new(5.0, 5.0), Vec2::new(64.0, 40.0));
-    art::show(pen, pic, &e.art, e.colour);
+    match &e.who {
+        Some(who) => art::plugin(pen, pic, who),
+        None => art::show(pen, pic, &e.art, e.colour),
+    }
     let room = r.width() - 92.0;
     pen.text(Pos2::new(pic.right() + 12.0, r.top() + 17.0), Align2::LEFT_CENTER, &e.name, 13.0, true, s.ink, room);
     let ink = s.text(s.ink, 0.72);

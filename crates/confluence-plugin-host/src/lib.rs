@@ -10,6 +10,7 @@
 
 mod editor;
 mod host;
+mod photo;
 mod processor;
 mod thread;
 mod vst3;
@@ -20,6 +21,7 @@ use std::path::Path;
 pub use confluence_api::{ParamState, PluginInfo};
 use confluence_core::buffer::PlanarBuffer;
 use confluence_core::processor::BusIo;
+pub use photo::{photograph, Photo, Picture};
 pub use thread::{PluginLink, PluginThread, Source};
 
 /// Whether `path` names a VST3 bundle or module (anything else is CLAP).

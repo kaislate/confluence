@@ -6,6 +6,7 @@ use eframe::egui::{Color32, Context, Pos2, Rect, Stroke, TextureHandle, Vec2};
 
 use super::model::position_of;
 use super::pen::{self, Pen};
+use crate::faces::picture::{self, Lean, Light, Portrait};
 use crate::gear::lit::{Batch, Material};
 use crate::gear::paint;
 
@@ -36,33 +37,35 @@ pub fn device_key(state: &State, slot: &SlotState) -> &'static str {
     }
 }
 
-/// The picture of an effect.
-pub fn effect_key(info: &PluginInfo) -> &str {
+/// An effect in `r`: a plugin by its photo, a built-in by its picture.
+pub fn effect(pen: &Pen, r: Rect, info: &PluginInfo, colour: Color32) {
     match crate::rack_screen::builtin_of(info) {
-        Some(e) => e.name,
-        None => plugin_key(&info.path),
+        Some(e) => show(pen, r, e.name, colour),
+        None => plugin(pen, r, &Portrait::plugin(&info.path, &info.id, &info.name, &info.vendor)),
     }
 }
 
-pub fn plugin_key(path: &str) -> &'static str {
-    let path = path.to_ascii_lowercase();
-    if path.ends_with(".vst3") {
-        "plugin-vst3"
-    } else if path.ends_with(".clap") {
-        "plugin-clap"
-    } else {
-        "plugin"
-    }
+/// A plugin's photo in `r`, or what stands for it, behind glass.
+pub fn plugin(pen: &Pen, r: Rect, who: &Portrait) {
+    let radius = frame(pen, r);
+    picture::paint(pen.p, r, radius, &Lean::flat(r), who, Light::FULL);
+    pen.glare(r);
 }
 
-/// `key`'s picture in `r`, behind glass.
-pub fn show(pen: &Pen, r: Rect, key: &str, colour: Color32) {
+/// The hollow a picture lies in; its corners' radius.
+fn frame(pen: &Pen, r: Rect) -> f32 {
     let radius = (5.0 * pen.z).max(1.0);
     if pen.lit() {
         let mut b = Batch::new();
         b.recess(r.expand(1.5 * pen.z), radius + 1.5 * pen.z, 3.0 * pen.z, Material::plastic(Color32::from_gray(8)));
         b.paint(pen.p);
     }
+    radius
+}
+
+/// `key`'s picture in `r`, behind glass.
+pub fn show(pen: &Pen, r: Rect, key: &str, colour: Color32) {
+    let radius = frame(pen, r);
     match picture(pen.p.ctx(), key, r.width() * pen.p.ctx().pixels_per_point() < 190.0) {
         Some(t) => pen::picture(pen.p, r, &t, radius, Color32::WHITE),
         None => drawn(pen, r, key, colour),

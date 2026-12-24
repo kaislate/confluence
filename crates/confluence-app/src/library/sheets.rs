@@ -1,7 +1,7 @@
 //! What slides over the wall: options, reading the user's projects, and the
 //! plugins that would not load.
 
-use confluence_api::{Command, FileScan, Keep, LibraryStatus, NewPlugins};
+use confluence_api::{Command, FileScan, Keep, LibraryStatus, LibraryWork, NewPlugins, PluginPhoto};
 use eframe::egui::{self, Align2, Id, Pos2, Rect, RichText, Sense, Ui, Vec2, WidgetInfo, WidgetType};
 
 use super::{ago, now_secs, Action, LibraryUi, Sheet};
@@ -22,6 +22,21 @@ pub struct Learn {
 
 fn send(c: Command) -> Action {
     Action::Send(Edit::Library(c))
+}
+
+/// How far some work is, on a small screen.
+fn progress(ui: &mut Ui, w: &LibraryWork, what: &str, s: &GearSkin) {
+    // The one in hand, counted as the readout counts it.
+    let at = (w.done + 1).min(w.total);
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::hover());
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, format!("{what} {at} of {}", w.total)));
+    let text = format!("{at} OF {}  {}", w.total, w.name.to_uppercase());
+    paint::oled_line(ui.painter(), r, s, &text, 16.0, AMBER);
+    let bar = Rect::from_min_size(
+        Pos2::new(r.left() + 6.0, r.bottom() - 5.0),
+        Vec2::new((r.width() - 12.0) * w.done as f32 / w.total.max(1) as f32, 2.0),
+    );
+    ui.painter().rect_filled(bar, 1.0, alpha(AMBER, 0.9));
 }
 
 impl LibraryUi {
@@ -51,6 +66,7 @@ impl LibraryUi {
         let (title, sub) = match sheet {
             Sheet::Options => ("Library options", "What is kept, and what becomes of new plugins."),
             Sheet::Learn => ("Learn from my projects", "Read here, on this computer, and never changed."),
+            Sheet::Photos => ("Photos of your plugins", "Each is known by its own face."),
             Sheet::Failed => ("Would not load", "Kept plugins that failed their scan."),
         };
         let p = ui.painter();
@@ -83,7 +99,8 @@ impl LibraryUi {
             ui.set_width(body.width() - 8.0);
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 9.0);
             match sheet {
-                Sheet::Options => self.options(ui, s, motion, out),
+                Sheet::Options => self.options(ui, status, s, motion, out),
+                Sheet::Photos => self.photos(ui, status, s, true, out),
                 Sheet::Learn => self.learn_sheet(ui, status, s, motion, out),
                 Sheet::Failed => self.failed_sheet(ui, s, motion, out),
             }
@@ -93,7 +110,75 @@ impl LibraryUi {
         }
     }
 
-    fn options(&mut self, ui: &mut Ui, s: &GearSkin, motion: &mut Motion, out: &mut Vec<Action>) {
+    /// Taking photos: what it means, how far it is, and with `all` who has none.
+    fn photos(&mut self, ui: &mut Ui, status: &LibraryStatus, s: &GearSkin, all: bool, out: &mut Vec<Action>) {
+        let Some(lib) = &self.lib else { return };
+        let font = paint::font(ui.ctx(), "label", 12.5);
+        let small = |t: String| RichText::new(t).font(font.clone()).color(s.text(s.ink, 0.75));
+        let one = |f: &dyn Fn(&&PluginPhoto) -> bool| {
+            lib.plugins.iter().filter(|p| p.keep == Keep::Kept).flat_map(|p| &p.photos).filter(f).count()
+        };
+        let (taken, of) = (one(&|p| p.stamp != 0), one(&|_| true));
+        ui.label(small(
+            "A plugin is photographed when you open its window. To photograph the others, each is opened briefly, out of sight, in a process of its own. One may ask for its licence: it is given up after 20 seconds."
+                .into(),
+        ));
+        ui.label(RichText::new(format!("{taken} of {of} kept plugins have a photo.")));
+        if let Some(w) = &status.photographing {
+            progress(ui, w, "Photographing", s);
+            if paint::pill_labeled(ui, "Stop", "Stop taking photos", s).clicked() {
+                out.push(send(Command::StopPhotos));
+            }
+        } else {
+            let left = super::photos_missing(lib);
+            ui.add_enabled_ui(left > 0, |ui| {
+                let text = if left > 0 { format!("Take photos of {left}") } else { "Take photos".into() };
+                if paint::pill_lit(ui, &text, "Take the photos that are missing", left > 0, s).clicked() {
+                    out.push(super::take_photos(Vec::new()));
+                }
+            });
+        }
+        let kept = lib.plugins.iter().filter(|p| super::can_photograph(p));
+        let missed: Vec<(&str, &str, &str)> = kept
+            .flat_map(|p| p.without_photo().map(move |f| (p, f)))
+            .filter_map(|(p, f)| Some((p.name.as_str(), f.missed.as_deref()?, p.path.as_str())))
+            .collect();
+        if !all || missed.is_empty() {
+            return;
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("{} could not be photographed", missed.len())));
+            if paint::pill_labeled(ui, "Try them again", "Try all that have no photo again", s).clicked() {
+                let mut paths: Vec<String> = missed.iter().map(|m| m.2.to_string()).collect();
+                paths.dedup();
+                out.push(super::take_photos(paths));
+            }
+        });
+        for (name, why, path) in missed {
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(name).font(paint::font(ui.ctx(), "label-bold", 14.0)));
+                if paint::pill_labeled(ui, "Try again", &format!("Photograph {name} again"), s).clicked() {
+                    out.push(super::take_photos(vec![path.to_string()]));
+                }
+            });
+            let mut why = why.to_string();
+            if let Some(first) = why.get_mut(..1) {
+                first.make_ascii_uppercase();
+            }
+            ui.label(small(format!("{}.", why.trim_end_matches('.'))));
+        }
+    }
+
+    fn options(
+        &mut self,
+        ui: &mut Ui,
+        status: &LibraryStatus,
+        s: &GearSkin,
+        motion: &mut Motion,
+        out: &mut Vec<Action>,
+    ) {
         let head = |ui: &mut Ui, text: &str| {
             ui.add_space(4.0);
             ui.label(RichText::new(text).font(paint::font(ui.ctx(), "label-bold", 13.0)));
@@ -136,6 +221,8 @@ impl LibraryUi {
                 self.sheet = None;
             }
         });
+        head(ui, "Photos");
+        self.photos(ui, status, s, false, out);
         head(ui, "My projects");
         note(ui, "See which plugins your own music uses, and keep those.".into());
         if paint::pill_labeled(ui, "Learn from my projects\u{2026}", "Learn from my projects", s).clicked() {
@@ -209,17 +296,7 @@ impl LibraryUi {
             }
         });
         if let Some(w) = &status.learning {
-            let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::hover());
-            resp.widget_info(|| {
-                WidgetInfo::labeled(WidgetType::Label, true, format!("Reading {} of {}", w.done, w.total))
-            });
-            let text = format!("{} OF {}  {}", w.done, w.total, w.name.to_uppercase());
-            paint::oled_line(ui.painter(), r, s, &text, 16.0, AMBER);
-            let bar = Rect::from_min_size(
-                Pos2::new(r.left() + 6.0, r.bottom() - 5.0),
-                Vec2::new((r.width() - 12.0) * w.done as f32 / w.total.max(1) as f32, 2.0),
-            );
-            ui.painter().rect_filled(bar, 1.0, alpha(AMBER, 0.9));
+            progress(ui, w, "Reading", s);
             if paint::pill_labeled(ui, "Stop", "Stop reading", s).clicked() {
                 out.push(send(Command::StopLearning));
             }

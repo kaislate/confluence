@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clack_extensions::audio_ports::{AudioPortInfoBuffer, PluginAudioPorts};
 use clack_extensions::latency::PluginLatency;
@@ -22,6 +22,7 @@ use confluence_core::processor::Processor;
 
 use crate::editor::{self, Editor, WinEvent};
 use crate::host::{host_info, GuiRequests, Host, Main, Shared};
+use crate::photo::{shoot, Photo};
 use crate::processor::ClapProcessor;
 use crate::vst3;
 use crate::wake::Wake;
@@ -43,6 +44,10 @@ const PARAM_RING: usize = 1024;
 const ECHO_WINDOW: Duration = Duration::from_millis(500);
 /// Values one plugin reports in flight to the engine.
 const REPORT_RING: usize = 1024;
+
+/// How long an editor is open before its photo is taken: by then it has drawn
+/// itself.
+const PHOTO_AFTER: Duration = Duration::from_millis(1_500);
 
 /// Where a plugin file comes from.
 #[derive(Clone)]
@@ -127,10 +132,20 @@ pub struct PluginThread {
 impl PluginThread {
     /// Starts the plugin thread.
     pub fn start() -> std::io::Result<PluginThread> {
+        PluginThread::spawn(None)
+    }
+
+    /// Starts the plugin thread, which sends `photos` a picture of each editor
+    /// the user opens: soon after it opened, and again as it closes.
+    pub fn start_with_photos(photos: mpsc::Sender<Photo>) -> std::io::Result<PluginThread> {
+        PluginThread::spawn(Some(photos))
+    }
+
+    fn spawn(photos: Option<mpsc::Sender<Photo>>) -> std::io::Result<PluginThread> {
         let (tx, rx) = mpsc::channel();
         let wake = Arc::new(Wake::new()?);
         let w = wake.clone();
-        std::thread::Builder::new().name("confluence-plugins".into()).spawn(move || run(rx, w))?;
+        std::thread::Builder::new().name("confluence-plugins".into()).spawn(move || run(rx, w, photos))?;
         Ok(PluginThread { tx, wake })
     }
 
@@ -469,13 +484,15 @@ impl Drop for PluginLink {
 
 /// What the plugin thread owns for one loaded plugin, whichever format it
 /// came from.
-trait Hosted {
+pub(crate) trait Hosted {
     fn text(&mut self, id: u32, value: f64) -> Option<String>;
     fn values(&mut self) -> Vec<(u32, f64)>;
     fn save_state(&mut self) -> Result<Vec<u8>, String>;
     fn load_state(&mut self, state: &[u8]) -> Result<(), String>;
     fn open_editor(&mut self, plugin: u64, title: &str) -> Result<(), String>;
     fn close_editor(&mut self);
+    /// The window its editor is in, if that is one of ours.
+    fn window(&self) -> Option<isize>;
     fn editor_resized(&mut self, width: u32, height: u32);
     /// Serves callbacks and window requests; called every pass.
     fn idle(&mut self);
@@ -490,6 +507,50 @@ struct Slot {
     linked: bool,
     /// Its processor is out on the audio side.
     processing: bool,
+    /// The plugin's file and id.
+    from: (String, String),
+    /// The editor window last seen, and when it is to be photographed.
+    seen: Option<(isize, Option<Instant>)>,
+}
+
+impl Slot {
+    fn new(hosted: Box<dyn Hosted>, info: &PluginInfo) -> Slot {
+        let from = (info.path.clone(), info.id.clone());
+        Slot { hosted, linked: true, processing: true, from, seen: None }
+    }
+
+    /// Photographs an editor that has been open for a moment.
+    fn photograph_when_due(&mut self, photos: &mpsc::Sender<Photo>) {
+        let window = self.hosted.window();
+        if window != self.seen.map(|s| s.0) {
+            self.seen = window.map(|w| (w, Some(Instant::now() + PHOTO_AFTER)));
+        }
+        if let Some((window, Some(due))) = self.seen {
+            // While it is minimized it waits.
+            if Instant::now() >= due && self.photograph(window, photos) {
+                self.seen = Some((window, None));
+            }
+        }
+    }
+
+    fn photograph(&self, window: isize, photos: &mpsc::Sender<Photo>) -> bool {
+        let Some(picture) = shoot(window) else { return false };
+        let (path, id) = self.from.clone();
+        let _ = photos.send(Photo { path, id, picture });
+        true
+    }
+
+    /// Closes the editor, with a last photo of it.
+    fn close_editor(&mut self, photos: Option<&mpsc::Sender<Photo>>) {
+        // One closed again at once has not drawn itself yet.
+        let drawn = |due: Option<Instant>| due.is_none_or(|d| Instant::now() + PHOTO_AFTER / 2 >= d);
+        if let (Some(photos), Some((window, due))) = (photos, self.seen.take()) {
+            if drawn(due) && self.hosted.window() == Some(window) {
+                self.photograph(window, photos);
+            }
+        }
+        self.hosted.close_editor();
+    }
 }
 
 /// The CLAP half of a slot.
@@ -537,6 +598,10 @@ impl Hosted for ClapSlot {
             editor::close(&mut self.instance, ed);
         }
         self.editor_open.store(false, Ordering::Release);
+    }
+
+    fn window(&self) -> Option<isize> {
+        self.editor.as_ref().and_then(Editor::window)
     }
 
     fn editor_resized(&mut self, width: u32, height: u32) {
@@ -609,6 +674,10 @@ impl Hosted for Vst3Slot {
         self.instance.close_editor();
     }
 
+    fn window(&self) -> Option<isize> {
+        self.instance.window()
+    }
+
     fn editor_resized(&mut self, width: u32, height: u32) {
         self.instance.resize_editor(width, height);
     }
@@ -626,7 +695,7 @@ impl Hosted for Vst3Slot {
     }
 }
 
-fn run(rx: mpsc::Receiver<Msg>, wake: Arc<Wake>) {
+fn run(rx: mpsc::Receiver<Msg>, wake: Arc<Wake>, photos: Option<mpsc::Sender<Photo>>) {
     #[cfg(windows)]
     let _com = Com::init();
     #[cfg(windows)]
@@ -634,12 +703,12 @@ fn run(rx: mpsc::Receiver<Msg>, wake: Arc<Wake>) {
     let mut plugins: HashMap<u64, Slot> = HashMap::new();
     let mut next = 1u64;
     loop {
-        wait(&rx, &wake);
+        wait(&wake);
         #[cfg(windows)]
         pump_messages();
         loop {
             match rx.try_recv() {
-                Ok(msg) => handle(msg, &mut plugins, &mut next),
+                Ok(msg) => handle(msg, &mut plugins, &mut next, photos.as_ref()),
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
                     // The engine is exiting. Editors close first. A processor
@@ -647,7 +716,7 @@ fn run(rx: mpsc::Receiver<Msg>, wake: Arc<Wake>) {
                     // instance now could crash it, so those instances are left
                     // for the process exit.
                     for (_, mut slot) in plugins.drain() {
-                        slot.hosted.close_editor();
+                        slot.close_editor(None);
                         if slot.processing {
                             std::mem::forget(slot.hosted);
                         }
@@ -660,7 +729,7 @@ fn run(rx: mpsc::Receiver<Msg>, wake: Arc<Wake>) {
             match ev {
                 WinEvent::Close(id) => {
                     if let Some(slot) = plugins.get_mut(&id) {
-                        slot.hosted.close_editor();
+                        slot.close_editor(photos.as_ref());
                     }
                 }
                 WinEvent::Resize(id, w, h) => {
@@ -672,13 +741,16 @@ fn run(rx: mpsc::Receiver<Msg>, wake: Arc<Wake>) {
         }
         for slot in plugins.values_mut() {
             slot.hosted.idle();
+            if let Some(photos) = &photos {
+                slot.photograph_when_due(photos);
+            }
         }
     }
 }
 
 /// Waits for a request, a window message, or the callback poll interval.
 #[cfg(windows)]
-fn wait(_rx: &mpsc::Receiver<Msg>, wake: &Wake) {
+pub(crate) fn wait(wake: &Wake) {
     use windows::Win32::UI::WindowsAndMessaging::{MsgWaitForMultipleObjectsEx, MWMO_INPUTAVAILABLE, QS_ALLINPUT};
     // SAFETY: one valid event handle; a timeout, not an infinite wait. With
     // MWMO_INPUTAVAILABLE, messages left in the queue by a bounded pump wake
@@ -689,7 +761,7 @@ fn wait(_rx: &mpsc::Receiver<Msg>, wake: &Wake) {
 }
 
 #[cfg(not(windows))]
-fn wait(_rx: &mpsc::Receiver<Msg>, _wake: &Wake) {
+pub(crate) fn wait(_wake: &Wake) {
     std::thread::sleep(Duration::from_millis(1));
 }
 
@@ -704,7 +776,7 @@ const PUMP_TIME: Duration = Duration::from_millis(10);
 /// Runs the window messages waiting for this thread (plugin editors), within
 /// a bound; the rest wait for the next pass.
 #[cfg(windows)]
-fn pump_messages() {
+pub(crate) fn pump_messages() {
     use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE};
     let started = std::time::Instant::now();
     let mut msg = MSG::default();
@@ -725,7 +797,7 @@ fn pump_messages() {
 
 /// Editor windows follow each monitor's scale.
 #[cfg(windows)]
-fn windows_setup() {
+pub(crate) fn windows_setup() {
     use windows::Win32::UI::HiDpi::{SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
     // SAFETY: affects only this thread.
     unsafe {
@@ -736,11 +808,11 @@ fn windows_setup() {
 /// COM for the plugin thread, where plugin instances are made: some plugins
 /// use it while initializing or for their editors. Balanced on drop.
 #[cfg(windows)]
-struct Com(bool);
+pub(crate) struct Com(bool);
 
 #[cfg(windows)]
 impl Com {
-    fn init() -> Com {
+    pub(crate) fn init() -> Com {
         use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
         // SAFETY: initialized once on this thread and uninitialized by the Drop.
         let result = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
@@ -761,11 +833,11 @@ impl Drop for Com {
 /// Removes a plugin's slot: its editor closes first.
 fn remove(plugins: &mut HashMap<u64, Slot>, plugin: u64) {
     if let Some(mut slot) = plugins.remove(&plugin) {
-        slot.hosted.close_editor();
+        slot.close_editor(None);
     }
 }
 
-fn handle(msg: Msg, plugins: &mut HashMap<u64, Slot>, next: &mut u64) {
+fn handle(msg: Msg, plugins: &mut HashMap<u64, Slot>, next: &mut u64, photos: Option<&mpsc::Sender<Photo>>) {
     match msg {
         Msg::Load { src, id, rate, block, channels, reply } => {
             let plugin = *next;
@@ -812,7 +884,7 @@ fn handle(msg: Msg, plugins: &mut HashMap<u64, Slot>, next: &mut u64) {
         }
         Msg::HideEditor { plugin, reply } => {
             if let Some(slot) = plugins.get_mut(&plugin) {
-                slot.hosted.close_editor();
+                slot.close_editor(photos);
             }
             let _ = reply.send(());
         }
@@ -820,7 +892,7 @@ fn handle(msg: Msg, plugins: &mut HashMap<u64, Slot>, next: &mut u64) {
             if let Some(slot) = plugins.get_mut(&plugin) {
                 slot.linked = false;
                 // Nothing can ask for the editor any more.
-                slot.hosted.close_editor();
+                slot.close_editor(photos);
                 if !slot.processing {
                     remove(plugins, plugin);
                 }
@@ -845,14 +917,8 @@ fn load(
     }
 }
 
-fn load_clap(
-    plugin: u64,
-    src: &Source,
-    id: &str,
-    rate: f64,
-    block: u32,
-    plugins: &mut HashMap<u64, Slot>,
-) -> Result<Loaded, String> {
+/// A CLAP plugin that was made and not started, and what describes it.
+fn open_clap(src: &Source, id: &str) -> Result<(ClapSlot, PluginInfo), String> {
     let entry = src.clap_entry()?;
     let factory = entry.get_plugin_factory().ok_or_else(|| format!("{} has no plugins", src.path()))?;
     let descriptor = factory
@@ -871,7 +937,7 @@ fn load_clap(
     let callback = Arc::new(AtomicBool::new(false));
     let gui = Arc::new(GuiRequests::default());
     let (flag, requests) = (callback.clone(), gui.clone());
-    let mut instance = PluginInstance::<Host>::new(
+    let instance = PluginInstance::<Host>::new(
         move |_| Shared { callback: flag, gui: requests },
         |_| Main,
         &entry,
@@ -879,15 +945,38 @@ fn load_clap(
         &host_info()?,
     )
     .map_err(|e| format!("{} could not start: {e}", info.name))?;
+    let editor_open = Arc::new(AtomicBool::new(false));
+    let name = info.name.clone();
+    Ok((ClapSlot { instance, callback, gui, editor: None, editor_open, name }, info))
+}
 
-    let (ins, outs) = ports(&mut instance);
+/// A plugin to open the editor of, and nothing else: one that takes no sound
+/// in, or does not run at this rate, has a face as well.
+pub(crate) fn make_for_photo(src: &Source, id: &str) -> Result<Box<dyn Hosted>, String> {
+    match src {
+        Source::File(path) if src.is_vst3() => Ok(Box::new(Vst3Slot { instance: vst3::Instance::open(1, path, id)? })),
+        _ => Ok(Box::new(open_clap(src, id)?.0)),
+    }
+}
+
+fn load_clap(
+    plugin: u64,
+    src: &Source,
+    id: &str,
+    rate: f64,
+    block: u32,
+    plugins: &mut HashMap<u64, Slot>,
+) -> Result<Loaded, String> {
+    let (mut slot, info) = open_clap(src, id)?;
+    let instance = &mut slot.instance;
+    let (ins, outs) = ports(instance);
     if ins.is_empty() {
         return Err("this plugin has no audio input".into());
     }
     if outs.is_empty() {
         return Err("this plugin has no audio output".into());
     }
-    let params = list_params(&mut instance);
+    let params = list_params(instance);
     let config = PluginAudioConfiguration { sample_rate: rate, min_frames_count: 1, max_frames_count: block };
     let stopped = instance.activate(|_, _| (), config).map_err(|e| format!("{} could not start: {e}", info.name))?;
     let latency = {
@@ -898,23 +987,9 @@ fn load_clap(
     let (params_tx, params_rx) = mailbox::channel(PARAM_RING);
     let (reported_tx, reported_rx) = mailbox::channel(REPORT_RING);
     let processor = ClapProcessor::new(plugin, stopped.into(), &ins, &outs, block as usize, params_rx, reported_tx);
-    let has_editor = editor::has_editor(&mut instance);
-    let editor_open = Arc::new(AtomicBool::new(false));
-    plugins.insert(
-        plugin,
-        Slot {
-            hosted: Box::new(ClapSlot {
-                instance,
-                callback,
-                gui,
-                editor: None,
-                editor_open: editor_open.clone(),
-                name: info.name.clone(),
-            }),
-            linked: true,
-            processing: true,
-        },
-    );
+    let has_editor = editor::has_editor(instance);
+    let editor_open = slot.editor_open.clone();
+    plugins.insert(plugin, Slot::new(Box::new(slot), &info));
     Ok(Loaded {
         plugin,
         info,
@@ -948,7 +1023,7 @@ fn load_vst3(
     let has_editor = instance.has_editor;
     let editor_open = instance.editor_open.clone();
     let params = instance.params.clone();
-    plugins.insert(plugin, Slot { hosted: Box::new(Vst3Slot { instance }), linked: true, processing: true });
+    plugins.insert(plugin, Slot::new(Box::new(Vst3Slot { instance }), &info));
     Ok(Loaded {
         plugin,
         info,

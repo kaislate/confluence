@@ -23,6 +23,7 @@ use crate::plugins::{describe_kinds, Described, NOT_STARTED, TOO_SLOW};
 
 pub mod census;
 mod pe;
+pub mod photos;
 pub mod projects;
 
 pub use census::{stamp, Stamp};
@@ -113,6 +114,7 @@ struct Inner {
     learning: Option<(LibraryWork, Arc<AtomicBool>)>,
     /// For the revision they were made at.
     listed: Option<(u64, Listed)>,
+    photos: photos::Photos,
 }
 
 type Listed = (Vec<PluginInfo>, Vec<(String, String)>);
@@ -127,6 +129,9 @@ struct Shared {
     stop: AtomicBool,
     /// Held while writing, so a later state is never overwritten by an older.
     writing: Mutex<()>,
+    /// Held while a photo takes its place.
+    developing: Mutex<()>,
+    photo_limit: Mutex<Duration>,
 }
 
 /// The library at work: looks at the plugin folders at start and every 30 s,
@@ -210,6 +215,8 @@ impl Scanner {
             wake: Condvar::new(),
             stop: AtomicBool::new(false),
             writing: Mutex::new(()),
+            developing: Mutex::new(()),
+            photo_limit: Mutex::new(photos::LIMIT),
         });
         let spawn = |name: &str, work: fn(&Shared)| {
             let s = shared.clone();
@@ -218,6 +225,7 @@ impl Scanner {
             }
         };
         spawn("confluence-plugin-census", Shared::keep_counting);
+        spawn("confluence-plugin-photos", Shared::keep_photographing);
         for _ in 0..workers() {
             spawn("confluence-plugin-scan", Shared::keep_scanning);
         }
@@ -276,6 +284,7 @@ impl Scanner {
             name: at.cloned().unwrap_or_default(),
         });
         out.learning = s.learning.as_ref().map(|(w, _)| w.clone());
+        out.photographing = s.photos.work();
         out
     }
 
@@ -288,6 +297,7 @@ impl Scanner {
             chosen: s.choices.chosen,
             new_plugins: s.choices.new_plugins,
             learned: s.choices.learned.clone(),
+            photos_dir: self.shared.photos_dir().map(|d| d.display().to_string()).unwrap_or_default(),
             ..Library::default()
         };
         for (key, e) in &s.files {
@@ -320,6 +330,7 @@ impl Scanner {
                 decided: choice.decided,
                 star: choice.star,
                 added: choice.added,
+                photos: photos::of_file(&s.photos, key, e),
                 scan: match scan.map(|s| &s.plugins) {
                     _ if choice.keep != Keep::Kept => FileScan::No,
                     None => FileScan::Waiting,
@@ -488,6 +499,9 @@ impl Scanner {
                     *w = LibraryWork { done, total, name: census::clip(name, 80) };
                 }
             });
+            // Held from before anyone sees the result until it is saved, so that
+            // a shutdown in between waits for it.
+            let writing = lock(&shared.writing);
             {
                 let mut s = lock(&shared.inner);
                 s.learning = None;
@@ -496,7 +510,7 @@ impl Scanner {
                 s.choices.uses = keys.into_iter().zip(l.uses).filter(|(_, u)| u.0 > 0).collect();
                 s.revision += 1;
             }
-            if let Err(e) = shared.save_choices() {
+            if let Err(e) = shared.write_choices(&writing) {
                 eprintln!("confluence-engine: warning: what projects use was not saved: {e}");
             }
         };
@@ -517,6 +531,7 @@ impl Drop for Scanner {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
         self.shared.wake.notify_all();
+        drop(lock(&self.shared.writing));
     }
 }
 
@@ -639,8 +654,12 @@ impl Shared {
     }
 
     fn save_choices(&self) -> Result<(), String> {
+        self.write_choices(&lock(&self.writing))
+    }
+
+    /// As [`save_choices`](Self::save_choices), for who holds `writing`.
+    fn write_choices(&self, _writing: &MutexGuard<'_, ()>) -> Result<(), String> {
         let Some(dir) = &self.store else { return Ok(()) };
-        let _writing = lock(&self.writing);
         let mut c = lock(&self.inner).choices.clone();
         c.format = FORMAT;
         write(&dir.join(FILE), &c)
@@ -676,6 +695,7 @@ impl Shared {
     /// Looks at the plugin folders now and then.
     fn keep_counting(&self) {
         while !self.stopped() {
+            self.count_photos();
             self.count();
             let next = Instant::now() + RESCAN;
             let mut s = lock(&self.inner);

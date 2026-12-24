@@ -1641,8 +1641,11 @@ impl ConfluenceApp {
         self.library_told = self.library_told.min(state.library.undecided);
         match self.screen {
             Screen::Library => self.library_told = state.library.undecided,
-            Screen::Rack => {}
+            Screen::Rack | Screen::Flow => {}
             _ => return,
+        }
+        if let Some(lib) = self.library.library() {
+            crate::photos::follow(ctx, lib);
         }
         match self.library.wants(state.library.revision, now) {
             Ok(()) => self.worker.send(Edit::Library(Command::GetLibrary)),
@@ -1709,7 +1712,8 @@ impl ConfluenceApp {
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect()));
                 let known = view.capabilities.contains(&Capability::PluginLibrary);
                 let mut stock =
-                    crate::rack_screen::stock::Stock::new(&mut self.prefs.rack, self.library.library(), known);
+                    crate::rack_screen::stock::Stock::new(&mut self.prefs.rack, self.library.library(), known)
+                        .photographing(state.library.photographing.is_some());
                 let (rack, lib) = (&mut self.rack_state, &mut stock);
                 let actions = crate::rack_screen::show(&mut child, &views, &skin, rack, lib, &mut self.motion);
                 told = stock.commands;

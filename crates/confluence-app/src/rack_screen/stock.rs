@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use confluence_api::{Command, EffectSource, LibraryPlugin, PluginInfo, State};
+use confluence_api::{Command, EffectSource, Keep, LibraryPlugin, PluginInfo, State};
 use confluence_builtin::EffectInfo;
 use eframe::egui::{self, Color32};
 use serde::{Deserialize, Serialize};
@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use super::Pick;
 use crate::faces::picture::{maker_color, Portrait};
 use crate::faces::plan::{self, Category};
+use crate::library::{kind_by_name, kind_of, Kind};
 
 /// How many effects "Recent" remembers.
 const RECENTS: usize = 12;
@@ -37,11 +38,31 @@ pub trait Library {
     fn offers(&self, _plugin: &PluginInfo) -> bool {
         true
     }
+    /// What the plugin does.
+    fn kind(&self, plugin: &PluginInfo) -> Kind {
+        kind_by_name(&plugin.name)
+    }
+    /// How it stands with the photo of a plugin; `None`: none can be asked for.
+    fn photo(&self, _key: &str) -> Option<Photo> {
+        None
+    }
+    /// Has the plugin photographed.
+    fn take_photo(&mut self, _key: &str) {}
     /// Whether there is a screen to choose plugins on.
     fn can_open(&self) -> bool {
         false
     }
     fn open_library(&mut self, _ctx: &egui::Context) {}
+}
+
+/// How it stands with a plugin's photo.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Photo {
+    /// There is none; why, if one was tried.
+    Missing(Option<String>),
+    /// It is about to be taken.
+    Coming,
+    Taken,
 }
 
 /// The library as the app keeps it by itself.
@@ -104,6 +125,8 @@ pub struct Stock<'a> {
     by_file: HashMap<&'a str, &'a LibraryPlugin>,
     /// The engine keeps a library.
     known: bool,
+    /// Photos are being taken.
+    busy: bool,
     /// What to tell the engine.
     pub commands: Vec<Command>,
 }
@@ -116,7 +139,12 @@ fn file_of(key: &str) -> Option<&str> {
 impl<'a> Stock<'a> {
     pub fn new(local: &'a mut LocalLibrary, library: Option<&'a confluence_api::Library>, known: bool) -> Stock<'a> {
         let by_file = library.iter().flat_map(|l| &l.plugins).map(|p| (p.path.as_str(), p)).collect();
-        Stock { local, library, by_file, known, commands: Vec::new() }
+        Stock { local, library, by_file, known, busy: false, commands: Vec::new() }
+    }
+
+    /// Whether the engine is taking photos now.
+    pub fn photographing(self, busy: bool) -> Stock<'a> {
+        Stock { busy, ..self }
     }
 
     fn entry(&self, key: &str) -> Option<&'a LibraryPlugin> {
@@ -165,6 +193,27 @@ impl Library for Stock<'_> {
             }
         }
         out
+    }
+
+    fn kind(&self, plugin: &PluginInfo) -> Kind {
+        self.by_file.get(plugin.path.as_str()).map_or_else(|| kind_by_name(&plugin.name), |p| kind_of(p))
+    }
+
+    fn photo(&self, key: &str) -> Option<Photo> {
+        let (_, id) = key.rsplit_once('#')?;
+        let one = self.entry(key).filter(|p| p.keep == Keep::Kept)?;
+        let photo = one.photos.iter().find(|p| p.id == id)?;
+        Some(match photo.stamp {
+            _ if self.busy => Photo::Coming,
+            0 => Photo::Missing(photo.missed.clone()),
+            _ => Photo::Taken,
+        })
+    }
+
+    fn take_photo(&mut self, key: &str) {
+        if let Some(p) = self.entry(key) {
+            self.commands.push(Command::TakePhotos { paths: vec![p.path.clone()] });
+        }
     }
 
     fn can_open(&self) -> bool {
@@ -222,14 +271,13 @@ impl<'a> Item<'a> {
         Some(Item { what, name: e.display, maker: e.vendor, kind, category: Some(p.category), accent: p.accent })
     }
 
-    fn plugin(p: &'a PluginInfo) -> Item<'a> {
-        let guess = guess(&p.name);
+    fn plugin(p: &'a PluginInfo, kind: Kind) -> Item<'a> {
         Item {
             what: What::Plugin(p),
             name: &p.name,
             maker: &p.vendor,
-            kind: guess.map_or("Plugin", |g| g.0),
-            category: guess.map(|g| g.1),
+            kind: if kind == Kind::Other { "Plugin" } else { kind.label() },
+            category: category(kind),
             accent: maker_color(&p.vendor),
         }
     }
@@ -265,7 +313,7 @@ impl<'a> Item<'a> {
     pub fn portrait(&self) -> Portrait {
         match self.what {
             What::Builtin(e) => Portrait::effect(e),
-            What::Plugin(p) => Portrait::plugin(&p.path, &p.name, &p.vendor),
+            What::Plugin(p) => Portrait::plugin(&p.path, &p.id, &p.name, &p.vendor),
         }
     }
 
@@ -321,29 +369,18 @@ fn feel(name: &str) -> &'static str {
     }
 }
 
-/// What a plugin seems to be, by a word in its name; in the order tried.
-const GUESSES: &[(&str, Category, &[&str])] = &[
-    ("Reverb", Category::Space, &["reverb", "verb", "room", "plate", "hall", "spring", "chamber"]),
-    ("Delay", Category::Space, &["delay", "echo"]),
-    ("EQ", Category::Tone, &["eq", "equalizer", "equaliser"]),
-    ("Limiter", Category::Dynamics, &["limiter", "maximizer"]),
-    ("Gate", Category::Dynamics, &["gate", "expander", "denoise", "denoiser"]),
-    ("Dynamics", Category::Dynamics, &["compressor", "comp", "dynamics", "transient", "deesser", "leveler"]),
-    ("Drive", Category::Drive, &["distortion", "saturation", "saturator", "drive", "tape", "amp", "fuzz", "clipper"]),
-    ("Movement", Category::Movement, &["chorus", "flanger", "phaser", "tremolo", "vibrato", "rotary", "modulation"]),
-    ("Pitch", Category::Pitch, &["pitch", "tune", "harmony", "vocoder", "voice", "vocal"]),
-    ("Filter", Category::Tone, &["filter", "wah"]),
-    ("Spatial", Category::Space, &["spatial", "surround", "panner", "imager", "width"]),
-    ("Utility", Category::Utility, &["analyzer", "meter", "loudness", "scope", "gain", "utility", "tuner"]),
-];
-
-fn guess(name: &str) -> Option<(&'static str, Category)> {
-    let lower = name.to_lowercase();
-    let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).collect();
-    let whole = GUESSES.iter().find(|g| g.2.iter().any(|w| words.contains(w)));
-    // Run together, as names are: `ValhallaRoom` has no word "room".
-    let part = || GUESSES.iter().find(|g| g.2.iter().any(|w| w.len() >= 5 && lower.contains(w)));
-    whole.or_else(part).map(|g| (g.0, g.1))
+/// The part of the gallery a plugin's kind belongs to.
+fn category(kind: Kind) -> Option<Category> {
+    match kind {
+        Kind::Eq | Kind::Filter | Kind::Channel => Some(Category::Tone),
+        Kind::Dynamics | Kind::Restoration => Some(Category::Dynamics),
+        Kind::Distortion => Some(Category::Drive),
+        Kind::Modulation => Some(Category::Movement),
+        Kind::Reverb | Kind::Delay | Kind::Spatial => Some(Category::Space),
+        Kind::Pitch => Some(Category::Pitch),
+        Kind::Meter | Kind::Utility => Some(Category::Utility),
+        Kind::Instrument | Kind::Other => None,
+    }
 }
 
 /// Everything there is to add: the built-ins by category, then the plugins.
@@ -355,7 +392,7 @@ pub fn all<'a>(state: &'a State, builtins: bool, library: &dyn Library) -> Vec<I
             out.extend(own().filter(|i| i.category == Some(c)));
         }
     }
-    out.extend(state.plugins.iter().filter(|p| library.offers(p)).map(Item::plugin));
+    out.extend(state.plugins.iter().filter(|p| library.offers(p)).map(|p| Item::plugin(p, library.kind(p))));
     out
 }
 
@@ -600,7 +637,7 @@ mod tests {
 
     fn items(plugins: &[PluginInfo]) -> Vec<Item<'_>> {
         let own = confluence_builtin::effects().iter().filter_map(Item::builtin);
-        own.chain(plugins.iter().map(Item::plugin)).collect()
+        own.chain(plugins.iter().map(|p| Item::plugin(p, kind_by_name(&p.name)))).collect()
     }
 
     fn ask(place: Place, query: &str) -> Asked {
@@ -627,7 +664,7 @@ mod tests {
             ..Default::default()
         };
         let all = items(&found);
-        let key = |i: usize| Item::plugin(&found[i]).key();
+        let key = |i: usize| Item::plugin(&found[i], Kind::Other).key();
         let mut local = LocalLibrary::default();
         local.star(&key(1), true);
         let mut s = Stock::new(&mut local, Some(&files), true);
@@ -640,6 +677,29 @@ mod tests {
         s.star("tuner", true);
         assert!(!s.starred(&key(1)) && s.starred("tuner"));
         assert_eq!(s.commands, [Command::StarPlugins { paths: vec![found[1].path.clone()], on: false }]);
+    }
+
+    #[test]
+    fn a_photo_is_asked_for_by_file_and_only_of_what_is_kept() {
+        use confluence_api::{Library as Files, PluginPhoto};
+        let found = [plugin("Plate Room", "Acme"), plugin("Tape Echo", "Acme")];
+        let of = |p: &PluginInfo, keep, stamp| LibraryPlugin {
+            path: p.path.clone(),
+            keep,
+            photos: vec![PluginPhoto { id: p.id.clone(), stamp, missed: None }],
+            ..Default::default()
+        };
+        let files = Files {
+            plugins: vec![of(&found[0], Keep::Kept, 0), of(&found[1], Keep::Resting, 4)],
+            ..Default::default()
+        };
+        let key = |i: usize| Item::plugin(&found[i], Kind::Other).key();
+        let mut local = LocalLibrary::default();
+        let mut s = Stock::new(&mut local, Some(&files), true);
+        assert_eq!((s.photo(&key(0)), s.photo(&key(1)), s.photo("amp")), (Some(Photo::Missing(None)), None, None));
+        s.take_photo(&key(0));
+        assert_eq!(s.commands, [Command::TakePhotos { paths: vec![found[0].path.clone()] }]);
+        assert_eq!(s.photographing(true).photo(&key(0)), Some(Photo::Coming));
     }
 
     #[test]
@@ -674,9 +734,11 @@ mod tests {
 
     #[test]
     fn a_kind_is_guessed_from_a_name() {
-        assert_eq!(guess("ValhallaReverb").unwrap().0, "Reverb");
-        assert_eq!(guess("Fat EQ 3").unwrap().0, "EQ");
-        assert!(guess("Sequencer").is_none(), "`eq` inside a word is no equalizer");
+        assert_eq!(kind_by_name("GrandReverb"), Kind::Reverb);
+        assert_eq!(kind_by_name("Fat EQ 3"), Kind::Eq);
+        assert_eq!(kind_by_name("Clean De_Esser"), Kind::Dynamics);
+        assert_eq!(kind_by_name("Sequencer"), Kind::Other, "`eq` inside a word is no equalizer");
+        assert_eq!(kind_by_name("\u{c9}cho\u{e9}q"), Kind::Other);
     }
 
     #[test]

@@ -4,12 +4,14 @@
 #![cfg(windows)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod made_up;
 mod support;
 
 use std::time::Duration;
 
 use confluence_api::{
-    Command, FileScan, Keep, Library, LibraryPlugin, LibraryShelf, LibraryStatus, LibraryWork, PluginFormat, Response,
+    Command, FileScan, Keep, Library, LibraryPlugin, LibraryShelf, LibraryStatus, LibraryWork, PluginFormat,
+    PluginPhoto, Response,
 };
 use confluence_app::commands::Edit;
 use confluence_app::gear::lit;
@@ -119,6 +121,7 @@ fn collection(times: usize) -> Library {
                     projects: if used { 1 + (dice % 13 * (dice % 5)) as u32 } else { 0 },
                     last_used: if used { now - (dice % 300) as u64 * 86_400 } else { 0 },
                     in_use: if used && dice.is_multiple_of(7) { vec!["Vocals".into()] } else { Vec::new() },
+                    photos: vec![PluginPhoto { id: "A".into(), ..Default::default() }],
                 });
             }
         }
@@ -520,4 +523,143 @@ fn the_library_in_pictures() {
     b.state_mut().ui.open_learning();
     b.run_steps(40);
     shoot(&mut b, "learn");
+}
+
+/// A collection where most kept plugins have been photographed.
+fn photographed(dir: &std::path::Path) -> Library {
+    let mut lib = collection(1);
+    lib.photos_dir = dir.display().to_string();
+    for (n, p) in lib.plugins.iter_mut().enumerate() {
+        if p.scan == FileScan::Done(1) && n % 5 != 0 {
+            p.photos[0].stamp = 1;
+            made_up::photograph(dir, &p.path, "A", n as u32);
+        }
+    }
+    lib
+}
+
+/// Until every picture in sight is there.
+fn developed(b: &mut Bench) {
+    b.run_steps(5);
+    while confluence_app::photos::waiting(&b.ctx) {
+        std::thread::sleep(Duration::from_millis(5));
+        b.step();
+    }
+    b.run_steps(40);
+}
+
+#[test]
+#[ignore = "renders with the GPU; run on a workstation"]
+fn the_photos_in_pictures() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = photographed(dir.path());
+    let zoom = |b: &mut Bench, at: Pos2, by: f32| {
+        b.event(Event::PointerMoved(at));
+        b.step();
+        b.event(Event::MouseWheel {
+            unit: eframe::egui::MouseWheelUnit::Line,
+            delta: Vec2::new(0.0, by),
+            phase: eframe::egui::TouchPhase::Move,
+            modifiers: Modifiers::COMMAND,
+        });
+        b.run_steps(60);
+        developed(b);
+    };
+    let mut b = bench(lib.clone(), Finish::Graphite, 1200.0, 800.0);
+    developed(&mut b);
+    shoot(&mut b, "photos-wall");
+    zoom(&mut b, Pos2::new(430.0, 400.0), 3.0);
+    shoot(&mut b, "photos-near");
+    let mut b = bench(lib.clone(), Finish::Graphite, 1920.0, 1080.0);
+    zoom(&mut b, Pos2::new(700.0, 500.0), 1.0);
+    shoot(&mut b, "photos-large");
+    // Kept so far, never asked: they are dealt with their photos.
+    let mut open = lib.clone();
+    open.plugins.retain(|p| p.photos[0].stamp != 0);
+    open.shelves.clear();
+    open.plugins.iter_mut().for_each(|p| p.decided = false);
+    for (w, h, finish, tag) in [
+        (1200.0, 800.0, Finish::Graphite, "photos-deck"),
+        (1200.0, 800.0, Finish::Silver, "photos-deck-silver"),
+        (720.0, 420.0, Finish::Graphite, "photos-deck-small"),
+    ] {
+        let mut b = bench(open.clone(), finish, w, h);
+        b.key_press(Key::D);
+        developed(&mut b);
+        shoot(&mut b, tag);
+    }
+    // Simple lighting, and the sheet with a run under way and one behind it.
+    let mut b = bench(lib.clone(), Finish::Graphite, 1200.0, 800.0);
+    lit::set_full(&b.ctx, false);
+    zoom(&mut b, Pos2::new(430.0, 400.0), 3.0);
+    shoot(&mut b, "photos-simple");
+    let mut some = lib;
+    for p in some.plugins.iter_mut().filter(|p| p.photos[0].stamp == 0).step_by(9) {
+        p.photos[0].missed = Some("its editor was not ready in 20 s".into());
+    }
+    let mut b = bench(some, Finish::Graphite, 1200.0, 800.0);
+    b.state_mut().ui.open_photos();
+    developed(&mut b);
+    shoot(&mut b, "photos-sheet");
+    b.state_mut().status.photographing = Some(LibraryWork { done: 11, total: 43, name: "Nimbus Reverb".into() });
+    b.run_steps(20);
+    shoot(&mut b, "photos-run");
+}
+
+#[test]
+fn photos_are_asked_for_by_a_button_a_key_and_stopped() {
+    let mut lib = few();
+    for p in &mut lib.plugins[..4] {
+        p.keep = Keep::Kept;
+    }
+    for p in &mut lib.plugins {
+        p.photos = vec![PluginPhoto { id: "A".into(), ..Default::default() }];
+        p.scan = if p.keep == Keep::Kept { FileScan::Done(1) } else { FileScan::No };
+    }
+    let kept = lib.plugins.iter().filter(|p| p.keep == Keep::Kept).count();
+    let (one, resting) = (
+        lib.plugins.iter().find(|p| p.keep == Keep::Kept).unwrap().clone(),
+        lib.plugins.iter().find(|p| p.keep == Keep::Resting).unwrap().clone(),
+    );
+    let mut b = bench(lib, Finish::Graphite, 1200.0, 800.0);
+    for p in [&resting, &one] {
+        let at = b.state().ui.tile_of(&p.name).unwrap().center();
+        b.event(Event::PointerMoved(at));
+        b.run_steps(5);
+        b.key_press(Key::P);
+        b.run_steps(5);
+    }
+    assert_eq!(b.state().sent, [Command::TakePhotos { paths: vec![one.path] }], "a resting one is never opened");
+
+    b.get_by_label(&format!("Take photos of {kept} plugins")).click();
+    b.run_steps(40);
+    b.get_by_label("Take the photos that are missing").click();
+    b.run_steps(5);
+    assert_eq!(b.state().sent.last(), Some(&Command::TakePhotos { paths: Vec::new() }));
+    b.state_mut().status.photographing = Some(LibraryWork { done: 0, total: 2, name: "x".into() });
+    b.run_steps(5);
+    b.get_by_label("Stop taking photos").click();
+    b.run_steps(5);
+    assert_eq!(b.state().sent.last(), Some(&Command::StopPhotos));
+}
+
+#[test]
+fn a_photo_that_arrives_does_not_end_a_stroke() {
+    let mut b = bench(few(), Finish::Graphite, 1200.0, 800.0);
+    let mut lib = b.state().ui.library().unwrap().clone();
+    lib.revision += 1;
+    let p = lib.plugins.iter().position(|p| p.keep == Keep::Resting).unwrap();
+    lib.plugins[p].photos = vec![PluginPhoto { id: "A".into(), stamp: 9, missed: None }];
+    let at = b.state().ui.tile_of(&lib.plugins[p].name).unwrap().center();
+    b.event(Event::PointerMoved(at));
+    b.step();
+    button(&mut b, at, PointerButton::Primary, true);
+    assert!(b.state().sent.is_empty());
+    let d = b.state_mut();
+    d.ui.set(lib.clone(), &d.motion);
+    b.run_steps(3);
+    assert_eq!(b.state().ui.library().unwrap().plugins[p].photos, lib.plugins[p].photos, "it is taken over");
+    button(&mut b, at, PointerButton::Primary, false);
+    b.run_steps(3);
+    assert!(matches!(b.state().sent.as_slice(), [Command::ChoosePlugins { .. }]), "{:?}", b.state().sent);
 }

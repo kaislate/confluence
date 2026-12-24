@@ -188,6 +188,15 @@ impl Instance {
         params_rx: mailbox::Receiver<(u32, f64)>,
         reported_tx: mailbox::Sender<(u32, f64)>,
     ) -> Result<(Instance, Processor), String> {
+        let mut instance = Instance::open(plugin, path, id)?;
+        instance.activate(rate, block, channels)?;
+        let processor = instance.make_processor(rate, block as usize, params_rx, reported_tx);
+        Ok((instance, processor))
+    }
+
+    /// Creates plugin `id` from `path` without starting it: enough for its
+    /// editor.
+    pub(crate) fn open(plugin: u64, path: &std::path::Path, id: &str) -> Result<Instance, String> {
         let module = module_for(path)?;
         let (cid, class) = module.find_class(id)?;
         let host = ComWrapper::new(HostApplication { name: "Confluence".to_string() });
@@ -282,9 +291,7 @@ impl Instance {
         };
         instance.params = instance.read_params();
         instance.has_editor = instance.probe_editor();
-        instance.activate(rate, block, channels)?;
-        let processor = instance.make_processor(rate, block as usize, params_rx, reported_tx);
-        Ok((instance, processor))
+        Ok(instance)
     }
 
     /// Sets the bus layout, activates the plugin, and starts processing.
@@ -611,6 +618,14 @@ impl Instance {
             let _ = (plugin, title);
             Err(format!("{}'s editor is not supported on this platform", self.api_info.name))
         }
+    }
+
+    /// The window its editor is in.
+    pub(crate) fn window(&self) -> Option<isize> {
+        #[cfg(windows)]
+        return self.editor.as_ref().map(|e| e.hwnd.0 as isize);
+        #[cfg(not(windows))]
+        None
     }
 
     pub(crate) fn close_editor(&mut self) {

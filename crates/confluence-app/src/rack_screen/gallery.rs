@@ -11,7 +11,7 @@ use eframe::egui::{
 };
 
 use super::card::{self, ink, Card};
-use super::stock::{self, Asked, Item, Library, Place, Sort, What};
+use super::stock::{self, Asked, Item, Library, Photo, Place, Sort, What};
 use super::{Carried, Pick};
 use crate::faces::picture::{self, Lean, Light, Portrait};
 use crate::gear;
@@ -1349,7 +1349,7 @@ fn hero(ui: &mut Ui, r: Rect, item: &Item, room: &mut Room, goal: &Goal, s: &Gea
     let pointer = ui.ctx().pointer_hover_pos();
     let mut lean = Lean::toward(art, pointer, near * 0.7);
     lean.grow *= 0.94 + 0.06 * come;
-    let light = Light { power: 1.05 + 0.15 * near, fade: come, foot: 0.0, zoom: 1.0 };
+    let light = Light { power: 1.05 + 0.15 * near, fade: come, foot: 0.0, zoom: 1.0, whole: true };
     picture::paint(&p, art, 14.0, &lean, &who, light);
     let mut b = Batch::new();
     b.fade(1.0 - near).pane(art, 14.0, mix(accent, Color32::BLACK, 0.8), 0.10, accent, 1.6, come);
@@ -1363,6 +1363,37 @@ fn hero(ui: &mut Ui, r: Rect, item: &Item, room: &mut Room, goal: &Goal, s: &Gea
         &lean,
         Stroke::new(1.6, alpha(mix(accent, Color32::WHITE, 0.25), 0.35 + 0.65 * near)),
     );
+
+    // Its photo, if it has none; a newer one under the pointer.
+    let photo = room.lib.photo(&key).filter(|_| room.editable);
+    let over = ui.rect_contains_pointer(art);
+    if let Some(photo) = photo.filter(|p| *p != Photo::Taken || over) {
+        let at = Rect::from_center_size(Pos2::new(art.center().x, art.bottom() - 22.0), Vec2::new(120.0, 26.0));
+        let pill = ui
+            .scope_builder(egui::UiBuilder::new().max_rect(at), |ui| {
+                ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
+                    let text = match photo {
+                        Photo::Missing(_) => "Take photo",
+                        Photo::Coming => "Taking photos\u{2026}",
+                        Photo::Taken => "New photo",
+                    };
+                    ui.add_enabled_ui(photo != Photo::Coming, |ui| {
+                        paint::pill_labeled(ui, text, &format!("Take a photo of {}", item.name), s)
+                    })
+                    .inner
+                })
+                .inner
+            })
+            .inner;
+        if pill.clicked() {
+            room.lib.take_photo(&key);
+        }
+        let why = match photo {
+            Photo::Missing(Some(why)) => format!("The last try failed: {why}."),
+            _ => "The plugin is opened briefly, out of sight.".into(),
+        };
+        pill.on_hover_text(why);
+    }
 
     // The keys at the foot.
     let foot = Rect::from_min_max(Pos2::new(r.left(), r.bottom() - if tight { 32.0 } else { 42.0 }), r.max);

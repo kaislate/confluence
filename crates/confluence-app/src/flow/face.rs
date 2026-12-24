@@ -18,7 +18,7 @@ use super::pen::{self, Mood, Pen};
 use super::Views;
 use crate::commands::Edit;
 use crate::faces::glass::{Pulse, HISTORY};
-use crate::faces::picture::Portrait;
+use crate::faces::picture::{maker_color, Portrait};
 use crate::faces::plan::Size;
 use crate::faces::{self, travel, Bench, Grip, Levels, Memory, Unit};
 use crate::gear::lit::{Batch, Material};
@@ -259,7 +259,7 @@ impl Stage<'_> {
                     b.paint(pen.p);
                     let size = Vec2::new(t.height() * 1.6, t.height()) * 0.9;
                     let at = Rect::from_center_size(t.center(), size);
-                    art::show(pen, at, art::effect_key(&h.plugin.info), accent);
+                    art::effect(pen, at, &h.plugin.info, accent);
                 }
             } else {
                 art::show(pen, pic, art::device_key(self.v.state, slot), colour);
@@ -697,7 +697,7 @@ impl Stage<'_> {
         });
         let effect = builtin_of(info);
         let accent =
-            effect.and_then(|e| faces::plan::plan(e.name)).map_or(Color32::from_rgb(0x9a, 0xc4, 0xd8), |p| p.accent);
+            effect.and_then(|e| faces::plan::plan(e.name)).map_or_else(|| maker_color(&info.vendor), |p| p.accent);
         if resp.double_clicked() {
             self.out.push(Touch::OpenEffect(bus));
         } else if resp.clicked() {
@@ -707,7 +707,7 @@ impl Stage<'_> {
             resp.dnd_set_drag_payload(Grip(bus, key));
             let who = match effect {
                 Some(e) => Portrait::effect(e),
-                None => Portrait::plugin(&info.path, &info.name, &info.vendor),
+                None => Portrait::plugin(&info.path, &info.id, &info.name, &info.vendor),
             };
             faces::Carried { name: info.name.clone(), who, key: String::new(), from: resp.rect }.put(ui.ctx());
         }
@@ -767,11 +767,11 @@ impl Stage<'_> {
         }
         if z < 0.42 {
             let pic = Rect::from_min_size(at(14.0, 26.0), Vec2::new(w - 24.0, 74.0) * z);
-            art::show(pen, pic, art::effect_key(info), accent);
+            art::effect(pen, pic, info, accent);
             return;
         }
         let pic = Rect::from_min_size(at(14.0, 26.0), Vec2::new(118.0, 74.0) * z);
-        art::show(pen, pic, art::effect_key(info), accent);
+        art::effect(pen, pic, info, accent);
 
         // What it does, live.
         let well = Rect::from_min_size(at(138.0, 26.0), Vec2::new(134.0, 74.0) * z);
@@ -783,6 +783,7 @@ impl Stage<'_> {
         let params = with_pending(h.plugin, effect, pending);
         let unit = Unit {
             key: (bus, key),
+            id: &info.id,
             name: &info.name,
             vendor: &info.vendor,
             path: &info.path,
@@ -878,9 +879,7 @@ impl Stage<'_> {
                 Rect::from_min_size(well.min + Vec2::new(18.0, 38.0) * z, Vec2::new(well.width() - 36.0 * z, 22.0 * z));
             let fx = if h.key.is_some() { BusRef::IdFx(bus, key) } else { BusRef::Id(bus) };
             let label = format!("Open editor of {}", h.plugin.info.name);
-            if parts::key(ui, pen, r, Id::new(("flow-editor", bus, key)), "Open window", &label, false, accent)
-                .clicked()
-            {
+            if parts::key(ui, pen, r, Id::new(("flow-editor", bus, key)), "Open", &label, false, accent).clicked() {
                 self.out.push(Touch::Edit(Edit::Fx(Command::ShowEditor { bus: fx })));
             }
         } else {

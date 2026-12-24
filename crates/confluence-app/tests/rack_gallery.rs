@@ -4,6 +4,8 @@
 //! `$env:UPDATE_SNAPSHOTS=1; cargo test -p confluence-app --test rack_gallery -- --ignored`
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod made_up;
+
 use std::collections::{BTreeMap, HashMap};
 
 use confluence_api::{
@@ -14,7 +16,7 @@ use confluence_app::gear::lit;
 use confluence_app::gear::motion::Motion;
 use confluence_app::gear::paint;
 use confluence_app::gear::skins::{Finish, GearSkin};
-use confluence_app::rack_screen::stock::{Library, LocalLibrary, Place};
+use confluence_app::rack_screen::stock::{Library, LocalLibrary, Place, Stock};
 use confluence_app::rack_screen::{show, RackState, Views};
 use eframe::egui::{self, Color32, Key, Modifiers, Pos2, Rect, UiBuilder, Vec2};
 use egui_kittest::kittest::Queryable;
@@ -154,6 +156,8 @@ struct Bay {
     /// With a signal on the first bus.
     live: bool,
     tick: u32,
+    /// The engine's library, with photos.
+    files: Option<confluence_api::Library>,
 }
 
 fn bay(chains: &[(&str, &[&str])], finish: Finish) -> Bay {
@@ -181,7 +185,7 @@ fn bay(chains: &[(&str, &[&str])], finish: Finish) -> Bay {
         lib.star(key, true);
     }
     let rack = RackState::default();
-    Bay { state: s, rack, lib, motion: Motion::default(), finish, live: true, tick: 0 }
+    Bay { state: s, rack, lib, motion: Motion::default(), finish, live: true, tick: 0, files: None }
 }
 
 type Shot = Harness<'static, Bay>;
@@ -249,7 +253,11 @@ fn open(bay: Bay, w: f32, h: f32) -> Shot {
                 // The title bar and the tabs are above it in the app.
                 let area = Rect::from_min_max(screen.min + Vec2::new(0.0, 84.0), screen.max);
                 let mut whole = ui.new_child(UiBuilder::new().max_rect(area));
-                show(&mut whole, &views, &skin, &mut b.rack, &mut b.lib, &mut b.motion);
+                if let Some(files) = &b.files {
+                    confluence_app::photos::follow(ui.ctx(), files);
+                }
+                let mut stock = Stock::new(&mut b.lib, b.files.as_ref(), b.files.is_some());
+                show(&mut whole, &views, &skin, &mut b.rack, &mut stock, &mut b.motion);
                 b.motion.end_frame(ui.ctx());
             },
             bay,
@@ -385,4 +393,77 @@ fn under_the_pointer() {
     g.key_press(Key::Questionmark);
     g.run_steps(40);
     snap(&mut g, "keys");
+}
+
+/// Three of four plugins were photographed, and some stand in the first rack.
+fn with_photos(dir: &std::path::Path, finish: Finish) -> Bay {
+    let mut bay = bay(&[("Voice", &["compressor"]), ("Drums", &["impact"])], finish);
+    let mut files = confluence_api::Library { photos_dir: dir.display().to_string(), ..Default::default() };
+    for (n, p) in bay.state.plugins.iter().enumerate() {
+        let stamp = u64::from((n + n / 20) % 4 != 0);
+        if stamp > 0 {
+            made_up::photograph(dir, &p.path, &p.id, n as u32);
+        }
+        files.plugins.push(confluence_api::LibraryPlugin {
+            path: p.path.clone(),
+            name: p.name.clone(),
+            maker: p.vendor.clone(),
+            scan: confluence_api::FileScan::Done(1),
+            photos: vec![confluence_api::PluginPhoto { id: p.id.clone(), stamp, missed: None }],
+            ..Default::default()
+        });
+    }
+    bay.files = Some(files);
+    let knob = &confluence_builtin::effect("compressor").unwrap().params;
+    for (k, n) in [1usize, 2, 3, 4, 5, 6].into_iter().enumerate() {
+        let info = bay.state.plugins[n].clone();
+        let params = knob.iter().take(4).map(|s| s.state(s.default)).collect();
+        let plugin = LoadedPlugin { info, params, has_editor: true, ..loaded(1, "compressor") };
+        bay.state.bus_chains[0].effects.push(ChainEffect { key: 20 + k as u32, bypassed: k == 4, plugin });
+    }
+    bay
+}
+
+fn settle(g: &mut Shot) {
+    g.run_steps(5);
+    while confluence_app::photos::waiting(&g.ctx) {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        g.step();
+    }
+    g.run_steps(60);
+}
+
+#[test]
+#[ignore = "renders pictures"]
+fn plugins_are_known_by_their_photos() {
+    let dir = tempfile::tempdir().unwrap();
+    for (w, h, finish, simple, tag) in [
+        (1_200.0, 800.0, Finish::Graphite, false, "1200"),
+        (1_600.0, 960.0, Finish::Graphite, false, "1600"),
+        (1_200.0, 800.0, Finish::Silver, false, "silver"),
+        (1_200.0, 800.0, Finish::Graphite, true, "simple"),
+    ] {
+        let mut g = open(with_photos(dir.path(), finish), w, h);
+        if simple {
+            lit::set_full(&g.ctx, false);
+        }
+        settle(&mut g);
+        snap(&mut g, &format!("photos-chain-{tag}"));
+        g.key_press(Key::Tab);
+        g.run_steps(30);
+        g.state_mut().rack.gallery.wall.as_mut().unwrap().place = Place::Plugins;
+        settle(&mut g);
+        for _ in 0..if tag == "simple" { 6 } else { 3 } {
+            g.key_press(Key::ArrowRight);
+            g.run_steps(3);
+        }
+        settle(&mut g);
+        snap(&mut g, &format!("photos-wall-{tag}"));
+        if tag == "1200" {
+            let card = g.get_all_by(|n| n.label().is_some_and(|l| l.starts_with("Load "))).nth(9).unwrap().rect();
+            g.hover_at(card.center() + Vec2::new(24.0, -14.0));
+            settle(&mut g);
+            snap(&mut g, "photos-hover");
+        }
+    }
 }

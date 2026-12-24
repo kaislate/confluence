@@ -89,6 +89,9 @@ mod app {
         /// With `--scan`: instead, load, start and run this plugin once (the load check).
         #[arg(long, requires = "scan")]
         plugin: Option<String>,
+        /// With `--plugin`: instead, open its editor out of sight and write a photo of it to this file.
+        #[arg(long, requires = "plugin")]
+        photo: Option<PathBuf>,
         /// Do not open MIDI devices (tests; MIDI can still be injected over the pipe).
         #[arg(long)]
         no_midi: bool,
@@ -198,6 +201,7 @@ mod app {
         use confluence_engine::plugins::{CHECK_PASSED, SCAN_FAILED};
         let Some(file) = args.scan.as_deref() else { return std::process::ExitCode::FAILURE };
         let result = match &args.plugin {
+            Some(id) if args.photo.is_some() => photograph(file, id, args.photo.as_deref().unwrap_or(file)),
             Some(id) => {
                 confluence_plugin_host::check(file, id, args.rate.unwrap_or(48_000.0), args.block.unwrap_or(256) as u32)
                     .map(|()| format!("{CHECK_PASSED} {id}"))
@@ -215,6 +219,24 @@ mod app {
                 std::process::ExitCode::from(SCAN_FAILED as u8)
             }
         }
+    }
+
+    /// How long an editor may keep changing before it is photographed as it is.
+    const PHOTO_SETTLES: Duration = Duration::from_secs(4);
+    /// How long a photographed plugin may take to close.
+    const PHOTO_CLOSES: Duration = Duration::from_secs(2);
+
+    fn photograph(file: &std::path::Path, id: &str, to: &std::path::Path) -> Result<String, String> {
+        confluence_plugin_host::photograph(file, id, PHOTO_SETTLES, |photo| {
+            confluence_engine::library::photos::save(photo.picture, to)?;
+            // The photo is safe: a plugin that does not close is not waited for.
+            let _ = std::thread::Builder::new().spawn(|| {
+                std::thread::sleep(PHOTO_CLOSES);
+                confluence_engine::plugins::end_now();
+            });
+            Ok(())
+        })
+        .map(|()| "photographed".into())
     }
 
     struct State {
@@ -807,6 +829,13 @@ mod app {
                         Ok(())
                     })
                 }
+                Command::TakePhotos { paths } => return library(state, |l| l.take_photos(paths)),
+                Command::StopPhotos => {
+                    return library(state, |l| {
+                        l.stop_photos();
+                        Ok(())
+                    })
+                }
                 Command::GetEngineSettings => {
                     let s = lock(state);
                     let (saved, _) = confluence_engine::settings::load(&s.settings_file);
@@ -1155,7 +1184,8 @@ mod app {
             eprintln!("confluence-engine: warning: the scriptlet library could not be opened: {e}");
         }
         let presets = Presets::new(journal_path.with_file_name(presets::DIR));
-        let plugin_thread = PluginThread::start()?;
+        let (photos_tx, photos_rx) = std::sync::mpsc::channel();
+        let plugin_thread = PluginThread::start_with_photos(photos_tx)?;
         let exe = std::env::current_exe()?;
         let replay = confluence_engine::journal::collapse_params(replay);
         // Edits of one pad replay as its last state: hundreds would each decode
@@ -1203,6 +1233,7 @@ mod app {
         let store = devices_file.parent().map(std::path::Path::to_path_buf);
         let (scanner, warning) = Scanner::open(exe.clone(), plugin_dirs, store);
         warnings.extend(warning);
+        scanner.develop(photos_rx);
         journal.compact(&state_commands(&mut engine))?;
         // A version-1 device setup was migrated: colours move to positions.
         let rekeys = devices.take_color_rekeys();

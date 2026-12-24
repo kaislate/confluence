@@ -66,6 +66,11 @@ enum Cmd {
     },
     /// Look for new plugin files, or scan the kept files PATH again.
     RescanPlugins { path: Vec<String> },
+    /// Take photos of plugins' windows: each is opened briefly, out of sight.
+    /// Without paths, of every kept plugin that has none.
+    TakePhotos { path: Vec<String> },
+    /// Stop taking photos.
+    StopPhotos,
     /// Count which plugins the music projects in these folders use (the files are only read).
     LearnProjects {
         #[arg(required = true)]
@@ -535,6 +540,8 @@ impl Cmd {
             Cmd::KeepPlugin { ref path } => choose(path, Keep::Kept),
             Cmd::RestPlugin { ref path } => choose(path, Keep::Resting),
             Cmd::RescanPlugins { ref path } => Command::RescanPlugins { paths: path.clone() },
+            Cmd::TakePhotos { ref path } => Command::TakePhotos { paths: path.clone() },
+            Cmd::StopPhotos => Command::StopPhotos,
             Cmd::LearnProjects { ref folder } => Command::LearnFromProjects { folders: folder.clone() },
             Cmd::LoadPlugin { bus, ref path, ref id, fx } => {
                 Command::LoadPlugin { bus: effect(bus, fx), path: path.clone(), plugin_id: id.clone() }
@@ -1736,6 +1743,8 @@ v7  slot #3 removed"
             Command::ChoosePlugins { choices: vec![("C:\\x.clap".into(), Keep::Kept)] }
         );
         assert_eq!(parse(&["rescan-plugins"]), Command::RescanPlugins { paths: Vec::new() });
+        assert_eq!(parse(&["take-photos", "a.clap"]), Command::TakePhotos { paths: vec!["a.clap".into()] });
+        assert_eq!(parse(&["stop-photos"]), Command::StopPhotos);
         assert_eq!(
             parse(&["learn-projects", "D:\\Songs"]),
             Command::LearnFromProjects { folders: vec!["D:\\Songs".into()] }

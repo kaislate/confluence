@@ -75,7 +75,7 @@ fn group(p: &Painter, cards: &[&Card], pointer: Option<Pos2>) {
         let lean = Lean::toward(r, pointer, h);
         let power = 0.92 + 0.28 * h + 0.10 * c.chosen;
         let zoom = if r.width() > r.height() * 1.35 { 1.0 } else { 0.88 };
-        let light = Light { power, fade: c.appear, foot: 0.75, zoom };
+        let light = Light { power, fade: c.appear, foot: 0.75, zoom, whole: false };
         picture::paint(p, r, c.radius(), &lean, &c.who, light);
         picture::glint(p, r, c.radius(), &lean, pointer, h * c.appear);
     }
@@ -85,8 +85,10 @@ fn group(p: &Painter, cards: &[&Card], pointer: Option<Pos2>) {
         if flat > 0.01 {
             let (r, radius) = (c.stands(), c.radius());
             let dark = mix(c.who.accent, Color32::BLACK, 0.8);
-            over.fade(flat).pane(r, radius, dark, 0.14, c.who.accent, 1.2 + 1.8 * c.chosen, 0.0);
-            over.glass(r, radius, 0.7);
+            // A photo keeps its own depth: less haze over it.
+            let haze = if c.who.photo.is_some_and(|k| crate::photos::has(p.ctx(), k)) { 0.35 } else { 1.0 };
+            over.fade(flat).pane(r, radius, dark, 0.14 * haze, c.who.accent, 1.2 + 1.8 * c.chosen, 0.0);
+            over.glass(r, radius, 0.7 * haze);
         }
     }
     over.paint(p);

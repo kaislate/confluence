@@ -956,3 +956,46 @@ fn the_shell_in_pictures() {
     }
     let _ = c.call(Command::Shutdown);
 }
+
+/// A plugin that was photographed, on the Flow bench and in its picker.
+#[test]
+#[ignore = "renders with the GPU; run on a workstation"]
+fn a_photographed_plugin_in_flow() {
+    let d = EngineDir::new("flow-photo");
+    d.add_test_plugin();
+    let _engine = Engine::spawn(&d);
+    let mut c = client(&d);
+    let until = |what: &str, done: &mut dyn FnMut() -> bool| {
+        let from = std::time::Instant::now();
+        while !done() {
+            assert!(from.elapsed() < std::time::Duration::from_secs(60), "{what}");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    };
+    until("the scan", &mut || !c_state(&d).plugins.is_empty());
+    c.call(Command::TakePhotos { paths: Vec::new() }).unwrap();
+    until("the photos", &mut || c_state(&d).library.photographing.is_none());
+    let plugin = c_state(&d).plugins.into_iter().find(|p| p.id.ends_with("gain")).unwrap();
+    let source = confluence_api::EffectSource::Plugin { path: plugin.path, plugin_id: plugin.id };
+    let r = c.call(Command::SpliceEffect { routes: vec![], from: vec![], to: vec![], source, name: "Voice".into() });
+    assert!(matches!(r, Ok(Response::Added { .. })), "{r:?}");
+    let mut app = app_for(&d);
+    app.inspector_open = false;
+    let mut h = harness_sized(app, 1200.0, 800.0);
+    pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+    h.get_by_label("Flow").click();
+    let wait = |h: &mut egui_kittest::Harness<'static, confluence_app::app::ConfluenceApp>| {
+        for _ in 0..80 {
+            h.step();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+    };
+    wait(&mut h);
+    h.snapshot("bench-photo");
+    h.key_press(eframe::egui::Key::A);
+    wait(&mut h);
+    h.event(eframe::egui::Event::Text("test".into()));
+    wait(&mut h);
+    h.snapshot("bench-photo-picker");
+    let _errors = h.take_snapshot_results().into_inner();
+}
