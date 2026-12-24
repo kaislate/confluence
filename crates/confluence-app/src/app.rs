@@ -15,7 +15,9 @@ use eframe::egui::{self, Align, Align2, Id, Key, Layout, Pos2, Rect, Vec2};
 
 use crate::commands::{Edit, Outcome, Worker};
 use crate::engine_launch::{EngineExit, Launcher};
-use crate::gear::motion::Motion;
+use crate::gear::desk;
+use crate::gear::icons::Icon;
+use crate::gear::motion::{Curve, Motion};
 use crate::gear::paint;
 use crate::gear::skins::{Finish, GearSkin};
 use crate::grid_view;
@@ -324,6 +326,8 @@ pub struct ConfluenceApp {
     bound: HashMap<crate::hotkeys::Chord, crate::hotkeys::Bound>,
     /// Where in the setlist a hotkey last stepped to, and when.
     place: Option<(usize, Instant)>,
+    /// The powered-off face was the last thing shown: the desk comes up next.
+    was_off: bool,
 }
 
 /// The bus an edit loads an effect into, while that may take a while.
@@ -458,6 +462,7 @@ impl ConfluenceApp {
             hotkeys: crate::hotkeys::Editor::default(),
             bound: HashMap::new(),
             place: None,
+            was_off: false,
         }
     }
 
@@ -955,6 +960,7 @@ impl ConfluenceApp {
             crate::gear::apply_visuals(&ctx, &self.skin());
             self.styled_for = Some(self.finish);
         }
+        crate::gear::lit::set_full(&ctx, self.prefs.lighting);
         crate::gear::lit::begin(&ctx, if self.skin().light() { 0.55 } else { 1.0 });
         self.motion.begin_frame(&ctx);
         self.housekeeping(&ctx, now);
@@ -974,7 +980,8 @@ impl ConfluenceApp {
         self.meters_live.store(
             matches!(self.screen, Screen::Devices | Screen::Matrix | Screen::Rack | Screen::Flow)
                 || (on_stage && !minimized)
-                || self.prefs.bridge.popped,
+                || self.prefs.bridge.popped
+                || (self.inspector_open && matches!(self.selection, Selection::Cell { .. })),
             Ordering::Relaxed,
         );
         if !full_screen(&ctx) {
@@ -988,7 +995,7 @@ impl ConfluenceApp {
             self.scene_rail(ui, &view);
         }
         // The rail may just have changed the screen.
-        if self.screen != Screen::Stage {
+        if self.screen != Screen::Stage && (view.state.is_some() || self.screen == Screen::Settings) {
             self.side_panels(ui, &view, now);
         }
         if self.screen != Screen::Devices {
@@ -1031,8 +1038,17 @@ impl ConfluenceApp {
                 Screen::Settings => {}
             }
         }
+        // The screen just chosen, or the desk that has just come up.
+        let skin = self.skin();
+        let shown = ui.max_rect();
+        let t = self.motion.tween_from(Id::new(("screen", self.screen)), 0.0, 1.0, Curve::Linear, 0.45);
+        shell::sweep(&ctx, shown, &skin, t);
+        if self.was_off && view.state.is_some() {
+            let t = self.motion.tween_from(Id::new("power-up"), 0.0, 1.0, Curve::Linear, shell::POWER_UP);
+            shell::power_up(&ctx, shown, &skin, t);
+            self.was_off = t < 1.0;
+        }
         if self.prefs.bridge.popped {
-            let skin = self.skin();
             crate::bridge::popout(&ctx, &view, &skin, &mut self.prefs, &mut self.motion);
         } else {
             crate::bridge::docked(&ctx);
@@ -1138,7 +1154,7 @@ impl ConfluenceApp {
                 let r = ui.max_rect();
                 shell::rail_face(ui.painter(), r, &skin);
                 paint::seam(ui.painter(), Pos2::new(r.left(), r.top()), Pos2::new(r.right(), r.top()), &skin);
-                let inner = Rect::from_min_max(r.min + Vec2::new(12.0, 8.0), r.max - Vec2::new(12.0, 8.0));
+                let inner = Rect::from_min_max(r.min + Vec2::new(12.0, 7.0), r.max - Vec2::new(12.0, 7.0));
                 // Undo and Redo hold the right end; the scenes have the rest.
                 let mut end =
                     ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::right_to_left(Align::Center)));
@@ -1217,7 +1233,7 @@ impl ConfluenceApp {
                 if drag.double_clicked() && free {
                     ctx.send_viewport_cmd(resized.clone());
                 }
-                let inner = Rect::from_min_max(r.min + Vec2::new(10.0, 6.0), r.max - Vec2::new(10.0, 8.0));
+                let inner = Rect::from_min_max(r.min + Vec2::new(8.0, 6.0), r.max - Vec2::new(10.0, 8.0));
                 // The right end first: what it leaves decides what the left can show.
                 let mut end =
                     ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::right_to_left(Align::Center)));
@@ -1238,8 +1254,9 @@ impl ConfluenceApp {
                     // current screen, the one primary thing on the rail.
                     // The Stage screen has no room for the inspector.
                     let there = *screen != Screen::Stage;
+                    let short = r.width() < 1360.0;
                     let pill = ui.add_enabled_ui(there, |ui| {
-                        paint::pill_latched(ui, "Inspector", "Inspector", *inspector && there, &skin)
+                        shell::rail_latch(ui, &skin, "Inspector", Icon::Inspector, *inspector && there, short)
                     });
                     if pill.inner.clicked() {
                         *inspector = !*inspector;
@@ -1256,7 +1273,7 @@ impl ConfluenceApp {
                         tools.push((scriptlets, "Scriptlets…"));
                     }
                     tools.push((&mut palette, "Find or route…   Ctrl+K"));
-                    shell::tools_menu(ui, &skin, tools);
+                    shell::tools_menu(ui, &skin, tools, short);
                 }
                 let right = Rect::from_min_max(Pos2::new(end.min_rect().left(), inner.top()), inner.max);
                 let left = Rect::from_min_max(inner.min, Pos2::new(right.left() - 8.0, inner.bottom()));
@@ -1265,11 +1282,14 @@ impl ConfluenceApp {
                 row.spacing_mut().item_spacing.x = 6.0;
                 let compact = shell::tabs_compact(left.width(), shell::tabs_width(&row, &skin, false));
                 let fit = shell::rail_fit(left.width(), shell::tabs_width(&row, &skin, compact));
-                if fit.wordmark {
-                    shell::wordmark(&mut row, &skin);
+                if fit.emblem {
+                    // Its streams are lit while an engine is answering.
+                    let on = if text == "Live" { 0.55 } else { 0.08 };
+                    let glow = motion.phosphor(egui::Id::new("rail-emblem"), on, 0.2);
+                    shell::wordmark(&mut row, &skin, fit.wordmark, glow);
                 }
                 let tabs_from = row.cursor().min.x;
-                shell::segmented(&mut row, &skin, screen, compact);
+                shell::segmented(&mut row, &skin, motion, screen, compact, &fit);
                 let tabs = Rect::from_min_max(
                     Pos2::new(tabs_from, inner.top()),
                     Pos2::new(row.cursor().min.x, inner.bottom()),
@@ -1363,6 +1383,7 @@ impl ConfluenceApp {
 
     /// No engine has ever answered: the rack is switched off.
     fn powered_off(&mut self, ui: &mut egui::Ui, now: Instant) {
+        self.was_off = true;
         let skin = self.skin();
         let ready = self.launcher.ready(now);
         let motion = &mut self.motion;
@@ -1757,6 +1778,7 @@ impl ConfluenceApp {
                     Pos2::new(r.left() + 0.5, r.bottom()),
                     &skin,
                 );
+                desk::set_folds(ui.ctx(), &self.prefs.sections);
                 let reveal = shell::reveal(motion, Id::new("inspector-reveal"));
                 let (l1, l2) = view
                     .state
@@ -1777,6 +1799,9 @@ impl ConfluenceApp {
                         if let Some((_, n)) = &zone {
                             ui.add_enabled_ui(editable, |ui| zone_op = crate::zone::panel(ui, *n > 0, can_paste));
                         }
+                        if let Selection::Cell { input, output } = selection {
+                            crate::inspector::route_head(ui, view, look, input, output, &skin, motion);
+                        }
                         let plugin_ui =
                             crate::inspector::PluginUi { pending: &self.param_pending, loading: self.plugin_loading };
                         crate::inspector::show(
@@ -1794,6 +1819,10 @@ impl ConfluenceApp {
                     .inner
             })
             .inner;
+        let folds = desk::folds(ui.ctx());
+        if *folds != self.prefs.sections {
+            self.prefs.sections = (*folds).clone();
+        }
         if let Some(op) = zone_op {
             let ctx = ui.ctx().clone();
             self.zone_op(&ctx, op);
@@ -1824,7 +1853,10 @@ impl ConfluenceApp {
             let edits = egui::Window::new("Scripts")
                 .open(&mut self.scripts_open)
                 .default_width(520.0)
-                .show(ctx, |ui| crate::scripts::show(ui, state, scripts, editable))
+                .show(ctx, |ui| {
+                    desk::window_plate(ui, "Scripts");
+                    crate::scripts::show(ui, state, scripts, editable)
+                })
                 .and_then(|r| r.inner)
                 .unwrap_or_default();
             for e in edits {
@@ -1840,7 +1872,10 @@ impl ConfluenceApp {
             let edits = egui::Window::new("Scriptlets")
                 .open(&mut self.scriptlets_open)
                 .default_width(520.0)
-                .show(ctx, |ui| crate::scriptlets::show(ui, state, &skin, editable))
+                .show(ctx, |ui| {
+                    desk::window_plate(ui, "Scriptlets");
+                    crate::scriptlets::show(ui, state, &skin, editable)
+                })
                 .and_then(|r| r.inner)
                 .unwrap_or_default();
             for e in edits {
@@ -1859,7 +1894,10 @@ impl ConfluenceApp {
                 .default_size([820.0, 520.0])
                 // It scrolls inside: never taller than the window it floats in.
                 .max_height(ctx.content_rect().height() - 120.0)
-                .show(ctx, |ui| crate::soundboard::show(ui, state, sb, &skin, editable))
+                .show(ctx, |ui| {
+                    desk::window_plate(ui, "Soundboard");
+                    crate::soundboard::show(ui, state, sb, &skin, editable)
+                })
                 .and_then(|r| r.inner)
                 .unwrap_or_default();
             for e in edits {
@@ -1873,7 +1911,10 @@ impl ConfluenceApp {
             let edits = egui::Window::new("Actions")
                 .open(&mut self.actions_open)
                 .default_width(560.0)
-                .show(ctx, |ui| crate::actions::show(ui, state, actions, &skin, editable))
+                .show(ctx, |ui| {
+                    desk::window_plate(ui, "Actions");
+                    crate::actions::show(ui, state, actions, &skin, editable)
+                })
                 .and_then(|r| r.inner)
                 .unwrap_or_default();
             for e in edits {
@@ -1902,10 +1943,10 @@ impl ConfluenceApp {
         let modal = egui::Modal::new(Id::new("confirm-remove")).show(ctx, |ui| {
             ui.label(format!("Remove {}? Its {routes} routes are removed too.", slot.name));
             ui.horizontal(|ui| {
-                if ui.button("Remove").clicked() {
+                if ui.add(desk::key("Remove").lit(crate::gear::skins::RED, true)).clicked() {
                     choice = Some(true);
                 }
-                if ui.button("Cancel").clicked() {
+                if ui.add(desk::key("Cancel")).clicked() {
                     choice = Some(false);
                 }
             });

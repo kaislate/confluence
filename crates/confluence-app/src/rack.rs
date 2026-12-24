@@ -1,74 +1,129 @@
-//! The Devices screen as a rack (spec: round 8): sections of fixed trays in a
-//! column grid, tray widths from their channel counts, rows per position
-//! group, the order a dragged tray would land in, and section sizes. Pure,
-//! so it can be tested without a window.
+//! The Devices screen's layout: a section's devices as units side by side, its
+//! free positions as a block of small bays beside or under them, blanking
+//! plates over what is left, the order a dragged unit would land in, and
+//! section sizes. Pure, so it can be tested without a window.
 
-use eframe::egui::{Pos2, Rect};
+use eframe::egui::{Pos2, Rect, Vec2};
 use serde::{Deserialize, Serialize};
 
-/// A one-column tray is at least this wide (a group of eight fits one row
-/// of a 1600-wide window).
-pub const TRAY_MIN_W: f32 = 176.0;
-/// Between trays, both ways.
+/// Between units and between bays, both ways.
 pub const GAP: f32 = 8.0;
-/// A tray's text part (LED, tag, strip, sub-line) at its narrowest.
-pub const INFO_W: f32 = 120.0;
-/// The most columns a tray spans.
-pub const MAX_SPAN: usize = 4;
+const BAY_GAP: f32 = 6.0;
+/// A bay is at least this wide, and at most [`BAY_MAX_W`].
+pub const BAY_W: f32 = 92.0;
+const BAY_MAX_W: f32 = 148.0;
+/// A unit is stretched by at most this much to fill its row.
+const STRETCH: f32 = 1.6;
+/// A hole narrower than this stays a hole: no plate goes over it.
+const LEAST_PLATE: f32 = 56.0;
 
-/// The columns a bed `bed_w` wide holds (at least one).
-pub fn columns(bed_w: f32) -> usize {
-    (((bed_w + GAP) / (TRAY_MIN_W + GAP)).floor() as usize).max(1)
+/// Where everything in a section's bed goes, from its top-left corner.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Plan {
+    /// One per unit, in order.
+    pub units: Vec<Rect>,
+    /// One per free position, in order.
+    pub bays: Vec<Rect>,
+    /// Plates over the rest.
+    pub plates: Vec<Rect>,
+    pub height: f32,
 }
 
-/// One column's width when `cols` share `bed_w`.
-pub fn col_width(bed_w: f32, cols: usize) -> f32 {
-    let cols = cols.max(1) as f32;
-    ((bed_w - GAP * (cols - 1.0)) / cols).max(0.0)
-}
-
-/// A tray `span` columns wide.
-pub fn tray_w(span: usize, col_w: f32) -> f32 {
-    let span = span.max(1) as f32;
-    span * col_w + (span - 1.0) * GAP
-}
-
-/// The OLED window's width in a tray `w` wide: what the text leaves, and at
-/// least 40% of the tray.
-pub fn oled_w(w: f32) -> f32 {
-    (w - INFO_W).max(w * 0.4)
-}
-
-/// The meter's width inside a tray `span` columns wide: its OLED window less
-/// the module's and the window's insets (as the tray is drawn).
-pub fn meter_w(span: usize, col_w: f32) -> f32 {
-    oled_w(tray_w(span, col_w) - 4.0) - 16.0
-}
-
-/// The fewest columns (up to [`MAX_SPAN`] and `cols`) whose meter `fits`.
-pub fn tray_span(col_w: f32, cols: usize, fits: impl Fn(f32) -> bool) -> usize {
-    let most = MAX_SPAN.min(cols.max(1));
-    (1..=most).find(|&s| fits(meter_w(s, col_w))).unwrap_or(most)
-}
-
-/// Places trays of `spans` row by row in `cols` columns; a tray that does not
-/// fit the rest of a row, or has `breaks[i]` (a new position group), starts
-/// the next. Each tray's (row, column), and the rows used.
-pub fn place(spans: &[usize], breaks: &[bool], cols: usize) -> (Vec<(usize, usize)>, usize) {
-    let cols = cols.max(1);
-    let (mut row, mut col) = (0usize, 0usize);
-    let mut at = Vec::with_capacity(spans.len());
-    for (i, &s) in spans.iter().enumerate() {
-        let s = s.clamp(1, cols);
-        if col > 0 && (col + s > cols || breaks.get(i).copied().unwrap_or(false)) {
-            row += 1;
-            col = 0;
+/// Units of `widths` in rows across `room`, each row stretched to fill it as
+/// far as it may; and how many rows.
+fn rows_of(widths: &[f32], room: f32, unit_h: f32) -> (Vec<Rect>, usize) {
+    let mut out = Vec::with_capacity(widths.len());
+    let (mut at, mut row) = (0, 0);
+    while at < widths.len() {
+        let (mut n, mut used) = (0, 0.0);
+        while at + n < widths.len() {
+            let w = widths[at + n].min(room);
+            let need = if n == 0 { w } else { used + GAP + w };
+            if n > 0 && need > room + 0.01 {
+                break;
+            }
+            used = need;
+            n += 1;
         }
-        at.push((row, col));
-        col += s;
+        let gaps = GAP * (n - 1) as f32;
+        let k = ((room - gaps) / (used - gaps).max(1.0)).clamp(1.0, STRETCH);
+        let mut x = 0.0;
+        for w in &widths[at..at + n] {
+            let w = w.min(room) * k;
+            out.push(Rect::from_min_size(Pos2::new(x, row as f32 * (unit_h + GAP)), Vec2::new(w, unit_h)));
+            x += w + GAP;
+        }
+        at += n;
+        row += 1;
     }
-    let rows = if at.is_empty() { 0 } else { row + 1 };
-    (at, rows)
+    (out, row)
+}
+
+/// Lays out a section `room` wide: units of `widths` (their least) and
+/// `unit_h`, and `bays` free positions of `bay_h`. The bays stand beside the
+/// units where they fit there without making the section taller.
+pub fn plan(room: f32, widths: &[f32], unit_h: f32, bays: usize, bay_h: f32) -> Plan {
+    let height_of = |rows: usize| rows as f32 * unit_h + rows.saturating_sub(1) as f32 * GAP;
+    let widest = widths.iter().copied().fold(0.0, f32::max);
+    if !widths.is_empty() && bays > 0 {
+        for cols in 1..=bays {
+            let block = cols as f32 * (BAY_W + BAY_GAP) - BAY_GAP;
+            let left = room - block - GAP;
+            if left < widest || left < room * 0.45 {
+                break;
+            }
+            let (units, rows) = rows_of(widths, left, unit_h);
+            let height = height_of(rows);
+            let fit = ((height + BAY_GAP) / (bay_h + BAY_GAP)).floor() as usize;
+            if fit * cols < bays {
+                continue;
+            }
+            // The block fills the height it stands beside.
+            let deep = bays.div_ceil(cols);
+            let h = ((height + BAY_GAP) / fit.max(1) as f32 - BAY_GAP).max(bay_h);
+            let used = units.iter().map(|r| r.right()).fold(0.0, f32::max);
+            let wide = ((room - used - GAP + BAY_GAP) / cols as f32 - BAY_GAP).min(BAY_MAX_W);
+            let x0 = room - cols as f32 * (wide + BAY_GAP) + BAY_GAP;
+            let at: Vec<Rect> = (0..bays)
+                .map(|i| {
+                    let p = Pos2::new(x0 + (i % cols) as f32 * (wide + BAY_GAP), (i / cols) as f32 * (h + BAY_GAP));
+                    Rect::from_min_size(p, Vec2::new(wide, h))
+                })
+                .collect();
+            let mut plates = holes(&units, x0 - GAP, rows, unit_h);
+            let foot = deep as f32 * (h + BAY_GAP);
+            if height - foot > LEAST_PLATE * 0.5 {
+                plates.push(Rect::from_min_max(Pos2::new(x0, foot), Pos2::new(room, height)));
+            }
+            return Plan { units, bays: at, plates, height };
+        }
+    }
+    let (units, rows) = rows_of(widths, room, unit_h);
+    let top = if rows > 0 { height_of(rows) + if bays > 0 { GAP } else { 0.0 } } else { 0.0 };
+    let most = (((room + BAY_GAP) / (BAY_W + BAY_GAP)).floor() as usize).clamp(1, bays.max(1));
+    // As many rows as that takes, all as full as each other.
+    let cols = bays.div_ceil(bays.div_ceil(most).max(1)).max(1);
+    let wide = ((room + BAY_GAP) / cols as f32 - BAY_GAP).min(BAY_MAX_W);
+    let at: Vec<Rect> = (0..bays)
+        .map(|i| {
+            let p = Pos2::new((i % cols) as f32 * (wide + BAY_GAP), top + (i / cols) as f32 * (bay_h + BAY_GAP));
+            Rect::from_min_size(p, Vec2::new(wide, bay_h))
+        })
+        .collect();
+    let height = at.last().map_or(top, |r| r.bottom()).max(if rows > 0 { top } else { bay_h });
+    Plan { plates: holes(&units, room, rows, unit_h), units, bays: at, height }
+}
+
+/// What each row of `units` leaves open before `right`.
+fn holes(units: &[Rect], right: f32, rows: usize, unit_h: f32) -> Vec<Rect> {
+    (0..rows)
+        .filter_map(|row| {
+            let y = row as f32 * (unit_h + GAP);
+            let end = units.iter().filter(|r| (r.top() - y).abs() < 0.5).map(|r| r.right()).fold(0.0, f32::max);
+            let hole = Rect::from_min_max(Pos2::new(end + GAP, y), Pos2::new(right, y + unit_h));
+            (hole.width() >= LEAST_PLATE).then_some(hole)
+        })
+        .collect()
 }
 
 /// The order with `dragged` moved to where the pointer `at` is over the
@@ -127,11 +182,11 @@ impl SectionSize {
         }
     }
 
-    /// A tray's height (`None`: the section shows no trays).
-    pub fn tray_h(self) -> Option<f32> {
+    /// The height of a unit, and of a bay (`None`: the section shows none).
+    pub fn heights(self) -> Option<(f32, f32)> {
         match self {
-            SectionSize::Full => Some(66.0),
-            SectionSize::Compact => Some(34.0),
+            SectionSize::Full => Some((148.0, 32.0)),
+            SectionSize::Compact => Some((44.0, 22.0)),
             SectionSize::Collapsed => None,
         }
     }
@@ -142,49 +197,54 @@ mod tests {
     use super::*;
     use eframe::egui::pos2;
 
-    #[test]
-    fn a_bed_holds_as_many_columns_as_fit_and_at_least_one() {
-        assert_eq!(columns(1800.0), 9, "9 × 176 + 8 × 8 = 1648 fits, 10 do not");
-        assert!(columns(1520.0) >= 8, "a group of eight fits one row of a 1600-wide window");
-        assert_eq!(columns(176.0), 1);
-        assert_eq!(columns(100.0), 1, "too narrow: still one");
-        assert_eq!(columns(360.0), 2);
-        let w = col_width(1000.0, 4);
-        assert!((4.0 * w + 3.0 * GAP - 1000.0).abs() < 1e-3, "columns fill the bed");
-        assert_eq!(tray_w(2, 100.0), 208.0);
-        assert_eq!(tray_w(1, 100.0), 100.0);
+    /// Nothing overlaps, and nothing leaves the bed.
+    fn sound(p: &Plan, room: f32) {
+        let all: Vec<Rect> = p.units.iter().chain(&p.bays).chain(&p.plates).copied().collect();
+        let bed = Rect::from_min_size(Pos2::ZERO, Vec2::new(room, p.height)).expand(0.1);
+        for (i, a) in all.iter().enumerate() {
+            assert!(bed.contains_rect(*a), "{a:?} is outside {bed:?}");
+            for b in &all[i + 1..] {
+                assert!(!a.shrink(0.2).intersects(b.shrink(0.2)), "{a:?} over {b:?}");
+            }
+        }
     }
 
     #[test]
-    fn the_meter_window_takes_what_the_text_leaves_and_at_least_two_fifths() {
-        assert_eq!(oled_w(220.0), 100.0);
-        assert_eq!(oled_w(150.0), 60.0, "40% of a narrow tray");
-        assert_eq!(oled_w(500.0), 380.0);
+    fn free_positions_take_one_compact_block_and_never_make_a_section_taller_than_its_units() {
+        // One interface and seven free ASIO positions.
+        let p = plan(1500.0, &[380.0], 148.0, 7, 32.0);
+        sound(&p, 1500.0);
+        assert_eq!(p.height, 148.0, "the bays stand beside the unit");
+        assert!(p.bays.iter().all(|b| b.left() > p.units[0].right()));
+        assert_eq!(p.plates.len(), 1, "and a plate covers the rest: {p:?}");
+        // Nothing in it: a row or two of bays, not a wall.
+        let p = plan(1000.0, &[], 148.0, 16, 32.0);
+        sound(&p, 1000.0);
+        assert!(p.height <= 80.0, "{}", p.height);
+        // The narrowest window: they go under.
+        let p = plan(420.0, &[380.0, 300.0], 148.0, 6, 32.0);
+        sound(&p, 420.0);
+        assert!(p.bays.iter().all(|b| b.top() > p.units[1].bottom()));
+        for room in [420.0, 640.0, 1000.0, 1500.0, 1760.0] {
+            for units in 0..6 {
+                for bays in [0, 1, 4, 13] {
+                    let widths: Vec<f32> = (0..units).map(|i| 280.0 + 90.0 * (i % 3) as f32).collect();
+                    let p = plan(room, &widths, 148.0, bays, 32.0);
+                    sound(&p, room);
+                    assert_eq!((p.units.len(), p.bays.len()), (units, bays));
+                }
+            }
+        }
     }
 
     #[test]
-    fn a_tray_spans_the_fewest_columns_that_hold_its_meters() {
-        let cw = 228.0;
-        let needs = |w: f32| move |have: f32| have >= w;
-        assert_eq!(meter_w(1, cw), 88.0);
-        assert_eq!(tray_span(cw, 7, needs(80.0)), 1, "a stereo device");
-        assert_eq!(tray_span(cw, 7, needs(200.0)), 2);
-        assert_eq!(tray_span(cw, 7, needs(500.0)), 3);
-        assert_eq!(tray_span(cw, 7, needs(5000.0)), MAX_SPAN, "capped");
-        assert_eq!(tray_span(cw, 2, needs(500.0)), 2, "never wider than the bed");
-    }
-
-    #[test]
-    fn trays_fill_rows_and_each_group_starts_its_own() {
-        // WIN IN 1, 2, then WIN OUT 1 (a new group), 2 (two columns).
-        let (at, rows) = place(&[1, 1, 1, 2], &[false, false, true, false], 3);
-        assert_eq!(at, vec![(0, 0), (0, 1), (1, 0), (1, 1)]);
-        assert_eq!(rows, 2);
-        let (at, rows) = place(&[2, 2, 1], &[false, false, false], 3);
-        assert_eq!(at, vec![(0, 0), (1, 0), (1, 2)], "a tray that does not fit starts the next row");
-        assert_eq!(rows, 2);
-        assert_eq!(place(&[4], &[false], 2), (vec![(0, 0)], 1), "wider than the bed: a row of its own");
-        assert_eq!(place(&[], &[], 3), (vec![], 0));
+    fn units_stretch_to_fill_their_row_but_not_past_reason() {
+        let p = plan(1000.0, &[300.0, 300.0, 300.0], 148.0, 0, 32.0);
+        assert!((p.units[2].right() - 1000.0).abs() < 0.1, "the row is full");
+        let p = plan(1700.0, &[300.0], 148.0, 0, 32.0);
+        assert!((p.units[0].width() - 480.0).abs() < 0.1, "one small device is not a metre wide");
+        let p = plan(400.0, &[900.0], 148.0, 0, 32.0);
+        assert_eq!(p.units[0].width(), 400.0, "never wider than the bed");
     }
 
     #[test]
@@ -210,13 +270,9 @@ mod tests {
     fn a_drag_over_an_empty_cell_or_a_gap_moves_nothing() {
         // Two columns: a b / c _ / d d (d is two wide and wraps, leaving a hole).
         let order: Vec<String> = ["a", "b", "c", "d"].iter().map(|s| s.to_string()).collect();
-        let (at, _) = place(&[1, 1, 1, 2], &[false; 4], 2);
-        let rects: Vec<Rect> = at
+        let rects: Vec<Rect> = [(0, 0, 100.0), (0, 1, 100.0), (1, 0, 100.0), (2, 0, 208.0)]
             .iter()
-            .zip([1, 1, 1, 2])
-            .map(|(&(r, c), s)| {
-                Rect::from_min_size(pos2(c as f32 * 108.0, r as f32 * 58.0), eframe::egui::vec2(tray_w(s, 100.0), 50.0))
-            })
+            .map(|&(r, c, w)| Rect::from_min_size(pos2(c as f32 * 108.0, r as f32 * 58.0), Vec2::new(w, 50.0)))
             .collect();
         let keys = |v: Vec<String>| v.join("");
         assert_eq!(keys(drop_order(&order, "a", &rects, pos2(150.0, 80.0))), "abcd", "the hole beside c");
@@ -233,8 +289,8 @@ mod tests {
         assert_eq!(SectionSize::Compact.next(), SectionSize::Collapsed);
         assert_eq!(SectionSize::Collapsed.next(), SectionSize::Full);
         assert_eq!(SectionSize::Compact.word(), "compact");
-        assert_eq!(SectionSize::Full.tray_h(), Some(66.0));
-        assert_eq!(SectionSize::Compact.tray_h(), Some(34.0));
-        assert_eq!(SectionSize::Collapsed.tray_h(), None);
+        let (full, compact) = (SectionSize::Full.heights().unwrap(), SectionSize::Compact.heights().unwrap());
+        assert!(compact.0 < full.0 && compact.1 < full.1);
+        assert_eq!(SectionSize::Collapsed.heights(), None);
     }
 }

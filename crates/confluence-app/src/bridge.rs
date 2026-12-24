@@ -95,6 +95,10 @@ const CONTROLS_H: f32 = 22.0;
 
 /// Draws the bridge in `r`. `all` lists every device (hidden ones too) for
 /// the menu; `shown` the devices to meter.
+/// The controls' corner, and the least a line of devices is worth drawing in.
+const CONTROLS_W: f32 = 230.0;
+const LEAST_LINE: f32 = 58.0;
+
 #[allow(clippy::too_many_arguments)]
 pub fn show_bridge(
     ui: &mut egui::Ui,
@@ -186,7 +190,9 @@ pub fn show_bridge(
     let mut used = 16.0; // the first line's scale
     for (i, w) in widths.iter().enumerate() {
         let need = if lines.last().is_some_and(|l| l.is_empty()) { *w } else { DEVICE_GAP + w };
-        if used + need > content.width() && lines.last().is_some_and(|l| !l.is_empty()) {
+        // The first line leaves the controls their corner.
+        let room = content.width() - if lines.len() == 1 { CONTROLS_W } else { 0.0 };
+        if used + need > room && lines.last().is_some_and(|l| !l.is_empty()) {
             lines.push(Vec::new());
             used = 16.0;
         }
@@ -195,6 +201,10 @@ pub fn show_bridge(
             l.push(i);
         }
     }
+    // Only as many lines as leave the bars tall enough to read.
+    let most = (((content.height() + 8.0) / (LEAST_LINE + 8.0)) as usize).max(1);
+    let left_out: usize = lines.iter().skip(most).map(Vec::len).sum();
+    lines.truncate(most);
     let n = lines.len().max(1) as f32;
     let line_h = ((content.height() - (n - 1.0) * 8.0) / n).max(30.0);
     if look.style == oled_meter::MeterStyle::DotMatrix {
@@ -230,6 +240,11 @@ pub fn show_bridge(
         }
     }
     p.add(egui::Shape::mesh(names));
+    if left_out > 0 {
+        let text = format!("+{left_out} MORE: DRAG THIS EDGE DOWN");
+        let ink = paint::alpha(skin.oled, 0.7);
+        p.text(r.right_bottom() - Vec2::new(12.0, 5.0), Align2::RIGHT_BOTTOM, text, paint::font(ui.ctx(), "oled", 14.0), ink);
+    }
     if shown.is_empty() {
         paint::oled_text(
             &p,

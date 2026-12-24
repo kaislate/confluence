@@ -409,12 +409,32 @@ pub fn disable(ctx: &egui::Context) {
 
 /// Whether surfaces are lit in this window.
 pub fn on(ctx: &egui::Context) -> bool {
+    available(ctx) && !ctx.data(|d| d.get_temp::<bool>(simple_id())).unwrap_or(false)
+}
+
+/// Whether there is a renderer to light surfaces with.
+pub fn available(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<Enabled>(enabled_id())).is_some()
+}
+
+fn simple_id() -> Id {
+    Id::new("lit-simple")
+}
+
+/// The user's choice: lit surfaces where there is a renderer for them, or
+/// plain shapes. What [`enable`] was told is kept, so it can go back.
+pub fn set_full(ctx: &egui::Context, full: bool) {
+    ctx.data_mut(|d| d.insert_temp(simple_id(), !full));
 }
 
 /// Starts a window's frame: the lights are out again but the pointer's own.
 /// `sheen` is how strong reflections are (a light finish wants fewer).
 pub fn begin(ctx: &egui::Context, sheen: f32) {
+    if !on(ctx) {
+        // Last frame's would still answer to `frame`.
+        let id = frame_id(ctx);
+        return ctx.data_mut(|d| d.remove::<Arc<Frame>>(id));
+    }
     let Some(e) = ctx.data(|d| d.get_temp::<Enabled>(enabled_id())) else { return };
     let (time, pointer) = ctx.input(|i| (i.time, i.pointer.hover_pos()));
     let f = Frame {

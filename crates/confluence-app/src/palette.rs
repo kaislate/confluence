@@ -6,6 +6,8 @@ use eframe::egui::{self, Align2, Color32, Id, Key, Pos2, Rect, Sense, Vec2, Widg
 
 use crate::app::Screen;
 use crate::commands::Edit;
+use crate::gear::icons::{self, Icon};
+use crate::gear::lit::{self, Batch, Material};
 use crate::gear::paint;
 use crate::gear::skins::{GearSkin, OLED_CYAN};
 use crate::matrix::Selection;
@@ -348,6 +350,21 @@ pub fn find(query: &str, state: Option<&State>, tools: &[Tool], history: bool, r
     found
 }
 
+/// The pictogram of what a row does.
+fn icon_of(act: &Act) -> Icon {
+    match act {
+        Act::Go(screen) => crate::shell::tab_icon(*screen),
+        Act::Open(Tool::Soundboard) => Icon::Pads,
+        Act::Open(_) => Icon::Tools,
+        Act::Inspector => Icon::Inspector,
+        Act::Fit => Icon::Matrix,
+        Act::Routes { .. } => Icon::Flow,
+        Act::AddEffect { .. } => Icon::Chip,
+        Act::Select(_) => Icon::Devices,
+        Act::Send(_) => Icon::Play,
+    }
+}
+
 /// Draws the palette over the window. `Some(None)` closes it, `Some(Some(act))`
 /// does something and closes it.
 pub fn show(
@@ -385,10 +402,14 @@ pub fn show(
         let rows = found.len().min(SHOWN);
         let h = 74.0 + rows.max(1) as f32 * ROW_H + 12.0;
         let (r, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
-        paint::panel(ui.painter(), r, skin, None);
+        paint::floating(ui.painter(), r, skin, 14);
+        lit::light(ctx, Pos2::new(r.center().x, r.top() + 36.0), 60.0, OLED_CYAN, 0.35, w * 0.6);
         let well = Rect::from_min_size(r.min + Vec2::splat(14.0), Vec2::new(w - 28.0, 44.0));
         paint::oled_well(ui.painter(), well, skin);
-        let mut field = ui.new_child(egui::UiBuilder::new().max_rect(well.shrink2(Vec2::new(12.0, 8.0))));
+        let glass = Rect::from_center_size(Pos2::new(well.left() + 21.0, well.center().y), Vec2::splat(17.0));
+        icons::draw(ui.painter(), glass, Icon::Search, paint::alpha(OLED_CYAN, 0.8));
+        let room = Rect::from_min_max(well.min + Vec2::new(38.0, 8.0), well.max - Vec2::new(12.0, 8.0));
+        let mut field = ui.new_child(egui::UiBuilder::new().max_rect(room));
         let font = paint::font(ctx, "oled", 24.0);
         let text = field.add(
             egui::TextEdit::singleline(&mut p.query)
@@ -434,9 +455,20 @@ pub fn show(
             resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &it.title));
             let on = k == p.at;
             if on {
-                ui.painter().rect_filled(row, 7.0, paint::alpha(skin.accent, 0.22));
-                let bar = Rect::from_min_size(row.min + Vec2::new(0.0, 6.0), Vec2::new(3.0, row.height() - 12.0));
-                ui.painter().rect_filled(bar, 2.0, skin.accent);
+                let bar = Rect::from_min_size(row.min + Vec2::new(5.0, 8.0), Vec2::new(3.0, row.height() - 16.0));
+                if lit::on(ctx) {
+                    let mut b = Batch::new();
+                    let face = paint::mix(skin.p1, skin.accent, 0.20);
+                    b.shadow(row, 8.0, 5.0, Vec2::new(1.0, 3.0), 0.6);
+                    b.slab(row, 8.0, 3.0, 2.5, Material::coat(face));
+                    b.glow(bar, 1.5, 12.0, skin.accent, 0.6);
+                    b.lamp(bar, 1.5, 1.0, 1.0, Material::plastic(skin.accent), skin.accent, 0.9, 1.0);
+                    b.paint(ui.painter());
+                    lit::light(ctx, bar.center(), 18.0, skin.accent, 0.5, 130.0);
+                } else {
+                    ui.painter().rect_filled(row, 7.0, paint::alpha(skin.accent, 0.22));
+                    ui.painter().rect_filled(bar, 2.0, skin.accent);
+                }
             } else if resp.hovered() {
                 ui.painter().rect_filled(row, 7.0, paint::alpha(skin.ink, 0.07));
             }
@@ -450,7 +482,9 @@ pub fn show(
             let room =
                 ui.painter().with_clip_rect(Rect::from_min_max(row.min, Pos2::new(note.left() - 10.0, row.max.y)));
             let f = paint::font(ctx, "label-bold", 13.5);
-            room.text(row.left_center() + Vec2::new(12.0, 0.0), Align2::LEFT_CENTER, &it.title, f, skin.ink);
+            let mark = Rect::from_center_size(Pos2::new(row.left() + 25.0, row.center().y), Vec2::splat(14.0));
+            icons::draw(ui.painter(), mark, icon_of(&it.act), skin.text(skin.ink, if on { 1.0 } else { 0.7 }));
+            room.text(row.left_center() + Vec2::new(42.0, 0.0), Align2::LEFT_CENTER, &it.title, f, skin.ink);
             if resp.clicked() || (on && enter) {
                 done = Some(Some(it.act.clone()));
             }

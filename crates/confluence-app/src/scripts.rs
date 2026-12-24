@@ -88,7 +88,7 @@ pub fn show(ui: &mut egui::Ui, state: &State, w: &mut ScriptsUi, editable: bool)
                 ui.end_row();
             }
         });
-        let new = ui.button("New");
+        let new = ui.add(crate::gear::desk::key("New"));
         new.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "New script"));
         if new.clicked() {
             let n = (1..).find(|n| !state.scripts.iter().any(|s| s.name == format!("Script {n}"))).unwrap_or(1);
@@ -105,7 +105,7 @@ pub fn show(ui: &mut egui::Ui, state: &State, w: &mut ScriptsUi, editable: bool)
             let name = w.name.trim().to_string();
             let problem = save_problem(state, w.opened.as_deref(), &name, &w.source);
             let ok = problem.is_none();
-            let save = ui.add_enabled(ok, egui::Button::new("Save"));
+            let save = ui.add_enabled(ok, crate::gear::desk::key("Save"));
             save.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ok, "Save script"));
             if let Some(p) = &problem {
                 ui.colored_label(ui.visuals().warn_fg_color, p);
@@ -119,7 +119,7 @@ pub fn show(ui: &mut egui::Ui, state: &State, w: &mut ScriptsUi, editable: bool)
                 w.opened = Some(name);
             }
             if let Some(s) = saved {
-                let del = ui.button("Delete");
+                let del = ui.add(crate::gear::desk::key("Delete"));
                 del.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Delete script"));
                 if del.clicked() {
                     edits.push(Edit::DeleteScript { name: s.name.clone() });

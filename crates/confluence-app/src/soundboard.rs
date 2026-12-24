@@ -8,13 +8,17 @@ use std::collections::HashMap;
 
 use confluence_api::{MidiControl, PlayMode, SoundPad, State, MAX_SOUND_CATEGORY, MAX_SOUND_NAME, SOUNDBOARD_CHANNELS};
 use eframe::egui::{
-    self, Align2, Color32, ComboBox, DragValue, Key, RichText, Sense, Stroke, TextEdit, TextureHandle, Vec2,
-    WidgetInfo, WidgetType,
+    self, Align2, Color32, ComboBox, DragValue, Key, Pos2, Rect, RichText, Sense, Stroke, TextEdit, TextureHandle,
+    Vec2, WidgetInfo, WidgetType,
 };
 
 use crate::commands::Edit;
 use crate::file_dialog::{Ask, FileDialog};
-use crate::gear::skins::{palette_color, GearSkin, DEVICE_PALETTE};
+use crate::gear::desk;
+use crate::gear::icons::{self, Icon};
+use crate::gear::lit::{self, Batch, Material};
+use crate::gear::paint::{self, mix};
+use crate::gear::skins::{self, palette_color, GearSkin, DEVICE_PALETTE};
 
 /// The longest name an editor accepts, in characters.
 pub const NAME_LIMIT: usize = MAX_SOUND_NAME;
@@ -254,6 +258,59 @@ fn load_edit(path: &std::path::Path) -> Edit {
     Edit::LoadSoundClip { pad: Box::new(SoundPad::new(name, path.to_string_lossy())) }
 }
 
+/// A pad: rubber over a lamp of its colour, dim at rest and full while it
+/// plays, ringed while it is the one being edited.
+fn pad_key(ui: &mut egui::Ui, pad: &SoundPad, playing: bool, selected: bool, s: &GearSkin) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(116.0, 72.0), Sense::click());
+    if !ui.is_rect_visible(r) {
+        return resp;
+    }
+    let p = ui.painter();
+    let c = pad_color(pad);
+    let on = ui.ctx().animate_bool_with_time(resp.id.with("on"), playing, 0.12);
+    let down = if resp.is_pointer_button_down_on() { 1.0 } else { 0.0 };
+    let press = ui.ctx().animate_value_with_time(resp.id.with("press"), down, 0.07);
+    let r = r.shrink(4.0).translate(Vec2::new(0.0, 1.5 * press));
+    let k = 0.16 + 0.10 * f32::from(u8::from(resp.hovered())) + 0.75 * on;
+    // Dark enough at rest for white lettering on any colour.
+    let face = mix(mix(c, Color32::BLACK, 0.55), c, 0.35 * on);
+    if lit::on(ui.ctx()) {
+        let mut b = Batch::new();
+        b.recess(r.expand(3.0), 13.0, 3.5, Material::coat(skins::shift(s.ground, -0.45)));
+        b.glow(r, 10.0, 18.0, c, 0.12 + 0.6 * on);
+        b.shadow(r, 10.0, 7.0 * (1.0 - 0.7 * press), Vec2::new(2.0, 4.0), 0.8);
+        b.lamp(
+            r,
+            10.0,
+            7.0,
+            6.0 * (1.0 - 0.7 * press),
+            Material { rough: 0.6, ..Material::plastic(face) },
+            c,
+            k * 0.5,
+            1.0,
+        );
+        b.paint(p);
+        lit::light(ui.ctx(), r.center(), 30.0, c, 0.20 + 0.7 * on, 170.0);
+    } else {
+        p.rect_filled(r, 10.0, face);
+    }
+    if selected || resp.has_focus() {
+        p.rect_stroke(r.expand(1.5), 11.5, Stroke::new(2.0, s.accent), egui::StrokeKind::Outside);
+    }
+    let name = paint::font(ui.ctx(), "label-bold", 12.5);
+    let ink = Color32::WHITE;
+    if pad.emoji.is_empty() {
+        let icon = Rect::from_center_size(r.center() - Vec2::new(0.0, 9.0), Vec2::splat(17.0));
+        icons::draw(p, icon, if playing { Icon::Speaker } else { Icon::Play }, paint::alpha(ink, 0.6 + 0.4 * on));
+    } else {
+        let f = egui::FontId::proportional(22.0);
+        p.text(r.center() - Vec2::new(0.0, 10.0), Align2::CENTER_CENTER, &pad.emoji, f, ink);
+    }
+    let at = Pos2::new(r.center().x, r.bottom() - 14.0);
+    paint::truncated(p, at, Align2::CENTER_CENTER, &pad.name, name, ink, r.width() - 14.0);
+    resp
+}
+
 /// The filters, the pads, and the way to add one, in `height`.
 fn pads(
     ui: &mut egui::Ui,
@@ -288,7 +345,7 @@ fn pads(
         }
         if !board.playing.is_empty() {
             ui.label(RichText::new(format!("{} playing", board.playing.len())).weak());
-            if editable && ui.button("Stop all").clicked() {
+            if editable && ui.add(crate::gear::desk::key("Stop all")).clicked() {
                 edits.push(Edit::StopAllClips);
             }
         }
@@ -306,25 +363,7 @@ fn pads(
         ui.horizontal_wrapped(|ui| {
             for pad in list {
                 let playing = board.playing.contains(&pad.id);
-                let mut text = String::new();
-                if playing {
-                    text.push_str("▶ ");
-                }
-                if !pad.emoji.is_empty() {
-                    text.push_str(&pad.emoji);
-                    text.push(' ');
-                }
-                text.push_str(&pad.name);
-                let colour = pad_color(pad);
-                let button = egui::Button::new(RichText::new(text).color(Color32::WHITE))
-                    .fill(colour.gamma_multiply(0.75))
-                    .min_size(Vec2::new(96.0, 52.0))
-                    .stroke(if sb.selected == Some(pad.id) {
-                        Stroke::new(2.0, skin.accent)
-                    } else {
-                        Stroke::new(1.0, Color32::from_black_alpha(120))
-                    });
-                let r = ui.add(button);
+                let r = pad_key(ui, pad, playing, sb.selected == Some(pad.id), skin);
                 r.widget_info(|| {
                     WidgetInfo::selected(
                         WidgetType::Button,
@@ -370,8 +409,7 @@ fn editor(
     let mut removed = false;
     ui.horizontal(|ui| {
         ui.heading(draft.name.as_str());
-        let play = ui
-            .add_enabled(editable, egui::Button::new(if board.playing.contains(&draft.id) { "Stop" } else { "Play" }));
+        let play = ui.add_enabled(editable, desk::key(if board.playing.contains(&draft.id) { "Stop" } else { "Play" }));
         play.widget_info(|| WidgetInfo::labeled(WidgetType::Button, editable, "Play pad"));
         if play.clicked() {
             if board.playing.contains(&draft.id) {
@@ -380,7 +418,7 @@ fn editor(
                 edits.push(Edit::PlaySoundClip { id: draft.id });
             }
         }
-        let remove = ui.add_enabled(editable, egui::Button::new("Remove"));
+        let remove = ui.add_enabled(editable, desk::key("Remove"));
         remove.widget_info(|| WidgetInfo::labeled(WidgetType::Button, editable, "Remove pad"));
         if remove.clicked() {
             edits.push(Edit::RemoveSoundClip { id: draft.id });
@@ -407,7 +445,7 @@ fn editor(
                 .weak(),
             );
             let trimmed = draft.start_frame > 0 || draft.end_frame.is_some();
-            if trimmed && ui.button("Reset").on_hover_text("Play the whole clip").clicked() {
+            if trimmed && ui.add(crate::gear::desk::key("Reset")).on_hover_text("Play the whole clip").clicked() {
                 draft.start_frame = 0;
                 draft.end_frame = None;
                 changed = true;
@@ -482,10 +520,10 @@ fn editor(
                         .as_ref()
                         .map_or("none".to_string(), |m| format!("CC {} ch {} {}", m.cc, m.channel, m.device)),
                 );
-                if ui.button("Learn").clicked() {
+                if ui.add(crate::gear::desk::key("Learn")).clicked() {
                     edits.push(Edit::LearnSoundMidi { id: draft.id });
                 }
-                if draft.midi.is_some() && ui.button("Clear").clicked() {
+                if draft.midi.is_some() && ui.add(crate::gear::desk::key("Clear")).clicked() {
                     draft.midi = None;
                     changed = true;
                 }
@@ -505,7 +543,9 @@ fn editor(
                 if ui.add_enabled(!dialog.is_open(), egui::Button::new("Choose image")).clicked() {
                     dialog.open(Ask::Image, ui.ctx());
                 }
-                if draft.image.as_deref().is_some_and(|p| !p.is_empty()) && ui.button("Clear image").clicked() {
+                if draft.image.as_deref().is_some_and(|p| !p.is_empty())
+                    && ui.add(crate::gear::desk::key("Clear image")).clicked()
+                {
                     draft.image = None;
                     changed = true;
                 }
@@ -525,7 +565,7 @@ fn editor(
                     changed = true;
                 }
             }
-            if ui.button("None").clicked() {
+            if ui.add(crate::gear::desk::key("None")).clicked() {
                 draft.color = None;
                 changed = true;
             }

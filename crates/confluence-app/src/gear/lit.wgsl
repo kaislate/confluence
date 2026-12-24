@@ -332,7 +332,7 @@ fn shape_fs(i: Out) -> @location(0) vec4<f32> {
             let l = g.lights[j];
             let q = vec3(l.at.xy - i.at, max(l.at.z, 1.0));
             let reach = 1.0 - dot(q.xy, q.xy) / (l.at.w * l.at.w);
-            if (reach > 0.0) { c += l.colour.rgb * reach * reach * ggx(n, v, normalize(q), 0.2) * 0.05; }
+            if (reach > 0.0) { c += l.colour.rgb * reach * reach * ggx(n, v, normalize(q), 0.4) * 0.05; }
         }
         return vec4(gamma(clamp(c * opacity, vec3(0.0), vec3(1.0))) * cover, 0.0);
     }

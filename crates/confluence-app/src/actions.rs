@@ -233,7 +233,7 @@ fn action_form(ui: &mut egui::Ui, w: &mut ActionsUi) {
                 number(ui, &mut w.wait_ms, "ms", 65.0);
             }
         }
-        let add = ui.add_enabled(w.added_action().is_some(), egui::Button::new("Add"));
+        let add = ui.add_enabled(w.added_action().is_some(), desk::key("Add"));
         add.widget_info(|| WidgetInfo::labeled(WidgetType::Button, w.added_action().is_some(), "Add action"));
         if add.clicked() {
             if let Some(a) = w.added_action() {
@@ -259,7 +259,7 @@ fn setlist_section(ui: &mut egui::Ui, state: &State, w: &mut ActionsUi, edits: &
                     edits.push(Edit::SetSongPart { song: song.name.clone(), part: part.clone() });
                 }
             }
-            if ui.small_button("Remove song").clicked() {
+            if ui.add(desk::small("Remove song")).clicked() {
                 let mut setlist = now.clone();
                 setlist.songs.retain(|s| s.name != song.name);
                 edits.push(Edit::PutSetlist { setlist: Setlist { songs: setlist.songs } });
@@ -272,7 +272,7 @@ fn setlist_section(ui: &mut egui::Ui, state: &State, w: &mut ActionsUi, edits: &
     ui.horizontal(|ui| {
         number(ui, &mut w.song_name, "Song", 110.0);
         number(ui, &mut w.song_parts, "Verse, Chorus", 150.0);
-        let add = ui.button("Add song");
+        let add = ui.add(desk::key("Add song"));
         add.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Add song"));
         if add.clicked() {
             let name = w.song_name.trim().to_string();
@@ -289,7 +289,7 @@ fn setlist_section(ui: &mut egui::Ui, state: &State, w: &mut ActionsUi, edits: &
     });
     ui.horizontal(|ui| {
         number(ui, &mut w.fire, "Marker", 120.0);
-        let fire = ui.button("Fire marker");
+        let fire = ui.add(desk::key("Fire marker"));
         fire.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "Fire marker"));
         if fire.clicked() && !w.fire.trim().is_empty() {
             edits.push(Edit::FireMarker { name: w.fire.trim().to_string() });
@@ -311,7 +311,7 @@ pub fn show(ui: &mut egui::Ui, state: &State, w: &mut ActionsUi, skin: &GearSkin
                     w.open(list);
                 }
                 ui.label(RichText::new(format!("{} actions", list.actions.len())).weak());
-                if ui.small_button("Delete").clicked() {
+                if ui.add(desk::small("Delete")).clicked() {
                     edits.push(Edit::DeleteActionList { name: list.name.clone() });
                 }
             });
@@ -330,7 +330,7 @@ pub fn show(ui: &mut egui::Ui, state: &State, w: &mut ActionsUi, skin: &GearSkin
         for (i, a) in w.actions.iter().enumerate() {
             ui.horizontal(|ui| {
                 ui.label(format!("{}. {}", i + 1, summary(a)));
-                let r = ui.small_button("Remove");
+                let r = ui.add(desk::small("Remove"));
                 r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, format!("Remove action {}", i + 1)));
                 if r.clicked() {
                     remove = Some(i);
@@ -348,7 +348,7 @@ pub fn show(ui: &mut egui::Ui, state: &State, w: &mut ActionsUi, skin: &GearSkin
         };
         let ok = !list.name.is_empty() && trigger_ok;
         ui.horizontal(|ui| {
-            let save = ui.add_enabled(ok, egui::Button::new("Save list"));
+            let save = ui.add_enabled(ok, desk::key("Save list"));
             save.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ok, "Save list"));
             if save.clicked() && ok {
                 edits.push(Edit::PutActionList { list: list.clone() });

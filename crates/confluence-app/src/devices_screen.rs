@@ -13,6 +13,8 @@ use eframe::egui::{self, Align, Align2, Color32, Id, Key, Pos2, Rect, Sense, Tex
 
 use crate::commands::Edit;
 use crate::gear::desk;
+use crate::gear::icons;
+use crate::gear::lit::{self, Batch, Material};
 use crate::gear::motion::{Curve, Motion, ENTER};
 use crate::gear::oled_meter::{Chan, Group};
 use crate::gear::paint;
@@ -687,7 +689,7 @@ fn bus_tray(
     let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 72.0), Sense::hover());
     let r = Rect::from_min_size(Pos2::new(left, row.min.y + 4.0), Vec2::new(card_w * 2.0 + GAP, 60.0));
     let p = ui.painter_at(r.expand(10.0));
-    paint::recess(&p, r, skin, 12);
+    paint::panel(&p, r, skin, None);
     let oled = Rect::from_min_size(r.min + Vec2::new(14.0, 14.0), Vec2::new(card_w - 60.0, 32.0));
     paint::oled_well(&p, oled, skin);
     let mut inner = ui.new_child(
@@ -727,7 +729,7 @@ fn held_elsewhere(d: &DeviceInfo, pos: PosId, positions: &[PositionState]) -> Op
 }
 
 /// The picker popover's width, and the most it can grow to.
-pub const POPOVER_W: f32 = 340.0;
+pub const POPOVER_W: f32 = 400.0;
 pub const POPOVER_MAX_H: f32 = 520.0;
 
 /// Where a popover anchored to `anchor` goes, kept inside `screen`: its
@@ -870,9 +872,11 @@ fn app_row(
     resp.clicked()
 }
 
-/// A device row in the picker; `disabled` rows say why.
+/// A device in the picker: its picture, its name and what it is. `disabled`
+/// ones say why.
 fn device_row(
     ui: &mut egui::Ui,
+    key: &str,
     name: &str,
     sub: &str,
     accessible: &str,
@@ -880,38 +884,49 @@ fn device_row(
     skin: &GearSkin,
 ) -> bool {
     let w = ui.available_width();
-    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 36.0), Sense::click());
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 56.0), Sense::click());
     let enabled = disabled.is_none();
     resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, accessible));
-    let p = ui.painter();
-    if resp.hovered() && enabled {
-        p.rect_filled(
-            r,
-            egui::CornerRadius::same(8),
-            if skin.light() { Color32::from_black_alpha(14) } else { Color32::from_white_alpha(14) },
-        );
+    if !ui.is_rect_visible(r) {
+        return resp.clicked() && enabled;
     }
-    let ink = if enabled { skin.ink } else { paint::alpha(skin.ink, 0.4) };
+    let p = ui.painter();
+    let hot = enabled && (resp.hovered() || resp.has_focus());
+    let plate = r.shrink2(Vec2::new(3.0, 2.0));
+    if lit::on(ui.ctx()) {
+        let mut b = Batch::new();
+        let face = paint::mix(skin.p2, if hot { skin.p1 } else { skin.p3 }, 0.5);
+        b.shadow(plate, 9.0, 5.0, Vec2::new(1.0, 3.0), 0.55);
+        b.slab(plate, 9.0, 3.0, if hot { 3.2 } else { 2.0 }, Material::coat(face));
+        b.paint(p);
+    } else if hot {
+        p.rect_filled(plate, 8.0, paint::alpha(skin.ink, 0.08));
+    }
+    let pic = Rect::from_min_size(plate.min + Vec2::splat(6.0), Vec2::new(64.0, plate.height() - 12.0));
+    crate::picture::window(
+        p,
+        pic,
+        5.0,
+        key,
+        skin.accent,
+        if !enabled {
+            0.0
+        } else if hot {
+            1.0
+        } else {
+            0.45
+        },
+    );
+    let ink = if enabled { skin.ink } else { paint::alpha(skin.ink, 0.45) };
     let ctx = ui.ctx().clone();
-    paint::truncated(
-        p,
-        r.min + Vec2::new(10.0, 5.0),
-        Align2::LEFT_TOP,
-        name,
-        paint::font(&ctx, "label-bold", 13.0),
-        ink,
-        w - 20.0,
-    );
+    let (left, room) = (pic.right() + 12.0, plate.right() - pic.right() - 22.0);
+    let f = paint::font(&ctx, "label-bold", 13.5);
+    let y = plate.center().y;
+    paint::truncated(p, Pos2::new(left, y - 8.0), Align2::LEFT_CENTER, name, f, ink, room);
     let sub = disabled.unwrap_or_else(|| sub.to_string());
-    paint::truncated(
-        p,
-        r.min + Vec2::new(10.0, 22.0),
-        Align2::LEFT_TOP,
-        &sub,
-        paint::font(&ctx, "label", 10.5),
-        skin.text(skin.ink, 0.6),
-        w - 20.0,
-    );
+    let f = paint::font(&ctx, "label", 11.0);
+    let quiet = skin.text(skin.ink, 0.62);
+    paint::truncated(p, Pos2::new(left, y + 9.0), Align2::LEFT_CENTER, &sub, f, quiet, room);
     let resp = if enabled { resp } else { resp.on_hover_text("in use by another position") };
     resp.clicked() && enabled
 }
@@ -963,9 +978,12 @@ fn picker(
             let outer = egui::Frame::NONE.inner_margin(egui::Margin::same(14)).show(ui, |ui| {
                 ui.set_width(width - 28.0);
                 ui.spacing_mut().item_spacing.y = 6.0;
+                let mark = Rect::from_min_size(ui.cursor().min - Vec2::new(0.0, 1.0), Vec2::splat(14.0));
+                let icon = crate::picture::icon_of(crate::picture::key_of(pos.group, None));
+                icons::draw(ui.painter(), mark, icon, skin.text(skin.ink, 0.85));
                 paint::etched_text(
                     ui.painter(),
-                    ui.cursor().min + Vec2::new(0.0, 6.0),
+                    ui.cursor().min + Vec2::new(22.0, 6.0),
                     Align2::LEFT_CENTER,
                     &title.to_uppercase(),
                     skin,
@@ -1026,6 +1044,7 @@ fn picker(
                         for d in devices.iter().filter(|d| d.kind == DeviceKind::NetSend) {
                             if device_row(
                                 ui,
+                                "device-net",
                                 &format!("Send to {}", d.name),
                                 "another Confluence engine",
                                 &format!("Send to {}", d.name),
@@ -1055,7 +1074,7 @@ fn picker(
                     }
                     g => {
                         let all: Vec<&DeviceInfo> = devices.iter().filter(|d| kinds(g).contains(&d.kind)).collect();
-                        if all.len() > 6 {
+                        if all.len() > 3 {
                             let search = desk::field(ui, &mut st.search, "Search", f32::INFINITY);
                             if st.picker_opened == st.frame {
                                 search.request_focus();
@@ -1090,7 +1109,7 @@ fn picker(
                             ui.add_space(20.0);
                         }
                         let enter = ui.input(|i| i.key_pressed(Key::Enter));
-                        egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                        egui::ScrollArea::vertical().max_height(372.0).show(ui, |ui| {
                             for (k, d) in list.iter().enumerate() {
                                 let elsewhere = held_elsewhere(d, pos, positions);
                                 let accessible =
@@ -1098,7 +1117,15 @@ fn picker(
                                 let (name, sub) = split_name(d.kind, &d.name);
                                 let sub = join(&[sub, channels_text(d)]);
                                 let why = elsewhere.map(|p| format!("in use by {}", p.label()));
-                                let hit = device_row(ui, &name, &sub, &accessible, why, skin);
+                                let hit = device_row(
+                                    ui,
+                                    crate::picture::key_of(g, Some(d.kind)),
+                                    &name,
+                                    &sub,
+                                    &accessible,
+                                    why,
+                                    skin,
+                                );
                                 if hit || (enter && k == 0 && elsewhere.is_none() && !needle.is_empty()) {
                                     chosen = Some((d.kind, d.name.clone()));
                                 }

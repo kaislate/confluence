@@ -2,15 +2,17 @@
 //! or a summary when nothing is selected.
 
 use confluence_api::{
-    BusRef, ChainEffect, ClockRole, Command, MidiBinding, MidiControl, PluginStatus, PointState, ScaleCurve, SlotState,
-    State, WidgetGroup, WidgetKind, WidgetMember,
+    byte_db, BusRef, ChainEffect, ClockRole, Command, MidiBinding, MidiControl, PluginStatus, PointState, ScaleCurve,
+    SlotState, State, WidgetGroup, WidgetKind, WidgetMember,
 };
 use std::collections::VecDeque;
 
 use confluence_client::{HealthSample, StoreView, HISTORY_LEN};
-use eframe::egui::{self, Button, Color32, DragValue, RichText, Slider, TextEdit};
+use eframe::egui::{self, Align2, Color32, DragValue, Pos2, Rect, RichText, Slider, TextEdit, Vec2};
 
-use crate::gear::desk;
+use crate::gear::motion::{Motion, SILENT_DB};
+use crate::gear::skins::GearSkin;
+use crate::gear::{desk, lit, oled_meter, paint};
 
 use crate::commands::Edit;
 use crate::graph::{plot, Series};
@@ -135,6 +137,79 @@ fn range_text(first: u32, n: u32) -> String {
     }
 }
 
+/// A channel's level now, in dB, and whether it has clipped.
+fn level(view: &StoreView, input: bool, ch: u32) -> (f32, bool) {
+    let Some(m) = &view.meters else { return (SILENT_DB, false) };
+    let (all, first, clipped) =
+        if input { (&m.inputs, m.first_input, &m.clipped_in) } else { (&m.outputs, m.first_output, &m.clipped_out) };
+    let peak = ch.checked_sub(first).and_then(|i| all.get(i as usize)).map(|v| byte_db(v[0]));
+    (peak.unwrap_or(SILENT_DB), clipped.contains(&ch))
+}
+
+/// `slot`'s colour as everywhere else: its device's.
+fn colour_of(state: &State, look: &Look, slot: &SlotState) -> Color32 {
+    match (slot.color, state.positions.iter().find(|p| p.slots.contains(&slot.id))) {
+        (Some([r, g, b]), _) => Color32::from_rgb(r, g, b),
+        (None, Some(p)) => crate::devices_screen::device_color(p, &look.skin.slot_colors),
+        (None, None) => look.slot(slot.id),
+    }
+}
+
+/// The two ends of a route as they are now: what each is, and its level.
+/// Nothing is drawn of an end that is not there.
+pub fn route_head(
+    ui: &mut egui::Ui,
+    view: &StoreView,
+    look: &Look,
+    input: u32,
+    output: u32,
+    skin: &GearSkin,
+    motion: &mut Motion,
+) {
+    let Some(state) = &view.state else { return };
+    let from = state.slots.iter().find(|s| (s.first_input..s.first_input + s.inputs).contains(&input));
+    let to = state.slots.iter().find(|s| (s.first_output..s.first_output + s.outputs).contains(&output));
+    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 106.0), egui::Sense::hover());
+    if !ui.is_rect_visible(r) {
+        return;
+    }
+    let half = (r.width() - 34.0) / 2.0;
+    let p = ui.painter();
+    let ends = [(from, true, input, r.left()), (to, false, output, r.right() - half)];
+    for (slot, is_input, ch, x) in ends {
+        let Some(slot) = slot else { continue };
+        let colour = colour_of(state, look, slot);
+        let pic = Rect::from_min_size(Pos2::new(x, r.top() + 4.0), Vec2::new(half, 68.0));
+        let power = if slot.online { 1.0 } else { 0.15 };
+        crate::picture::window(p, pic, 8.0, crate::picture::key_of_slot(&slot.device), colour, power);
+        let first = if is_input { slot.first_input } else { slot.first_output };
+        let text = format!("{} {}", if is_input { "IN" } else { "OUT" }, ch - first + 1);
+        let tag = Rect::from_min_size(pic.min + Vec2::splat(5.0), Vec2::new(10.0 + 6.4 * text.len() as f32, 15.0));
+        p.rect_filled(tag, 4.0, Color32::from_black_alpha(170));
+        p.text(tag.center(), Align2::CENTER_CENTER, text, paint::font(ui.ctx(), "label-bold", 10.0), Color32::WHITE);
+        // Its level, in a slot under the picture.
+        let (db, clip) = level(view, is_input, ch);
+        let (now, hold) = motion.ppm(egui::Id::new(("inspector-level", is_input, ch)), db);
+        let (now, hold) = (paint::meter_frac(now), paint::meter_frac(hold));
+        let well = Rect::from_min_size(Pos2::new(x, pic.bottom() + 9.0), Vec2::new(half, 14.0));
+        paint::oled_well(p, well, skin);
+        let run = well.shrink2(Vec2::new(5.0, 4.0));
+        let mut m = egui::epaint::Mesh::default();
+        oled_meter::led_run(&mut m, run, (run.width() / 5.0) as usize, now, hold, clip, false);
+        p.add(egui::Shape::mesh(m));
+        if now > 0.02 {
+            let at = Pos2::new(run.left() + run.width() * now, run.center().y);
+            lit::light(ui.ctx(), at, 14.0, oled_meter::led_color(now), 0.45 * now, 90.0);
+        }
+    }
+    // The way across.
+    let c = Pos2::new(r.center().x, r.top() + 38.0);
+    let ink = egui::Stroke::new(2.0, skin.text(skin.ground_ink, 0.7));
+    p.line_segment([c - Vec2::new(7.0, 0.0), c + Vec2::new(6.0, 0.0)], ink);
+    p.line_segment([c + Vec2::new(1.0, -5.0), c + Vec2::new(6.0, 0.0)], ink);
+    p.line_segment([c + Vec2::new(1.0, 5.0), c + Vec2::new(6.0, 0.0)], ink);
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut egui::Ui,
@@ -159,9 +234,9 @@ pub fn show(
         Selection::Block { inputs, outputs } => block_panel(ui, state, inputs, outputs, &mut actions),
         Selection::Zone { .. } => {}
     });
-    for e in crate::midi_monitor::show(ui, state, monitor, editable) {
-        actions.push(Action::Edit(e));
-    }
+    // Everything the MIDI inputs send, whatever is selected: folded until asked for.
+    let edits = desk::fold(ui, "MIDI monitor", false, |ui| crate::midi_monitor::show(ui, state, monitor, editable));
+    actions.extend(edits.unwrap_or_default().into_iter().map(Action::Edit));
     actions
 }
 
@@ -196,7 +271,7 @@ fn block_panel(ui: &mut egui::Ui, state: &State, inputs: (u32, u32), outputs: (u
         for (input, (start, end), text) in [(true, inputs, "Unfold inputs"), (false, outputs, "Unfold outputs")] {
             if end > start + 1 {
                 if let Some(key) = key_of(input, start) {
-                    if ui.button(text).clicked() {
+                    if ui.add(desk::key(text)).clicked() {
                         actions.push(Action::Unfold { input, key });
                     }
                 }
@@ -258,7 +333,7 @@ fn point_panel(
             let field = ui
                 .horizontal(|ui| {
                     let field = ui.add_sized(
-                        [84.0, crate::gear::paint::PILL_H],
+                        [84.0, paint::PILL_H],
                         DragValue::new(&mut typed).range(GAIN_MIN_DB..=GAIN_MAX_DB).speed(0.1).suffix(" dB"),
                     );
                     // Mute cuts in the fault colour, phase lights in the accent.
@@ -285,13 +360,13 @@ fn point_panel(
             actions.extend(toggled);
             midi_section(ui, state, input, output, actions);
             desk::section(ui, "Route");
-            if ui.button("Remove route").clicked() {
+            if ui.add(desk::key("Remove route")).clicked() {
                 actions.push(Action::Edit(Edit::RemovePoint { input, output }));
             }
         }
         None => {
             note(ui, "No route");
-            if ui.button("Route at 0 dB").clicked() {
+            if ui.add(desk::key("Route at 0 dB")).clicked() {
                 actions.push(set(0.0, false, false));
             }
         }
@@ -326,7 +401,7 @@ fn curve_picker(ui: &mut egui::Ui, state: &State, control: &MidiControl, actions
                 }
             }
         });
-    if stored.is_some() && ui.small_button("Remove curve").clicked() {
+    if stored.is_some() && ui.add(desk::small("Remove curve")).clicked() {
         actions.push(Action::Edit(Edit::RemoveMidiCurve {
             device: control.device.clone(),
             channel: control.channel,
@@ -345,7 +420,7 @@ fn group_editor(ui: &mut egui::Ui, state: &State, controls: &[MidiControl], acti
         let mut changed = false;
         ui.horizontal(|ui| {
             ui.label(RichText::new(format!("{} · {}", g.kind.label(), g.name)).strong());
-            if ui.small_button("Delete group").clicked() {
+            if ui.add(desk::small("Delete group")).clicked() {
                 edited.members.clear();
                 changed = true;
             }
@@ -385,7 +460,7 @@ fn group_editor(ui: &mut egui::Ui, state: &State, controls: &[MidiControl], acti
                         changed = true;
                     }
                 }
-                if ui.small_button("Leave").clicked() {
+                if ui.add(desk::small("Leave")).clicked() {
                     edited.members.retain(|x| x.control != m.control);
                     changed = true;
                 }
@@ -406,7 +481,10 @@ fn group_editor(ui: &mut egui::Ui, state: &State, controls: &[MidiControl], acti
 /// The route's MIDI controls: bindings (with Forget), their curves, widget
 /// groups, and MIDI Learn.
 fn midi_section(ui: &mut egui::Ui, state: &State, input: u32, output: u32, actions: &mut Vec<Action>) {
-    desk::section(ui, "MIDI");
+    desk::fold(ui, "MIDI", true, |ui| midi_controls(ui, state, input, output, actions));
+}
+
+fn midi_controls(ui: &mut egui::Ui, state: &State, input: u32, output: u32, actions: &mut Vec<Action>) {
     let bindings: Vec<&MidiBinding> =
         state.midi_bindings.iter().filter(|b| (b.input, b.output) == (input, output)).collect();
     let controls: Vec<MidiControl> = bindings.iter().map(|b| b.control()).collect();
@@ -414,7 +492,7 @@ fn midi_section(ui: &mut egui::Ui, state: &State, input: u32, output: u32, actio
         let control = b.control();
         ui.horizontal(|ui| {
             ui.label(format!("CC {} · ch {} · {}", b.cc, b.channel, b.device));
-            if ui.small_button("Forget").clicked() {
+            if ui.add(desk::small("Forget")).clicked() {
                 actions.push(Action::Edit(Edit::RemoveMidiBinding {
                     device: b.device.clone(),
                     channel: b.channel,
@@ -430,7 +508,7 @@ fn midi_section(ui: &mut egui::Ui, state: &State, input: u32, output: u32, actio
                 .selected_text("Add to group")
                 .show_ui(ui, |ui| {
                     for g in state.widget_groups.iter().filter(|g| g.member(&control).is_none()) {
-                        if ui.button(&g.name).clicked() {
+                        if ui.add(desk::key(&g.name)).clicked() {
                             join = Some(g.name.clone());
                         }
                     }
@@ -447,13 +525,13 @@ fn midi_section(ui: &mut egui::Ui, state: &State, input: u32, output: u32, actio
     group_editor(ui, state, &controls, actions);
     if !bindings.is_empty() {
         ui.horizontal(|ui| {
-            if ui.small_button("New gang").clicked() {
+            if ui.add(desk::small("New gang")).clicked() {
                 let name = fresh_group_name(&state.widget_groups, WidgetKind::Gang);
                 let group = WidgetGroup::new(name, WidgetKind::Gang, WidgetMember::direct(bindings[0].control()));
                 actions.push(Action::Edit(Edit::SetWidgetGroup { group }));
             }
             // A radio keeps exactly one on, so it starts with two controls.
-            let radio = ui.add_enabled(controls.len() >= 2, Button::new("New radio").small());
+            let radio = ui.add_enabled(controls.len() >= 2, desk::key("New radio").small());
             if radio.on_disabled_hover_text("a radio needs two controls").clicked() {
                 let name = fresh_group_name(&state.widget_groups, WidgetKind::Radio);
                 let members = controls.iter().take(2).cloned().map(WidgetMember::direct).collect();
@@ -465,10 +543,10 @@ fn midi_section(ui: &mut egui::Ui, state: &State, input: u32, output: u32, actio
     }
     if state.midi_learning == Some((input, output)) {
         ui.label(RichText::new("Move a control on your MIDI device…").italics());
-        if ui.button("Cancel").clicked() {
+        if ui.add(desk::key("Cancel")).clicked() {
             actions.push(Action::Edit(Edit::CancelMidiLearn));
         }
-    } else if ui.button("MIDI Learn").clicked() {
+    } else if ui.add(desk::key("MIDI Learn")).clicked() {
         actions.push(Action::Edit(Edit::LearnMidi { input, output }));
     }
     if state.midi_inputs.is_empty() {
@@ -479,7 +557,10 @@ fn midi_section(ui: &mut egui::Ui, state: &State, input: u32, output: u32, actio
 /// The rig picker: the saved rigs (switch or delete), the one in force named,
 /// and a field to save the current setup under a name.
 fn rig_section(ui: &mut egui::Ui, state: &State, actions: &mut Vec<Action>) {
-    desk::section(ui, "Rigs");
+    desk::fold(ui, "Rigs", true, |ui| rigs(ui, state, actions));
+}
+
+fn rigs(ui: &mut egui::Ui, state: &State, actions: &mut Vec<Action>) {
     match &state.current_rig {
         Some(name) => {
             ui.label(RichText::new(format!("Current rig: {name}")).strong());
@@ -491,21 +572,21 @@ fn rig_section(ui: &mut egui::Ui, state: &State, actions: &mut Vec<Action>) {
             let current = state.current_rig.as_deref() == Some(r.name.as_str());
             let mark = if current { "\u{25cf} " } else { "" };
             ui.label(format!("{mark}{} \u{b7} {} bindings", r.name, r.bindings));
-            if ui.small_button("Switch").on_hover_text(format!("Switch to {}", r.name)).clicked() {
+            if ui.add(desk::small("Switch")).on_hover_text(format!("Switch to {}", r.name)).clicked() {
                 actions.push(Action::Edit(Edit::RecallRig { name: r.name.clone() }));
             }
             // Deleting asks first: the button becomes the question.
             let ask = egui::Id::new(("delete-rig", r.name.as_str()));
             let pending: bool = ui.memory(|m| m.data.get_temp(ask).unwrap_or(false));
             if pending {
-                if ui.small_button("Delete?").clicked() {
+                if ui.add(desk::small("Delete?")).clicked() {
                     actions.push(Action::Edit(Edit::DeleteRig { name: r.name.clone() }));
                     ui.memory_mut(|m| m.data.insert_temp(ask, false));
                 }
-                if ui.small_button("Keep").clicked() {
+                if ui.add(desk::small("Keep")).clicked() {
                     ui.memory_mut(|m| m.data.insert_temp(ask, false));
                 }
-            } else if ui.small_button("Delete rig").clicked() {
+            } else if ui.add(desk::small("Delete rig")).clicked() {
                 ui.memory_mut(|m| m.data.insert_temp(ask, true));
             }
         });
@@ -517,7 +598,7 @@ fn rig_section(ui: &mut egui::Ui, state: &State, actions: &mut Vec<Action>) {
     ui.horizontal(|ui| {
         ui.add(TextEdit::singleline(&mut name).hint_text("Rig name").desired_width(120.0));
         let trimmed = name.trim().to_string();
-        let save = ui.add_enabled(!trimmed.is_empty(), Button::new("Save rig").small());
+        let save = ui.add_enabled(!trimmed.is_empty(), desk::key("Save rig").small());
         if save.clicked() {
             actions.push(Action::Edit(Edit::SaveRig { name: trimmed }));
             name.clear();
@@ -642,7 +723,7 @@ fn slot_panel(
                     RichText::new(format!("{} driver requests: the master clock must be restarted", h.driver_requests))
                         .color(warn),
                 );
-                if ui.add(Button::new("Restart engine…")).clicked() {
+                if ui.add(desk::key("Restart engine…")).clicked() {
                     actions.push(Action::Edit(Edit::RestartEngine));
                 }
             } else {
@@ -652,28 +733,53 @@ fn slot_panel(
     }
     colour_row(ui, look, slot, actions);
     desk::section(ui, "Slot");
-    if ui.add(Button::new("Remove slot…")).clicked() {
+    if ui.add(desk::key("Remove slot…")).clicked() {
         actions.push(Action::RemoveSlot(id));
     }
+}
+
+/// A round lens of one colour; the `chosen` one is lit in its chrome collar.
+fn lens(ui: &mut egui::Ui, c: Color32, chosen: bool) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(egui::Vec2::splat(22.0), egui::Sense::click());
+    let p = ui.painter();
+    if lit::on(ui.ctx()) {
+        let mut b = lit::Batch::new();
+        let k = if chosen {
+            1.0
+        } else if resp.hovered() {
+            0.5
+        } else {
+            0.14
+        };
+        paint::lit_led(&mut b, r.center(), 8.0, c, k);
+        b.paint(p);
+        if chosen {
+            lit::light(ui.ctx(), r.center(), 16.0, c, 0.6, 80.0);
+        }
+    } else {
+        p.circle_filled(r.center(), 9.0, c);
+    }
+    if chosen || resp.has_focus() {
+        // The chosen one wears a ring in the text colour.
+        p.circle_stroke(r.center(), 11.0, egui::Stroke::new(1.5, ui.visuals().text_color()));
+    }
+    resp
 }
 
 /// The colour of `slot`'s device (all its slots): a palette swatch, any
 /// colour, or back to the default.
 fn colour_row(ui: &mut egui::Ui, look: &Look, slot: &SlotState, actions: &mut Vec<Action>) {
+    desk::fold(ui, "Colour", true, |ui| colours(ui, look, slot, actions));
+}
+
+fn colours(ui: &mut egui::Ui, look: &Look, slot: &SlotState, actions: &mut Vec<Action>) {
     let id = slot.id;
-    desk::section(ui, "Colour");
     ui.horizontal_wrapped(|ui| {
         for c in &look.skin.slot_colors {
             let rgb = [c.r(), c.g(), c.b()];
             let name = format!("Colour #{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2]);
             let chosen = slot.color == Some(rgb);
-            let swatch = Button::new("").fill(*c).min_size(egui::vec2(20.0, 20.0)).corner_radius(10);
-            let r = ui.add(swatch).on_hover_text(&name);
-            if chosen {
-                // The chosen swatch wears a ring in the text colour.
-                let ring = egui::Stroke::new(2.0, ui.visuals().text_color());
-                ui.painter().circle_stroke(r.rect.center(), r.rect.width() / 2.0 + 2.0, ring);
-            }
+            let r = lens(ui, *c, chosen).on_hover_text(&name);
             r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &name));
             if r.clicked() {
                 actions.push(Action::Edit(Edit::SetSlotColor { id, color: Some(rgb) }));
@@ -683,7 +789,7 @@ fn colour_row(ui: &mut egui::Ui, look: &Look, slot: &SlotState, actions: &mut Ve
         if egui::widgets::color_picker::color_edit_button_srgb(ui, &mut any).on_hover_text("Any colour").changed() {
             actions.push(Action::Edit(Edit::SetSlotColor { id, color: Some(any) }));
         }
-        if ui.add_enabled(slot.color.is_some(), Button::new("Default colour")).clicked() {
+        if ui.add_enabled(slot.color.is_some(), desk::key("Default colour")).clicked() {
             actions.push(Action::Edit(Edit::SetSlotColor { id, color: None }));
         }
     });
@@ -691,7 +797,7 @@ fn colour_row(ui: &mut egui::Ui, look: &Look, slot: &SlotState, actions: &mut Ve
 
 /// The way from a bus to its rack, where its effect has a faceplate.
 fn open_in_rack(ui: &mut egui::Ui, bus: u32, actions: &mut Vec<Action>) {
-    if ui.button("Open in Rack").clicked() {
+    if ui.add(desk::key("Open in Rack")).clicked() {
         actions.push(Action::OpenInRack(bus));
     }
 }
@@ -758,7 +864,7 @@ fn bus_panel(
             ui.label("Plugin: none");
             ui.label(RichText::new("Passes audio through").weak());
             ui.horizontal(|ui| {
-                if ui.button("Load plugin…").clicked() {
+                if ui.add(desk::key("Load plugin…")).clicked() {
                     actions.push(Action::PickPlugin(bus));
                 }
                 open_in_rack(ui, bus, actions);
@@ -786,13 +892,13 @@ fn bus_panel(
             if p.has_editor {
                 ui.horizontal(|ui| {
                     if p.editor_open {
-                        if ui.button("Bring editor to front").clicked() {
+                        if ui.add(desk::key("Bring editor to front")).clicked() {
                             actions.push(Action::Edit(Edit::ShowEditor { bus }));
                         }
-                        if ui.button("Close editor").clicked() {
+                        if ui.add(desk::key("Close editor")).clicked() {
                             actions.push(Action::Edit(Edit::HideEditor { bus }));
                         }
-                    } else if ui.button("Show editor").clicked() {
+                    } else if ui.add(desk::key("Show editor")).clicked() {
                         actions.push(Action::Edit(Edit::ShowEditor { bus }));
                     }
                 });
@@ -800,10 +906,10 @@ fn bus_panel(
                 ui.label(RichText::new("This plugin has no editor of its own").weak());
             }
             ui.horizontal(|ui| {
-                if ui.button("Replace…").clicked() {
+                if ui.add(desk::key("Replace…")).clicked() {
                     actions.push(Action::PickPlugin(bus));
                 }
-                if ui.button("Unload").clicked() {
+                if ui.add(desk::key("Unload")).clicked() {
                     actions.push(Action::Edit(Edit::UnloadPlugin { bus }));
                 }
                 open_in_rack(ui, bus, actions);
@@ -841,7 +947,7 @@ fn bus_panel(
     }
     colour_row(ui, look, slot, actions);
     desk::section(ui, "Slot");
-    if ui.add(Button::new("Remove slot…")).clicked() {
+    if ui.add(desk::key("Remove slot…")).clicked() {
         actions.push(Action::RemoveSlot(bus));
     }
 }

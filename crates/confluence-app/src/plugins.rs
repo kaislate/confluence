@@ -50,7 +50,7 @@ pub fn show(ctx: &egui::Context, state: &State, picker: &mut Picker, builtins: b
                 ui.label(RichText::new("Built-in effects").strong());
                 for e in builtins {
                     ui.horizontal(|ui| {
-                        let load = ui.button("Load");
+                        let load = ui.add(crate::gear::desk::key("Load"));
                         load.widget_info(|| {
                             egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Load {}", e.display))
                         });
@@ -78,7 +78,7 @@ pub fn show(ctx: &egui::Context, state: &State, picker: &mut Picker, builtins: b
             }
             for p in found {
                 ui.horizontal(|ui| {
-                    let load = ui.button("Load");
+                    let load = ui.add(crate::gear::desk::key("Load"));
                     load.widget_info(|| {
                         egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Load {}", p.name))
                     });
@@ -98,7 +98,7 @@ pub fn show(ctx: &egui::Context, state: &State, picker: &mut Picker, builtins: b
             }
         });
         ui.add_space(4.0);
-        if ui.button("Cancel").clicked() {
+        if ui.add(crate::gear::desk::key("Cancel")).clicked() {
             choice = Some(Choice::Close);
         }
     });

@@ -542,7 +542,8 @@ pub fn lit_key(b: &mut Batch, r: Rect, radius: f32, s: &GearSkin, pressed: f32, 
             b.lamp(r, radius, 4.0, 3.2 * up, m, c, 0.28, 1.0);
         }
         None => {
-            let m = Material { metal: 0.3, rough: 0.34, ..Material::coat(mix(s.p1, s.p2, 0.5 + 0.5 * pressed)) };
+            let face = mix(s.p1, s.p2, 0.5 + 0.5 * pressed);
+            let m = Material { metal: 0.15, rough: 0.34, grain: 0.0, ..Material::coat(face) };
             b.key(r, radius, 4.0, 3.2 * up, m, 0.12);
         }
     }
@@ -610,22 +611,40 @@ pub fn switch(ui: &mut Ui, r: Rect, on: &mut bool, label: &str, sub: &str, s: &G
     let p = ui.painter();
     let k = ui.ctx().animate_bool_with_time(resp.id.with("knob"), state, 0.15);
     let track = Rect::from_min_size(Pos2::new(r.left(), r.center().y - 12.0), Vec2::new(46.0, 24.0));
-    // The track is a well in the finish; on, it fills with the accent, and
-    // the cap (the same machined cap on every finish) slides across.
-    let well = if s.light() { super::skins::shift(s.bed, -0.45) } else { super::skins::shift(s.bed, -0.25) };
-    p.rect_filled(track, CornerRadius::same(12), well);
-    p.rect_filled(track, CornerRadius::same(12), alpha(s.accent, 0.85 * k));
-    inset(p, track, 12.0, 5.0, 0.35, 0.0);
-    p.rect_stroke(
-        track,
-        CornerRadius::same(12),
-        egui::Stroke::new(1.0, alpha(Color32::BLACK, 0.5)),
-        egui::StrokeKind::Inside,
-    );
     let c = Pos2::new(track.left() + 12.0 + 22.0 * k, track.center().y);
-    p.circle_filled(c + Vec2::new(0.0, 1.0), 9.5, alpha(Color32::BLACK, 0.35));
-    p.circle_filled(c, 9.0, Color32::from_rgb(0xd6, 0xd6, 0xda));
-    p.circle_filled(c - Vec2::new(0.0, 2.0), 5.0, alpha(Color32::WHITE, 0.35));
+    if lit::on(ui.ctx()) {
+        // A lamp in a slot, and a machined cap that uncovers it.
+        let mut b = Batch::new();
+        let floor = Material { rough: 0.5, ..Material::coat(super::skins::shift(s.bed, -0.35)) };
+        b.recess(track, 12.0, 4.0, floor);
+        let run = Rect::from_min_max(track.min + Vec2::splat(4.0), Pos2::new(c.x, track.bottom() - 4.0));
+        if k > 0.02 {
+            b.glow(run, 8.0, 14.0, s.accent, 0.45 * k);
+            b.lamp(run, 8.0, 3.0, 2.0, Material::plastic(mix(s.accent, Color32::BLACK, 0.2)), s.accent, 0.6 * k, 1.0);
+        }
+        let cap = Rect::from_center_size(c, Vec2::splat(20.0));
+        b.shadow(cap, 10.0, 6.0, Vec2::new(1.5, 3.5), 0.9);
+        let metal = if resp.hovered() { 0xdc } else { 0xc2 };
+        b.key(cap, 10.0, 4.0, 5.0, Material { rough: 0.28, ..Material::brushed(Color32::from_gray(metal)) }, 0.4);
+        b.paint(p);
+        lit::light(ui.ctx(), run.center(), 16.0, s.accent, 0.5 * k, 90.0);
+    } else {
+        // The track is a well in the finish; on, it fills with the accent, and
+        // the cap (the same machined cap on every finish) slides across.
+        let well = if s.light() { super::skins::shift(s.bed, -0.45) } else { super::skins::shift(s.bed, -0.25) };
+        p.rect_filled(track, CornerRadius::same(12), well);
+        p.rect_filled(track, CornerRadius::same(12), alpha(s.accent, 0.85 * k));
+        inset(p, track, 12.0, 5.0, 0.35, 0.0);
+        p.rect_stroke(
+            track,
+            CornerRadius::same(12),
+            egui::Stroke::new(1.0, alpha(Color32::BLACK, 0.5)),
+            egui::StrokeKind::Inside,
+        );
+        p.circle_filled(c + Vec2::new(0.0, 1.0), 9.5, alpha(Color32::BLACK, 0.35));
+        p.circle_filled(c, 9.0, Color32::from_rgb(0xd6, 0xd6, 0xda));
+        p.circle_filled(c - Vec2::new(0.0, 2.0), 5.0, alpha(Color32::WHITE, 0.35));
+    }
     let ink = s.ground_ink;
     p.text(
         Pos2::new(track.right() + 12.0, r.center().y - 8.0),
@@ -766,6 +785,41 @@ pub fn chevron_button(ui: &mut Ui, r: Rect, open: bool, accessible: &str, s: &Ge
     let ink = alpha(s.ink, if resp.hovered() { 1.0 } else { 0.82 });
     p.line_segment([pts[0], pts[1]], Stroke::new(1.6, ink));
     p.line_segment([pts[1], pts[2]], Stroke::new(1.6, ink));
+    resp
+}
+
+/// A small key over `r` with a pictogram on it, lit in `glow`.
+pub fn icon_key(
+    ui: &mut Ui,
+    r: Rect,
+    icon: super::icons::Icon,
+    accessible: &str,
+    s: &GearSkin,
+    glow: Option<Color32>,
+) -> Response {
+    let resp = ui.interact(r, ui.id().with(("icon-key", accessible)), Sense::click());
+    let enabled = ui.is_enabled();
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, accessible));
+    if !ui.is_rect_visible(r) {
+        return resp;
+    }
+    let p = ui.painter();
+    let down = if resp.is_pointer_button_down_on() { 1.0 } else { 0.0 };
+    let pressed = ui.ctx().animate_value_with_time(resp.id.with("press"), down, 0.08);
+    let r = r.translate(Vec2::new(0.0, pressed));
+    if lit::on(ui.ctx()) {
+        let mut b = Batch::new();
+        lit_key(&mut b, r, 5.0, s, pressed, glow);
+        b.paint(p);
+    } else {
+        pill_body(p, r, s, pressed, glow.is_some());
+    }
+    let ink = match glow {
+        Some(c) => super::skins::ink_on(c),
+        None => s.text(s.ink, if resp.hovered() || resp.has_focus() { 1.0 } else { 0.72 }),
+    };
+    let side = r.height().min(r.width()) * 0.56;
+    super::icons::draw(p, Rect::from_center_size(r.center(), Vec2::splat(side)), icon, ink);
     resp
 }
 

@@ -31,6 +31,10 @@ pub struct ViewPrefs {
     /// Global hotkeys, each chord once.
     #[serde(deserialize_with = "crate::hotkeys::lenient")]
     pub hotkeys: Vec<crate::hotkeys::Binding>,
+    /// Surfaces are lit on the GPU ("Full"), or plain ("Simple").
+    pub lighting: bool,
+    /// Sections of the inspector folded or unfolded by hand, by title.
+    pub sections: BTreeMap<String, bool>,
 }
 
 impl Default for ViewPrefs {
@@ -44,6 +48,8 @@ impl Default for ViewPrefs {
             layout: LayoutPrefs::default(),
             close_to_tray: false,
             hotkeys: Vec::new(),
+            lighting: true,
+            sections: BTreeMap::new(),
         }
     }
 }

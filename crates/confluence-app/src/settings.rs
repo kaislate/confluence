@@ -1,12 +1,12 @@
 //! The Settings screen (spec: round 3 §5): every choice shown as what it
-//! does. Finish tiles painted in each finish, live meters for each meter
-//! style, and gear switches for names, motion and advanced options.
-
-use std::time::Duration;
+//! does. Finish tiles painted in each finish, meters in each style (they play
+//! while the pointer is on them), and gear switches for the rest.
 
 use eframe::egui::{self, Align, Align2, Color32, Id, Pos2, Rect, Sense, Vec2, WidgetInfo, WidgetType};
 
 use crate::commands::Edit;
+use crate::gear::icons::{self, Icon};
+use crate::gear::lit::{self, Batch, Material};
 use crate::gear::motion::Motion;
 use crate::gear::oled_meter::{self, Chan, Geom, Group, MeterLook, MeterStyle};
 use crate::gear::paint;
@@ -24,6 +24,23 @@ pub const REDUCE_MOTION_KEY: &str = "reduce_motion";
 const SECTIONS: [&str; 8] = ["Appearance", "Meters", "Names", "Motion", "Devices", "Hotkeys", "Engine", "Advanced"];
 /// The section list's width.
 const NAV_W: f32 = 180.0;
+/// The section list as pictograms only, on a narrow window.
+const NAV_NARROW: f32 = 48.0;
+
+/// The pictogram of a section, or of a pane by its title.
+fn icon_of(title: &str) -> Icon {
+    match title.to_ascii_lowercase().as_str() {
+        "appearance" | "finish" => Icon::Palette,
+        "lighting" => Icon::Light,
+        "meters" => Icon::Meter,
+        "names" => Icon::Tag,
+        "motion" => Icon::Motion,
+        "devices" => Icon::Devices,
+        "hotkeys" | "tray and hotkeys" => Icon::Key,
+        "engine" => Icon::Chip,
+        _ => Icon::Tools,
+    }
+}
 /// Panes sit side by side from this content width.
 const TWO_COLUMNS: f32 = 1100.0;
 const PANE_PAD: f32 = 16.0;
@@ -86,30 +103,44 @@ pub fn screen(
     paint::ground(ui.painter(), area, skin);
     let (current, mut scroll_to) = ui.ctx().data(|d| d.get_temp::<(usize, bool)>(section_id())).unwrap_or((0, false));
     // The section list.
-    let nav = Rect::from_min_size(area.min + Vec2::new(16.0, 18.0), Vec2::new(NAV_W, area.height() - 36.0));
+    let narrow = area.width() < 860.0;
+    let nav_w = if narrow { NAV_NARROW } else { NAV_W };
+    let nav = Rect::from_min_size(area.min + Vec2::new(16.0, 18.0), Vec2::new(nav_w, area.height() - 36.0));
+    let step = ((nav.height() - 12.0) / SECTIONS.len() as f32).min(42.0);
+    let housing = Rect::from_min_size(nav.min, Vec2::new(nav_w, step * SECTIONS.len() as f32 + 12.0));
+    paint::recess(ui.painter(), housing, skin, 12);
     for (i, name) in SECTIONS.iter().enumerate() {
-        let r = Rect::from_min_size(nav.min + Vec2::new(0.0, i as f32 * 38.0), Vec2::new(NAV_W, 32.0));
+        let at = housing.min + Vec2::new(6.0, 6.0 + i as f32 * step);
+        let r = Rect::from_min_size(at, Vec2::new(nav_w - 12.0, step - 4.0));
         let resp = ui.interact(r, Id::new(("settings-nav", i)), Sense::click());
         resp.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, i == current, format!("{name} section")));
         let p = ui.painter();
-        if i == current {
-            p.rect_filled(r, egui::CornerRadius::same(9), paint::alpha(skin.ground_ink, 0.08));
-            p.rect_filled(
-                Rect::from_min_size(r.min + Vec2::new(0.0, 6.0), Vec2::new(3.0, r.height() - 12.0)),
-                egui::CornerRadius::same(2),
-                skin.accent,
-            );
-        } else if resp.hovered() {
-            p.rect_filled(r, egui::CornerRadius::same(9), paint::alpha(skin.ground_ink, 0.04));
+        let on = i == current;
+        if lit::on(ui.ctx()) {
+            let mut b = Batch::new();
+            if on {
+                let bar = Rect::from_min_size(r.min + Vec2::new(6.0, 8.0), Vec2::new(3.0, r.height() - 16.0));
+                b.shadow(r, 8.0, 5.0, Vec2::new(1.0, 3.0), 0.7);
+                b.key(r, 8.0, 4.0, 3.0, Material::coat(paint::mix(skin.p1, skin.p2, 0.4)), 0.1);
+                b.glow(bar, 1.5, 12.0, skin.accent, 0.6);
+                b.lamp(bar, 1.5, 1.0, 1.0, Material::plastic(skin.accent), skin.accent, 0.9, 1.0);
+                lit::light(ui.ctx(), bar.center(), 18.0, skin.accent, 0.5, 120.0);
+            } else if resp.hovered() {
+                b.key(r, 8.0, 3.0, 1.6, Material::coat(paint::mix(skin.p2, skin.p3, 0.5)), 0.1);
+            }
+            b.paint(p);
+        } else if on || resp.hovered() {
+            p.rect_filled(r, 9.0, paint::alpha(skin.ground_ink, if on { 0.10 } else { 0.05 }));
         }
-        let ink = paint::alpha(skin.ground_ink, if i == current { 1.0 } else { 0.7 });
-        p.text(
-            r.left_center() + Vec2::new(14.0, 0.0),
-            Align2::LEFT_CENTER,
-            *name,
-            paint::font(ui.ctx(), "label-bold", 13.0),
-            ink,
-        );
+        let base = if on { skin.ink } else { skin.ground_ink };
+        let ink = skin.text(base, if on || resp.hovered() { 1.0 } else { 0.75 });
+        let icon_x = if narrow { r.center().x + 2.0 } else { r.left() + 24.0 };
+        icons::draw(p, Rect::from_center_size(Pos2::new(icon_x, r.center().y), Vec2::splat(15.0)), icon_of(name), ink);
+        if !narrow {
+            let at = r.left_center() + Vec2::new(42.0, 0.0);
+            p.text(at, Align2::LEFT_CENTER, *name, paint::font(ui.ctx(), "label-bold", 13.0), ink);
+        }
+        let resp = if narrow { resp.on_hover_text(*name) } else { resp };
         if resp.clicked() {
             ui.ctx().data_mut(|d| d.insert_temp(section_id(), (i, true)));
             scroll_to = false;
@@ -136,6 +167,9 @@ pub fn screen(
         let r = pane(ui, width, h, "FINISH", "The look of the whole app.", skin);
         section(ui, 0, r);
         finish_tiles(ui, r, per_row, size, finish, skin);
+        // Lighting: the same knob in each.
+        let r = pane(ui, width, 196.0, "LIGHTING", "How surfaces are drawn.", skin);
+        lighting_tiles(ui, r, &mut prefs.lighting, skin);
         // Meters: the styles, peak line and clip.
         let (per_row, w) = tiles_across(room, MeterStyle::all().len(), 160.0, 210.0);
         let size = Vec2::new(w, 160.0);
@@ -238,8 +272,6 @@ pub fn screen(
     if scroll_to {
         ui.ctx().data_mut(|d| d.insert_temp(section_id(), (current, false)));
     }
-    // The live meters and the motion demo move.
-    ui.ctx().request_repaint_after(Duration::from_millis(33));
     edits
 }
 
@@ -254,10 +286,12 @@ fn pane(ui: &mut egui::Ui, width: f32, height: f32, title: &str, sub: &str, skin
 
 fn pane_at(ui: &egui::Ui, r: Rect, title: &str, sub: &str, skin: &GearSkin) {
     let p = ui.painter();
-    paint::recess(p, r, skin, 14);
+    paint::panel_lifted(p, r, skin, None, 0.15, 14);
+    let mark = Rect::from_center_size(r.min + Vec2::new(PANE_PAD + 7.0, 20.0), Vec2::splat(15.0));
+    icons::draw(p, mark, icon_of(title), skin.text(skin.ground_ink, 0.9));
     paint::etched_text(
         p,
-        r.min + Vec2::new(PANE_PAD, 20.0),
+        r.min + Vec2::new(PANE_PAD + 22.0, 20.0),
         Align2::LEFT_CENTER,
         title,
         skin,
@@ -281,13 +315,22 @@ fn tile(ui: &mut egui::Ui, r: Rect, id: Id, label: &str, selected: bool, skin: &
     let resp = ui.interact(r, id, Sense::click());
     resp.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, selected, label));
     let p = ui.painter();
-    // A well a step into the pane (dark on any finish would be a hole in a light one).
-    let depth = if skin.light() { 0.07 } else { 0.16 };
-    p.rect_filled(
-        r,
-        egui::CornerRadius::same(12),
-        paint::alpha(Color32::BLACK, if resp.hovered() { depth + 0.06 } else { depth }),
-    );
+    if lit::on(ui.ctx()) {
+        let mut b = Batch::new();
+        // Its light is round the tile, never over it: it goes under.
+        if selected || resp.hovered() {
+            b.glow(r, 12.0, 14.0, skin.accent, if selected { 0.55 } else { 0.18 });
+        }
+        b.recess(r, 12.0, 3.5, Material::coat(paint::mix(skin.ground, skin.bed, 0.6)));
+        b.paint(p);
+        if selected {
+            lit::light(ui.ctx(), r.center_bottom(), 40.0, skin.accent, 0.22, r.width() * 0.8);
+        }
+    } else {
+        // A well a step into the pane (dark on any finish would be a hole in a light one).
+        let depth = if skin.light() { 0.07 } else { 0.16 };
+        p.rect_filled(r, 12.0, paint::alpha(Color32::BLACK, if resp.hovered() { depth + 0.06 } else { depth }));
+    }
     if selected {
         p.rect_stroke(r, egui::CornerRadius::same(12), egui::Stroke::new(2.0, skin.accent), egui::StrokeKind::Inside);
     }
@@ -332,6 +375,50 @@ fn finish_tiles(ui: &mut egui::Ui, pane: Rect, per_row: usize, size: Vec2, finis
     }
 }
 
+/// Full or Simple, each with a knob and a lamp as it draws them.
+fn lighting_tiles(ui: &mut egui::Ui, pane: Rect, full: &mut bool, skin: &GearSkin) {
+    let room = pane.width() - 2.0 * PANE_PAD;
+    let (_, w) = tiles_across(room, 2, 150.0, 280.0);
+    let there = lit::available(ui.ctx());
+    for (i, (name, what, on)) in [
+        ("Full", "Light, shadow and glow, worked out by the graphics card.", true),
+        ("Simple", "Plain shapes, for a slow or shared graphics card.", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = tile_rect(pane, i, 2, Vec2::new(w, 124.0));
+        let resp = tile(ui, r, Id::new(("lighting-tile", i)), name, *full == on, skin);
+        let resp = if on && !there {
+            resp.on_hover_text("This window has no GPU renderer: it draws plain shapes")
+        } else {
+            resp
+        };
+        if resp.on_hover_text(what).clicked() {
+            *full = on;
+        }
+        let p = ui.painter();
+        let face = Rect::from_min_max(r.min + Vec2::splat(9.0), Pos2::new(r.right() - 9.0, r.bottom() - 30.0));
+        let (knob, lamp) = (face.center() - Vec2::new(26.0, 0.0), face.center() + Vec2::new(36.0, 0.0));
+        if on && lit::on(ui.ctx()) {
+            paint::panel(p, face, skin, None);
+            let mut b = Batch::new();
+            b.shadow(Rect::from_center_size(knob, Vec2::splat(44.0)), 22.0, 12.0, Vec2::new(5.0, 9.0), 0.9);
+            b.knob(knob, 22.0, 0.7, Material::brushed(Color32::from_gray(0x9a)), skin.accent, 0.9, 0.0);
+            paint::lit_led(&mut b, lamp, 8.0, skin.accent, 1.0);
+            b.paint(p);
+            lit::light(ui.ctx(), lamp, 20.0, skin.accent, 0.9, 120.0);
+        } else {
+            p.rect_filled(face, 8.0, skin.p2);
+            p.circle_filled(knob, 22.0, Color32::from_gray(if on { 0xb4 } else { 0x8a }));
+            p.circle_stroke(knob, 22.0, egui::Stroke::new(1.5, paint::alpha(Color32::BLACK, 0.4)));
+            let tip = knob + Vec2::angled(-0.9) * 17.0;
+            p.line_segment([knob, tip], egui::Stroke::new(2.5, Color32::from_gray(30)));
+            p.circle_filled(lamp, 8.0, skin.accent);
+        }
+    }
+}
+
 /// Eight bars of a demo signal, as (level, hold, rms) in dB.
 fn demo_levels(t: f64) -> Vec<(f32, f32, f32)> {
     (0..8)
@@ -353,7 +440,12 @@ fn demo_groups() -> Vec<Group> {
 }
 
 fn meter_tiles(ui: &mut egui::Ui, pane: Rect, per_row: usize, size: Vec2, look: &mut MeterLook, skin: &GearSkin) {
-    let t = ui.input(|i| i.time);
+    // They play under the pointer: a meter that moves elsewhere is a signal.
+    let play = ui.rect_contains_pointer(pane);
+    let t = if play { ui.input(|i| i.time) } else { 2.3 };
+    if play {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+    }
     let groups = demo_groups();
     let levels = demo_levels(t);
     let ppp = ui.ctx().pixels_per_point();
@@ -571,16 +663,28 @@ fn names_pane(ui: &mut egui::Ui, r: Rect, prefs: &mut ViewPrefs, skin: &GearSkin
 fn motion_pane(ui: &mut egui::Ui, r: Rect, reduce: &mut bool, skin: &GearSkin) {
     let sw = Rect::from_min_size(r.min + Vec2::new(PANE_PAD, 52.0), Vec2::new(r.width() - 2.0 * PANE_PAD, 44.0));
     paint::switch(ui, sw, reduce, "Reduce motion", "Changes land at once. Meters keep their timing.", skin);
-    // A dot that glides, and stops when motion is reduced.
+    // A dot that glides under the pointer, and stops when motion is reduced.
     let track = Rect::from_min_size(r.min + Vec2::new(PANE_PAD, 110.0), Vec2::new(r.width() - 2.0 * PANE_PAD, 36.0));
     let p = ui.painter();
-    p.rect_filled(track, egui::CornerRadius::same(8), paint::alpha(Color32::BLACK, 0.18));
-    let t = ui.input(|i| i.time) as f32;
+    paint::oled_well(p, track, skin);
+    let play = !*reduce && ui.rect_contains_pointer(r);
+    let t = if play { ui.input(|i| i.time) as f32 } else { 0.0 };
+    if play {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+    }
     let span = track.width() - 36.0;
     let x = if *reduce { span } else { span * (0.5 + 0.5 * (t * 2.0).sin()) };
     let c = Pos2::new(track.left() + 18.0 + x, track.center().y);
-    p.circle_filled(c, 9.0, paint::alpha(skin.accent, 0.25));
-    p.circle_filled(c, 7.0, skin.accent);
+    if lit::on(ui.ctx()) {
+        let mut b = Batch::new();
+        b.glow(Rect::from_center_size(c, Vec2::splat(12.0)), 6.0, 16.0, skin.accent, 0.8);
+        b.dome(c, 7.0, Material::plastic(skin.accent), skin.accent, 0.9);
+        b.paint(p);
+        lit::light(ui.ctx(), c, 16.0, skin.accent, 0.8, 120.0);
+    } else {
+        p.circle_filled(c, 9.0, paint::alpha(skin.accent, 0.25));
+        p.circle_filled(c, 7.0, skin.accent);
+    }
 }
 
 #[cfg(test)]

@@ -1,4 +1,4 @@
-//! White-pixel OLED meters, in the manner of a hardware interface's front
+//! Level meters behind glass, in the manner of a hardware interface's front
 //! panel (spec: meter bridge §4.1). Every channel has a bar of fixed width
 //! (bars never stretch to fill), silent channels stay as dim ladders so the
 //! channel count is plain, and each bar has its own clip block on top.
@@ -9,15 +9,15 @@ use egui::epaint::{Mesh, Shape};
 use serde::{Deserialize, Serialize};
 
 use super::motion::{Motion, SILENT_DB};
-use super::pixel_font;
+use super::{lit, pixel_font};
 
 /// How the bars are drawn.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MeterStyle {
-    /// Thin white segments, like a hardware interface's front panel.
+    /// Thin LED segments, green to red, that light what is round them.
     #[default]
     Segments,
-    /// Square pixels on a visible grid, numbers included.
+    /// Square white pixels on a visible grid, numbers included.
     DotMatrix,
     /// Smooth bars: RMS body, peak extension, hold line.
     Solid,
@@ -278,10 +278,16 @@ pub fn meter_layout(groups: &[Group], r: Rect, g: &Geom) -> MeterLayout {
     }
     let scale = if with_scale {
         let h = bar_bottom - bar_top;
+        // The top one first; one that would run into the one above is left out.
+        let mut above = f32::NEG_INFINITY;
         MARKS
             .iter()
             .map(|&db| (bar_bottom - h * frac(db as f32), db.to_string()))
-            .filter(|(y, _)| *y >= bar_top - 1.0)
+            .filter(|(y, _)| {
+                let fits = *y >= bar_top - 1.0 && *y >= above + 7.0;
+                above = if fits { *y } else { above };
+                fits
+            })
             .collect()
     } else {
         Vec::new()
@@ -336,6 +342,82 @@ const RED: Color32 = Color32::from_rgb(0xff, 0x3b, 0x30);
 
 fn dim(k: f32) -> Color32 {
     Color32::from_white_alpha((k * 255.0) as u8)
+}
+
+const LED_GREEN: Color32 = Color32::from_rgb(0x35, 0xe8, 0x86);
+const LED_AMBER: Color32 = Color32::from_rgb(0xff, 0xc2, 0x3a);
+const LED_RED: Color32 = Color32::from_rgb(0xff, 0x45, 0x38);
+
+/// The colour of an LED that lights at the fraction `f` of a bar: green to
+/// −12 dB, amber to −3, red above.
+pub fn led_color(f: f32) -> Color32 {
+    if f > frac(-3.0) + 1e-3 {
+        LED_RED
+    } else if f > frac(-12.0) + 1e-3 {
+        LED_AMBER
+    } else {
+        LED_GREEN
+    }
+}
+
+/// `c` as light added to what is under it.
+fn added(c: Color32, k: f32) -> Color32 {
+    let m = |v: u8| (v as f32 * k.clamp(0.0, 1.0)).round() as u8;
+    Color32::from_rgba_premultiplied(m(c.r()), m(c.g()), m(c.b()), 0)
+}
+
+/// The light a lit bar throws round itself over `r`, fading out within
+/// `reach`: `from` at its foot, `to` at its head.
+fn halo(m: &mut Mesh, r: Rect, reach: f32, from: Color32, to: Color32, k: f32) {
+    if !r.is_positive() {
+        return;
+    }
+    let xs = [r.left() - reach, r.left(), r.right(), r.right() + reach];
+    let ys = [r.top() - reach, r.top(), r.bottom(), r.bottom() + reach];
+    let base = m.vertices.len() as u32;
+    for (j, y) in ys.into_iter().enumerate() {
+        for (i, x) in xs.into_iter().enumerate() {
+            let inside = (i == 1 || i == 2) && (j == 1 || j == 2);
+            m.colored_vertex(
+                Pos2::new(x, y),
+                if inside { added(if j == 1 { to } else { from }, k) } else { added(from, 0.0) },
+            );
+        }
+    }
+    for j in 0..3u32 {
+        for i in 0..3u32 {
+            let a = base + j * 4 + i;
+            m.add_triangle(a, a + 1, a + 5);
+            m.add_triangle(a, a + 5, a + 4);
+        }
+    }
+}
+
+/// A run of LEDs over `r`, upright or lying down, lit to `level` with the held
+/// peak at `hold` (both 0..1), and what they throw round them.
+pub fn led_run(m: &mut Mesh, r: Rect, n: usize, level: f32, hold: f32, clip: bool, upright: bool) {
+    let n = n.max(1);
+    let long = if upright { r.height() } else { r.width() };
+    let pitch = long / n as f32;
+    let seg = |a: f32, b: f32| {
+        if upright {
+            Rect::from_min_max(Pos2::new(r.left(), r.bottom() - b), Pos2::new(r.right(), r.bottom() - a))
+        } else {
+            Rect::from_min_max(Pos2::new(r.left() + a, r.top()), Pos2::new(r.left() + b, r.bottom()))
+        }
+    };
+    let held = hold_segments(hold, n, false).map(|h| h.0);
+    if level > 0.0 {
+        let across = if upright { r.width() } else { r.height() };
+        halo(m, seg(0.0, long * level), across.clamp(4.0, 14.0), LED_GREEN, led_color(level), 0.26);
+    }
+    for k in 0..n {
+        let f = (k + 1) as f32 / n as f32;
+        let on = f <= level + 1e-4 || held == Some(k) || (clip && k + 1 == n);
+        let c = led_color(f);
+        let body = if on { super::paint::mix(c, Color32::WHITE, 0.16) } else { c.gamma_multiply(0.13) };
+        m.add_colored_rect(seg(k as f32 * pitch, (k as f32 + 0.70) * pitch), body);
+    }
 }
 
 /// The most rows a segment or dot ladder has: taller bars space them out.
@@ -481,11 +563,16 @@ pub fn paint_meter(p: &egui::Painter, l: &MeterLayout, groups: &[Group], levels:
                 let held = hold_segments(hv, n, look.double_peak);
                 let (left, right, bottom) =
                     (grid.snap_pos(r.left()), grid.snap_pos(r.right()), grid.snap_pos(r.bottom()));
+                if lv > 0.0 {
+                    let body = Rect::from_min_max(Pos2::new(left, bottom - lv * r.height()), Pos2::new(right, bottom));
+                    halo(&mut m, body, 5.0, LED_GREEN, led_color(lv), 0.24);
+                }
                 for k in 0..n {
                     let y = bottom - (k + 1) as f32 * pitch + (pitch - seg_h);
                     let on =
                         (k + 1) as f32 / n as f32 <= lv + 1e-4 || held.is_some_and(|(a, b)| k == a || Some(k) == b);
-                    let colour = if on { LIT } else { dim(0.10) };
+                    let c = led_color((k + 1) as f32 / n as f32);
+                    let colour = if on { super::paint::mix(c, Color32::WHITE, 0.14) } else { c.gamma_multiply(0.14) };
                     m.add_colored_rect(Rect::from_min_max(Pos2::new(left, y), Pos2::new(right, y + seg_h)), colour);
                 }
             }
@@ -559,6 +646,24 @@ pub fn paint_meter(p: &egui::Painter, l: &MeterLayout, groups: &[Group], levels:
         pixel_font::draw(&mut m, Pos2::new(r.right() - w, r.top()), &text, px, LIT, dot);
     }
     p.add(Shape::mesh(m));
+    shine(p.ctx(), l, levels, look.style);
+}
+
+/// The light the bars throw on the panel round them, a few bars to a lamp.
+fn shine(ctx: &egui::Context, l: &MeterLayout, levels: &[(f32, f32, f32)], style: MeterStyle) {
+    if !lit::on(ctx) {
+        return;
+    }
+    for (bars, levels) in l.bars.chunks(8).zip(levels.chunks(8)) {
+        let loudest = levels.iter().map(|x| frac(x.0)).fold(0.0, f32::max);
+        if loudest <= 0.02 {
+            continue;
+        }
+        let r = bars.iter().fold(Rect::NOTHING, |a, b| a.union(b.rect));
+        let at = Pos2::new(r.center().x, r.bottom() - r.height() * loudest * 0.7);
+        let c = if style == MeterStyle::Segments { led_color(loudest) } else { LIT };
+        lit::light(ctx, at, 26.0, c, 0.42 * loudest, r.height().max(60.0) * 1.7);
+    }
 }
 
 /// What happened to a meter this frame.

@@ -1,13 +1,14 @@
-//! The scene rail: one glass pill per scene (click to recall, the current
-//! one lit), and a form to save the current mix as a scene.
+//! The scene rail: one pad per scene (click to recall, the current one lit;
+//! a light runs along it while the desk glides there), and a form to save the current mix as a scene.
 
 use confluence_api::{State, MAX_MORPH_MS};
-use eframe::egui::{self, Align2, DragValue, TextEdit, Vec2, WidgetInfo, WidgetType};
+use eframe::egui::{self, Align2, Color32, DragValue, Pos2, Rect, TextEdit, Vec2, WidgetInfo, WidgetType};
 
 use crate::commands::Edit;
+use crate::gear::lit::{self, Batch, Material};
 use crate::gear::motion::Motion;
 use crate::gear::paint;
-use crate::gear::skins::GearSkin;
+use crate::gear::skins::{self, GearSkin};
 
 /// The bar's own state: the "+ Scene" form.
 pub struct SceneBar {
@@ -25,6 +26,66 @@ impl Default for SceneBar {
 
 fn ms(seconds: f32) -> u32 {
     ((seconds.clamp(0.0, MAX_MORPH_MS as f32 / 1000.0)) * 1000.0).round() as u32
+}
+
+/// A scene's pad: rubber over a lamp, lit while the scene is `current`, with a
+/// light running along its foot while the desk glides to it (`run`, 0..1).
+fn pad(ui: &mut egui::Ui, name: &str, said: &str, current: bool, run: Option<f32>, s: &GearSkin) -> egui::Response {
+    let f = paint::font(ui.ctx(), "label-bold", 12.5);
+    let g = ui.painter().layout_no_wrap(name.to_string(), f, Color32::PLACEHOLDER);
+    let (r, resp) = ui.allocate_exact_size(Vec2::new((g.size().x + 30.0).max(76.0), 32.0), egui::Sense::click());
+    let enabled = ui.is_enabled();
+    resp.widget_info(|| WidgetInfo::selected(WidgetType::Button, enabled, current, said));
+    if !ui.is_rect_visible(r) {
+        return resp;
+    }
+    let p = ui.painter();
+    let on = ui.ctx().animate_bool_with_time(resp.id.with("on"), current, 0.18);
+    let down = if resp.is_pointer_button_down_on() { 1.0 } else { 0.0 };
+    let press = ui.ctx().animate_value_with_time(resp.id.with("press"), down, 0.08);
+    let r = r.translate(Vec2::new(0.0, press));
+    let foot = Rect::from_min_max(r.left_bottom() + Vec2::new(9.0, -6.5), r.right_bottom() + Vec2::new(-9.0, -4.0));
+    if lit::on(ui.ctx()) {
+        let mut b = Batch::new();
+        b.recess(r.expand(2.5), 10.0, 3.0, Material::coat(skins::shift(s.ground, -0.45)));
+        b.shadow(r, 8.0, 6.0 * (1.0 - 0.7 * press), Vec2::new(1.5, 4.0), 0.75);
+        let up = 4.0 * (1.0 - 0.7 * press);
+        if on > 0.02 {
+            b.glow(r, 8.0, 14.0, s.accent, 0.35 * on);
+            let face = paint::mix(s.p2, paint::mix(s.accent, Color32::BLACK, 0.12), on);
+            b.lamp(r, 8.0, 5.0, up, Material { rough: 0.45, ..Material::plastic(face) }, s.accent, 0.30 * on, 1.0);
+            lit::light(ui.ctx(), r.center(), 26.0, s.accent, 0.55 * on, 150.0);
+        } else {
+            let face = paint::mix(s.p2, s.p3, if resp.hovered() { 0.0 } else { 0.5 });
+            b.key(r, 8.0, 5.0, up, Material { rough: 0.55, ..Material::plastic(face) }, 0.2);
+            b.recess(foot, 1.2, 1.0, Material::coat(skins::shift(s.p3, -0.4)));
+        }
+        b.paint(p);
+    } else {
+        p.rect_filled(r, 8.0, paint::mix(paint::mix(s.p2, s.p3, 0.5), s.accent, on));
+    }
+    if let Some(t) = run {
+        let x = foot.left() + foot.width() * t;
+        let c = Rect::from_center_size(Pos2::new(x, foot.center().y), Vec2::new(16.0, foot.height()));
+        let mut b = Batch::new();
+        b.glow(c, 1.2, 10.0, Color32::WHITE, 0.6);
+        b.lamp(c, 1.2, 0.8, 0.6, Material::plastic(Color32::WHITE), Color32::WHITE, 0.9, 1.0);
+        b.paint(p);
+        if !lit::on(ui.ctx()) {
+            p.rect_filled(c, 1.0, Color32::WHITE);
+        }
+        lit::light(ui.ctx(), c.center(), 16.0, Color32::WHITE, 0.5, 90.0);
+    }
+    if resp.has_focus() {
+        p.rect_stroke(r.expand(1.0), 9.0, egui::Stroke::new(1.5, s.accent), egui::StrokeKind::Outside);
+    }
+    let ink = match (enabled, on > 0.5) {
+        (false, _) => paint::alpha(s.ink, 0.4),
+        (_, true) => s.on_accent(),
+        _ => s.text(s.ink, if resp.hovered() { 1.0 } else { 0.85 }),
+    };
+    p.galley(Pos2::new(r.center().x - g.size().x / 2.0, r.center().y - g.size().y / 2.0 - 1.5), g, ink);
+    resp
 }
 
 /// Draws the rail; returns what the user asked for. `scoped`: the engine knows
@@ -74,8 +135,9 @@ pub fn show(
             for s in &state.scenes {
                 let current = state.current_scene.as_deref() == Some(s.name.as_str());
                 let label = format!("Scene {}", s.name);
-                let r = paint::pill_lit(ui, &s.name, &label, current, skin);
-                r.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, current, &label));
+                // There and back while it glides: how far it has come is the engine's.
+                let run = (current && state.morphing).then(|| motion.pulse(0.7));
+                let r = pad(ui, &s.name, &label, current, run, skin);
                 let r = r.on_hover_text(format!(
                     "Recall (glides over {:.1} s) \u{b7} {} routes, {} plugin settings \u{b7} right-click for more",
                     s.morph_ms as f32 / 1000.0,

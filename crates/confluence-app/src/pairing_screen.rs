@@ -7,9 +7,10 @@
 use std::time::{Duration, Instant};
 
 use confluence_api::{Command, FoundPeer, IdentityInfo, PairedInfo, PairingInfo, PairingState, Peer, Response};
-use eframe::egui::{self, Align2, Color32, RichText, Sense, TextEdit, Vec2, WidgetInfo, WidgetType};
+use eframe::egui::{self, Align2, Color32, RichText, Sense, Vec2, WidgetInfo, WidgetType};
 
 use crate::gear::desk;
+use crate::gear::lit;
 use crate::gear::paint;
 use crate::gear::skins::{GearSkin, GREEN};
 
@@ -98,19 +99,32 @@ pub const COLUMN_W: f32 = 600.0;
 const BODY: f32 = 13.0;
 const CAPTION: f32 = 11.5;
 
-/// A recessed card on the screen's ground, the column's full width.
+/// A raised card on the screen's ground, the column's full width.
 fn card<R>(ui: &mut egui::Ui, skin: &GearSkin, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    let stroke = if skin.light() { Color32::from_black_alpha(40) } else { Color32::from_black_alpha(110) };
-    egui::Frame::NONE
-        .fill(skin.bed)
-        .stroke(egui::Stroke::new(1.0, stroke))
-        .corner_radius(egui::CornerRadius::same(14))
-        .inner_margin(egui::Margin::symmetric(16, 12))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            add(ui)
-        })
-        .inner
+    let under = ui.painter().add(egui::Shape::Noop);
+    let id = ui.next_auto_id().with("card");
+    // The plate goes under what is on it: it has the size of the last frame.
+    let at = ui.cursor().min;
+    let size = ui.ctx().data(|d| d.get_temp::<Vec2>(id));
+    if let (Some(size), true) = (size, lit::on(ui.ctx())) {
+        let r = egui::Rect::from_min_size(at, size);
+        paint::panel_lifted(ui.painter(), r, skin, None, 0.2, 12);
+    }
+    let inner = egui::Frame::NONE.inner_margin(egui::Margin::symmetric(16, 12)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        add(ui)
+    });
+    let r = inner.response.rect;
+    if size != Some(r.size()) {
+        ui.ctx().data_mut(|d| d.insert_temp(id, r.size()));
+        ui.ctx().request_repaint();
+    }
+    if !lit::on(ui.ctx()) {
+        let edge = egui::Stroke::new(1.0, Color32::from_black_alpha(if skin.light() { 40 } else { 110 }));
+        let plate = egui::epaint::RectShape::new(r, 14.0, skin.bed, edge, egui::StrokeKind::Inside);
+        ui.painter().set(under, plate);
+    }
+    inner.inner
 }
 
 /// Primary text on a card.
@@ -186,7 +200,7 @@ pub fn show(ui: &mut egui::Ui, skin: &GearSkin, st: &mut ScreenState, peers: &[P
         card(ui, skin, |ui| {
             desk::section(ui, "Pair with an engine");
             ui.horizontal(|ui| {
-                ui.add(TextEdit::singleline(&mut st.address).hint_text("192.168.1.20:6990").desired_width(240.0));
+                desk::field(ui, &mut st.address, "192.168.1.20:6990", 240.0);
                 let address = st.address.trim().to_string();
                 let ok = address.parse::<std::net::SocketAddr>().is_ok();
                 let pressed = ui.add_enabled_ui(ok, |ui| paint::pill_labeled(ui, "Pair", "Start pairing", skin)).inner;
