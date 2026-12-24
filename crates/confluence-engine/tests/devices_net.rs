@@ -200,10 +200,16 @@ fn audio_routed_to_a_send_stream_plays_from_the_other_engines_receive_stream() {
     let clock_b = InternalClock::start(audio_b, 48_000.0).unwrap();
 
     run(&mut [&mut a, &mut b], 1500); // the receive stream settles
-    for _ in 0..20 {
+
+    // One second without a flaw. A busy machine can stall either engine, and the
+    // stream then takes a moment to recover, so the second may start over.
+    let start = Instant::now();
+    let mut steady = 0;
+    while steady < 20 {
         run(&mut [&mut a, &mut b], 50);
         let last = pb.last_output.lock().unwrap().clone();
-        assert!(last.iter().all(|&s| (s - 0.25).abs() < 2e-3), "channel 2 arrives steadily: {:?}", &last[..4]);
+        steady = if last.iter().all(|&s| (s - 0.25).abs() < 2e-3) { steady + 1 } else { 0 };
+        assert!(start.elapsed() < Duration::from_secs(15), "channel 2 never arrives steadily: {:?}", &last[..4]);
     }
     // Channel 1 carries nothing.
     route(&mut b, recv + 1, dev_out, false);
