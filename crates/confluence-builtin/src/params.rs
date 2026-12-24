@@ -21,12 +21,16 @@ pub struct ParamSpec {
     pub unit: &'static str,
     /// The names of a stepped choice, when it has them; empty otherwise.
     pub labels: &'static [&'static str],
+    /// The value that reads as "Off" (a cut parked at the end of its range).
+    pub off: Option<f64>,
+    /// A reading the audio half reports: shown, never set and never saved.
+    pub read_only: bool,
 }
 
 impl ParamSpec {
     /// A continuous parameter.
     pub const fn new(id: u32, name: &'static str, min: f64, max: f64, default: f64) -> Self {
-        ParamSpec { id, name, min, max, default, stepped: false, unit: "", labels: &[] }
+        ParamSpec { id, name, min, max, default, stepped: false, unit: "", labels: &[], off: None, read_only: false }
     }
 
     /// A whole-number parameter (a switch or a choice).
@@ -44,6 +48,21 @@ impl ParamSpec {
         ParamSpec { labels, ..self }
     }
 
+    /// The same parameter, switched off (and shown as "Off") at `value`.
+    pub const fn off_at(self, value: f64) -> Self {
+        ParamSpec { off: Some(value), ..self }
+    }
+
+    /// The same parameter as a reading: the audio half reports it.
+    pub const fn read_only(self) -> Self {
+        ParamSpec { read_only: true, ..self }
+    }
+
+    /// True when `value` is the parameter's "Off" position.
+    pub fn is_off(&self, value: f64) -> bool {
+        self.off == Some(value)
+    }
+
     /// `value` inside the range (stepped values rounded); a non-finite value
     /// becomes the default.
     pub fn clamp(&self, value: f64) -> f64 {
@@ -57,6 +76,9 @@ impl ParamSpec {
 
     /// The value as a person reads it.
     pub fn text(&self, value: f64) -> String {
+        if self.is_off(value) {
+            return "Off".to_string();
+        }
         if !self.labels.is_empty() {
             let i = (value.round().max(0.0) as usize).min(self.labels.len() - 1);
             return self.labels[i].to_string();
@@ -66,6 +88,10 @@ impl ParamSpec {
             "st" => format!("{value:+.1} st"),
             "%" => format!("{value:.0}%"),
             "Hz" => format!("{value:.2} Hz"),
+            "ct" => format!("{value:+.1} ct"),
+            "deg" => format!("{value:.0}\u{b0}"),
+            ":1" => format!("{value:.1}:1"),
+            "ms" if value.abs() < 10.0 => format!("{value:.1} ms"),
             "ms" => format!("{value:.0} ms"),
             "m" => format!("{value:.1} m"),
             _ if self.stepped => format!("{value:.0}"),
@@ -85,7 +111,7 @@ impl ParamSpec {
             value,
             text: self.text(value),
             stepped: self.stepped,
-            read_only: false,
+            read_only: self.read_only,
         }
     }
 }
@@ -125,13 +151,30 @@ impl ParamValues {
         self.get(id) as f32
     }
 
-    /// Sets parameter `id`, clamped to its range.
+    /// Sets parameter `id`, clamped to its range. A reading is refused.
     pub fn set(&self, id: u32, value: f64) -> Result<(), String> {
         let Some(spec) = self.spec(id) else {
             return Err(format!("no parameter {id}"));
         };
+        if spec.read_only {
+            return Err(format!("parameter {id} is a reading and cannot be set"));
+        }
         self.cells[id as usize].store((spec.clamp(value) as f32).to_bits(), Ordering::Relaxed);
         Ok(())
+    }
+
+    /// The parameter `id` is at its "Off" position.
+    pub(crate) fn is_off(&self, id: u32) -> bool {
+        self.spec(id).is_some_and(|s| s.is_off(self.get(id)))
+    }
+
+    /// Publishes a reading from the audio half: a read-only parameter's live
+    /// value, clamped to its range. Any other parameter is the user's and is
+    /// left alone. Lock-free, for the audio thread.
+    pub(crate) fn report(&self, id: u32, value: f64) {
+        if let Some(spec) = self.spec(id).filter(|s| s.read_only) {
+            self.cells[id as usize].store((spec.clamp(value) as f32).to_bits(), Ordering::Relaxed);
+        }
     }
 
     /// Every parameter with its value, in id order.
@@ -139,14 +182,20 @@ impl ParamValues {
         self.specs.iter().map(|s| s.state(self.get(s.id))).collect()
     }
 
-    /// Every value, raw f32 bits in id order (the payload of a state chunk).
+    /// Every value, raw f32 bits in id order (the payload of a state chunk). A
+    /// reading is not state: its default stands in, so a saved state does not
+    /// change with whatever is playing.
     pub fn values(&self) -> Vec<f32> {
-        self.cells.iter().map(|c| f32::from_bits(c.load(Ordering::Relaxed))).collect()
+        let value = |(c, s): (&AtomicU32, &ParamSpec)| match s.read_only {
+            true => s.default as f32,
+            false => f32::from_bits(c.load(Ordering::Relaxed)),
+        };
+        self.cells.iter().zip(self.specs).map(value).collect()
     }
 
     /// Replaces every value from a raw payload (see [`values`](Self::values)),
     /// each clamped to its parameter's range; a short or long payload is
-    /// refused.
+    /// refused. Readings keep their live values.
     ///
     /// Each cell is stored atomically, but the payload is not applied as one
     /// transaction: a reader on another thread can see some parameters new and
@@ -157,15 +206,15 @@ impl ParamValues {
         if values.len() != self.cells.len() {
             return Err(format!("expected {} values, got {}", self.cells.len(), values.len()));
         }
-        for ((cell, spec), v) in self.cells.iter().zip(self.specs).zip(values) {
+        for ((cell, spec), v) in self.cells.iter().zip(self.specs).zip(values).filter(|((_, s), _)| !s.read_only) {
             cell.store((spec.clamp(*v as f64) as f32).to_bits(), Ordering::Relaxed);
         }
         Ok(())
     }
 
-    /// Every parameter back to its default.
+    /// Every parameter back to its default (readings keep their live values).
     pub fn reset(&self) {
-        for (cell, spec) in self.cells.iter().zip(self.specs) {
+        for (cell, spec) in self.cells.iter().zip(self.specs).filter(|(_, s)| !s.read_only) {
             cell.store((spec.default as f32).to_bits(), Ordering::Relaxed);
         }
     }
@@ -206,6 +255,14 @@ fn layout_hash(specs: &[ParamSpec]) -> u64 {
         for label in s.labels {
             h = fnv(h, label.bytes());
             h = fnv(h, [0]);
+        }
+        // Hashed only when present: a table without them keeps the hash (and
+        // so the saved states) it had before these fields existed.
+        if let Some(off) = s.off {
+            h = fnv(h, off.to_bits().to_le_bytes());
+        }
+        if s.read_only {
+            h = fnv(h, [1]);
         }
     }
     h
@@ -397,6 +454,63 @@ mod tests {
         assert_eq!((v.get(0), v.get(1), v.get(2)), (12.0, 2.0, 0.0), "each clamped to its spec");
         v.reset();
         assert_eq!(v.values(), vec![0.0, 0.0, 100.0]);
+    }
+
+    #[test]
+    fn a_reading_is_reported_shown_refused_and_never_saved() {
+        const METER: &[ParamSpec] = &[
+            ParamSpec::new(0, "Gain", -60.0, 12.0, 0.0).unit("dB"),
+            ParamSpec::new(1, "Cents", -50.0, 50.0, 0.0).unit("ct").read_only(),
+        ];
+        let v = std::sync::Arc::new(ParamValues::new(METER));
+        v.report(1, 12.5);
+        v.report(0, 6.0);
+        assert_eq!(v.get(0), 0.0, "a report never moves a user's parameter");
+        let states = v.states();
+        assert!(states[1].read_only && !states[0].read_only);
+        assert_eq!((states[1].value, states[1].text.as_str()), (12.5, "+12.5 ct"));
+        assert!(v.set(1, 3.0).is_err(), "a reading cannot be set");
+        assert_eq!(v.get(1), 12.5);
+
+        let mut one = Instance::new("meter", "Meter", "Confluence", 0, v.clone());
+        let state = one.save_state();
+        v.report(1, -7.0);
+        assert_eq!(one.save_state(), state, "a saved state does not follow the reading");
+        one.load_state(&state).unwrap();
+        assert_eq!(v.get(1), -7.0, "a load keeps the live reading");
+        v.reset();
+        assert_eq!(v.get(1), -7.0);
+        v.report(1, f64::NAN);
+        assert_eq!(v.get(1), 0.0, "a NaN reading becomes the default");
+    }
+
+    #[test]
+    fn an_off_position_reads_off_and_small_times_keep_a_decimal() {
+        let cut = ParamSpec::new(0, "Low Cut", 20.0, 500.0, 20.0).unit("Hz").off_at(20.0);
+        assert_eq!((cut.text(20.0), cut.text(80.0)), ("Off".to_string(), "80.00 Hz".to_string()));
+        let attack = ParamSpec::new(0, "Attack", 0.1, 100.0, 1.0).unit("ms");
+        assert_eq!((attack.text(0.5), attack.text(25.0)), ("0.5 ms".to_string(), "25 ms".to_string()));
+        assert_eq!(ParamSpec::new(0, "Ratio", 1.0, 20.0, 4.0).unit(":1").text(4.0), "4.0:1");
+    }
+
+    /// The hash an existing table had before `off` and `read_only` existed, so
+    /// states saved then still load.
+    #[test]
+    fn a_table_without_readings_keeps_its_layout_hash() {
+        let mut h = FNV_OFFSET;
+        for s in SPECS {
+            h = fnv(h, s.id.to_le_bytes());
+            h = fnv(h, s.name.bytes());
+            for x in [s.min, s.max, s.default] {
+                h = fnv(h, x.to_bits().to_le_bytes());
+            }
+            h = fnv(h, [u8::from(s.stepped)]);
+            for label in s.labels {
+                h = fnv(h, label.bytes());
+                h = fnv(h, [0]);
+            }
+        }
+        assert_eq!(layout_hash(SPECS), h);
     }
 
     #[test]
