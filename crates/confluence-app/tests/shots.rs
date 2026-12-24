@@ -12,7 +12,7 @@
 
 mod support;
 
-use confluence_api::{Command, DeviceKind, Response};
+use confluence_api::{BusRef, Command, DeviceKind, Response};
 use confluence_app::gear::skins::Finish;
 use egui_kittest::kittest::Queryable;
 use support::*;
@@ -74,6 +74,58 @@ fn the_desk_in_pictures() {
     settle(&mut h);
     settle(&mut h);
     h.snapshot("soundboard");
+    let _errors = h.take_snapshot_results().into_inner();
+    let _ = c.call(Command::Shutdown);
+}
+
+/// The Rack screen with an effect on each bus, in two finishes.
+#[test]
+#[ignore = "renders with the GPU; run on a workstation"]
+fn the_rack_in_pictures() {
+    let d = EngineDir::new("rack-shots");
+    let _engine = Engine::spawn(&d);
+    let mut c = client(&d);
+    let racks = [("Voice", "equalizer"), ("Drums", "compressor"), ("Space", "membrane-reverb"), ("Guitar", "amp")];
+    for (bus, effect) in racks {
+        let add = Command::AddBus { name: bus.into(), channels: 2, first_input: None, first_output: None };
+        let Response::Added { ids, .. } = c.call(add).unwrap() else { panic!("{bus}") };
+        let r = c.call(Command::LoadBuiltin { bus: BusRef::Id(ids[0]), name: effect.into() }).unwrap();
+        assert!(!matches!(r, Response::Error { .. }), "{effect}: {r:?}");
+        let turn: &[(u32, f64)] = match effect {
+            "equalizer" => &[(0, 45.0), (2, 4.0), (4, -5.5), (7, 3.0), (10, 6.0), (13, -4.0)],
+            "compressor" => &[(0, -28.0), (5, 6.0)],
+            _ => &[],
+        };
+        for (param, value) in turn {
+            let _ = c.call(Command::SetParam { bus: BusRef::Id(ids[0]), param: *param, value: *value });
+        }
+    }
+    let add = Command::AddBus { name: "Spare".into(), channels: 2, first_input: None, first_output: None };
+    let _ = c.call(add);
+    for (finish, tag) in [(Finish::Graphite, "graphite"), (Finish::Silver, "silver")] {
+        let mut app = app_for(&d);
+        app.set_finish(finish);
+        app.inspector_open = false;
+        let mut h = harness(app);
+        pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+        h.get_by_label("Rack").click();
+        for bus in ["Voice", "Drums", "Space", "Guitar", "Spare"] {
+            settle(&mut h);
+            h.get_by_label(&format!("Bus {bus}")).click();
+            settle(&mut h);
+            h.snapshot(format!("rack-{}-{tag}", bus.to_lowercase()));
+        }
+        let _errors = h.take_snapshot_results().into_inner();
+    }
+    // The smallest window the app allows.
+    let mut app = app_for(&d);
+    app.inspector_open = false;
+    let mut h = harness_sized(app, 720.0, 420.0);
+    pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+    h.get_by_label("Rack").click();
+    settle(&mut h);
+    settle(&mut h);
+    h.snapshot("rack-small");
     let _errors = h.take_snapshot_results().into_inner();
     let _ = c.call(Command::Shutdown);
 }
