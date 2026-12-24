@@ -40,6 +40,7 @@ pub mod presets_menu;
 pub mod rack;
 pub mod rack_screen;
 pub mod rack_view;
+pub mod removal;
 pub mod river;
 pub mod running_apps;
 pub mod scenes;

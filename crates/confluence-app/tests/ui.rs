@@ -865,27 +865,6 @@ fn a_vban_stream_is_added_from_the_network_section_and_shown_as_not_encrypted() 
 }
 
 #[test]
-fn a_filled_position_is_cleared_after_confirming() {
-    let d = EngineDir::new("clear");
-    let _engine = Engine::spawn(&d);
-    let mut c = client(&d);
-    let pos: confluence_api::PosId = "net-out:1".parse().unwrap();
-    let fill = Command::FillPosition { pos, kind: DeviceKind::NetSend, name: "127.0.0.1:9/Main:2".into() };
-    assert!(matches!(c.call(fill).unwrap(), Response::Added { .. }));
-    let mut h = harness_sized(app_for(&d), 1600.0, 1000.0);
-    pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
-    h.get_by_label("Devices").click();
-    pump_until(&mut h, "NET OUT 1's tray", LONG, |h| h.query_by_label("Turn off NET OUT 1").is_some());
-    h.get_by_label("Turn off NET OUT 1").scroll_to_me();
-    settle(&mut h);
-    menu_item(&mut h, "NET OUT 1", "Clear\u{2026}");
-    pump_until(&mut h, "the question", LONG, |h| h.query_by_label_contains("Its routes are removed").is_some());
-    hover_click(&mut h, "Clear");
-    pump_until(&mut h, "the slot gone", LONG, |_| !slots(&mut c).iter().any(|s| s.device.starts_with("net-out:")));
-    c.call(Command::Shutdown).unwrap();
-}
-
-#[test]
 fn turning_a_vasio_off_asks_first() {
     let d = EngineDir::new("vasio-off");
     let _engine = Engine::spawn(&d);

@@ -780,7 +780,10 @@ impl ConfluenceApp {
             self.notes.info(format!("{what} {}", pos.label()), now);
         }
         if let Edit::ClearPosition { pos } = edit {
-            self.notes.info(format!("Cleared {}", pos.label()), now);
+            let what = self.screen_state.removed.remove(pos).unwrap_or_else(|| pos.label());
+            if !what.is_empty() {
+                self.notes.info(format!("Removed {what}"), now);
+            }
         }
         if let Edit::SetMaster { pos } = edit {
             let what = pos.map_or("the internal clock".to_string(), |p| p.label());
@@ -1075,6 +1078,7 @@ impl ConfluenceApp {
             // picker (and stops its running-app reader).
             self.screen_state.picker = None;
             self.screen_state.apps = None;
+            self.screen_state.offline_asked = None;
         }
         if self.screen != Screen::Settings {
             self.hotkeys.cancel();
@@ -1609,6 +1613,10 @@ impl ConfluenceApp {
         let editable = self.live();
         let skin = self.skin();
         let palette = self.look.skin.slot_colors.clone();
+        self.screen_state.selected = match self.selection {
+            Selection::Slot(id) => Some(id),
+            _ => None,
+        };
         let list = view.state.as_ref().map(|s| s.devices.clone()).unwrap_or_default();
         let (screen_state, motion, prefs) = (&mut self.screen_state, &mut self.motion, &mut self.prefs);
         let actions = egui::CentralPanel::default()
