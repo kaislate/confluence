@@ -200,10 +200,29 @@ fn a_bus_nothing_feeds_or_uses_is_two_issues() {
     assert_eq!(list.len(), 2, "{list:?}");
     assert!(list.iter().any(|i| i.title.contains("nothing sends to it")), "{list:?}");
     assert!(list.iter().any(|i| i.title.contains("return goes nowhere")), "{list:?}");
+    // An instrument makes its own sound.
+    let mut s = s;
+    s.playing.instruments = vec![(2, 0)];
+    let list = issues(&views(&s, &[], None));
+    assert!(list.len() == 1 && list[0].title.contains("return goes nowhere"), "{list:?}");
     // A send in and a return out: both quiet.
     let slots = vec![slot(1, "In", 0, 1, 0, 0), bus(2, "Verb", 1, 1, 2, 1), slot(3, "Out", 0, 0, 3, 1)];
     let s = state(slots, vec![point(0, 2), point(1, 3)], vec![]);
     assert!(issues(&views(&s, &[], None)).is_empty());
+}
+
+#[test]
+fn a_daw_that_is_not_open_lights_no_lamp_but_a_missing_device_does() {
+    let slots = || vec![slot(1, "In", 0, 1, 0, 0), slot(2, "Out", 0, 0, 1, 1)];
+    let ps = vec![position("vasio:A", &[2], PositionStatus::On { online: false }, false)];
+    let s = state(slots(), vec![point(0, 1)], ps);
+    let v = views(&s, &[], None);
+    assert!(issues(&v).iter().any(|i| i.id == "route:0:1"), "it is in the list all the same");
+    assert_eq!(super::model::ailing(&v), (0, false));
+    let mut away = slots();
+    away[1].online = false;
+    let s = state(away, vec![point(0, 1)], vec![]);
+    assert_eq!(super::model::ailing(&views(&s, &[], None)), (1, false));
 }
 
 #[test]
@@ -426,7 +445,7 @@ fn a_click_on_a_cable_selects_the_pair_and_delete_cuts_it_in_one_step() {
 fn hidden_devices_are_known_by_their_place_and_an_emptied_place_forgets() {
     let slots = vec![slot(1, "In", 0, 2, 0, 0), bus(2, "Verb", 2, 2, 2, 2), slot(3, "Out", 0, 0, 4, 2)];
     let on = PositionStatus::Filled { online: true };
-    let places = vec![position("win-in:1", &[1], on.clone(), false), position("win-out:1", &[3], on, false)];
+    let places = vec![position("win-in:1", &[1], on, false), position("win-out:1", &[3], on, false)];
     let mut s = state(slots, vec![point(0, 2)], places);
     let none = std::collections::BTreeSet::new();
     let gone = hidden::with(&s, &none, &[1, 2, 3], true);

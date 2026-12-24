@@ -10,9 +10,10 @@ use eframe::egui::{
 use super::pen::Pen;
 use super::{FlowAction, Views};
 use crate::commands::Edit;
+use crate::gear::icons::Icon;
 use crate::gear::lit::{Batch, Material};
-use crate::gear::paint;
 use crate::gear::skins::{self, GREEN};
+use crate::gear::{desk, paint};
 
 /// The name the keys on the screen play under where any keyboard is heard.
 const SCREEN: &str = "Confluence";
@@ -134,15 +135,19 @@ pub fn strip(
     if resp.has_focus() {
         pen.p.rect_stroke(r, 8.0 * z, Stroke::new(1.2, pen.s.accent), StrokeKind::Inside);
     }
-    egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-        ui.set_width(300.0);
-        if let Some(input) = choose(ui, v, &input) {
-            out.push(FlowAction::Edit(Edit::Fx(Command::SetNoteInput { bus: BusRef::Id(bus), input: Some(input) })));
-        }
-        ui.add_space(6.0);
-        if !input.off {
-            try_keys(ui, &input, notes, accent, pressed, out);
-        }
+    let menu = egui::Popup::menu(&resp).frame(desk::menu_frame());
+    menu.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        desk::unfold(ui, |ui| {
+            ui.set_width(300.0);
+            if let Some(input) = choose(ui, v, &input) {
+                let c = Command::SetNoteInput { bus: BusRef::Id(bus), input: Some(input) };
+                out.push(FlowAction::Edit(Edit::Fx(c)));
+            }
+            ui.add_space(6.0);
+            if !input.off {
+                try_keys(ui, &input, notes, accent, pressed, out);
+            }
+        });
     });
     // Let go of with the popup, or with the button up anywhere.
     let up = !ui.input(|i| i.pointer.button_down(PointerButton::Primary));
@@ -182,25 +187,26 @@ fn light(ui: &Ui, id: Id, notes: Option<&HeldNotes>) -> f32 {
 /// The choices; what was chosen.
 fn choose(ui: &mut Ui, v: &Views, was: &NoteInput) -> Option<NoteInput> {
     let mut i = was.clone();
-    ui.label(egui::RichText::new("Played by").strong());
+    desk::section(ui, "Played by");
     ui.add_enabled_ui(v.editable, |ui| {
-        if ui.radio(!i.off && i.device.is_none(), "Any keyboard").clicked() {
+        if desk::item(ui, Some(Icon::Midi), "Any keyboard", !i.off && i.device.is_none()).clicked() {
             (i.off, i.device) = (false, None);
         }
         // One that is unplugged is still the choice.
         let gone = was.device.iter().filter(|d| !v.state.midi_inputs.contains(d));
         for name in v.state.midi_inputs.iter().chain(gone) {
-            if ui.radio(!i.off && i.device.as_ref() == Some(name), name).clicked() {
+            let on = !i.off && i.device.as_ref() == Some(name);
+            if desk::item(ui, Some(Icon::Key), name, on).clicked() {
                 (i.off, i.device) = (false, Some(name.clone()));
             }
         }
-        if ui.radio(i.off, "Nothing").clicked() {
+        if desk::item(ui, Some(Icon::Close), "Nothing", i.off).clicked() {
             i.off = true;
         }
         if i.off {
             return;
         }
-        ui.separator();
+        ui.add_space(4.0);
         egui::Grid::new("flow-plays-grid").num_columns(2).spacing(Vec2::new(12.0, 6.0)).show(ui, |ui| {
             ui.label("Channel");
             let mut c = i.channel.unwrap_or(0);
@@ -208,7 +214,7 @@ fn choose(ui: &mut Ui, v: &Views, was: &NoteInput) -> Option<NoteInput> {
                 0 => "All".to_string(),
                 n => n.to_string(),
             };
-            if ui.add(DragValue::new(&mut c).range(0..=16).speed(0.08).custom_formatter(all)).changed() {
+            if desk::drag(ui, DragValue::new(&mut c).range(0..=16).speed(0.08).custom_formatter(all)).changed() {
                 i.channel = Some(c).filter(|c| *c > 0);
             }
             ui.end_row();
@@ -216,7 +222,8 @@ fn choose(ui: &mut Ui, v: &Views, was: &NoteInput) -> Option<NoteInput> {
             ui.horizontal(|ui| {
                 let name = |n: f64, _: std::ops::RangeInclusive<usize>| note_name(n as u8);
                 let field = |ui: &mut Ui, k: &mut u8, range| {
-                    ui.add(DragValue::new(k).range(range).speed(0.15).custom_formatter(name).custom_parser(note_of))
+                    let value = DragValue::new(k).range(range).speed(0.15);
+                    desk::drag(ui, value.custom_formatter(name).custom_parser(note_of))
                 };
                 field(ui, &mut i.low, 0..=was.high);
                 ui.label("to");
@@ -226,7 +233,7 @@ fn choose(ui: &mut Ui, v: &Views, was: &NoteInput) -> Option<NoteInput> {
             ui.label("");
             ui.horizontal(|ui| {
                 for (text, low, high) in [("All", 0, 127), ("Below C4", 0, 59), ("From C4", 60, 127)] {
-                    if ui.selectable_label((i.low, i.high) == (low, high), text).clicked() {
+                    if desk::choice(ui, (i.low, i.high) == (low, high), text).clicked() {
                         (i.low, i.high) = (low, high);
                     }
                 }
@@ -234,7 +241,7 @@ fn choose(ui: &mut Ui, v: &Views, was: &NoteInput) -> Option<NoteInput> {
             ui.end_row();
             ui.label("Move by");
             let most = MAX_TRANSPOSE;
-            ui.add(DragValue::new(&mut i.transpose).range(-most..=most).speed(0.1).suffix(" semitones"));
+            desk::drag(ui, DragValue::new(&mut i.transpose).range(-most..=most).speed(0.1).suffix(" semitones"));
             ui.end_row();
         });
     });
@@ -250,7 +257,7 @@ fn try_keys(
     pressed: &mut Option<Pressed>,
     out: &mut Vec<FlowAction>,
 ) {
-    ui.label(egui::RichText::new("Try it").strong());
+    desk::section(ui, "Try it");
     let (r, resp) = ui.allocate_exact_size(Vec2::new(300.0, 62.0), Sense::click_and_drag());
     let resp: Response = resp.on_hover_cursor(CursorIcon::PointingHand);
     resp.widget_info(|| WidgetInfo::labeled(WidgetType::Other, true, "Keys to try the instrument with"));

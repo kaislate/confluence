@@ -208,6 +208,7 @@ fn the_flow_in_pictures() {
     let only = std::env::var("FLOW_SHOTS").unwrap_or_default();
     let wanted = |tag: &str| only.is_empty() || only.split(',').any(|t| tag.starts_with(t));
     let d = EngineDir::new("flow-shots");
+    d.add_test_plugin();
     let _engine = Engine::spawn(&d);
     let mut c = client(&d);
     for name in ["1:8x8", "2:4x4"] {
@@ -375,6 +376,41 @@ fn the_flow_in_pictures() {
         settle(&mut h);
         h.query_all_by_label_contains("Health").next().unwrap().click();
         shot(&mut h, "help-health");
+    }
+    if wanted("list") {
+        // The list beside the bench, an instrument and what plays it, a
+        // device in the tray and the stubs of its cables.
+        let until = std::time::Instant::now() + LONG;
+        let plugin = loop {
+            if let Some(p) = c_state(&d).plugins.into_iter().find(|p| p.name == "Confluence Test Synth") {
+                break p;
+            }
+            assert!(std::time::Instant::now() < until, "the scan");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        let source = confluence_api::EffectSource::Plugin { path: plugin.path, plugin_id: plugin.id };
+        let to = vec![a.first_output + 2, a.first_output + 3];
+        let add = Command::SpliceEffect { routes: vec![], from: vec![], to, source, name: "Lead".into() };
+        assert!(matches!(c.call(add).unwrap(), Response::Added { .. }));
+        for (finish, tag) in
+            [(Finish::Graphite, "list"), (Finish::Slate, "list-slate"), (Finish::Silver, "list-silver")]
+        {
+            let mut h = open(finish, 1700.0, 950.0);
+            h.get_by_label("List of things to add").click();
+            settle(&mut h);
+            h.query_all_by_label_contains("Flow output VASIO B").next().unwrap().click();
+            settle(&mut h);
+            h.key_press(Key::Delete);
+            settle(&mut h);
+            h.get_by_label("Fit all").click();
+            settle(&mut h);
+            h.get_by_label("Hidden devices").click();
+            shot(&mut h, tag);
+            h.get_by_label("Hidden devices").click();
+            settle(&mut h);
+            h.get_by_label_contains("Lead is played by").click();
+            shot(&mut h, &format!("{tag}-keys"));
+        }
     }
     if wanted("small") {
         let mut h = open(Finish::Graphite, 1100.0, 700.0);

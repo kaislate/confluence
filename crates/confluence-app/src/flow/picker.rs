@@ -423,6 +423,8 @@ fn body(
     });
     let mut inner = ui.new_child(UiBuilder::new().max_rect(field.shrink2(Vec2::new(10.0, 6.0))));
     let glow = skins::OLED_CYAN;
+    // Or the hint is written in the finish's ink, dark on some.
+    inner.visuals_mut().weak_text_color = Some(paint::alpha(glow, 0.6));
     let resp = inner.add(
         TextEdit::singleline(&mut pk.filter)
             .id(edit)

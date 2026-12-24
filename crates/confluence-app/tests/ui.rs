@@ -2165,7 +2165,7 @@ fn an_instrument_added_to_the_bench_is_connected_and_played() {
     flow_rest(&mut h);
     h.get_by_label(STRIP).click();
     pump_until(&mut h, "the keys", LONG, |h| h.query_by_label("Keys to try the instrument with").is_some());
-    settle(&mut h);
+    flow_rest(&mut h);
     let at = h.get_by_label("Keys to try the instrument with").rect().center_bottom() - eframe::egui::vec2(0.0, 5.0);
     let button = |pressed| Event::PointerButton {
         pos: at,

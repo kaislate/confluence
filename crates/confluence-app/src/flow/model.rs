@@ -154,6 +154,8 @@ pub fn position_of(state: &State, slot: u32) -> Option<&PositionState> {
     state.positions.iter().find(|p| p.slots.contains(&slot))
 }
 
+const NO_DAW: &str = "no DAW attached";
+
 /// Why a slot cannot carry audio right now: its position's state, or the
 /// device missing. `None` while it can.
 pub fn unavailable(state: &State, slot: &SlotState) -> Option<(Option<PosId>, &'static str)> {
@@ -165,7 +167,7 @@ pub fn unavailable(state: &State, slot: &SlotState) -> Option<(Option<PosId>, &'
             // A VASIO position with no DAW attached carries no audio either;
             // a VAIO with no app using it is its normal idle, not a fault.
             PositionStatus::On { online: false } if p.pos.group == confluence_api::PosGroup::Vasio => {
-                return Some((Some(p.pos), "no DAW attached"));
+                return Some((Some(p.pos), NO_DAW));
             }
             _ => {}
         }
@@ -366,7 +368,12 @@ pub fn issues(v: &Views) -> Vec<Issue> {
         };
         out.push(issue(
             format!("route:{}:{}", p.input, p.output),
-            if off.is_some() { Severity::Fault } else { Severity::Warning },
+            match off {
+                Some(_) => Severity::Fault,
+                // A DAW that is not open is no trouble.
+                None if bad.iter().all(|(_, _, why)| *why == NO_DAW) => Severity::Info,
+                None => Severity::Warning,
+            },
             label,
             detail,
             fix,
@@ -381,7 +388,8 @@ pub fn issues(v: &Views) -> Vec<Issue> {
         let fed = state.points.iter().any(|p| sends.contains(&p.output));
         let used = state.points.iter().any(|p| returns.contains(&p.input));
         let name = node_name(b);
-        if b.outputs > 0 && !fed {
+        // An instrument needs no sound sent to it.
+        if b.outputs > 0 && !fed && !state.playing.plays(b.id) {
             out.push(issue(
                 format!("bus-send:{}", b.id),
                 Severity::Warning,
