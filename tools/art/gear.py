@@ -23,7 +23,11 @@ def plugin(A):
     with at((0, 0, 0.62)):
         with at(rot=(-10, 9, 0)):
             body = [(-0.95, 0), (0.95, 0), (0.95, 0.24), (1.08, 0.36), (1.08, 1.75), (0.93, 1.9), (-0.93, 1.9), (-1.08, 1.75), (-1.08, 0.36), (-0.95, 0.24)]
-            prism(body, 0.46, (0, 0, 0), dark(), (90, 0, 0), 0.06)
+            prism(body, 0.46, (0, 0, 0), gem(0xFF9A1F, deep=0.75), (90, 0, 0), 0.06)
+            prism(rrect(1.6, 1.4, 0.05), 0.05, (0, 0.05, 0.95), paint(0x0C1A14), (90, 0, 0), 0.01)
+            for i in range(7):
+                z = 0.4 + 0.18 * i
+                rod((-0.75, 0.01, z), (0.75 - 0.2 * (i % 3), 0.01, z), 0.016, emit(A, 12))
             for i in range(4):
                 box((1.35, 0.5, 0.055), (0, 0, 1.5 + 0.095 * i), black(), bevel=0.02)
             prism(rrect(1.72, 0.98, 0.14), 0.05, (0, -0.23, 0.87), brass(), (90, 0, 0), 0.02)
@@ -49,8 +53,8 @@ def plugin_clap(A):
     with at((0, 0, 1.32)):
         for s in (-1, 1):
             with at((s * 0.2, 0, 0), (0, s * 11, 0)), at(rot=(0, 0, 0 if s > 0 else 180)):
-                prism(half, 0.6, (0, 0, 0), dark(), (90, 0, 0), 0.07)
-                prism(inner, 0.68, (0, 0, 0), brushed(0x7A8292), (90, 0, 0), 0.04)
+                prism(half, 0.6, (0, 0, 0), gem(0xFF3A1A, deep=0.85), (90, 0, 0), 0.07)
+                prism(inner, 0.2, (0, 0, 0), dark(), (90, 0, 0), 0.04)
                 tube([(0.24 + 0.4 * sin(a), -0.35 * s, 0.5 * cos(a)) for a in (pi * i / 32 for i in range(33))], 0.045, emit(A, 9))
                 box((0.05, 0.46, 1.85), (-0.005, 0, 0), emit(A, 7), bevel=0.02)
                 tube([(1.01 * sin(a), 0, 1.06 * cos(a)) for a in (pi * (0.06 + 0.88 * i / 30) for i in range(31))], 0.055, brass())
@@ -72,7 +76,8 @@ def plugin_vst3(A):
             prism(rrect(w, w, 0.3), 0.24, (0, 0, 0), dark(), bevel=0.05)
             prism(rrect(w + 0.04, w + 0.04, 0.31), 0.05, (0, 0, 0), brass(), bevel=0.02)
             if k < 2:
-                prism(rrect(w * 0.82, w * 0.82, 0.2), 0.2, (0, 0, 0.28), emit(A, 5 - k), bevel=0.02)
+                prism(rrect(w * 0.82, w * 0.82, 0.2), 0.26, (0, 0, 0.28), gem(A), bevel=0.02)
+                prism(rrect(w * 0.45, w * 0.45, 0.1), 0.12, (0, 0, 0.28), emit(A, 12), bevel=0.02)
                 for x in (-1, 1):
                     for y in (-1, 1):
                         cyl(0.08, 0.36, (x * 0.84, y * 0.84, 0.28), chrome(), bevel=0)
@@ -80,7 +85,7 @@ def plugin_vst3(A):
         prism(rrect(1.6, 1.6, 0.2), 0.05, (0, 0, 0.0), black(), bevel=0.015)
         plate(rrect(1.3, 1.3, 0.2), [rrect(1.18, 1.18, 0.15)], 0.05, (0, 0, 0.03), emit(A, 8), bevel=0.01)
         prism(rrect(0.72, 0.72, 0.1), 0.14, (0, 0, 0.06), steel(), bevel=0.03)
-        prism(rrect(0.5, 0.5, 0.07), 0.05, (0, 0, 0.14), emit(A, 7), bevel=0.015)
+        prism(rrect(0.52, 0.52, 0.07), 0.16, (0, 0, 0.19), gem(A, 0.7), bevel=0.04)
         for i in range(4):
             with at(rot=(0, 0, 90 * i)):
                 for x in (-0.2, 0, 0.2):
@@ -115,7 +120,7 @@ def device_asio(A):
     """The desk's audio interface."""
     glow = emit(A, 8)
     _interface(dark(), glow, dict(panel=black(), ring=brass(), hole=rubber(0x030303), knob=steel()))
-    knob(0.42, 0.36, (0.72, 0.05, 0.93), light=glow, cap=brass(), turn=30, body=steel(), ridges=36)
+    knob(0.42, 0.36, (0.72, 0.05, 0.93), light=glow, cap=brass(), turn=30, body=gem(0xFF9A1F, 0.12), ridges=36)
     torus(0.5, 0.022, (0.72, 0.05, 0.945), glow)
     for i in range(8):
         for y in range(2):
@@ -131,10 +136,10 @@ def device_asio(A):
 
 def device_virtual(A):
     """The same interface, made of light."""
-    holo = ghost(A, 1.3, 0.04, 0.5, 13)
-    line = ghost(A, 2.4, 0.6, 0.35)
+    holo = gem(0x2FB4FF, 0.03, ior=1.12, deep=0.7)
+    line = ghost(A, 1.7, 0.7, 0.3)
     with at((0, 0, 0.72), (0, 0, 0), 0.95):
-        _interface(holo, line, dict(panel=ghost(A, 0.8, 0.06), ring=line, hole=line, knob=ghost(A, 1.4, 0.12, 0.7)))
+        _interface(holo, line, dict(panel=ghost(0x1E5BFF, 0.7, 0.12, 0, 16), ring=line, hole=line, knob=ghost(A, 1.4, 0.12, 0.7)))
         for z in (0.12, 0.94):
             tube([(x, y, z) for x, y in rrect(2.72, 1.47, 0.15)], 0.014, line, closed=True)
         for x, y in ((-1.3, -0.68), (1.3, -0.68), (1.3, 0.68), (-1.3, 0.68)):
@@ -166,7 +171,8 @@ def device_mic(A):
         w.use_even_offset = False
         torus(0.408, 0.034, (0, 0, 1.47), brass())
         tube([(p[0] * 1.02 * s, 0, p[1]) for s, side in ((1, prof), (-1, prof[::-1])) for p in side], 0.03, brass(), rot=(0, 0, 0))
-        cyl(0.25, 0.14, (0, 0, 1.47), emit(A, 11), (90, 0, 0), 0.04)
+        cyl(0.27, 0.18, (0, 0, 1.47), gem(A, 0.5), (90, 0, 0), 0.05)
+        cyl(0.13, 0.08, (0, 0, 1.47), emit(A, 20), (90, 0, 0), 0.02)
         cyl(0.11, 0.05, (0, -0.385, 0.52), brass(), (90, 0, 0), 0.015)
         cyl(0.075, 0.06, (0, -0.395, 0.52), emit(A, 14), (90, 0, 0), 0.02)
     # The yoke, from one pivot under the body to the other.
@@ -185,10 +191,13 @@ def device_speakers(A):
     """A pair of studio monitors."""
     for s in (-1, 1):
         with at((s * 0.76, 0.0, 0), (0, 0, s * -13)):
-            prism(rrect(1.22, 2.1, 0.12), 1.05, (0, 0.1, 1.17), dark(), (90, 0, 0), 0.06)
-            prism(rrect(1.1, 1.98, 0.09), 0.04, (0, -0.43, 1.17), black(), (90, 0, 0), 0.015)
-            speaker(0.44, (0, -0.47, 0.78), (90, 0, 0), emit(A, 6))
-            torus(0.515, 0.016, (0, -0.46, 0.78), emit(A, 7), (90, 0, 0))
+            well = cyl(0.43, 0.7, (0, -0.35, 0.78), None, (90, 0, 0), 0)
+            cut(prism(rrect(1.22, 2.1, 0.12), 1.05, (0, 0.1, 1.17), dark(), (90, 0, 0), 0.06), well)
+            hole = [(0.44 * cos(TAU * i / 64), 0.78 - 1.17 + 0.44 * sin(TAU * i / 64)) for i in range(64)]
+            plate(rrect(1.1, 1.98, 0.09), [hole], 0.05, (0, -0.43, 1.17), paint(0x050609, 0.05, 1.0), (90, 0, 0), 0.012)
+            speaker(0.44, (0, -0.47, 0.78), (90, 0, 0), emit(A, 5), cone=metal(0x1B45FF, 0.25, coat=1.0))
+            with at((0, -0.47, 0.78), (90, 0, 0)):
+                neon_ring(0.525, 0.036, A, 16)
             lathe([(0.32, 0.03), (0.2, -0.03), (0.13, -0.05)], (0, -0.46, 1.68), steel(), (90, 0, 0), sharp=180)
             torus(0.32, 0.024, (0, -0.46, 1.68), brass(), (90, 0, 0))
             sphere(0.115, (0, -0.44, 1.68), brass(), scale=(1, 0.6, 1))
@@ -202,9 +211,9 @@ def device_speakers(A):
 def device_app(A):
     """A program's window, sound pouring out of it."""
     with at((-0.1, 0, 1.32), (0, 0, 14)):
-        prism(rrect(2.1, 1.6, 0.13), 0.13, (0, 0, 0), dark(), (90, 0, 0), 0.035)
+        prism(rrect(2.1, 1.6, 0.13), 0.13, (0, 0, 0), smoked(0x9A86D8), (90, 0, 0), 0.035)
         prism(rrect(2.14, 1.64, 0.15), 0.045, (0, 0, 0), brass(), (90, 0, 0), 0.015)
-        prism(rrect(1.96, 1.18, 0.07), 0.04, (0, -0.06, -0.13), ghost(A, 0.5, 0.35), (90, 0, 0), 0.01)
+        prism(rrect(1.96, 1.18, 0.07), 0.04, (0, -0.06, -0.13), gem(0x5A1FFF, 0.1), (90, 0, 0), 0.01)
         prism(rrect(1.96, 0.24, 0.07), 0.04, (0, -0.06, 0.64), brushed(0x5A6170), (90, 0, 0), 0.01)
         for i in range(3):
             cyl(0.05, 0.04, (0.68 + 0.13 * i, -0.09, 0.64), emit(A, 6) if i == 2 else steel(), (90, 0, 0), 0.01)
@@ -235,7 +244,8 @@ def device_soundboard(A):
                     down = (r, c) == (1, 1)
                     s = 9 if down else 2.6 + 1.2 * ((k * 5) % 3)
                     with at(((c - 1.5) * 0.62, (r - 1) * 0.62, 0.17 if down else 0.23)):
-                        prism(rrect(0.53, 0.53, 0.1), 0.19, (0, 0, 0), emit(cols[order[k]], s), bevel=0.045)
+                        prism(rrect(0.54, 0.54, 0.1), 0.24, (0, 0, 0.02), gem(cols[order[k]], 0.015 * s, deep=0.85), bevel=0.05)
+                        box((0.42, 0.42, 0.02), (0, 0, 0.012 if down else -0.048), emit(cols[order[k]], 1.5 * s), bevel=0.005)
     box((2.2, 1.4, 0.16), (0, 0.3, 0.08), black())
     return dict(az=-26, el=30, bloom=0.8)
 
@@ -248,7 +258,8 @@ def device_net(A):
 
     def node(p, r, core):
         with at(p):
-            sphere(r * 0.72, mat=emit(A, core))
+            sphere(r * 0.86, mat=gem(A))
+            sphere(r * 0.34, mat=emit(A, core * 2.4))
             for rot in ((0, 0, 0), (90, 0, 0), (0, 90, 0)):
                 torus(r, r * 0.17, rot=rot, mat=metal(0x7C8796, 0.24))
             for d in ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)):
@@ -258,7 +269,7 @@ def device_net(A):
     for i, p in enumerate(P):
         node(p, 0.245, 7)
         d = (p - hub).normalized()
-        rod(hub + d * 0.5, p - d * 0.28, 0.036, emit(A, 6))
+        neon_rod(hub + d * 0.5, p - d * 0.28, 0.055, A, 14)
         for q in (hub + d * 0.5, p - d * 0.28):
             rod(q - d * 0.05, q + d * 0.05, 0.085, brass(), bevel=0.015)
     for a, b in ((0, 5), (5, 1), (1, 2), (2, 4), (4, 3), (3, 0)):
@@ -274,7 +285,8 @@ def bus(A):
     prism(ngon(8, 1.36, 22.5), 0.07, (0, 0, 0.2), brass(), bevel=0.025)
     prism(ngon(8, 1.16, 22.5), 0.04, (0, 0, 0.43), black(), bevel=0.012)
     lathe([(0.42, 0.43), (0.42, 0.52), (0.36, 0.56), (0.3, 0.56), (0.3, 0.5)], mat=brass())
-    sphere(0.3, (0, 0, 0.5), emit(A, 7), scale=(1, 1, 0.55))
+    sphere(0.36, (0, 0, 0.5), gem(0xFF9A1F), scale=(1, 1, 0.8))
+    sphere(0.16, (0, 0, 0.6), emit(A, 18), scale=(1, 1, 0.6))
     cols = {1: 0xFF5A4A, 2: 0x7EE0A8, 3: 0x4FC8FF, 4: 0xF3BF3D, 5: 0xA57BFF}
     for i in range(8):
         a = TAU * i / 8 - pi / 2 + pi / 8
@@ -292,9 +304,9 @@ def bus(A):
             p = Vector((x, y, 1.0))
             way = [(0, 0), (0.02, 0.3), (0.22, 0.62), (0.62, 0.66), (1.0, 0.25), (1.35, -0.4), (1.9, -0.86), (2.8, -0.93), (5, -0.93)]
             pts = smooth([p + out * u + Vector((0, 0, v)) for u, v in way], 12)
-            tube(pts[:44], 0.066, paint(c, 0.35))
+            tube(pts[:44], 0.066, paint(vivid(c), 0.12, 1.0))
             with unframed():
-                tube(pts[43:], 0.066, paint(c, 0.35))
+                tube(pts[43:], 0.066, paint(vivid(c), 0.12, 1.0))
     return dict(az=-22, el=30, fill=0.8)
 
 

@@ -31,18 +31,18 @@ def mix(a, b, t):
     return tuple(x + (y - x) * t for x, y in zip(a, b))
 
 
-def vivid(c, k=1.3):
-    """The colour with its saturation pushed: the accents are pastels, which
-    as light would burn out to white."""
+def vivid(c, k=0.9):
+    """The jewel in a pastel: the accent's hue with `k` of its white taken out,
+    as bright as it was."""
     c = rgb(c)
-    y = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
-    out = [max(0.0, y + (v - y) * k) for v in c]
+    if max(c) - min(c) < 0.03:
+        return c
+    out = [v - k * min(c) for v in c]
     hi, mid, lo = sorted(range(3), key=lambda i: -out[i])
     if lo == 2:
         # Bright orange and lime both drift to yellow on film: start further off.
-        out[mid] *= 0.45 + 0.55 * out[mid] / out[hi]
-    top = max(out) or 1.0
-    return tuple(v * max(c) / top for v in out)
+        out[mid] *= 0.4 + 0.6 * out[mid] / out[hi]
+    return tuple(v * max(c) / out[hi] for v in out)
 
 
 # --- Placement ---------------------------------------------------------------
@@ -390,7 +390,7 @@ def _glow(t, b, color, strength):
     lw = t.nodes.new("ShaderNodeLayerWeight")
     lw.inputs[0].default_value = 0.5
     face = t.nodes.new("ShaderNodeMapRange")
-    face.inputs["To Min"].default_value, face.inputs["To Max"].default_value = 0.95, 0.12
+    face.inputs["To Min"].default_value, face.inputs["To Max"].default_value = 0.5, 0.09
     see = t.nodes.new("ShaderNodeMix")
     see.data_type = "FLOAT"
     see.inputs["A"].default_value = 1.0
@@ -404,6 +404,40 @@ def _glow(t, b, color, strength):
     t.links.new(st.outputs[0], b.inputs["Emission Strength"])
     if color is not None:
         _set(b, Emission_Color=color)
+
+
+def gem(color, glow=0.0, rough=0.0, ior=1.5, deep=0.93):
+    """Jewel glass: clear, crisp and strongly coloured."""
+    m, _, b = _mat()
+    c = tuple(max(0.02, v) for v in vivid(color, deep))
+    c = tuple(v / max(c) for v in c)
+    _set(b, Base_Color=c, Roughness=rough, IOR=ior, Transmission_Weight=1.0, Coat_Weight=0.6, Coat_Roughness=0.0)
+    if glow:
+        _set(b, Emission_Color=c, Emission_Strength=glow)
+    return m
+
+
+def smoked(tint=0x8A93A6):
+    """Smoked glass: near black, but it lets the light behind it through."""
+    m, _, b = _mat()
+    _set(b, Base_Color=rgb(tint), Roughness=0.0, IOR=1.5, Transmission_Weight=1.0, Coat_Weight=1.0, Coat_Roughness=0.0)
+    return m
+
+
+def neon(points, r, color, strength=9.0, core=0.4, **kw):
+    """A tube of coloured glass with a wire of light in it."""
+    tube(points, r * core, emit(color, strength), **kw)
+    tube(points, r, gem(color), **kw)
+
+
+def neon_rod(a, b, r, color, strength=9.0, core=0.4):
+    rod(a, b, r * core, emit(color, strength))
+    rod(a, b, r, gem(color))
+
+
+def neon_ring(R, r, color, strength=9.0, core=0.4, **kw):
+    torus(R, r * core, mat=emit(color, strength), **kw)
+    torus(R, r, mat=gem(color), **kw)
 
 
 def emit(color, strength=5.0):
@@ -447,7 +481,7 @@ def ghost(color, strength=2.0, alpha=0.3, rim=0.0, lines=0.0):
     mx = t.nodes.new("ShaderNodeMixShader")
     tr = t.nodes.new("ShaderNodeBsdfTransparent")
     em = t.nodes.new("ShaderNodeEmission")
-    em.inputs[0].default_value = (*vivid(color, 1.25), 1)
+    em.inputs[0].default_value = (*vivid(color), 1)
     em.inputs[1].default_value = strength
     lw = t.nodes.new("ShaderNodeLayerWeight")
     lw.inputs[0].default_value = 0.35
@@ -486,7 +520,7 @@ def lava(color, scale=3.0, width=0.05, strength=14.0, base=0x1D1E23, hot=None, s
     """Dark metal split by glowing cracks. `fade` = (centre, radius) keeps the
     cracks near a world point."""
     m, t, b = _mat()
-    _set(b, Base_Color=rgb(base), Metallic=0.9, Roughness=0.42, Emission_Color=vivid(color, 1.25))
+    _set(b, Base_Color=rgb(base), Metallic=0.9, Roughness=0.42, Emission_Color=vivid(color))
     ge = t.nodes.new("ShaderNodeNewGeometry")
     no = t.nodes.new("ShaderNodeTexNoise")
     no.inputs["Scale"].default_value = 4
@@ -557,12 +591,12 @@ def screw(r, loc, rot=(0, 0, 0), mat=None):
         cyl(r * 0.5, r * 0.1, (0, 0, r * 0.26), black(), n=6, bevel=0)
 
 
-def speaker(r, loc=(0, 0, 0), rot=(0, 0, 0), light=None, ring=None):
+def speaker(r, loc=(0, 0, 0), rot=(0, 0, 0), light=None, ring=None, cone=None):
     """A loudspeaker cone facing local z."""
     with at(loc, rot):
         torus(r, r * 0.09, (0, 0, 0), ring or brass(), m=16)
         torus(r * 0.82, r * 0.11, (0, 0, -r * 0.01), rubber(0x15171B))
-        lathe([(r * 0.8, -r * 0.03), (r * 0.55, -r * 0.2), (r * 0.3, -r * 0.34), (0, -r * 0.34)], mat=metal(0x30343D, 0.42, coat=0.3))
+        lathe([(r * 0.8, -r * 0.03), (r * 0.55, -r * 0.2), (r * 0.3, -r * 0.34), (0, -r * 0.34)], mat=cone or metal(0x30343D, 0.42, coat=0.3))
         cap = lathe(
             [(r * 0.32, -r * 0.32), (r * 0.3, -r * 0.18), (r * 0.2, -r * 0.08), (r * 0.1, -r * 0.045), (0, -r * 0.035)],
             mat=light or steel(),
@@ -595,7 +629,7 @@ def _area(loc, aim, size, color, power, size_y=None, spread=180):
     ob.location = loc
     ob.rotation_euler = (Vector(aim) - Vector(loc)).to_track_quat("-Z", "Y").to_euler()
     bpy.context.scene.collection.objects.link(ob)
-    ob.visible_camera = False
+    ob.visible_camera = ob.visible_transmission = False  # no softboxes seen through glass
     return ob
 
 
@@ -612,13 +646,13 @@ def light(loc, color, power, radius=0.1):
 def _stage(accent, az, halo):
     """A graphite floor that rises into a far wall, softly lit behind the object."""
     m, t, b = _mat()
-    _set(b, Base_Color=rgb(0x15171D), Roughness=0.3, Specular_IOR_Level=0.45)
+    _set(b, Base_Color=rgb(0x0A0B0F), Roughness=0.2, Specular_IOR_Level=0.6)
     no = t.nodes.new("ShaderNodeTexNoise")
     no.inputs["Scale"].default_value = 2.2
     no.inputs["Detail"].default_value = 6
     ge = t.nodes.new("ShaderNodeNewGeometry")
     mr = t.nodes.new("ShaderNodeMapRange")
-    mr.inputs["To Min"].default_value, mr.inputs["To Max"].default_value = 0.2, 0.46
+    mr.inputs["To Min"].default_value, mr.inputs["To Max"].default_value = 0.07, 0.24
     t.links.new(ge.outputs["Position"], no.inputs["Vector"])
     t.links.new(no.outputs[0], mr.inputs["Value"])
     t.links.new(mr.outputs[0], b.inputs["Roughness"])
@@ -630,9 +664,9 @@ def _stage(accent, az, halo):
     r = Matrix.Rotation(math.radians(az), 4, "Z")
     _area(r @ Vector((-3.6, -2.6, 5.2)), (0, 0, 0.7), 2.6, 0xFFF1E0, 330, 1.7, spread=70)
     _area(r @ Vector((4.4, 1.9, 2.8)), (0, 0, 0.9), 0.7, 0x9CC4FF, 330, 3.0)
-    _area(r @ Vector((-4.2, 2.6, 1.7)), (0, 0, 0.9), 1.4, 0xC9D8FF, 45, 2.6)
-    _area(r @ Vector((0.8, -3.8, 0.12)), (0, 0, 0.8), 2.2, 0xFFC27A, 26, 0.5)
-    _area(r @ Vector((0, 4.4, 0.7)), r @ Vector((0, 9.5, 2.2)), 1.8, mix(0x8AA0C8, accent, 0.6), 150 * halo, spread=140)
+    _area(r @ Vector((-4.2, 2.6, 1.7)), (0, 0, 0.9), 1.4, 0xC9D8FF, 45, 2.6).visible_glossy = False
+    _area(r @ Vector((0.8, -3.8, 0.12)), (0, 0, 0.8), 2.2, 0xFFC27A, 26, 0.5).visible_glossy = False
+    _area(r @ Vector((0, 4.4, 0.7)), r @ Vector((0, 9.5, 2.2)), 1.8, mix(0x3A4A78, vivid(accent), 0.7), 120 * halo, spread=140)
 
 
 def _world(sc, right, back):
@@ -653,8 +687,8 @@ def _world(sc, right, back):
     total = None
     up = Vector((0, 0, 1))
     for d, tight, c, s in (
-        (back * 0.9 - right * 1.0 + up * 0.9, 0.72, 0xFFF3E4, 1.5),
-        (back * 0.25 + right * 1.0 + up * 0.35, 0.86, 0xA9CBFF, 1.3),
+        (back * 0.9 - right * 1.0 + up * 0.9, 0.86, 0xFFF3E4, 2.6),
+        (back * 0.25 + right * 1.0 + up * 0.35, 0.93, 0x7FB0FF, 2.2),
         (back * 1.0 + right * 0.15 - up * 0.1, 0.2, 0x7F8EAA, 0.22),
         (up, 0.55, 0xDDE6FF, 0.5),
     ):
@@ -663,7 +697,7 @@ def _world(sc, right, back):
         dot.inputs[1].default_value = d.normalized()
         mr = t.nodes.new("ShaderNodeMapRange")
         mr.interpolation_type = "SMOOTHSTEP"
-        mr.inputs["From Min"].default_value, mr.inputs["From Max"].default_value = tight, min(1.0, tight + 0.22)
+        mr.inputs["From Min"].default_value, mr.inputs["From Max"].default_value = tight, tight + (0.03 if tight > 0.8 else 0.2)
         mr.inputs["To Max"].default_value = s
         bg = t.nodes.new("ShaderNodeBackground")
         bg.inputs[0].default_value = (*rgb(c), 1)
@@ -762,9 +796,9 @@ def shoot(path, accent, az=-28, el=20, fill=0.76, wide=0.94, halo=1.0, shift=(0,
     c.adaptive_threshold = 0.015
     c.use_denoising = True
     c.denoiser = "OPENIMAGEDENOISE"
-    c.max_bounces, c.transmission_bounces, c.transparent_max_bounces = 10, 10, 24
+    c.max_bounces, c.transmission_bounces, c.transparent_max_bounces = 14, 14, 24
     c.sample_clamp_indirect = 4.0
-    c.caustics_reflective = c.caustics_refractive = False
+    c.caustics_reflective, c.caustics_refractive = False, True
     c.blur_glossy = 0.6
     r.resolution_x, r.resolution_y, r.resolution_percentage = size[0], size[1], 100
     r.image_settings.file_format = "PNG"
@@ -772,7 +806,7 @@ def shoot(path, accent, az=-28, el=20, fill=0.76, wide=0.94, halo=1.0, shift=(0,
     r.filepath = str(path)
     vs = sc.view_settings
     vs.view_transform = "Filmic"
-    vs.look = "High Contrast"
+    vs.look = "Very High Contrast"
     vs.exposure = exposure
     _compositor(sc, bloom)
     bpy.ops.render.render(write_still=True)
@@ -785,7 +819,7 @@ def _compositor(sc, bloom):
     n, lk = g.nodes, g.links
     rl = n.new("CompositorNodeRLayers")
     last = rl.outputs["Image"]
-    for size, strength in ((0.3, 0.3), (0.7, 0.3)):
+    for size, strength in ((0.3, 0.22), (0.7, 0.2)):
         gl = n.new("CompositorNodeGlare")
         gl.inputs["Type"].default_value = "Bloom"
         gl.inputs["Quality"].default_value = "High"

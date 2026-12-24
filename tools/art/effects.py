@@ -18,7 +18,7 @@ sin, cos, pi = math.sin, math.cos, math.pi
 
 def compressor(A):
     """A press squeezing a waveform flat."""
-    hot = emit(A, 7)
+    hot = emit(A, 16)
     box((3.0, 1.25, 0.2), (0, 0, 0.1), dark(), bevel=0.05)
     box((2.3, 1.0, 0.1), (0, 0, 0.24), black(), bevel=0.03)
     for x in (-1.26, 1.26):
@@ -33,7 +33,8 @@ def compressor(A):
     prism([(-0.56, 0), (-0.56, 0.16), (-0.34, 0.3), (0.34, 0.3), (0.56, 0.16), (0.56, 0)], 0.8, (0, 0, 1.06), steel(), (90, 0, 0), 0.035)
     box((1.12, 0.8, 0.24), (0, 0, 0.4), steel(), bevel=0.035)
     for i, h in enumerate((0.62, 1.12, 0.52, 0.52, 0.52, 0.52, 0.52, 1.12, 0.62)):
-        box((0.1, 0.24, h), ((i - 4) * 0.222 * (1.06 if i in (0, 1, 7, 8) else 1), -0.3, 0.79), hot, bevel=0.048, seg=4)
+        box((0.1, 0.24, h), ((i - 4) * 0.222 * (1.06 if i in (0, 1, 7, 8) else 1), -0.3, 0.79), gem(A), bevel=0.048, seg=4)
+        box((0.04, 0.09, h - 0.14), ((i - 4) * 0.222 * (1.06 if i in (0, 1, 7, 8) else 1), -0.3, 0.79), hot, bevel=0.015)
     return dict(az=-24, el=12)
 
 
@@ -47,7 +48,7 @@ def noise_gate(A):
     teeth = [(0.1, 0.12), (0.1, 0.6), (-0.13, 0.78), (-0.13, 1.2), (0.1, 1.38), (0.1, 2.0)]
     right = [(x + gap, z) for x, z in teeth] + [(1.05, 2.0), (1.05, 0.12)]
     left = [(x - gap, z) for x, z in teeth] + [(-1.05, 2.0), (-1.05, 0.12)]
-    door = brushed(0x6A7382, 0.33)
+    door = gem(0x0F4DFF, deep=0.9)
     prism(right, 0.2, (0, -0.02, 0), door, (90, 0, 0), 0.025)
     prism(left[::-1], 0.2, (0, -0.02, 0), door, (90, 0, 0), 0.025)
     for s in (-1, 1):
@@ -57,8 +58,9 @@ def noise_gate(A):
         for z in (0.3, 0.85, 1.4):
             screw(0.055, (s * 1.18, -0.32, z), (90, 0, 0), brass())
         box((0.09, 0.03, 0.62), (s * 1.18, -0.31, 1.12), emit(A, 4), bevel=0.01)
-    with unframed():
-        box((1.9, 0.02, 1.8), (0, 0.3, 1.05), emit(A, 22), bevel=0)
+    box((2.1, 0.03, 1.9), (0, 0.27, 1.05), paint(0x020308, 0.1), bevel=0)
+    g = gap * 0.62
+    prism([(x + g, z) for x, z in teeth] + [(x - g, z) for x, z in teeth[::-1]], 0.14, (0, 0.03, 0), emit(A, 30), (90, 0, 0), 0)
     light((0, -0.5, 0.9), A, 26, 0.2)
     light((0, -1.3, 0.25), A, 12, 0.2)
     return dict(az=-26, el=11, bloom=1.3)
@@ -70,7 +72,8 @@ def limiter(A):
     lathe([(0, 0.2), (0.56, 0.2), (0.5, 0.34), (0.36, 0.42), (0.36, 0.62), (0.28, 0.68), (0.22, 0.68), (0.2, 0.4)], mat=steel())
     torus(0.52, 0.045, (0, 0, 0.27), brass())
     torus(0.37, 0.045, (0, 0, 0.52), brass())
-    cyl(0.17, 1.15, (0, 0, 1.12), emit(A, 13), bevel=0)
+    cyl(0.1, 1.15, (0, 0, 1.12), emit(A, 22), bevel=0)
+    cyl(0.21, 1.0, (0, 0, 1.05), gem(A, deep=0.85), bevel=0)
     for z in (0.95, 1.2, 1.42):
         torus(0.26 + 0.1 * (z - 0.9), 0.016, (0, 0, z), emit(A, 6))
     # The splash along the underside.
@@ -104,7 +107,7 @@ def drive(A):
         with at((0, 0.95, 0.25)):
             prism(rrect(1.75, 2.1, 0.16), 0.5, (0, 0, 0), body, bevel=0.06)
             for x in (-0.55, 0, 0.55):
-                knob(0.235, 0.24, (x, 0.62, 0.25), light=emit(A, 8), turn=-40 + 70 * (x + 0.55), cap=brass())
+                knob(0.235, 0.24, (x, 0.62, 0.25), light=emit(A, 8), turn=-40 + 70 * (x + 0.55), cap=brass(), body=gem(A, 0.1))
             cyl(0.31, 0.06, (0, -0.62, 0.27), brass(), bevel=0.02, n=6)
             cyl(0.21, 0.14, (0, -0.62, 0.33), chrome(), bevel=0.03)
             lathe([(0.17, 0), (0.17, 0.08), (0.13, 0.13), (0, 0.15)], (0, -0.62, 0.4), chrome(), sharp=80)
@@ -126,13 +129,13 @@ def equalizer(A):
     with at((0, 0, 0.12), (56, 0, 0)):
         with at((0, 0.95, 0.14)):
             prism(rrect(2.7, 1.95, 0.14), 0.28, (0, 0, 0), dark(), bevel=0.05)
-            prism(rrect(2.5, 1.75, 0.09), 0.03, (0, 0, 0.145), black(), bevel=0.01)
+            prism(rrect(2.5, 1.75, 0.09), 0.03, (0, 0, 0.145), paint(0x050608, 0.08, 1.0), bevel=0.01)
             for i, v in enumerate(levels):
                 x, y0 = (i - 2) * 0.48, -0.7
                 y = -0.58 + 1.16 * v
                 box((0.15, 1.5, 0.03), (x, 0, 0.165), rubber(0x040506), bevel=0.01)
                 box((0.095, y - y0, 0.04), (x, (y + y0) / 2, 0.175), emit(A, 9), bevel=0.015)
-                prism([(-0.19, 0), (0.19, 0), (0.15, 0.13), (0.07, 0.17), (-0.07, 0.17), (-0.15, 0.13)], 0.36, (x, y, 0.22), chrome(), (90, 0, 90), 0.03)
+                prism([(-0.19, 0), (0.19, 0), (0.15, 0.13), (0.07, 0.17), (-0.07, 0.17), (-0.15, 0.13)], 0.36, (x, y, 0.22), gem(A, 0.12), (90, 0, 90), 0.03)
                 box((0.37, 0.05, 0.03), (x, y, 0.392), emit(A, 14), bevel=0.01)
                 for t in range(7):
                     box((0.07 if t % 3 else 0.12, 0.016, 0.012), (x + 0.2, -0.6 + 0.2 * t, 0.163), brass(), bevel=0)
@@ -158,17 +161,18 @@ def chorus(A):
             t = i / 139
             env = min(1, sin(pi * t) * 1.5)
             pts.append((-1.2 + 2.4 * t, y, 0.92 + 0.62 * env * sin(TAU * 1.5 * t - k * 0.85 + 0.9)))
-        tube(pts, 0.078, emit(c, 5), res=8)
+        neon(pts, 0.105, c, 12, 0.36, res=8)
         for s in (-1, 1):
-            cyl(0.135, 0.1, (s * 1.17, y, 0.92), chrome(), (0, 90, 0), 0.02)
+            cyl(0.15, 0.1, (s * 1.17, y, 0.92), chrome(), (0, 90, 0), 0.02)
     return dict(az=-20, el=27)
 
 
 def phaser(A):
     """Rings sweeping over in an arch: a sweep, stage by stage."""
     n = 15
-    B = 0x4F7BFF
-    P = 0xFF7AD9
+    B = 0x1F4DFF
+    P = 0xFF1FA8
+    A = 0x7A2BFF
     for i in range(n):
         t = i / (n - 1)
         a = pi * (1 - t)
@@ -178,11 +182,11 @@ def phaser(A):
                 torus(r, 0.05, mat=metal(0x8C86B8, 0.2))
             else:
                 c = mix(B, A, t * 2) if t < 0.5 else mix(A, P, t * 2 - 1)
-                torus(r, 0.042, mat=emit(c, 6))
+                neon_ring(r, 0.066, c, 12)
     for x, r in ((-1.08, 0.5), (1.08, 0.6)):
         cyl(r, 0.14, (x, 0, 0.07), dark(), bevel=0.04)
         torus(r * 0.86, 0.03, (x, 0, 0.15), brass())
-        cyl(r * 0.6, 0.05, (x, 0, 0.16), emit(B if x < 0 else P, 5), bevel=0.02)
+        cyl(r * 0.6, 0.05, (x, 0, 0.16), gem(B if x < 0 else P, 0.5), bevel=0.02)
     return dict(az=-30, el=16)
 
 
@@ -202,12 +206,14 @@ def tremolo(A):
     for x in (-0.9, 0.9):
         for y in (-0.6, 0.6):
             cyl(0.12, 0.06, (x, y, 0.02), rubber())
-    frust(0.98, 0.64, 0.36, 0.26, 0.22, 2.0, dark(), 0.05)
+    frust(0.98, 0.64, 0.36, 0.26, 0.22, 2.0, gem(0xFFC23A, deep=0.6), 0.05)
+    box((1.5, 0.7, 0.05), (0, 0.05, 0.27), emit(A, 14), bevel=0.01)
+    rod((0, 0.15, 0.3), (0, 0.1, 1.8), 0.1, emit(A, 5), r2=0.04)
     frust(0.42, 0.31, 0.26, 0.18, 2.0, 2.2, brass(), 0.03)
     slope = math.degrees(math.atan2(0.38, 1.78))
     with at((0, -0.64, 0.22), (-slope, 0, 0)):
         prism([(-0.8, 0.08), (0.8, 0.08), (0.32, 1.66), (-0.32, 1.66)], 0.05, (0, -0.005, 0), brass(), (90, 0, 0), 0.015)
-        prism([(-0.74, 0.12), (0.74, 0.12), (0.29, 1.62), (-0.29, 1.62)], 0.06, (0, -0.012, 0), black(), (90, 0, 0), 0.015)
+        prism([(-0.74, 0.12), (0.74, 0.12), (0.29, 1.62), (-0.29, 1.62)], 0.06, (0, -0.012, 0), paint(0x050506, 0.06, 1.0), (90, 0, 0), 0.015)
         for i in range(9):
             a = math.radians(-32 + 8 * i)
             with at((0, -0.05, 0.3)):
@@ -230,7 +236,7 @@ def _valve(A, h=1.15, r=0.27):
     cyl(r * 1.02, 0.16, (0, 0, 0.08), black(), bevel=0.02)
     torus(r * 0.98, 0.03, (0, 0, 0.17), brass())
     prof = [(r * 0.8, 0.14), (r * 0.86, 0.25), (r, 0.42), (r, h * 0.66), (r * 0.9, h * 0.78), (r * 0.62, h * 0.88), (r * 0.52, h * 0.95), (r * 0.36, h * 1.02), (0, h * 1.05)]
-    lathe([(p.x, p.y) for p in smooth([(a, b, 0) for a, b in prof], 5)], mat=glass(0xFFF1E0, 0.0, 1.12), sharp=180)
+    lathe([(p.x, p.y) for p in smooth([(a, b, 0) for a, b in prof], 5)], mat=glass(0xFFD9A8, 0.0, 1.2), sharp=180)
     cyl(r * 0.5, h * 0.42, (0, 0, h * 0.46), metal(0x4A4D55, 0.4), bevel=0.01, n=24)
     for z in (0.23, 0.69):
         cyl(r * 0.72, 0.02, (0, 0, h * z), steel(), bevel=0.004)
@@ -288,7 +294,7 @@ def tuner(A):
             for i in range(n):
                 a = 360 / n * i + r * 60
                 bright = 0.12 + 0.88 * (0.5 + 0.5 * cos(math.radians(2 * a - 100)))
-                torus(r, w, (0, 0, 0.05), emit(A, 7 * bright), arc=(a, a + 180 / n), n=8)
+                torus(r, w, (0, 0, 0.06), gem(A, 0.15 + 2.2 * bright), arc=(a, a + 180 / n), n=8)
     box((0.7, 0.5, 0.34), (0, 0.45, 0.17), dark(), bevel=0.05)
     return dict(az=-24, el=10)
 
@@ -297,7 +303,7 @@ def variable_tape(A):
     """Reel to reel, the tape running hot past the heads."""
     with at((0, 0.1, 0.05), (-9, 0, 0)):
         prism(rrect(2.75, 2.1, 0.14), 0.42, (0, 0.24, 1.08), dark(), (90, 0, 0), 0.05)
-        prism(rrect(2.6, 1.95, 0.1), 0.04, (0, 0.02, 1.08), brushed(0x474C57), (90, 0, 0), 0.012)
+        prism(rrect(2.6, 1.95, 0.1), 0.04, (0, 0.02, 1.08), paint(0x070709, 0.07, 1.0), (90, 0, 0), 0.012)
         hot = emit(A, 6)
         for sx, pack, turn in ((-0.66, 0.5, 12), (0.66, 0.33, 40)):
             with at((sx, -0.04, 1.42), (90, 0, 0)):
@@ -313,7 +319,9 @@ def variable_tape(A):
                     ring += [(0.2 * cos(a0 + q), 0.2 * sin(a0 + q)) for q in (math.radians(26 - 52 * i / 8) for i in range(9))]
                     holes.append(ring)
                 disc = [(0.62 * cos(TAU * i / 96), 0.62 * sin(TAU * i / 96)) for i in range(96)]
-                plate(disc, holes, 0.035, (0, 0, 0.2), chrome(), bevel=0.01)
+                plate(disc, holes, 0.035, (0, 0, 0.2), metal(0x23262D, 0.2, coat=1.0), bevel=0.01)
+                cyl(0.6, 0.02, (0, 0, 0.235), glass(0xFFF0E0), bevel=0.004, n=96)
+                torus(0.61, 0.018, (0, 0, 0.2), chrome())
                 cyl(0.61, 0.03, (0, 0, 0.03), steel(), n=96)
                 cyl(0.15, 0.06, (0, 0, 0.24), brass(), bevel=0.02)
         # The tape: down from the left reel, past the heads, up to the right one.
@@ -352,8 +360,9 @@ def prism_shifter(A):
 def membrane(A):
     """A drum struck once: the skin ripples with light."""
     R = 1.28
-    shell = lathe([(R, 0.12), (R, 1.0)], mat=metal(0x7A3E16, 0.25, coat=1.0))
-    shell.data.materials[0].node_tree.nodes["Principled BSDF"].inputs["Metallic"].default_value = 0.55
+    shell = lathe([(R, 0.12), (R, 1.0)], mat=gem(0xFF7A1A, deep=0.85))
+    shell.modifiers.new("s", "SOLIDIFY").thickness = 0.09
+    cyl(0.5, 0.5, (0, 0, 0.5), emit(0xFF7A1A, 5))
     for z in (0.14, 1.02):
         torus(R + 0.02, 0.075, (0, 0, z), brass(), flat=1.2)
     for i in range(10):
@@ -393,6 +402,8 @@ def tesseract(A):
             for v in c0:
                 sphere(0.105, v, brass(), n=32)
                 rod(v, v * 0.52, 0.018, emit(A, 3.5))
+            box((1.56,) * 3, (0, 0, 0), glass(0xE3D2FF, 0.0, 1.03), bevel=0.01)
+            box((0.8 * 1.04 - 0.04,) * 3, (0, 0, 0), gem(A, ior=1.12, deep=0.8), bevel=0.02)
             c1, e1 = edges(0.8 * 0.52)
             for a, b in e1:
                 rod(a, b, 0.036, emit(A, 8))
@@ -407,16 +418,14 @@ def tesseract(A):
 
 def orbit(A):
     """A planet with loudspeakers for moons."""
-    p = metal(0x2F8E90, 0.33, coat=0.7)
     with at((0, 0, 1.25), (14, -15, 0)):
-        sphere(0.74, mat=p, n=96)
-        with unframed():
-            sphere(0.8, mat=ghost(A, 2.2, 0.0, 0.3), n=64)
+        sphere(0.74, mat=gem(A, deep=0.85), n=96)
+        sphere(0.27, mat=emit(A, 14), n=48)
         for z, w in ((-0.4, 0.016), (-0.1, 0.022), (0.22, 0.016), (0.5, 0.014)):
             torus(math.sqrt(0.74**2 - z * z) + 0.003, w, (0, 0, z), emit(A, 7))
         flat = lambda r0, r1, h: [(r0, -h), (r1, -h), (r1, h), (r0, h), (r0, -h)]
         lathe(flat(0.98, 1.08, 0.016), mat=brass(), n=160)
-        lathe(flat(1.11, 1.24, 0.012), mat=steel(), n=160)
+        lathe(flat(1.11, 1.25, 0.02), mat=gem(A), n=160)
         torus(1.31, 0.02, mat=emit(A, 9), n=160)
         # Seen from az -20: one in front, two to the sides, one behind.
         for a in (-128, -62, 18, 82, 162):
@@ -441,9 +450,7 @@ def infinity_comb(A):
         t = TAU * i / 240
         x, z = lem(t)
         pts.append((x, 0.13 * sin(t), 1.72 + z))
-    tube(pts, 0.105, metal(0xC5CCD8, 0.16, 0.06), closed=True, res=10)
-    front = [(x, y - 0.1, z) for x, y, z in pts]
-    tube(front, 0.026, emit(A, 9), closed=True)
+    neon(pts, 0.135, A, 18, 0.2, closed=True, res=10)
     box((2.75, 0.5, 0.2), (0, 0, 0.1), dark(), bevel=0.05)
     box((2.6, 0.2, 0.08), (0, 0, 0.23), brass(), bevel=0.025)
     n = 17
@@ -451,12 +458,12 @@ def infinity_comb(A):
         x = -1.16 + 2.32 * i / (n - 1)
         # The bottom of the loop over this x: the lower half of the lemniscate.
         z = min((q[2] for q in pts if abs(q[0] - x) < 0.03), default=1.7)
-        rod((x, 0, 0.24), (x, 0, z), 0.021, emit(A, 6) if i % 2 == 0 else chrome())
+        rod((x, 0, 0.24), (x, 0, z), 0.024, emit(A, 9) if i % 2 == 0 else chrome())
         cyl(0.045, 0.05, (x, 0, 0.29), brass(), n=16)
     return dict(az=-20, el=9)
 
 
-def _handheld(shell, mesh, trim, lamp):
+def _handheld(shell, mesh, trim, lamp, heart=0.34):
     """A stage microphone standing on its tail."""
     lathe([(0, 0), (0.13, 0), (0.15, 0.03), (0.2, 1.0), (0.26, 1.2), (0.3, 1.27), (0, 1.27)], mat=shell, sharp=30)
     torus(0.158, 0.02, (0, 0, 0.09), trim)
@@ -468,7 +475,9 @@ def _handheld(shell, mesh, trim, lamp):
     w.use_even_offset = False
     torus(0.315, 0.045, (0, 0, 1.29), trim)
     torus(0.39, 0.042, (0, 0, 1.56), trim, flat=1.3)
-    sphere(0.34, (0, 0, 1.58), lamp)
+    sphere(heart, (0, 0, 1.58), lamp)
+    if heart < 0.3:
+        sphere(0.365, (0, 0, 1.58), shell)
 
 
 def choir(A):
@@ -477,11 +486,11 @@ def choir(A):
         _handheld(dark(), chrome(), brass(), emit(A, 5))
         for k in (3, 2, 1):
             for s in (-1, 1):
-                c = mix(A, 0xC08CFF, (k - 1) / 3)
-                body = ghost(c, 1.7 - 0.3 * k, 0.07, 0.6)
-                line = ghost(c, 3.6 - 0.7 * k, 0.5)
+                c = (0xFF2F7E, 0xE01FC0, 0x8A2BFF)[k - 1]
+                body = gem(c, 0.1, deep=0.85)
+                line = gem(c, 0.9 - 0.2 * k)
                 with at((s * 0.13 * k, 0.24 * k, 0), (0, s * 21 * k, 0), 0.97):
-                    _handheld(body, line, line, ghost(c, 1.0, 0.03, 0.2))
+                    _handheld(body, line, line, emit(c, 5.5 - k), 0.2)
     lathe([(0, 0), (0.78, 0), (0.78, 0.08), (0.66, 0.16), (0.3, 0.2), (0.2, 0.26), (0, 0.26)], (0, -0.1, 0), dark())
     torus(0.7, 0.028, (0, -0.1, 0.13), brass())
     light((0, -1.0, 0.9), A, 9, 0.3)
@@ -491,7 +500,7 @@ def choir(A):
 def ladder(A):
     """A ladder that turns as it climbs: one filter becoming another."""
     H, W = 2.75, 0.6
-    P = 0x9A5BFF
+    P = 0x7A1FFF
 
     def at_z(z, s):
         t = z / H
@@ -522,9 +531,9 @@ def ladder(A):
         c = mix(A, P, max(0, (i - 1) / 6))
         p, q = Vector(at_z(z, -1)), Vector(at_z(z, 1))
         d = (q - p).normalized()
-        rod(p, q, 0.062, emit(c, 8))
+        neon_rod(p, q, 0.085, c, 14)
         for e, k in ((p, 1), (q, -1)):
-            rod(e + d * k * 0.06, e + d * k * 0.15, 0.092, brass(), bevel=0.015)
+            rod(e + d * k * 0.06, e + d * k * 0.15, 0.108, brass(), bevel=0.015)
     cyl(0.92, 0.12, (0, 0, 0.06), dark(), bevel=0.04)
     torus(0.83, 0.025, (0, 0, 0.12), emit(A, 6))
     return dict(az=-6, el=13, fill=0.84)
@@ -558,13 +567,14 @@ def shards(A):
     for i, (tilt, az, L, r) in enumerate(spikes):
         with at((0, 0, 0.16), (0, 0, az)):
             with at(rot=(0, tilt, 0)):
-                crystal(L, r, glass(vivid(pal[i % 4]), 0.04, 1.45, glow=0.22 if i % 3 else 0.7, solid=0.75))
-    sphere(0.34, (0, 0, 0.2), emit(A, 10))
+                crystal(L, r, gem(pal[i % 4], 0.05 if i % 3 else 0.22, 0.0, 1.55, 0.85))
+    sphere(0.34, (0, 0, 0.2), emit(A, 16))
+    rod((0, 0, 0.2), (0.02, 0, 1.75), 0.07, emit(A, 14), r2=0.01)
     for _ in range(22):
         a, t, d = random.uniform(0, TAU), random.uniform(0.1, 1.2), random.uniform(1.5, 2.05)
         s = random.uniform(0.05, 0.13)
         with at((d * sin(t) * cos(a), d * sin(t) * sin(a), 0.2 + d * cos(t)), [random.uniform(0, 360) for _ in range(3)]), unframed():
-            crystal(s * 1.7, s * 0.45, glass(vivid(random.choice(pal)), 0.05, 1.45, glow=1.6, solid=0.4))
+            crystal(s * 1.7, s * 0.45, gem(random.choice(pal), 0.9))
     cyl(0.62, 0.12, (0, 0, 0.06), dark(), n=6, bevel=0.03)
     light((0, -0.7, 0.6), A, 14, 0.2)
     return dict(az=-15, el=14)
@@ -581,7 +591,7 @@ def impact(A):
             box((0.8, 0.8, 0.09), (0, 0, z), brass(), bevel=0.025)
         for y in (-0.385, 0.385):
             cyl(0.15, 0.05, (0, y, 0.64), brass(), (90, 0, 0), 0.015)
-            cyl(0.105, 0.06, (0, y, 0.64), emit(A, 10), (90, 0, 0), 0.02)
+            cyl(0.105, 0.06, (0, y, 0.64), gem(A, 1.6), (90, 0, 0), 0.02)
         rod((0.2, 0, 0.64), (1.75, 0, 0.64), 0.09, black())
         for x in (0.42, 1.72):
             rod((x - 0.07, 0, 0.64), (x + 0.07, 0, 0.64), 0.14, brass(), bevel=0.025)
@@ -605,10 +615,10 @@ def matrix_mutator(A):
     prism(rrect(2.2, 2.2, 0.12), 0.02, (0, 0, 0.265), black(), bevel=0.006)
     lit = {(0, 0): 0.42, (1, 2): 0.42, (3, 1): 0.42, (2, 3): 0.42, (0, 3): 0.42, (3, 3): 0.42}
     pos = lambda i, j: ((i - 1.5) * 0.54, (j - 1.5) * 0.54)
-    for k in range(4):
-        x = (k - 1.5) * 0.54
-        box((0.035, 2.05, 0.02), (x, 0, 0.28), emit(A, 5), bevel=0)
-        box((2.05, 0.035, 0.02), (0, x, 0.28), emit(A, 5), bevel=0)
+    for k in range(5):
+        x = (k - 2) * 0.54
+        box((0.03, 2.16, 0.02), (x, 0, 0.28), emit(A, 6), bevel=0)
+        box((2.16, 0.03, 0.02), (0, x, 0.28), emit(A, 6), bevel=0)
     for i in range(4):
         for j in range(4):
             x, y = pos(i, j)
@@ -617,21 +627,20 @@ def matrix_mutator(A):
                 cyl(0.13, 0.36, (x, y, 0.5), chrome(), bevel=0.03)
                 torus(0.135, 0.03, (x, y, 0.56), emit(A, 10))
             else:
-                prism(rrect(0.36, 0.36, 0.07), 0.16, (x, y, 0.34), steel(), bevel=0.035)
-                prism(rrect(0.2, 0.2, 0.04), 0.03, (x, y, 0.43), emit(A, 5) if (i + j) % 2 else rubber(0x0A0B0D), bevel=0.01)
+                prism(rrect(0.38, 0.38, 0.07), 0.2, (x, y, 0.37), gem(A, 0.3) if (i + j) % 2 else paint(0x050706, 0.05, 1.0), bevel=0.04)
     for a, b, h in (((0, 0), (1, 2), 0.95), ((3, 1), (2, 3), 1.05), ((0, 3), (3, 3), 1.3)):
         p, q = (Vector((*pos(*k), 0.66)) for k in (a, b))
         up = Vector((0, 0, h))
-        tube([(1 - t) ** 3 * p + 3 * (1 - t) ** 2 * t * (p + up) + 3 * (1 - t) * t * t * (q + up) + t**3 * q for t in (i / 48 for i in range(49))], 0.062, emit(A, 7))
+        neon([(1 - t) ** 3 * p + 3 * (1 - t) ** 2 * t * (p + up) + 3 * (1 - t) * t * t * (q + up) + t**3 * q for t in (i / 48 for i in range(49))], 0.08, A, 14)
     return dict(az=-30, el=31)
 
 
 def constellation(A):
     """A spiral of glass beads and starlight."""
     random.seed(21)
-    warm, vio = 0xFFD9A0, 0xB08CFF
+    A, warm, vio = 0x3F78FF, 0xFFA02F, 0x9A3FFF
     with at((0, 0, 1.2), (24, -14, 0)):
-        sphere(0.2, mat=emit(mix(A, 0xFFFFFF, 0.5), 9))
+        sphere(0.2, mat=emit(0xBFD4FF, 9))
         for arm in range(3):
             prev = Vector((0, 0, 0))
             line = [prev]
@@ -644,7 +653,7 @@ def constellation(A):
                 if k % 3 == 1:
                     sphere(r * 0.75, p, emit(c, 9), n=32)
                 else:
-                    sphere(r, p, glass(mix(c, 0xFFFFFF, 0.4), 0.0, 1.45, film=300), n=32)
+                    sphere(r, p, gem(c, deep=0.8), n=32)
                     sphere(r * 0.3, p, emit(c, 10), n=16)
                 line.append(p)
             tube(line, 0.009, emit(A, 3), caps=False)
@@ -659,7 +668,7 @@ def spectral_memory(A):
     """A spectrum frozen in a block of ice."""
     import bpy
 
-    ice = box((2.0, 0.9, 1.75), (0, 0, 0.98), glass(0xDDF4FF, 0.03, 1.2), bevel=0.09, seg=2)
+    ice = box((2.0, 0.9, 1.75), (0, 0, 0.98), glass(0xBFE6FF, 0.0, 1.22), bevel=0.09, seg=2)
     sub = ice.modifiers.new("s", "SUBSURF")
     sub.subdivision_type = "SIMPLE"
     sub.levels = sub.render_levels = 5
@@ -668,7 +677,7 @@ def spectral_memory(A):
     d = ice.modifiers.new("d", "DISPLACE")
     d.texture, d.strength, d.mid_level = tex, 0.055, 0.5
     hs = [0.34, 0.62, 0.95, 1.28, 1.02, 1.18, 0.7, 0.84, 0.42]
-    m = ramp_emit([(0.0, 0x2B7BFF), (0.6, A), (1.0, 0xFFFFFF)], 6, 2, 0.2, 1.7)
+    m = ramp_emit([(0.0, 0x1F2BFF), (0.55, 0x0F9BFF), (1.0, 0x4FF0FF)], 6, 2, 0.2, 1.7)
     for i, h in enumerate(hs):
         box((0.115, 0.115, h), ((i - 4) * 0.19, -0.05, 0.28 + h / 2), m, bevel=0.04)
     prism(rrect(2.5, 1.35, 0.16), 0.12, (0, 0, 0.06), dark(), bevel=0.04)
@@ -698,7 +707,8 @@ def mimic(A):
             with at((s * 0.9, 0, 0.02), (0, 90, 0)):
                 cyl(0.4, 0.2, mat=dark(), bevel=0.05)
                 cyl(0.3, 0.12, (0, 0, s * 0.1), brass(), bevel=0.03)
-                cyl(0.17, 0.1, (0, 0, s * 0.15), emit(A, 6), bevel=0.03)
+                cyl(0.19, 0.14, (0, 0, s * 0.16), gem(A, 0.8), bevel=0.04)
+        prism(rrect(1.4, 1.24, 0.28, 14), 0.05, (0, -0.8, 0), glass(0xE8FFD0), (90, 0, 0), 0.02)
         # The mouth: the sixteen bands of what it hears.
         random.seed(6)
         for i in range(16):
@@ -707,7 +717,8 @@ def mimic(A):
             box((0.042, 0.06, h), (u * 0.52, -0.71, -0.34), emit(A, 8), bevel=0.015)
         prism(rrect(0.95, 0.13, 0.05), 0.9, (0, 0, 0.83), dark(), (90, 0, 0), 0.03)
         rod((0, 0, 0.85), (0, 0, 1.12), 0.035, chrome())
-        sphere(0.105, (0, 0, 1.2), emit(A, 9))
+        sphere(0.12, (0, 0, 1.2), gem(A, 0.2))
+        sphere(0.05, (0, 0, 1.2), emit(A, 16))
     for z in (0.3, 0.42, 0.54):
         torus(0.4, 0.06, (0, 0, z), steel())
     cyl(0.36, 0.45, (0, 0, 0.4), black())
