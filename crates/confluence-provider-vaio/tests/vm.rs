@@ -11,6 +11,12 @@ use std::time::{Duration, Instant};
 use confluence_core::buffer::PlanarBuffer;
 use confluence_provider_vaio::{VaioError, VaioSlot};
 use confluence_provider_wasapi::{endpoints, Direction, Handler, Target, WasapiStream};
+use windows::core::{GUID, HSTRING};
+use windows::Win32::Media::Audio::{
+    IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_SHAREMODE_EXCLUSIVE, WAVEFORMATEX,
+    WAVEFORMATEXTENSIBLE, WAVEFORMATEXTENSIBLE_0,
+};
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED};
 use windows::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_NORMAL, THREAD_PRIORITY_TIME_CRITICAL,
 };
@@ -63,6 +69,37 @@ impl Drop for AudioPriority {
     }
 }
 
+/// The worst delays of a test, in microseconds: an engine block started late,
+/// and the time between two calls of a recording app.
+static LATE: AtomicU64 = AtomicU64::new(0);
+static GAP: AtomicU64 = AtomicU64::new(0);
+
+fn delays() -> String {
+    let (late, gap) = (LATE.load(Ordering::Relaxed), GAP.load(Ordering::Relaxed));
+    format!("engine at most {late} us late, app called after at most {gap} us")
+}
+
+/// Runs a test that needs every block on time. A busy host stops the VM's
+/// processors for milliseconds, more than the queues hold: a failure in which the
+/// test's own engine was late does not count, and the test runs again. Any other
+/// failure counts at once.
+fn on_time(what: &str, test: impl Fn()) {
+    for _ in 0..12 {
+        LATE.store(0, Ordering::Relaxed);
+        GAP.store(0, Ordering::Relaxed);
+        let Err(failure) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&test)) else {
+            println!("{what}: passed; {}", delays());
+            return;
+        };
+        if LATE.load(Ordering::Relaxed) < 1_000 {
+            println!("{what}: FAILED ON TIME; {}", delays());
+            std::panic::resume_unwind(failure);
+        }
+        println!("{what}: the engine was late, again; {}", delays());
+    }
+    panic!("{what}: the engine was late every time, so this was not tested");
+}
+
 /// Runs a fake engine clock: a block every `block / rate` seconds for `secs`,
 /// handing each block's left channel to `each`.
 fn run_engine(slot: &mut VaioSlot, block: usize, rate: f64, secs: f64, mut each: impl FnMut(&[f32])) {
@@ -76,6 +113,7 @@ fn run_engine(slot: &mut VaioSlot, block: usize, rate: f64, secs: f64, mut each:
         while Instant::now() < due {
             std::hint::spin_loop();
         }
+        LATE.fetch_max((Instant::now() - due).as_micros() as u64, Ordering::Relaxed);
         slot.receive(&mut buf, 0);
         each(buf.channel(0));
         k += 1;
@@ -87,7 +125,7 @@ fn run_engine(slot: &mut VaioSlot, block: usize, rate: f64, secs: f64, mut each:
 const SIGNAL_LEN: u64 = 1 << 20;
 
 fn signal(n: u64, channel: usize) -> f32 {
-    let v = (n % SIGNAL_LEN + 1) as f32 / 4_194_304.0;
+    let v = ((n + channel as u64 * 4099) % SIGNAL_LEN + 1) as f32 / 4_194_304.0;
     if channel.is_multiple_of(2) {
         v
     } else {
@@ -102,9 +140,15 @@ fn frame_of(s: f32) -> u64 {
 
 /// An engine clock like [`run_engine`], which also sends the test signal to
 /// whoever records. `n` counts the frames sent.
-fn run_sender(slot: &mut VaioSlot, block: usize, rate: f64, n: &mut u64, mut go: impl FnMut(&[f32], u64) -> bool) {
-    let mut inputs = PlanarBuffer::new(2, block);
-    let mut outputs = PlanarBuffer::new(2, block);
+fn run_sender(
+    slot: &mut VaioSlot,
+    block: usize,
+    rate: f64,
+    n: &mut u64,
+    mut go: impl FnMut(&PlanarBuffer, u64) -> bool,
+) {
+    let mut inputs = PlanarBuffer::new(slot.playback_channels(), block);
+    let mut outputs = PlanarBuffer::new(slot.recording_channels(), block);
     let _priority = AudioPriority::enter();
     let start = Instant::now();
     let mut k = 0u64;
@@ -113,8 +157,9 @@ fn run_sender(slot: &mut VaioSlot, block: usize, rate: f64, n: &mut u64, mut go:
         while Instant::now() < due {
             std::hint::spin_loop();
         }
+        LATE.fetch_max((Instant::now() - due).as_micros() as u64, Ordering::Relaxed);
         slot.receive(&mut inputs, 0);
-        for ch in 0..2 {
+        for ch in 0..outputs.channels() {
             for (f, s) in outputs.channel_mut(ch).iter_mut().enumerate() {
                 *s = signal(*n + f as u64, ch);
             }
@@ -122,7 +167,7 @@ fn run_sender(slot: &mut VaioSlot, block: usize, rate: f64, n: &mut u64, mut go:
         slot.send(&outputs, 0);
         *n += block as u64;
         k += 1;
-        if !go(inputs.channel(0), *n) {
+        if !go(&inputs, *n) {
             return;
         }
     }
@@ -140,26 +185,58 @@ fn record() -> (WasapiStream, Arc<Mutex<Vec<[f32; 2]>>>) {
     assert_eq!((f.channels, f.sample_rate), (2, 48_000.0), "the default format");
     let got = Arc::new(Mutex::new(Vec::with_capacity(48_000 * 20)));
     let g = got.clone();
+    let (mut last, mut calls) = (Instant::now(), 0);
     stream
         .start(Handler::Capture(Box::new(move |buf: &[f32], _now| {
+            // Not the first calls: a stream takes a while to start.
+            if calls > 3 {
+                GAP.fetch_max(last.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
+            calls += 1;
+            last = Instant::now();
             g.lock().unwrap().extend(buf.chunks_exact(2).map(|f| [f[0], f[1]]));
         })))
         .unwrap();
     (stream, got)
 }
 
+/// What Windows' audio engine moves at a time; its buffer in the driver has two.
+const PERIOD: i64 = 480;
+
 /// Checks a recording of the test signal: silence, then every frame in order.
+/// Windows' audio engine is at times a period or more late in the VM, and then
+/// loses whole periods, or finds a packet that already holds the audio of one
+/// buffer later. Such jumps are counted. A jump back without that jump ahead
+/// before it is old audio, and fails, as does any other gap (vm_raw.rs tests
+/// the driver without Windows in between, sample by sample).
 /// Returns (silent frames before it, frames of signal).
 fn exact(rec: &[[f32; 2]], what: &str) -> (usize, usize) {
     let lead = rec.iter().position(|f| f[0] != 0.0).unwrap_or(rec.len());
     assert!(lead < rec.len(), "{what}: nothing was recorded in {} frames", rec.len());
-    let first = frame_of(rec[lead][0]);
+    let mut next = frame_of(rec[lead][0]) as i64;
+    let frames = rec.len() - lead;
+    // `ahead`: the last jump was one buffer ahead (the recording may begin in one).
+    let (mut jumps, mut ahead) = (0, true);
     for (i, f) in rec[lead..].iter().enumerate() {
-        let want = [signal(first + i as u64, 0), signal(first + i as u64, 1)];
-        let jump = frame_of(f[0].abs()) as i64 - ((first + i as u64) % SIGNAL_LEN) as i64;
-        assert_eq!(*f, want, "{what}: frame {i} of {} after the lead, a jump of {jump}", rec.len() - lead);
+        let jump = frame_of(f[0].abs()) as i64 - next.rem_euclid(SIGNAL_LEN as i64);
+        let forward = jump > 0 && jump % PERIOD == 0 && jump <= 10 * PERIOD;
+        let back = jump == -2 * PERIOD && ahead;
+        if f[0] > 0.0 && (forward || back) {
+            jumps += 1;
+            next += jump;
+            ahead = jump == 2 * PERIOD;
+        }
+        let at = next.rem_euclid(SIGNAL_LEN as i64) as u64;
+        let want = [signal(at, 0), signal(at, 1)];
+        assert_eq!(*f, want, "{what}: frame {i} of {frames} after the lead, a jump of {jump}; {}", delays());
+        next += 1;
     }
-    (lead, rec.len() - lead)
+    // About one a second is what the VM does; the driver must not add to it.
+    assert!(jumps <= 4 + 4 * frames / 48_000, "{what}: {jumps} jumps in {frames} frames");
+    if jumps > 0 {
+        println!("{what}: Windows was late, {jumps} jumps of whole periods in {frames} frames");
+    }
+    (lead, frames)
 }
 
 /// Plays a 997 Hz tone to VAIO and checks what an engine with `block`-frame
@@ -186,7 +263,7 @@ fn a_tone_played_to_vaio_arrives_in_the_engine() {
     if !enabled() {
         return;
     }
-    tone_arrives_cleanly(256);
+    on_time("block 256", || tone_arrives_cleanly(256));
 }
 
 /// 512 is a common ASIO block: one block plus margin is more than a 10 ms
@@ -197,7 +274,7 @@ fn a_tone_arrives_cleanly_with_512_frame_blocks() {
     if !enabled() {
         return;
     }
-    tone_arrives_cleanly(512);
+    on_time("block 512", || tone_arrives_cleanly(512));
 }
 
 /// A 2048-frame block lasts 42.7 ms, longer than the driver's base 40 ms
@@ -208,7 +285,7 @@ fn a_tone_arrives_cleanly_with_2048_frame_blocks() {
     if !enabled() {
         return;
     }
-    tone_arrives_cleanly(2048);
+    on_time("block 2048", || tone_arrives_cleanly(2048));
 }
 
 #[test]
@@ -394,12 +471,12 @@ fn both_ways_at_once(block: usize) {
     let (rec, got) = record();
     let (mut n, mut heard) = (0, Vec::new());
     run_sender(&mut slot, block, 48_000.0, &mut n, |input, n| {
-        heard.extend_from_slice(input);
+        heard.extend_from_slice(input.channel(0));
         n < 48_000 * 4
     });
     drop(rec);
     let (lead, frames) = exact(&got.lock().unwrap(), &format!("block {block}"));
-    println!("block {block}: {frames} frames exact after {lead} of silence");
+    println!("block {block}: {frames} frames exact after {lead} of silence; {}", delays());
     assert!(frames > 48_000 * 3, "block {block}: only {frames} frames");
     let stats = slot.stats();
     assert_eq!(stats.overruns.load(Ordering::Relaxed), 0, "block {block}");
@@ -418,7 +495,7 @@ fn an_app_records_exactly_what_the_engine_sends() {
         return;
     }
     for block in [64, 256, 512, 2048] {
-        both_ways_at_once(block);
+        on_time("both ways", || both_ways_at_once(block));
     }
 }
 
@@ -430,14 +507,16 @@ fn a_recording_follows_the_engine_clock() {
     }
     // 2% slow and 2% fast: the app gets what the engine made, no more and no less.
     for speed in [0.98, 1.02] {
-        let mut slot = VaioSlot::open(48_000.0, 256, 2, 2).unwrap();
-        let (rec, got) = record();
-        let mut n = 0;
-        run_sender(&mut slot, 256, 48_000.0 * speed, &mut n, |_, n| n < 48_000 * 4);
-        drop(rec);
-        let (_, frames) = exact(&got.lock().unwrap(), &format!("speed {speed}"));
-        assert!(n as usize - frames < 9_600, "speed {speed}: {frames} of {n} frames");
-        assert_eq!(slot.stats().overruns.load(Ordering::Relaxed), 0);
+        on_time("speed", || {
+            let mut slot = VaioSlot::open(48_000.0, 256, 2, 2).unwrap();
+            let (rec, got) = record();
+            let mut n = 0;
+            run_sender(&mut slot, 256, 48_000.0 * speed, &mut n, |_, n| n < 48_000 * 4);
+            drop(rec);
+            let (_, frames) = exact(&got.lock().unwrap(), &format!("speed {speed}"));
+            assert!(n as usize - frames < 9_600, "speed {speed}: {frames} of {n} frames");
+            assert_eq!(slot.stats().overruns.load(Ordering::Relaxed), 0);
+        });
     }
 }
 
@@ -467,8 +546,18 @@ fn a_killed_engine_leaves_silence_and_a_new_one_is_heard() {
         let mut slot = VaioSlot::open(48_000.0, 256, 2, 2).unwrap();
         let mut n = 0;
         run_sender(&mut slot, 256, 48_000.0, &mut n, |_, n| n < 48_000);
+        std::fs::write(child_delay(), LATE.load(Ordering::Relaxed).to_string()).unwrap();
         std::process::abort(); // in the middle of both streams
     }
+    on_time("a killed engine", kill_engines);
+}
+
+/// Where a child says how late its blocks were.
+fn child_delay() -> std::path::PathBuf {
+    std::env::temp_dir().join("confluence-vaio-child-delay")
+}
+
+fn kill_engines() {
     let (_play, played) = play_tone();
     let (rec, got) = record();
     for round in 0..3 {
@@ -479,6 +568,7 @@ fn a_killed_engine_leaves_silence_and_a_new_one_is_heard() {
             .status()
             .unwrap();
         assert!(!status.success(), "the child aborts");
+        LATE.fetch_max(std::fs::read_to_string(child_delay()).unwrap().parse().unwrap(), Ordering::Relaxed);
         let (p, r) = (played.load(Ordering::Relaxed), got.lock().unwrap().len());
         std::thread::sleep(Duration::from_millis(500));
         let quiet = got.lock().unwrap()[r..].to_vec();
@@ -512,9 +602,12 @@ fn a_killed_engine_leaves_silence_and_a_new_one_is_heard() {
 #[test]
 #[ignore = "needs the VAIO driver (VM only)"]
 fn recordings_opened_and_closed_repeatedly_never_hear_old_audio() {
-    if !enabled() {
-        return;
+    if enabled() {
+        on_time("40 recordings", open_and_close);
     }
+}
+
+fn open_and_close() {
     let mut slot = VaioSlot::open(48_000.0, 256, 2, 2).unwrap();
     let sent = Arc::new(AtomicU64::new(0));
     let stop = Arc::new(AtomicU64::new(0));
@@ -527,13 +620,14 @@ fn recordings_opened_and_closed_repeatedly_never_hear_old_audio() {
         });
     });
     // Ends the engine when a check fails, too: the next test needs the driver.
-    struct Stop(Arc<AtomicU64>);
+    struct Stop(Arc<AtomicU64>, Option<std::thread::JoinHandle<()>>);
     impl Drop for Stop {
         fn drop(&mut self) {
             self.0.store(1, Ordering::Relaxed);
+            let _ = self.1.take().map(std::thread::JoinHandle::join);
         }
     }
-    let stop = Stop(stop);
+    let _stop = Stop(stop, Some(engine));
     for round in 0..40 {
         let before = sent.load(Ordering::Relaxed);
         let (rec, got) = record();
@@ -548,8 +642,6 @@ fn recordings_opened_and_closed_repeatedly_never_hear_old_audio() {
             drop(play_tone());
         }
     }
-    drop(stop);
-    engine.join().unwrap();
 }
 
 #[test]
@@ -568,4 +660,53 @@ fn a_playback_only_engine_works_and_recordings_get_silence() {
     assert!((peak - 0.5).abs() < 0.05, "playback peak {peak}");
     let rec = got.lock().unwrap();
     assert!(rec.len() > 72_000 && rec.iter().all(|f| *f == [0.0, 0.0]), "{} frames", rec.len());
+}
+
+/// Windows mixes in stereo, and apps that open the devices for themselves
+/// (exclusive mode) may use every channel count. What then arrives is tested in
+/// vm_raw.rs.
+#[test]
+#[ignore = "needs the VAIO driver (VM only)"]
+fn stereo_is_the_default_and_apps_may_use_up_to_eight_channels() {
+    if !enabled() {
+        return;
+    }
+    for direction in [Direction::Render, Direction::Capture] {
+        let ep = endpoints(direction).unwrap().into_iter().find(|e| e.name.contains("Confluence VAIO")).unwrap();
+        // SAFETY: plain COM calls; the format is a whole WAVEFORMATEXTENSIBLE.
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let all: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
+            let client: IAudioClient =
+                all.GetDevice(&HSTRING::from(ep.id.as_str())).unwrap().Activate(CLSCTX_ALL, None).unwrap();
+            let mix = client.GetMixFormat().unwrap();
+            let channels = (*mix).nChannels;
+            assert_eq!(channels, 2, "{direction:?}: the default");
+            for (channels, mask, taken) in [
+                (2u16, 0x3, true),
+                (4, 0x33, true),
+                (6, 0x60F, true),
+                (6, 0x3F, true),
+                (8, 0x63F, true),
+                (3, 0x7, false),
+            ] {
+                let format = WAVEFORMATEXTENSIBLE {
+                    Format: WAVEFORMATEX {
+                        wFormatTag: 0xFFFE,
+                        nChannels: channels,
+                        nSamplesPerSec: 48_000,
+                        nAvgBytesPerSec: 192_000 * u32::from(channels),
+                        nBlockAlign: channels * 4,
+                        wBitsPerSample: 32,
+                        cbSize: 22,
+                    },
+                    Samples: WAVEFORMATEXTENSIBLE_0 { wValidBitsPerSample: 32 },
+                    dwChannelMask: mask,
+                    SubFormat: GUID::from_u128(0x00000001_0000_0010_8000_00AA00389B71),
+                };
+                let r = client.IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, &format.Format, None);
+                assert_eq!(r.is_ok(), taken, "{direction:?}: {channels} channels, mask {mask:#x}: {r:?}");
+            }
+        }
+    }
 }

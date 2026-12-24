@@ -4,6 +4,8 @@
 #![cfg(windows)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod ks;
+
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -12,15 +14,9 @@ use std::time::{Duration, Instant};
 use confluence_provider_vaio::abi::{IOCTL_ATTACH, MAGIC, USER_PATH};
 use confluence_provider_vaio::{Region, Shape, VaioSlot};
 use confluence_provider_wasapi::{endpoints, Direction, Handler, Target, WasapiStream};
-use windows::core::{GUID, HSTRING, PCWSTR};
-use windows::Win32::Devices::DeviceAndDriverInstallation::{
-    CM_Get_Device_Interface_ListW, CM_Get_Device_Interface_List_SizeW, CM_GET_DEVICE_INTERFACE_LIST_PRESENT, CR_SUCCESS,
-};
-use windows::Win32::Foundation::{CloseHandle, ERROR_IO_PENDING, HANDLE};
-use windows::Win32::Media::KernelStreaming::{KsCreatePin, KSPIN_CONNECT};
-use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING,
-};
+use ks::*;
+use windows::core::GUID;
+use windows::Win32::Foundation::ERROR_IO_PENDING;
 use windows::Win32::System::Threading::{CreateEventW, SetEvent};
 use windows::Win32::System::IO::{CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED};
 
@@ -66,31 +62,6 @@ impl Rng {
             _ => EDGES[(self.next() % EDGES.len() as u64) as usize],
         }
     }
-}
-
-struct Handle(HANDLE);
-
-impl Drop for Handle {
-    fn drop(&mut self) {
-        // SAFETY: opened by its owner, closed once.
-        let _ = unsafe { CloseHandle(self.0) };
-    }
-}
-
-fn open(path: &str) -> Handle {
-    // SAFETY: a valid path.
-    let h = unsafe {
-        CreateFileW(
-            &HSTRING::from(path),
-            (FILE_GENERIC_READ | FILE_GENERIC_WRITE).0,
-            FILE_SHARE_NONE,
-            None,
-            OPEN_EXISTING,
-            FILE_FLAG_OVERLAPPED,
-            None,
-        )
-    };
-    Handle(h.unwrap_or_else(|e| panic!("{path}: {e}")))
 }
 
 /// Sends `code` and waits up to `wait` for the answer; then cancels it.
@@ -255,143 +226,29 @@ fn a_region_rewritten_while_in_use_harms_nobody() {
     VaioSlot::open(48_000.0, 256, 2, 2).expect("and a real engine can attach");
 }
 
-// Kernel streaming, below WASAPI: any program can open the filters' pins itself.
-
-const KS_AUDIO: GUID = GUID::from_u128(0x6994AD04_93EF_11D0_A3CC_00A0C9223196);
-const KS_CONNECTION: GUID = GUID::from_u128(0x1D58C920_AC9B_11CF_A5D6_28DB04C10000);
-const KS_RTAUDIO: GUID = GUID::from_u128(0xA855A48C_2F78_4729_9051_1968746B9EEF);
-const KS_AUDIO_PROPS: GUID = GUID::from_u128(0x45FFAAA0_6E1B_11D0_BCF2_444553540000);
-const IOCTL_KS_PROPERTY: u32 = 0x002F_0003;
-
-fn filter_path(name: &str) -> String {
-    let mut len = 0u32;
-    // SAFETY: valid pointers; the buffer has the size just asked for.
-    let list = unsafe {
-        let r = CM_Get_Device_Interface_List_SizeW(
-            &mut len,
-            &KS_AUDIO,
-            PCWSTR::null(),
-            CM_GET_DEVICE_INTERFACE_LIST_PRESENT,
-        );
-        assert_eq!(r, CR_SUCCESS);
-        let mut buf = vec![0u16; len as usize];
-        let r =
-            CM_Get_Device_Interface_ListW(&KS_AUDIO, PCWSTR::null(), &mut buf, CM_GET_DEVICE_INTERFACE_LIST_PRESENT);
-        assert_eq!(r, CR_SUCCESS);
-        String::from_utf16_lossy(&buf)
-    };
-    list.split('\0')
-        .find(|p| p.to_lowercase().ends_with(name))
-        .unwrap_or_else(|| panic!("no {name} in {list}"))
-        .to_string()
-}
-
-struct Format {
-    size: u32,
-    tag: u16,
-    channels: u16,
-    rate: u32,
-    avg: u32,
-    align: u16,
-    bits: u16,
-    cb: u16,
-    valid: u16,
-    mask: u32,
-}
-
-const STEREO: Format = Format {
-    size: 104,
-    tag: 0xFFFE,
-    channels: 2,
-    rate: 48_000,
-    avg: 384_000,
-    align: 8,
-    bits: 32,
-    cb: 22,
-    valid: 32,
-    mask: 3,
-};
-
-/// KSPIN_CONNECT followed by KSDATAFORMAT_WAVEFORMATEXTENSIBLE, 8-byte aligned.
-fn connect(pin: u32, f: &Format) -> Vec<u64> {
-    let mut b: Vec<u8> = Vec::new();
-    let guid = |b: &mut Vec<u8>, g: u128| {
+/// A client's data range for [`intersect`]: `size` is what it says of itself.
+fn range(size: u32, channels: u32) -> Vec<u8> {
+    let mut b: Vec<u8> = [size, 0, 0, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
+    for g in [KS_AUDIO_TYPE, KS_PCM, KS_WAVEFORMATEX] {
         let g = GUID::from_u128(g);
         b.extend(g.data1.to_le_bytes());
         b.extend(g.data2.to_le_bytes());
         b.extend(g.data3.to_le_bytes());
         b.extend(g.data4);
-    };
-    guid(&mut b, 0x1A8766A0_62CE_11CF_A5D6_28DB04C10000); // the standard interface: looped streaming
-    b.extend([1u32, 0].iter().flat_map(|v| v.to_le_bytes()));
-    guid(&mut b, 0x4747B320_62CE_11CF_A5D6_28DB04C10000); // the standard medium
-    b.extend([0u32, 0, pin, 0, 0, 0, 0x4000_0000, 1].iter().flat_map(|v| v.to_le_bytes()));
-    assert_eq!(b.len(), size_of::<KSPIN_CONNECT>());
-    b.extend([f.size, 0, 0, 0].iter().flat_map(|v| v.to_le_bytes()));
-    guid(&mut b, 0x73647561_0000_0010_8000_00AA00389B71); // audio
-    guid(&mut b, 0x00000001_0000_0010_8000_00AA00389B71); // PCM
-    guid(&mut b, 0x05589F81_C356_11CE_BF01_00AA0055595A); // WAVEFORMATEX
-    b.extend(f.tag.to_le_bytes());
-    b.extend(f.channels.to_le_bytes());
-    b.extend(f.rate.to_le_bytes());
-    b.extend(f.avg.to_le_bytes());
-    b.extend(f.align.to_le_bytes());
-    b.extend(f.bits.to_le_bytes());
-    b.extend(f.cb.to_le_bytes());
-    b.extend(f.valid.to_le_bytes());
-    b.extend(f.mask.to_le_bytes());
-    guid(&mut b, 0x00000001_0000_0010_8000_00AA00389B71);
-    b.resize(b.len().next_multiple_of(8), 0);
-    b.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect()
-}
-
-fn create_pin(filter: &Handle, pin: u32, f: &Format) -> Option<Handle> {
-    let c = connect(pin, f);
-    let mut h = HANDLE::default();
-    // SAFETY: a whole KSPIN_CONNECT and format, aligned; `h` is written on success.
-    let r = unsafe { KsCreatePin(filter.0, c.as_ptr().cast(), (FILE_GENERIC_READ | FILE_GENERIC_WRITE).0, &mut h) };
-    (r == 0).then(|| Handle(h))
-}
-
-fn property(set: GUID, id: u32, flags: u32, extra: &[u64]) -> Vec<u8> {
-    let mut b = Vec::new();
-    b.extend(set.data1.to_le_bytes());
-    b.extend(set.data2.to_le_bytes());
-    b.extend(set.data3.to_le_bytes());
-    b.extend(set.data4);
-    b.extend(id.to_le_bytes());
-    b.extend(flags.to_le_bytes());
-    b.extend(extra.iter().flat_map(|v| v.to_le_bytes()));
+    }
+    b.extend([channels, 32, 32, 48_000, 48_000, 0].iter().flat_map(|v| v.to_le_bytes()));
     b
 }
 
-/// Sends a property request; true if the driver accepted it.
-fn send(pin: &Handle, request: &[u8], value: &mut [u64], bytes: usize) -> bool {
-    assert!(bytes <= value.len() * 8);
-    // SAFETY: valid buffers, and the call is over (or cancelled) before they go.
-    unsafe {
-        let event = Handle(CreateEventW(None, true, false, None).unwrap());
-        let mut ov = OVERLAPPED { hEvent: event.0, ..Default::default() };
-        let mut n = 0;
-        let sent = DeviceIoControl(
-            pin.0,
-            IOCTL_KS_PROPERTY,
-            Some(request.as_ptr().cast()),
-            request.len() as u32,
-            Some(value.as_mut_ptr().cast()),
-            bytes as u32,
-            None,
-            Some(&mut ov),
-        );
-        match sent {
-            Err(e) if e.code() != ERROR_IO_PENDING.to_hresult() => false,
-            _ => GetOverlappedResult(pin.0, &ov, &mut n, true).is_ok(),
-        }
-    }
-}
-
-fn set_state(pin: &Handle, state: u32) -> bool {
-    send(pin, &property(KS_CONNECTION, 0, 2, &[]), &mut [u64::from(state)], 4)
+/// Asks a pin for its best format in `range`, of which `sent` bytes are sent.
+/// Returns the channel count of the answer.
+fn intersect(filter: &Handle, pin: u32, range: &[u8], sent: usize, out_len: usize) -> Option<u16> {
+    let mut request = property(KS_PIN, 4, 1, &[u64::from(pin)]);
+    request.extend((sent as u32 + 8).to_le_bytes());
+    request.extend(1u32.to_le_bytes());
+    request.extend(&range[..sent]);
+    let mut out = [0u64; 32];
+    send(filter, &request, &mut out, out_len).then(|| (out[8] >> 16) as u16)
 }
 
 /// Everything a client may ask of a pin about its position.
@@ -415,6 +272,37 @@ fn raw_pins_with_bad_formats_and_buffers_are_survived() {
     for (name, pin_id) in [("\\waverecord", 1), ("\\wavespeaker", 0)] {
         let filter = open(&filter_path(name));
         assert!(create_pin(&filter, pin_id, &STEREO).is_some(), "{name}: the plain format opens");
+        for (channels, mask) in [(4, 0x33), (6, 0x60F), (6, 0x3F), (8, 0x63F)] {
+            let f = Format { channels, mask, align: channels * 4, avg: 48_000 * 4 * u32::from(channels), ..STEREO };
+            assert!(create_pin(&filter, pin_id, &f).is_some(), "{name}: {channels} channels, mask {mask:#x}");
+            assert!(
+                create_pin(&filter, pin_id, &Format { mask: 3, ..f }).is_none(),
+                "{name}: {channels} channels, wrong mask"
+            );
+            assert!(
+                create_pin(&filter, pin_id, &Format { align: 8, ..f }).is_none(),
+                "{name}: {channels} channels, wrong align"
+            );
+        }
+        // The format Windows is offered for a range, and ranges that end too soon.
+        for channels in [2, 4, 6, 8] {
+            let got = intersect(&filter, pin_id, &range(88, channels), 88, 256);
+            assert_eq!(got, Some(channels as u16), "{name}: the format for {channels} channels");
+        }
+        for channels in [0, 1, 3, 5, 7, 9, u32::MAX] {
+            println!(
+                "{name}: a range of {channels} channels gives {:?}",
+                intersect(&filter, pin_id, &range(88, channels), 88, 256)
+            );
+        }
+        for size in [0, 1, 63, 64, 65, 68, 80, 87, 88, 89, 4096, u32::MAX] {
+            for sent in [64, 68, 84, 88] {
+                for out in [0, 1, 63, 64, 82, 103, 104, 256] {
+                    let got = intersect(&filter, pin_id, &range(size, 8), sent, out);
+                    assert!(got.is_none() || (size as usize) <= sent, "{name}: a range of {size} bytes in {sent}");
+                }
+            }
+        }
         let bad = [
             Format { channels: 0, align: 0, ..STEREO },
             Format { channels: 3, align: 12, mask: 7, ..STEREO },
@@ -457,6 +345,20 @@ fn raw_pins_with_bad_formats_and_buffers_are_survived() {
         std::thread::sleep(Duration::from_millis(30));
         ask_positions(&pin);
         drop(pin);
+        // More events than anybody needs, and none unregistered.
+        let pin = create_pin(&filter, pin_id, &STEREO).unwrap();
+        let mut out = [0u64; 2];
+        assert!(send(&pin, &property(KS_RTAUDIO, 5, 1, &[0, 7680 | 2 << 32]), &mut out, 16), "{name}: a plain buffer");
+        // SAFETY: plain events, closed after the pin is.
+        let events: Vec<_> =
+            (0..200).map(|_| Handle(unsafe { CreateEventW(None, false, false, None) }.unwrap())).collect();
+        let taken =
+            events.iter().filter(|e| send(&pin, &property(KS_RTAUDIO, 6, 1, &[e.0 .0 as u64]), &mut out, 0)).count();
+        assert_eq!(taken, 16, "{name}: events taken");
+        assert!([1, 2, 3].iter().all(|s| set_state(&pin, *s)), "{name}: runs");
+        std::thread::sleep(Duration::from_millis(100));
+        drop(pin);
+        drop(events);
         // Odd buffers, with and without notifications.
         let mut run = 0;
         for size in [0u32, 1, 7, 8, 9, 100, 4096, 7680, 7688, 1 << 20, 0x7FFF_FFF8, u32::MAX] {

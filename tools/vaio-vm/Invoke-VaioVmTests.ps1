@@ -13,7 +13,7 @@ $saved = $env:RUSTFLAGS, $env:CARGO_TARGET_DIR
 try {
     $env:RUSTFLAGS = '-C target-feature=+crt-static'
     $env:CARGO_TARGET_DIR = Join-Path $repo 'target\vm'
-    $json = cargo test -q --release -p confluence-provider-vaio --test vm --test vm_hostile --no-run --message-format=json --manifest-path (Join-Path $repo 'Cargo.toml')
+    $json = cargo test -q --release -p confluence-provider-vaio --test vm --test vm_raw --test vm_hostile --no-run --message-format=json --manifest-path (Join-Path $repo 'Cargo.toml')
 } finally {
     # Leave the caller's session as it was (later cargo runs use the normal build).
     $env:RUSTFLAGS, $env:CARGO_TARGET_DIR = $saved
@@ -39,6 +39,7 @@ Invoke-VaioVm {
     if ($busy -gt 15) { throw "the VM is {0:n0}% busy (updating?): try again later" -f $busy }
 }
 $before = Invoke-VaioVm $check
+if (-not $before.Verified -or $before.Device -ne 'OK') { throw 'the VM does not answer, or the driver does not run under Driver Verifier' }
 foreach ($name in $exes | Split-Path -Leaf) {
     Invoke-VaioVm -ArgumentList $name, $Filter -ScriptBlock {
         param($name, $filter)
@@ -47,6 +48,20 @@ foreach ($name in $exes | Split-Path -Leaf) {
         "exit $LASTEXITCODE"
     }
 }
+# Driver Verifier looks for leaked memory when the driver is unloaded: remove
+# the device, see that the driver is gone, and put it back.
+$unload = Invoke-VaioVm {
+    & C:\vaio\devcon.exe remove 'ROOT\ConfluenceVaio' | Out-Null
+    $end = (Get-Date).AddSeconds(30)
+    $sys = { Get-CimInstance Win32_SystemDriver -Filter "PathName like '%ConfluenceVaio.sys'" | Where-Object State -eq 'Running' }
+    while ((& $sys) -and (Get-Date) -lt $end) { Start-Sleep 1 }
+    if (& $sys) { 'still loaded' } else { 'unloaded cleanly' }
+    & C:\vaio\devcon.exe install C:\vaio\ConfluenceVaio.inf 'ROOT\ConfluenceVaio' | Out-Null
+}
+Wait-VaioVm # a bugcheck restarts the VM
+"the driver after the tests: $unload"
 $after = Invoke-VaioVm $check
 "verifier on the driver: $($after.Verified); device: $($after.Device); dumps before/after: $($before.Dumps)/$($after.Dumps); rebooted: $($after.Boot -ne $before.Boot)"
+if (-not $after.Verified -or $after.Device -ne 'OK') { throw 'the driver was not there, or not verified, after the tests' }
 if ($after.Boot -ne $before.Boot -or $after.Dumps -ne $before.Dumps) { throw 'the VM crashed during the tests' }
+if ($unload -ne 'unloaded cleanly') { throw 'the driver was not unloaded, so it was not checked for leaks' }
