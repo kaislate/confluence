@@ -968,13 +968,16 @@ fn a_sixteen_channel_vasio_gets_a_double_card() {
 }
 
 #[test]
-fn ctrl_5_opens_settings_and_advanced_options_start_off() {
+fn its_number_opens_settings_and_advanced_options_start_off() {
     let d = EngineDir::new("settings-screen");
     let _engine = Engine::spawn(&d);
     let mut h = harness_sized(app_for(&d), 1400.0, 900.0);
     pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
     assert!(h.query_by_label("Settings…").is_none(), "no Settings window button any more");
-    h.key_press_modifiers(eframe::egui::Modifiers::COMMAND, eframe::egui::Key::Num5);
+    // Ctrl and its place among the tabs.
+    let place = confluence_app::shell::TABS.iter().position(|(_, name)| *name == "Settings").unwrap() + 1;
+    let key = eframe::egui::Key::from_name(&place.to_string()).unwrap();
+    h.key_press_modifiers(eframe::egui::Modifiers::COMMAND, key);
     pump_until(&mut h, "the Settings screen", LONG, |h| h.query_by_label("Enable advanced options").is_some());
     assert_eq!(h.state().screen(), confluence_app::app::Screen::Settings);
     assert!(!h.state().prefs().advanced);
@@ -2065,4 +2068,106 @@ fn the_palette_makes_a_route_from_its_two_names() {
     settle(&mut h);
     h.key_press(Key::Escape);
     pump_until(&mut h, "it to close", LONG, |h| h.query_by_label("Find or route").is_none());
+}
+
+/// The Stage screen plays a setlist: keys, clicks and the engine's own word.
+#[test]
+fn the_stage_plays_a_setlist_from_keys_and_clicks() {
+    use confluence_api::{Action, ActionList, Setlist, Song, Trigger};
+    use eframe::egui::{Key, Modifiers, ViewportCommand, ViewportId};
+    let d = EngineDir::new("stage");
+    let _engine = Engine::spawn(&d);
+    let mut c = client(&d);
+    let mut h = harness_sized(app_for(&d), 1100.0, 700.0);
+    pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+    h.get_by_label("Stage").click();
+    // No songs: it says so, and opens where they are made.
+    pump_until(&mut h, "the empty stage", LONG, |h| h.query_by_label("No setlist yet").is_some());
+    h.get_by_label("Open Actions").click();
+    pump_until(&mut h, "the Actions window", LONG, |h| h.query_by_label("Add song").is_some());
+    let song =
+        |name: &str, parts: &[&str]| Song { name: name.into(), parts: parts.iter().map(|p| p.to_string()).collect() };
+    let songs = vec![song("Glass Harbour", &["Verse", "Chorus"]), song("Low Tide", &["Intro", "Outro"])];
+    c.call(Command::PutSetlist { setlist: Setlist { songs } }).unwrap();
+    c.call(Command::SaveScene { name: "Loud".into(), morph_ms: 1500 }).unwrap();
+    let list = ActionList {
+        name: "Into the chorus".into(),
+        trigger: Trigger::SongPart { song: "Glass Harbour".into(), part: "Chorus".into() },
+        actions: vec![Action::RecallScene { name: "Loud".into() }],
+    };
+    c.call(Command::PutActionList { list }).unwrap();
+    pump_until(&mut h, "the setlist", LONG, |h| h.query_by_label("Ready to start").is_some());
+    let at = |h: &egui_kittest::Harness<'static, confluence_app::app::ConfluenceApp>| {
+        let s = &h.state().state().unwrap().setlist;
+        (s.song.clone().unwrap_or_default(), s.part.clone().unwrap_or_default())
+    };
+    let is = |song: &str, part: &str| (song.to_string(), part.to_string());
+    // The new list has moved the window's fields: only now do they stay put.
+    pump_until(&mut h, "the list in the window", LONG, |h| h.query_by_label("Open Into the chorus").is_some());
+    settle(&mut h);
+    h.get_all_by_role(Role::TextInput).next().unwrap().focus();
+    settle(&mut h);
+    assert!(h.ctx.text_edit_focused());
+    h.key_press(Key::Space);
+    settle(&mut h);
+    std::thread::sleep(Duration::from_millis(300));
+    settle(&mut h);
+    assert_eq!(at(&h), is("", ""), "a space typed in a field moved the show");
+    h.key_press(Key::Escape); // out of the field
+    settle(&mut h);
+
+    h.key_press(Key::Space);
+    pump_until(&mut h, "the first part", LONG, |h| at(h) == is("Glass Harbour", "Verse"));
+    pump_until(&mut h, "it on the display", LONG, |h| h.query_by_label("Now: Glass Harbour, Verse").is_some());
+    assert!(h.query_by_label_contains("In this part for 0:0").is_some(), "the clock starts with the part");
+    // Two presses before the engine answers are two parts, across the song's end.
+    h.key_press(Key::PageDown);
+    h.key_press(Key::ArrowRight);
+    pump_until(&mut h, "the next song", LONG, |h| at(h) == is("Low Tide", "Intro"));
+    pump_until(&mut h, "what the engine ran", LONG, |h| {
+        h.state().state().unwrap().current_scene.as_deref() == Some("Loud")
+    });
+    h.key_press(Key::Num2);
+    pump_until(&mut h, "the last part", LONG, |h| at(h) == is("Low Tide", "Outro"));
+    pump_until(&mut h, "no more to come", LONG, |h| h.query_by_label("Next").is_some());
+    h.key_press(Key::ArrowLeft);
+    pump_until(&mut h, "one back", LONG, |h| at(h) == is("Low Tide", "Intro"));
+    h.get_by_label("Song 1: Glass Harbour").click();
+    pump_until(&mut h, "the first song", LONG, |h| at(h) == is("Glass Harbour", "Verse"));
+    pump_until(&mut h, "its parts", LONG, |h| h.query_by_label("Part 2: Chorus").is_some());
+    h.get_by_label("Part 2: Chorus").click();
+    pump_until(&mut h, "its chorus", LONG, |h| at(h) == is("Glass Harbour", "Chorus"));
+    pump_until(&mut h, "Next naming the song it opens", LONG, |h| h.query_by_label("Next: Low Tide, Intro").is_some());
+    // Another client moves the show: the screen follows.
+    c.call(Command::SetSongPart { song: "Low Tide".into(), part: "Outro".into() }).unwrap();
+    pump_until(&mut h, "the other client's move", LONG, |h| h.query_by_label("Now: Low Tide, Outro").is_some());
+
+    // F11 fills the screen; the rails go, and Esc leaves it.
+    let cmds = |h: &egui_kittest::Harness<'static, confluence_app::app::ConfluenceApp>| {
+        h.output().viewport_output[&ViewportId::ROOT].commands.clone()
+    };
+    h.key_down(Key::F11);
+    h.step();
+    assert!(cmds(&h).contains(&ViewportCommand::Fullscreen(true)), "{:?}", cmds(&h));
+    h.key_up(Key::F11);
+    assert!(h.query_by_label("Devices").is_some());
+    h.input_mut().viewports.get_mut(&ViewportId::ROOT).unwrap().fullscreen = Some(true);
+    settle(&mut h);
+    assert!(h.query_by_label("Devices").is_none() && h.query_by_label("+ Scene").is_none(), "the rails are gone");
+    h.key_down(Key::Escape);
+    h.step();
+    assert!(cmds(&h).contains(&ViewportCommand::Fullscreen(false)), "{:?}", cmds(&h));
+    h.key_up(Key::Escape);
+    h.input_mut().viewports.get_mut(&ViewportId::ROOT).unwrap().fullscreen = Some(false);
+    settle(&mut h);
+    // Elsewhere the keys are not the show's.
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Num1);
+    settle(&mut h);
+    assert_eq!(h.state().screen(), confluence_app::app::Screen::Matrix);
+    h.key_press(Key::PageUp);
+    settle(&mut h);
+    std::thread::sleep(Duration::from_millis(300));
+    settle(&mut h);
+    assert_eq!(at(&h), is("Low Tide", "Outro"));
+    c.call(Command::Shutdown).unwrap();
 }

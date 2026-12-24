@@ -115,3 +115,86 @@ fn the_desk_in_pictures() {
     let _errors = h.take_snapshot_results().into_inner();
     let _ = c.call(Command::Shutdown);
 }
+
+/// The Stage screen mid-show on every finish, and what it says with no setlist.
+#[test]
+#[ignore = "renders with the GPU; run on a workstation"]
+fn the_stage_in_pictures() {
+    use confluence_api::{Action, ActionList, Setlist, Song, SoundPad, Trigger};
+    let d = EngineDir::new("shots-stage");
+    let _engine = Engine::spawn(&d);
+    let mut c = client(&d);
+    for name in ["1", "2"] {
+        c.call(Command::AddDevice { kind: DeviceKind::Vasio, name: name.into() }).unwrap();
+    }
+    let open = |finish: Finish, w: f32, h: f32| {
+        let mut app = app_for(&d);
+        app.set_finish(finish);
+        let mut h = harness_sized(app, w, h);
+        pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+        h.get_by_label("Stage").click();
+        settle(&mut h);
+        h
+    };
+    let mut h = open(Finish::Graphite, 1100.0, 700.0);
+    h.snapshot("stage-empty");
+    let _errors = h.take_snapshot_results().into_inner();
+    let song =
+        |name: &str, parts: &[&str]| Song { name: name.into(), parts: parts.iter().map(|p| p.to_string()).collect() };
+    let songs = vec![
+        song("Paper Lanterns", &["Intro", "Verse", "Chorus", "Outro"]),
+        song("Low Tide", &["Intro", "Verse", "Chorus"]),
+        song("Glass Harbour", &["Intro", "Verse", "Chorus", "Bridge", "Outro"]),
+        song("Slow Machinery", &["Drone", "Build", "Drop"]),
+        song("The Long Way Round to Morning", &["Verse", "Chorus"]),
+        song("Encore", &["All"]),
+    ];
+    c.call(Command::PutSetlist { setlist: Setlist { songs } }).unwrap();
+    c.call(Command::SaveScene { name: "Wide".into(), morph_ms: 1500 }).unwrap();
+    let list = ActionList {
+        name: "Bridge".into(),
+        trigger: Trigger::SongPart { song: "Glass Harbour".into(), part: "Bridge".into() },
+        actions: vec![Action::RecallScene { name: "Wide".into() }],
+    };
+    c.call(Command::PutActionList { list }).unwrap();
+    // A long tone, playing out of four channels at different levels.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tone.wav");
+    write_wav(&path, 48_000, 48_000 * 60);
+    c.call(Command::LoadSoundClip { pad: Box::new(SoundPad::new("Tone", path.to_str().unwrap())) }).unwrap();
+    let slots = slots(&mut c);
+    let from = slots.iter().find(|s| s.name == "Soundboard").unwrap().first_input;
+    let out = |name: &str| slots.iter().find(|s| s.name == name).unwrap().first_output;
+    let (a, b) = (out("VASIO A"), out("VASIO B"));
+    for (i, o, gain_db) in [(0, a, 6.0), (1, a + 1, 3.0), (0, b, -12.0), (1, b + 1, -20.0)] {
+        c.call(Command::SetPoint { input: from + i, output: o, gain_db, mute: false, invert: false }).unwrap();
+    }
+    let Response::SoundPads(pads) = c.call(Command::ListSoundPads).unwrap() else { panic!("no pads") };
+    c.call(Command::PlaySoundClip { id: pads[0].id }).unwrap();
+    let small = (1100.0, 700.0);
+    for (name, finish, (w, h)) in [
+        ("stage", Finish::Graphite, small),
+        ("stage-silver", Finish::Silver, small),
+        ("stage-candy", Finish::Candy, small),
+        ("stage-broadcast", Finish::Broadcast, small),
+        ("stage-smallest", Finish::Graphite, (720.0, 420.0)),
+        ("stage-full", Finish::Graphite, (1920.0, 1080.0)),
+    ] {
+        c.call(Command::SetSongPart { song: "Glass Harbour".into(), part: "Verse".into() }).unwrap();
+        let mut h = open(finish, w, h);
+        if name == "stage-full" {
+            let root = eframe::egui::ViewportId::ROOT;
+            h.input_mut().viewports.get_mut(&root).unwrap().fullscreen = Some(true);
+            settle(&mut h);
+        }
+        h.key_press(eframe::egui::Key::Space);
+        pump_until(&mut h, "the chorus", LONG, |h| h.query_by_label("Now: Glass Harbour, Chorus").is_some());
+        for _ in 0..20 {
+            h.step();
+            std::thread::sleep(std::time::Duration::from_millis(60));
+        }
+        h.snapshot(name);
+        let _errors = h.take_snapshot_results().into_inner();
+    }
+    let _ = c.call(Command::Shutdown);
+}

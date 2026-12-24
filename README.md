@@ -9,7 +9,7 @@ Status: Milestone 0 in progress. Done so far:
 - ASIO (several drivers in one process), WASAPI and per-application capture;
 - VASIO, a virtual ASIO driver that connects DAWs to the engine;
 - VAIO, a virtual Windows playback device whose audio goes to the engine (test-signed for now);
-- a desktop window (matrix, devices, signal flow, pairing, settings), with four finishes;
+- a desktop window (matrix, devices, signal flow, stage, pairing, settings), with four finishes;
 - insert buses that host CLAP and VST3 plugins and built-in effects, with delay compensation;
 - scenes, MIDI control, Luau scripts, a soundboard, and encrypted network audio between paired engines.
 
@@ -35,7 +35,9 @@ Status: Milestone 0 in progress. Done so far:
 - the pills along the bottom are scenes: a click glides the whole mix there, making and removing routes as needed (a scene's menu can limit it to levels), and **Safe from scenes** in a channel's menu keeps that channel out of every recall;
 - with a cell selected: arrows move, `+`/`-` change gain by 1 dB (hold Alt for 0.1 dB), `M` mutes, `I` inverts, Delete removes.
 
-Click a slot's header to see its clock health. The **Devices** screen fills and switches devices, **Flow** draws the whole signal path and lists problems, and **Tools** opens the soundboard, actions and scripts. Ctrl+1 to Ctrl+5 switch screens. **Settings > Engine** sets the internal clock's sample rate and buffer; they apply when the engine restarts. If no engine is running, **Start engine** starts the one next to the window's executable. Closing the window never stops the audio.
+Click a slot's header to see its clock health. The **Devices** screen fills and switches devices, **Flow** draws the whole signal path and lists problems, and **Tools** opens the soundboard, actions and scripts. Ctrl and a number switch screens, in the order of their tabs, and F11 fills the screen. **Settings > Engine** sets the internal clock's sample rate and buffer; they apply when the engine restarts. If no engine is running, **Start engine** starts the one next to the window's executable. Closing the window never stops the audio.
+
+**Stage** plays a setlist (made in **Tools > Actions**), large enough to read from two metres away: the song and part, the time since the part began, the output levels and what comes next. Space, Right or Page Down goes to the next part, Left or Page Up goes back, 1 to 9 jump to a part of the song, and so does a click. In full screen (F11) nothing else is shown; Esc leaves it.
 
 `--skin <folder>` loads a skin: a `skin.toml` (colours, slot colours, sizes) plus PNG images for the background, panels, cells and slot bands. Anything a skin leaves out uses the built-in look, and problems show as warnings rather than errors.
 

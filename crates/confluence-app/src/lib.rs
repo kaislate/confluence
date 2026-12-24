@@ -38,5 +38,6 @@ pub mod settings;
 pub mod shell;
 pub mod skin;
 pub mod soundboard;
+pub mod stage;
 pub mod theme;
 pub mod zone;

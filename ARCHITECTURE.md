@@ -408,6 +408,10 @@ thread, so the window never waits on the engine
 - **Flow** - a diagnostics graph of the signal path (inputs → insert buses →
   outputs) built only from the engine's own `State`, slot health and meter
   frames (`flow.rs`).
+- **Stage** - the show, for whoever performs it (`stage.rs`): the setlist's song
+  and part, the next one, the time since the part began (measured by the window:
+  the engine does not report it) and the output levels. In full screen the rails
+  hide.
 - **Pairing** - the fingerprints to compare and the peers to pair with
   (`pairing_screen.rs`).
 - **Settings** - appearance, meters, names, motion, devices, advanced
