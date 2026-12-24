@@ -28,51 +28,37 @@ pub enum Kind {
 }
 
 impl Kind {
-    /// The picture that stands for it.
-    pub fn art(self) -> &'static str {
+    /// The pictures of its plugins that have no photo.
+    pub fn arts(self) -> [&'static str; 3] {
         match self {
-            Kind::Instrument => "choir-of-one",
-            Kind::Dynamics => "compressor",
-            Kind::Eq => "equalizer",
-            Kind::Filter => "morphing-ladder",
-            Kind::Reverb => "membrane-reverb",
-            Kind::Delay => "tesseract-delay",
-            Kind::Distortion => "drive",
-            Kind::Modulation => "chorus",
-            Kind::Pitch => "prism-shifter",
-            Kind::Spatial => "orbit-spatial",
-            Kind::Channel => "amp",
-            Kind::Meter => "tuner",
-            Kind::Restoration => "noise-gate",
-            Kind::Utility => "matrix-mutator",
-            Kind::Other => "plugin",
+            Kind::Instrument => ["kind-instrument-1", "kind-instrument-2", "kind-instrument-3"],
+            Kind::Dynamics => ["kind-dynamics-1", "kind-dynamics-2", "kind-dynamics-3"],
+            Kind::Eq => ["kind-eq-1", "kind-eq-2", "kind-eq-3"],
+            Kind::Filter => ["kind-filter-1", "kind-filter-2", "kind-filter-3"],
+            Kind::Reverb => ["kind-reverb-1", "kind-reverb-2", "kind-reverb-3"],
+            Kind::Delay => ["kind-delay-1", "kind-delay-2", "kind-delay-3"],
+            Kind::Distortion => ["kind-distortion-1", "kind-distortion-2", "kind-distortion-3"],
+            Kind::Modulation => ["kind-modulation-1", "kind-modulation-2", "kind-modulation-3"],
+            Kind::Pitch => ["kind-pitch-1", "kind-pitch-2", "kind-pitch-3"],
+            Kind::Spatial => ["kind-spatial-1", "kind-spatial-2", "kind-spatial-3"],
+            Kind::Channel => ["kind-channel-1", "kind-channel-2", "kind-channel-3"],
+            Kind::Meter => ["kind-meter-1", "kind-meter-2", "kind-meter-3"],
+            Kind::Restoration => ["kind-restoration-1", "kind-restoration-2", "kind-restoration-3"],
+            Kind::Utility => ["kind-utility-1", "kind-utility-2", "kind-utility-3"],
+            // Nothing is known of it: things any plugin could be.
+            Kind::Other => ["plugin", "kind-channel-3", "kind-utility-3"],
         }
     }
 
-    /// The picture of one plugin of this kind: `seed` picks among those that
-    /// suit it, so that neighbours do not all look the same.
+    /// The picture that stands for it.
+    pub fn art(self) -> &'static str {
+        self.arts()[0]
+    }
+
+    /// The picture of one plugin of this kind: `seed` picks among its three, so
+    /// that neighbours do not all look the same.
     pub fn art_of(self, seed: u128) -> &'static str {
-        let more: &[&'static str] = match self {
-            Kind::Instrument => &["grain-constellation", "infinity-comb", "mimic"],
-            Kind::Dynamics => &["limiter", "noise-gate"],
-            Kind::Eq => &["morphing-ladder"],
-            Kind::Filter => &["phaser", "infinity-comb"],
-            Kind::Reverb => &["spectral-memory", "infinity-comb"],
-            Kind::Delay => &["variable-tape", "grain-constellation"],
-            Kind::Distortion => &["amp", "impact", "shards"],
-            Kind::Modulation => &["phaser", "tremolo"],
-            Kind::Pitch => &["mimic", "choir-of-one"],
-            Kind::Spatial => &["membrane-reverb"],
-            Kind::Channel => &["compressor", "equalizer"],
-            Kind::Meter => &["matrix-mutator"],
-            Kind::Restoration => &["spectral-memory"],
-            Kind::Utility => &["bus", "tuner"],
-            Kind::Other => return self.art(),
-        };
-        match (seed % (more.len() as u128 + 1)) as usize {
-            0 => self.art(),
-            n => more[n - 1],
-        }
+        self.arts()[(seed % 3) as usize]
     }
 
     pub const ALL: [Kind; 15] = [
@@ -551,6 +537,20 @@ pub fn ago(then: u64, now: u64) -> String {
 mod tests {
     use super::*;
     use confluence_api::LibraryShelf;
+
+    #[test]
+    fn every_kind_has_pictures_no_built_in_effect_uses() {
+        let mut seen = std::collections::BTreeSet::new();
+        for kind in Kind::ALL {
+            for key in kind.arts() {
+                assert!(crate::art::bytes(key).is_some(), "{key} is missing");
+                assert!(confluence_builtin::effect(key).is_none(), "{key} is an effect's own");
+                if kind != Kind::Other {
+                    assert!(seen.insert(key), "{key} stands for two kinds");
+                }
+            }
+        }
+    }
 
     fn plugin(name: &str, maker: &str, kinds: &[&str]) -> LibraryPlugin {
         LibraryPlugin {

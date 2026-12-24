@@ -73,8 +73,8 @@ impl Portrait {
 fn stand_in(kind: Kind, path: &str, key: u128) -> &'static str {
     let path = path.to_ascii_lowercase();
     match kind {
-        Kind::Other if path.ends_with(".clap") => "plugin-clap",
-        Kind::Other if path.contains(".vst3") => "plugin-vst3",
+        Kind::Other if key.is_multiple_of(3) && path.ends_with(".clap") => "plugin-clap",
+        Kind::Other if key.is_multiple_of(3) && path.contains(".vst3") => "plugin-vst3",
         kind => kind.art_of(key),
     }
 }
@@ -449,7 +449,8 @@ mod tests {
         let path = "C:/x/Y.vst3/Contents/x86_64-win/Y.vst3";
         let p = Portrait::plugin(path, "ID", "Y", "Z");
         assert_eq!((p.art, Portrait::plugin("a.clap", "", "", "").art), ("plugin-vst3", "plugin-clap"));
-        assert_eq!(Portrait::plugin(path, "ID", "Big Room", "Z").art, "membrane-reverb", "the picture of its kind");
+        let room = Portrait::plugin(path, "ID", "Big Room", "Z").art;
+        assert!(Kind::Reverb.arts().contains(&room), "a picture of its kind: {room}");
         assert_eq!(p.photo, Some(confluence_api::photo_key(path, "ID")));
         for e in confluence_builtin::effects() {
             assert_eq!(Portrait::effect(e).art, e.name);
