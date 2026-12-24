@@ -623,12 +623,12 @@ fn a_plugin_on_a_bus_keeps_its_settings_across_restarts() {
     let Response::Plugins(found) = c.call(Command::ListPlugins).unwrap() else { panic!() };
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     let mut found = found;
-    while found.len() < 6 && std::time::Instant::now() < deadline {
+    while found.len() < 8 && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(100));
         let Response::Plugins(f) = c.call(Command::ListPlugins).unwrap() else { panic!() };
         found = f;
     }
-    assert_eq!(found.len(), 6, "{found:?}");
+    assert_eq!(found.len(), 8, "{found:?}");
     shutdown(child, &mut c);
 
     let child = spawn_with_plugins(&pipe, &journal, &clap_dir);
@@ -1742,5 +1742,230 @@ fn an_effect_goes_into_a_route_and_out_again_over_the_pipe() {
     let mut c = Client::connect(&pipe, Duration::from_secs(10)).unwrap();
     assert_eq!(points(&mut c), through, "kept");
     assert_eq!(bus_chain(&pipe)[0].plugin.params[0].value, -12.0);
+    shutdown(child, &mut c);
+}
+
+/// A clap folder with the test plugins, and what loads its synth.
+fn synth_folder(dir: &std::path::Path) -> (std::path::PathBuf, confluence_api::EffectSource) {
+    let clap_dir = dir.join("clap");
+    std::fs::create_dir(&clap_dir).unwrap();
+    let file = clap_dir.join("Test.clap");
+    std::fs::copy(test_plugin_dll(), &file).unwrap();
+    let source = confluence_api::EffectSource::Plugin {
+        path: file.display().to_string(),
+        plugin_id: "dev.confluence.test.synth".into(),
+    };
+    (clap_dir, source)
+}
+
+fn play(c: &mut Client, bytes: &[u8]) {
+    must(c, Command::InjectMidi { device: "Keys".into(), bytes: bytes.to_vec() });
+}
+
+/// The synth's own count of what it plays (its level, voices, key, bend,
+/// wheel, pressure, sustain and program, in that order).
+fn synth_shows(pipe: &str, bus: u32, key: u32) -> Vec<f64> {
+    let state = scenes_now(pipe);
+    let chain = state.bus_chains.iter().find(|c| c.bus == bus).unwrap();
+    chain.effect(key).unwrap().plugin.params.iter().map(|p| p.value).collect()
+}
+
+/// An instrument over the pipe: added with only a place to go, played, split,
+/// taken to another bus while it runs, undone, and kept by an engine that is
+/// killed.
+#[test]
+fn an_instrument_is_added_played_and_taken_elsewhere_over_the_pipe() {
+    use confluence_api::{BusRef, Event, HeldNotes, NoteInput};
+    let dir = tempfile::tempdir().unwrap();
+    let journal = dir.path().join("journal.bin");
+    let (clap_dir, source) = synth_folder(dir.path());
+    let pipe = format!("confluence-synth-{}", std::process::id());
+    let mut child = spawn_with_plugins(&pipe, &journal, &clap_dir);
+    let mut c = Client::connect(&pipe, Duration::from_secs(10)).unwrap();
+    let add = Command::SpliceEffect { routes: vec![], from: vec![], to: vec![30, 31], source, name: "Synth".into() };
+    let Response::Added { ids, .. } = must(&mut c, add) else { panic!() };
+    let bus = ids[0];
+    let state = scenes_now(&pipe);
+    assert_eq!(state.playing.instruments, [(bus, 0)]);
+    let slot = state.slots.iter().find(|s| s.id == bus).unwrap().clone();
+    let ways: Vec<_> = state.points.iter().map(|p| (p.input, p.output)).collect();
+    assert_eq!(ways, [(slot.first_input, 30), (slot.first_input + 1, 31)]);
+    // One step takes it all back, one brings it all again.
+    must(&mut c, Command::Undo);
+    let state = scenes_now(&pipe);
+    assert_eq!((state.slots.iter().filter(|s| s.is_bus()).count(), state.points.len()), (0, 0));
+    must(&mut c, Command::Redo);
+    let state = scenes_now(&pipe);
+    let bus = state.slots.iter().find(|s| s.is_bus()).unwrap().id;
+    assert_eq!((state.playing.instruments, state.points.len()), (vec![(bus, 0)], 2));
+
+    // Its light, for who asks for meters.
+    let (_, mut sub) = confluence_client::Subscription::connect_with_meters(&pipe, Duration::from_secs(10)).unwrap();
+    let mut light = |what: &str, want: &dyn Fn(&HeldNotes) -> bool| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if matches!(sub.recv().unwrap(), Event::Notes(n) if n.iter().any(|n| n.bus == bus && want(n))) {
+                return;
+            }
+        }
+        panic!("no light for {what}");
+    };
+    let split = NoteInput { high: 59, transpose: 12, ..Default::default() };
+    must(&mut c, Command::SetNoteInput { bus: BusRef::Id(bus), input: Some(split.clone()) });
+    play(&mut c, &[0x90, 60, 100]); // not its half
+    play(&mut c, &[0x90, 40, 100]);
+    play(&mut c, &[0xE0, 0, 127]);
+    play(&mut c, &[0xB0, 1, 99]);
+    light("a held key", &|n| (n.held, n.last) == (1, 52));
+    wait_until("the synth to play", || {
+        let p = synth_shows(&pipe, bus, 0);
+        p[1] == 1.0 && p[2] == 52.0 && p[3] > 0.9 && p[4] == 99.0
+    });
+    play(&mut c, &[0xB0, 64, 127]);
+    play(&mut c, &[0x80, 40, 0]);
+    light("a key let go", &|n| n.held == 0);
+    wait_until("the pedal to hold it", || {
+        let p = synth_shows(&pipe, bus, 0);
+        p[1] == 1.0 && p[6] == 1.0
+    });
+    must(&mut c, Command::Panic);
+    wait_until("silence", || {
+        let p = synth_shows(&pipe, bus, 0);
+        p[1] == 0.0 && p[6] == 0.0
+    });
+
+    // To a bus of its own, with a key held; then into the chain of another.
+    must(&mut c, Command::SetParam { bus: BusRef::Id(bus), param: 1, value: 0.5 });
+    play(&mut c, &[0x90, 40, 100]);
+    let extract = Command::ExtractEffect {
+        effect: BusRef::IdFx(bus, 0),
+        routes: vec![(slot.first_input, 30), (slot.first_input + 1, 31)],
+        from: vec![],
+        to: vec![],
+        name: "Own".into(),
+    };
+    let Response::Added { ids, .. } = must(&mut c, extract) else { panic!() };
+    let own = ids[0];
+    let state = scenes_now(&pipe);
+    assert_eq!(state.playing.instruments, [(own, 0)]);
+    assert_eq!(state.playing.input(own), Some(&split));
+    wait_until("it to run on its own bus", || {
+        let p = synth_shows(&pipe, own, 0);
+        (p[0], p[1]) == (0.5, 0.0)
+    });
+    play(&mut c, &[0x80, 40, 0]);
+    play(&mut c, &[0x90, 41, 100]);
+    wait_until("it to play there", || synth_shows(&pipe, own, 0)[2] == 53.0);
+    play(&mut c, &[0x80, 41, 0]);
+    let back = Command::MoveEffectTo { effect: BusRef::IdFx(own, 0), to: BusRef::Id(bus), position: 0 };
+    let Response::EffectAdded { key, .. } = must(&mut c, back) else { panic!() };
+    assert_eq!(synth_shows(&pipe, bus, key)[0], 0.5);
+    must(&mut c, Command::Undo);
+    let state = scenes_now(&pipe);
+    let at = state.playing.instruments[0];
+    assert_eq!(at, (own, 0));
+    assert_eq!(synth_shows(&pipe, own, 0)[0], 0.5, "undone with its settings");
+    let place = |s: &confluence_api::State, id| s.slots.iter().find(|s| s.id == id).unwrap().first_output;
+    let (own_at, points) = (place(&state, own), state.points);
+    child.kill();
+
+    let child = spawn_with_plugins(&pipe, &journal, &clap_dir);
+    let mut c = Client::connect(&pipe, Duration::from_secs(10)).unwrap();
+    let state = scenes_now(&pipe);
+    let own = state.slots.iter().find(|s| s.is_bus() && s.first_output == own_at).unwrap().id;
+    assert_eq!(state.playing.instruments, [(own, 0)]);
+    assert_eq!(state.playing.input(own), Some(&split));
+    assert_eq!((synth_shows(&pipe, own, 0)[0], state.points), (0.5, points));
+    // It plays also with nothing connected at all.
+    for p in scenes_now(&pipe).points {
+        must(&mut c, Command::RemovePoint { input: p.input, output: p.output });
+    }
+    play(&mut c, &[0x90, 40, 100]);
+    wait_until("it to play unconnected", || synth_shows(&pipe, own, 0)[1] == 1.0);
+    shutdown(child, &mut c);
+}
+
+/// A pad learned as the trigger of an action list is kept.
+#[test]
+fn a_learned_trigger_recalls_a_scene_and_is_kept() {
+    use confluence_api::{Action, ActionList, MidiTriggerOn, Trigger};
+    let dir = tempfile::tempdir().unwrap();
+    let journal = dir.path().join("journal.bin");
+    let pipe = format!("confluence-trigger-{}", std::process::id());
+    let mut child = spawn(&pipe, &journal);
+    let mut c = Client::connect(&pipe, Duration::from_secs(10)).unwrap();
+    must(&mut c, Command::SetPoint { input: 0, output: 1, gain_db: -6.0, mute: false, invert: false });
+    must(&mut c, Command::SaveScene { name: "Verse".into(), morph_ms: 0 });
+    must(&mut c, Command::SetPoint { input: 0, output: 1, gain_db: 0.0, mute: false, invert: false });
+    let list = ActionList {
+        name: "Pad".into(),
+        trigger: Trigger::Marker("none".into()),
+        actions: vec![Action::RecallScene { name: "Verse".into() }],
+    };
+    must(&mut c, Command::PutActionList { list });
+    must(&mut c, Command::LearnTrigger { list: Some("Pad".into()) });
+    assert_eq!(scenes_now(&pipe).playing.learning.as_deref(), Some("Pad"));
+    play(&mut c, &[0x99, 36, 100]);
+    assert_eq!(scenes_now(&pipe).playing.learning, None);
+    child.kill();
+
+    let child = spawn(&pipe, &journal);
+    let mut c = Client::connect(&pipe, Duration::from_secs(10)).unwrap();
+    let state = scenes_now(&pipe);
+    let Trigger::Midi(m) = &state.action_lists[0].trigger else { panic!("{:?}", state.action_lists) };
+    assert_eq!((m.device.as_deref(), m.channel, m.on), (Some("Keys"), Some(10), MidiTriggerOn::Note(36)));
+    assert_eq!(state.points[0].gain_db, 0.0);
+    play(&mut c, &[0x99, 36, 100]);
+    wait_until("the scene", || scenes_now(&pipe).points[0].gain_db == -6.0);
+    shutdown(child, &mut c);
+}
+
+/// A device taken away by mistake comes back with its channels and routes.
+#[test]
+fn clearing_a_device_is_undone_over_the_pipe() {
+    use confluence_api::{DeviceKind, PosId, PositionStatus};
+    let dir = tempfile::tempdir().unwrap();
+    let journal = dir.path().join("journal.bin");
+    let pipe = format!("confluence-clear-undo-{}", std::process::id());
+    let port = free_udp_port();
+    let mut child = spawn(&pipe, &journal);
+    let mut c = Client::connect(&pipe, Duration::from_secs(10)).unwrap();
+    let pos: PosId = "vban-out:2".parse().unwrap();
+    let name = format!("127.0.0.1:{port}/Mix:2");
+    must(&mut c, Command::FillPosition { pos, kind: DeviceKind::VbanSend, name });
+    let device = |s: &confluence_api::State| {
+        let at = s.positions.iter().find(|p| p.pos == pos).unwrap().clone();
+        let slot = s.slots.iter().find(|s| at.slots.contains(&s.id)).map(|s| (s.first_output, s.outputs, s.online));
+        (at.status, at.device, slot)
+    };
+    let was = device(&scenes_now(&pipe));
+    assert_eq!(was.0, PositionStatus::Filled { online: true });
+    let first = was.2.unwrap().0;
+    must(&mut c, Command::SetPoint { input: 100, output: first, gain_db: -7.0, mute: true, invert: true });
+    must(&mut c, Command::SetPoint { input: 101, output: first + 1, gain_db: 1.0, mute: false, invert: false });
+    must(&mut c, Command::SaveScene { name: "Verse".into(), morph_ms: 0 });
+    let points = scenes_now(&pipe).points;
+    for _ in 0..2 {
+        must(&mut c, Command::ClearPosition { pos });
+        let state = scenes_now(&pipe);
+        assert_eq!((device(&state), state.points.len()), ((PositionStatus::Empty, None, None), 0));
+        must(&mut c, Command::Undo);
+        let state = scenes_now(&pipe);
+        assert_eq!((device(&state), &state.points), (was.clone(), &points));
+        must(&mut c, Command::Redo);
+        assert_eq!(device(&scenes_now(&pipe)).0, PositionStatus::Empty);
+        must(&mut c, Command::Undo);
+    }
+    // The steps before it are still there.
+    must(&mut c, Command::Undo); // the scene
+    must(&mut c, Command::Undo); // the second route
+    assert_eq!(scenes_now(&pipe).points.len(), 1);
+    must(&mut c, Command::Redo);
+    child.kill();
+
+    let child = spawn(&pipe, &journal);
+    let mut c = Client::connect(&pipe, Duration::from_secs(10)).unwrap();
+    let state = scenes_now(&pipe);
+    assert_eq!((device(&state).2.map(|s| s.0), &state.points), (Some(first), &points));
     shutdown(child, &mut c);
 }

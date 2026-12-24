@@ -138,16 +138,12 @@ impl Module {
     }
 
     /// The class `id` (canonical 32-digit hex) and its description.
-    pub(crate) fn find_class(&self, id: &str) -> Result<(TUID, PluginInfo), String> {
+    pub(crate) fn find_class(&self, id: &str) -> Result<(TUID, Described), String> {
         let wanted = uid::from_string(id).ok_or_else(|| format!("{id} is not a VST3 class id"))?;
-        self.audio_classes()
+        self.all_audio_classes()
             .into_iter()
             .find(|(cid, _)| *cid == wanted)
             .ok_or_else(|| format!("{} has no plugin {id}", self.bundle.display()))
-    }
-
-    fn audio_classes(&self) -> Vec<(TUID, PluginInfo)> {
-        self.all_audio_classes().into_iter().map(|(cid, d)| (cid, d.info)).collect()
     }
 
     fn all_audio_classes(&self) -> Vec<(TUID, Described)> {

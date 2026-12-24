@@ -26,6 +26,10 @@ pub const MAX_SLOTS: usize = 64;
 /// Maximum insert buses the audio side can hold.
 pub const MAX_BUSES: usize = 64;
 
+/// Most effects on their way from one bus to another at once: every change a
+/// bus can have waiting (see [`crate::chain`]) fits.
+pub(crate) const MAX_MOVING: usize = 64;
+
 pub(crate) struct InputEntry {
     pub id: u32,
     pub first_channel: usize,
@@ -282,6 +286,10 @@ pub struct AudioEngine {
     pub(crate) strict: Vec<Box<StrictEntry>>,
     #[allow(clippy::vec_box)]
     pub(crate) buses: Vec<Box<BusEntry>>,
+    /// Effects between two buses: they left one, and reach the other at the
+    /// next block.
+    #[allow(clippy::vec_box)]
+    pub(crate) moving: Vec<Box<Effect>>,
     /// Read-only streams to other programs (see [`crate::tap`]).
     pub(crate) taps: Vec<Box<dyn TapSide>>,
     /// Clips mixed into the soundboard's input channels (see [`crate::soundboard`]).
@@ -385,7 +393,7 @@ impl AudioEngine {
         let (tail_enabled, tail_timeout, tail_silence_frames, tail_silence_level) =
             (self.tail_enabled, self.tail_timeout_frames, self.tail_silence_frames, self.tail_silence_level);
         {
-            let Self { router, plan, buses, inputs, outputs, delays, returns, .. } = self;
+            let Self { router, plan, buses, inputs, outputs, delays, returns, moving, .. } = self;
             let steps = plan.steps();
             // The plan mixes every bus send and runs every bus before the dry
             // mix, so PDC goes in at that boundary: sends are tapped undelayed
@@ -408,7 +416,7 @@ impl AudioEngine {
                                     outputs.channel_mut(ch).fill(0.0);
                                 }
                             }
-                            b.run(outputs, inputs, &mut |e| give_back(returns, Returned::Effect(e)));
+                            b.run(outputs, inputs, &mut |e| let_go(moving, returns, e));
                             if b.draining {
                                 let frames = outputs.frames();
                                 if b.drain_block(
@@ -493,17 +501,17 @@ impl AudioEngine {
                     }
                 }
                 AudioMsg::Chain { bus, op, at_once } => {
-                    let Self { buses, returns, .. } = self;
+                    let Self { buses, returns, moving, .. } = self;
                     if let Some(b) = buses.iter_mut().find(|b| b.id == bus) {
                         // A new effect wakes a rack the scene left; the control
                         // side drains it again if nothing feeds it.
-                        if matches!(op, ChainOp::Insert { .. } | ChainOp::Replace(_) | ChainOp::Remove { .. }) {
+                        if !matches!(op, ChainOp::Move { .. } | ChainOp::Bypass { .. }) {
                             b.draining = false;
                             b.suspended = false;
                             b.drain_frames = 0;
                             b.silent_frames = 0;
                         }
-                        b.chain.change(op, at_once, &mut |e| give_back(returns, Returned::Effect(e)));
+                        b.chain.change(op, at_once, &mut |e| let_go(moving, returns, e));
                     } else if let ChainOp::Insert { effect, .. } | ChainOp::Replace(effect) = op {
                         give_back(returns, Returned::Effect(effect));
                     }
@@ -579,6 +587,9 @@ impl AudioEngine {
                 AudioMsg::Remove(id) => {
                     if let Some(i) = self.buses.iter().position(|e| e.id == id) {
                         let mut e = self.buses.swap_remove(i);
+                        // One on its way to another bus still gets there.
+                        let Self { returns, moving, .. } = self;
+                        e.chain.flush(&mut |e| let_go(moving, returns, e));
                         e.chain.stop();
                         for ch in e.first_return..e.first_return + e.channels {
                             self.inputs.channel_mut(ch).fill(0.0);
@@ -608,10 +619,37 @@ impl AudioEngine {
                 }
             }
         }
+        self.deliver();
+    }
+
+    /// Effects that left a bus go on in the places kept for them on others.
+    fn deliver(&mut self) {
+        while let Some(e) = self.moving.pop() {
+            let place = e.bound_for.and_then(|(id, key)| Some((self.buses.iter_mut().find(|b| b.id == id)?, key)));
+            let mut left = match place {
+                Some((b, key)) => b.chain.arrive(key, e),
+                None => e,
+            };
+            if let Some(p) = left.processor.as_mut() {
+                p.stop();
+            }
+            self.give_back(Returned::Effect(left));
+        }
     }
 
     fn give_back(&mut self, r: Returned) {
         give_back(&mut self.returns, r);
+    }
+}
+
+/// An effect that left a chain: to the bus it is bound for, else to the
+/// control side.
+#[allow(clippy::vec_box)]
+fn let_go(moving: &mut Vec<Box<Effect>>, returns: &mut Sender<Returned>, e: Box<Effect>) {
+    if e.bound_for.is_some() && moving.len() < moving.capacity() {
+        moving.push(e);
+    } else {
+        give_back(returns, Returned::Effect(e));
     }
 }
 

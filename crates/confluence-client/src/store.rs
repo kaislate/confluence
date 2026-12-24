@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use confluence_api::{
-    Capability, Change, EffectLevel, EffectLoad, EngineStatus, Event, MeterFrame, ModulatedParam, SlotHealth, State,
+    Capability, Change, EffectLevel, EffectLoad, EngineStatus, Event, HeldNotes, MeterFrame, ModulatedParam,
+    SlotHealth, State,
 };
 
 use crate::Subscription;
@@ -123,6 +124,9 @@ pub struct StoreView {
     /// Where modulators have the parameters they move (their values in `state`
     /// are the user's). Empty when none runs.
     pub modulated: Vec<ModulatedParam>,
+    /// The notes of the buses that were given any (only when following with
+    /// meters).
+    pub notes: Vec<HeldNotes>,
     /// What the engine said it can do at the last connection (its Welcome).
     pub capabilities: Vec<Capability>,
 }
@@ -161,6 +165,7 @@ impl Store {
                 effect_levels: Vec::new(),
                 effect_loads: Vec::new(),
                 modulated: Vec::new(),
+                notes: Vec::new(),
                 capabilities: Vec::new(),
             },
             history: Arc::default(),
@@ -183,6 +188,8 @@ impl Store {
         self.view.state = Some(Arc::new(s));
         // The engine says where parameters are only while it moves them.
         self.view.modulated.clear();
+        // Told anew once there are any.
+        self.view.notes.clear();
         self.view.conn = ConnState::Live;
         self.view.last_event = Some(now);
         self.view.snapshots += 1;
@@ -217,6 +224,7 @@ impl Store {
             Event::EffectMeters(levels) => self.view.effect_levels = levels,
             Event::Modulated(params) => self.view.modulated = params,
             Event::EffectLoads(loads) => self.view.effect_loads = loads,
+            Event::Notes(notes) => self.view.notes = notes,
             Event::Telemetry { status, health } => {
                 let gap_pending = self.gap_pending;
                 self.with_history(|history| {
@@ -347,7 +355,8 @@ impl StateStore {
                         }
                         let what = match e {
                             Event::Telemetry { .. } => Update::Telemetry,
-                            Event::Changed { .. } => Update::State,
+                            // Rare, and a light may be on any screen.
+                            Event::Changed { .. } | Event::Notes(_) => Update::State,
                             Event::Meters(_) | Event::EffectMeters(_) | Event::Modulated(_) => Update::Meters,
                             Event::EffectLoads(_) => Update::Telemetry,
                         };
@@ -466,6 +475,7 @@ mod tests {
             control_bindings: Vec::new(),
             control_learning: None,
             library: Default::default(),
+            playing: Default::default(),
         }
     }
 

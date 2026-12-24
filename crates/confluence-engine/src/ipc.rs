@@ -448,6 +448,7 @@ mod tests {
             control_bindings: Vec::new(),
             control_learning: None,
             library: Default::default(),
+            playing: Default::default(),
         }
     }
 
@@ -488,7 +489,7 @@ mod tests {
             for first_input in 0..2 {
                 // Levels that stay the same are not sent again.
                 let frame = confluence_api::MeterFrame { first_input, ..Default::default() };
-                p.meters(frame, levels.clone(), moved.clone());
+                p.meters(frame, levels.clone(), moved.clone(), &[]);
             }
         }
         for _ in 0..2 {
@@ -511,7 +512,7 @@ mod tests {
             assert!(matches!(first.body, Response::Snapshot(_)), "{first:?}");
 
             // The levels go out first, so they would arrive first.
-            svc.publisher.lock().unwrap().meters(Default::default(), levels.clone(), Vec::new());
+            svc.publisher.lock().unwrap().meters(Default::default(), levels.clone(), Vec::new(), &[]);
             let mut next = empty_state();
             next.notices = vec!["hello".into()];
             svc.publisher.lock().unwrap().publish(next);

@@ -1,5 +1,5 @@
 //! Action lists: declarative sequences run on a trigger (a scene recall, a
-//! setlist part change or a named marker), with waits, and the setlist that
+//! setlist part change, a named marker or MIDI), with waits, and the setlist that
 //! drives part changes. Actions run one at a time per list; a failing step is
 //! reported and the rest still run.
 //!
@@ -7,11 +7,12 @@
 //! client's `RecallScene` does (a cascade could loop). Runs live in memory:
 //! restarting the engine drops the waits and steps still pending.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use confluence_api::{
-    Action, ActionList, BusRef, Command, Response, Setlist, SetlistState, Song, Trigger, MAX_ACTION_WAIT_MS,
+    Action, ActionList, BusRef, Command, MidiTrigger, MidiTriggerOn, Response, Setlist, SetlistState, Song, Trigger,
+    MAX_ACTION_WAIT_MS,
 };
 use confluence_core::gain::PointParams;
 
@@ -106,6 +107,11 @@ pub(super) struct Actions {
     failures: Vec<Failure>,
     /// Failure notices and when each stops being shown.
     notices: Vec<(Instant, String)>,
+    /// The list that waits for a MIDI message to start on, by name.
+    learning: Option<String>,
+    /// Where each controller was last, by (device, channel, number): one
+    /// starts lists as it rises through the middle, not all the way up.
+    controls: HashMap<(String, u8, u8), u8>,
 }
 
 fn same_trigger(a: &Trigger, b: &Trigger) -> bool {
@@ -129,10 +135,15 @@ fn checked(mut list: ActionList) -> Result<ActionList, EngineError> {
         Trigger::SongPart { song, part } => {
             Trigger::SongPart { song: song.trim().to_string(), part: part.trim().to_string() }
         }
+        Trigger::Midi(m) => {
+            m.check().map_err(EngineError::MidiTrigger)?;
+            Trigger::Midi(m)
+        }
     };
     let trigger_ok = match &list.trigger {
         Trigger::Scene(s) | Trigger::Marker(s) => !s.is_empty(),
         Trigger::SongPart { song, part } => !song.is_empty() && !part.is_empty(),
+        Trigger::Midi(_) => true,
     };
     if !trigger_ok {
         return Err(EngineError::ActionTrigger);
@@ -165,6 +176,7 @@ impl Engine {
         let name = name.trim();
         let before = self.actions.lists.len();
         self.actions.lists.retain(|l| l.name != name);
+        self.actions.learning.take_if(|l| l == name);
         if self.actions.lists.len() == before {
             return Err(EngineError::NoActionList(name.to_string()));
         }
@@ -251,12 +263,80 @@ impl Engine {
 
     /// Starts every list that matches `what`, then runs what is due.
     pub(super) fn fire_trigger(&mut self, what: Trigger, now: Instant) {
+        self.start_lists(|t| same_trigger(t, &what), now);
+    }
+
+    fn start_lists(&mut self, matches: impl Fn(&Trigger) -> bool, now: Instant) {
         let runs: Vec<Vec<Action>> =
-            self.actions.lists.iter().filter(|l| same_trigger(&l.trigger, &what)).map(|l| l.actions.clone()).collect();
+            self.actions.lists.iter().filter(|l| matches(&l.trigger)).map(|l| l.actions.clone()).collect();
         for actions in runs {
             self.actions.runner.start(&actions, now);
         }
         self.advance_actions(now);
+    }
+
+    /// Waits for a MIDI message to start the list `list` on (`None`: no longer).
+    pub fn learn_trigger(&mut self, list: Option<&str>) -> Result<(), EngineError> {
+        let list = list.map(str::trim);
+        if let Some(name) = list {
+            if !self.actions.lists.iter().any(|l| l.name == name) {
+                return Err(EngineError::NoActionList(name.to_string()));
+            }
+            self.midi.stop_learning();
+            self.soundboard.cancel_learn();
+        }
+        self.actions.learning = list.map(String::from);
+        Ok(())
+    }
+
+    /// The list that waits for its trigger.
+    pub fn trigger_learning(&self) -> Option<&str> {
+        self.actions.learning.as_deref()
+    }
+
+    pub(super) fn cancel_trigger_learn(&mut self) {
+        self.actions.learning = None;
+    }
+
+    /// A message from `device` on `channel` (1 to 16), `kind` being its status
+    /// without the channel, as far as action lists care: the list that waits
+    /// for a trigger takes it, or the lists it is the trigger of start.
+    /// Returns whether it is spoken for: then nothing plays it.
+    pub(super) fn trigger_midi(
+        &mut self,
+        device: &str,
+        channel: u8,
+        [kind, number, value]: [u8; 3],
+        out: &mut Vec<Command>,
+    ) -> bool {
+        let (on, starts) = match kind {
+            0x90 => (MidiTriggerOn::Note(number), value > 0),
+            0x80 => (MidiTriggerOn::Note(number), false),
+            0xB0 => {
+                let was = self.actions.controls.insert((device.to_string(), channel, number), value).unwrap_or(0);
+                (MidiTriggerOn::Control(number), was < 64 && value >= 64)
+            }
+            0xC0 => (MidiTriggerOn::Program(number), true),
+            _ => return false,
+        };
+        if starts {
+            if let Some(name) = self.actions.learning.take() {
+                let trigger = MidiTrigger { device: Some(device.to_string()), channel: Some(channel), on };
+                if let Some(l) = self.actions.lists.iter_mut().find(|l| l.name == name) {
+                    l.trigger = Trigger::Midi(trigger);
+                    out.push(Command::PutActionList { list: l.clone() });
+                }
+                return true;
+            }
+        }
+        let mine = |t: &Trigger| matches!(t, Trigger::Midi(m) if m.on == on && m.hears(device, channel));
+        if !self.actions.lists.iter().any(|l| mine(&l.trigger)) {
+            return false;
+        }
+        if starts {
+            self.start_lists(mine, Instant::now());
+        }
+        true
     }
 
     /// Runs the actions due at `now` (waits are resumed by later calls).
@@ -334,6 +414,17 @@ impl Engine {
         std::mem::take(&mut self.actions.journal)
     }
 
+    /// The effect that actions name by the bus at `from` is on the one at `to`.
+    pub(super) fn rename_action_bus(&mut self, from: u32, to: u32) {
+        for a in self.actions.lists.iter_mut().flat_map(|l| &mut l.actions) {
+            if let Action::SetParam { bus_at, .. } = a {
+                if *bus_at == from {
+                    *bus_at = to;
+                }
+            }
+        }
+    }
+
     /// Queues commands a command made besides itself, for the journal.
     pub(super) fn journal_commands(&mut self, commands: Vec<Command>) {
         self.actions.journal.extend(commands);
@@ -365,6 +456,7 @@ impl Engine {
         let r = match cmd {
             Command::PutActionList { list } => self.put_action_list(list.clone()),
             Command::DeleteActionList { name } => self.delete_action_list(name),
+            Command::LearnTrigger { list } => self.learn_trigger(list.as_deref()),
             Command::PutSetlist { setlist } => self.put_setlist(setlist.clone()),
             Command::SetSongPart { song, part } => self.set_song_part(song, part, now),
             Command::FireMarker { name } => {

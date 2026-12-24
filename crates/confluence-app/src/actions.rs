@@ -1,7 +1,7 @@
 //! The actions window: action lists (triggered by a scene recall, a setlist
 //! part change or a marker) and the setlist they can follow.
 
-use confluence_api::{Action, ActionList, Setlist, Song, State, Trigger, MAX_ACTION_WAIT_MS};
+use confluence_api::{Action, ActionList, MidiTrigger, Setlist, Song, State, Trigger, MAX_ACTION_WAIT_MS};
 use eframe::egui::{self, ComboBox, RichText, TextEdit, WidgetInfo, WidgetType};
 
 use crate::commands::Edit;
@@ -16,6 +16,7 @@ pub enum TriggerKind {
     Scene,
     SongPart,
     Marker,
+    Midi,
 }
 
 /// What an added action is.
@@ -46,6 +47,7 @@ fn trigger_kind(t: &Trigger) -> TriggerKind {
         Trigger::Scene(_) => TriggerKind::Scene,
         Trigger::SongPart { .. } => TriggerKind::SongPart,
         Trigger::Marker(_) => TriggerKind::Marker,
+        Trigger::Midi(_) => TriggerKind::Midi,
     }
 }
 
@@ -61,6 +63,8 @@ pub struct ActionsUi {
     pub song: String,
     pub part: String,
     pub marker: String,
+    /// The MIDI message the opened list starts on, kept as it is.
+    pub midi: Option<MidiTrigger>,
     pub actions: Vec<Action>,
     pub new_kind: ActionKind,
     pub action_scene: String,
@@ -90,6 +94,7 @@ impl ActionsUi {
         self.song.clear();
         self.part.clear();
         self.marker.clear();
+        self.midi = None;
         match &list.trigger {
             Trigger::Scene(s) => self.scene = s.clone(),
             Trigger::SongPart { song, part } => {
@@ -97,6 +102,7 @@ impl ActionsUi {
                 self.part = part.clone();
             }
             Trigger::Marker(m) => self.marker = m.clone(),
+            Trigger::Midi(m) => self.midi = Some(m.clone()),
         }
         self.actions = list.actions.clone();
     }
@@ -108,6 +114,10 @@ impl ActionsUi {
                 Trigger::SongPart { song: self.song.trim().to_string(), part: self.part.trim().to_string() }
             }
             TriggerKind::Marker => Trigger::Marker(self.marker.trim().to_string()),
+            TriggerKind::Midi => match &self.midi {
+                Some(m) => Trigger::Midi(m.clone()),
+                None => Trigger::Marker(String::new()),
+            },
         }
     }
 
@@ -178,6 +188,7 @@ fn trigger_form(ui: &mut egui::Ui, w: &mut ActionsUi) {
                     TriggerKind::Scene => "a scene is recalled",
                     TriggerKind::SongPart => "a song part changes",
                     TriggerKind::Marker => "a marker fires",
+                    TriggerKind::Midi => "a MIDI message arrives",
                 })
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut w.trigger, TriggerKind::Scene, "a scene is recalled");
@@ -197,6 +208,7 @@ fn trigger_form(ui: &mut egui::Ui, w: &mut ActionsUi) {
             TriggerKind::Marker => {
                 number(ui, &mut w.marker, "Marker", 120.0);
             }
+            TriggerKind::Midi => {}
         }
     });
 }
@@ -353,6 +365,7 @@ pub fn show(ui: &mut egui::Ui, state: &State, w: &mut ActionsUi, skin: &GearSkin
         let trigger_ok = match &list.trigger {
             Trigger::Scene(s) | Trigger::Marker(s) => !s.is_empty(),
             Trigger::SongPart { song, part } => !song.is_empty() && !part.is_empty(),
+            Trigger::Midi(_) => true,
         };
         let ok = !list.name.is_empty() && trigger_ok;
         ui.horizontal(|ui| {
@@ -430,6 +443,7 @@ mod tests {
             control_bindings: Vec::new(),
             control_learning: None,
             library: Default::default(),
+            playing: Default::default(),
         }
     }
 

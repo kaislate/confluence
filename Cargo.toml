@@ -10,7 +10,7 @@ rust-version = "1.95"
 [workspace.dependencies]
 clack-host = "0.2"
 clack-plugin = "0.2"
-clack-extensions = { version = "0.2", features = ["audio-ports", "params", "state", "latency", "log"] }
+clack-extensions = { version = "0.2", features = ["audio-ports", "note-ports", "params", "state", "latency", "log"] }
 vst3 = "0.3"
 libloading = "0.8"
 rubato = "=5.0.0"

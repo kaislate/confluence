@@ -11,8 +11,9 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use clack_extensions::audio_ports::{AudioPortInfoBuffer, PluginAudioPorts};
+use clack_extensions::audio_ports::{AudioPortFlags, AudioPortInfoBuffer, PluginAudioPorts};
 use clack_extensions::latency::PluginLatency;
+use clack_extensions::note_ports::{NoteDialects, NotePortInfoBuffer, PluginNotePorts};
 use clack_extensions::params::{ParamInfoBuffer, ParamInfoFlags, PluginParams};
 use clack_extensions::state::PluginState;
 use clack_host::prelude::*;
@@ -23,7 +24,8 @@ use confluence_core::processor::Processor;
 use crate::editor::{self, Editor, WinEvent};
 use crate::host::{host_info, GuiRequests, Host, Main, Shared};
 use crate::photo::{shoot, Photo};
-use crate::processor::ClapProcessor;
+use crate::processor::{ClapProcessor, Plays};
+use crate::through::Through;
 use crate::vst3;
 use crate::wake::Wake;
 
@@ -100,6 +102,7 @@ impl Source {
 struct Loaded {
     plugin: u64,
     info: PluginInfo,
+    instrument: bool,
     latency: u32,
     has_editor: bool,
     editor_open: Arc<AtomicBool>,
@@ -173,6 +176,7 @@ impl PluginThread {
             thread: self.clone(),
             plugin: loaded.plugin,
             info: loaded.info,
+            instrument: loaded.instrument,
             latency: loaded.latency,
             params: loaded.params,
             params_tx: loaded.params_tx,
@@ -226,6 +230,7 @@ pub struct PluginLink {
     thread: PluginThread,
     plugin: u64,
     info: PluginInfo,
+    instrument: bool,
     latency: u32,
     params: Vec<ParamState>,
     params_tx: mailbox::Sender<(u32, f64)>,
@@ -253,6 +258,12 @@ pub struct PluginLink {
 impl PluginLink {
     pub fn info(&self) -> &PluginInfo {
         &self.info
+    }
+
+    /// Whether it is an instrument: it has no main audio input, and what comes
+    /// into it goes on past it.
+    pub fn is_instrument(&self) -> bool {
+        self.instrument
     }
 
     pub fn latency(&self) -> u32 {
@@ -913,7 +924,7 @@ fn load(
     if src.is_vst3() {
         load_vst3(plugin, src, id, rate, block, channels, plugins)
     } else {
-        load_clap(plugin, src, id, rate, block, plugins)
+        load_clap(plugin, src, id, rate, block, channels, plugins)
     }
 }
 
@@ -965,14 +976,14 @@ fn load_clap(
     id: &str,
     rate: f64,
     block: u32,
+    channels: u32,
     plugins: &mut HashMap<u64, Slot>,
 ) -> Result<Loaded, String> {
     let (mut slot, info) = open_clap(src, id)?;
     let instance = &mut slot.instance;
-    let (ins, outs) = ports(instance);
-    if ins.is_empty() {
-        return Err("this plugin has no audio input".into());
-    }
+    let (ins, outs, main_in) = ports(instance);
+    // An effect may forget to say which input is its main one.
+    let instrument = ins.is_empty() || (!main_in && says_instrument(src, id));
     if outs.is_empty() {
         return Err("this plugin has no audio output".into());
     }
@@ -986,6 +997,8 @@ fn load_clap(
     };
     let (params_tx, params_rx) = mailbox::channel(PARAM_RING);
     let (reported_tx, reported_rx) = mailbox::channel(REPORT_RING);
+    let plays = if instrument { note_port(instance) } else { Plays::Effect };
+    let through = Through::new(if instrument { channels as usize } else { 0 }, latency);
     let has_editor = editor::has_editor(instance);
     let editor_open = slot.editor_open.clone();
     let processor = ClapProcessor::new(
@@ -993,6 +1006,8 @@ fn load_clap(
         stopped.into(),
         &ins,
         &outs,
+        plays,
+        through,
         block as usize,
         params_rx,
         reported_tx,
@@ -1002,6 +1017,7 @@ fn load_clap(
     Ok(Loaded {
         plugin,
         info,
+        instrument,
         latency,
         has_editor,
         editor_open,
@@ -1028,6 +1044,7 @@ fn load_vst3(
         vst3::Instance::create(plugin, path, id, rate, block, channels, params_rx, reported_tx)?;
     processor.set_plugin(plugin);
     let info = instance.api_info.clone();
+    let instrument = instance.buses.instrument;
     let latency = instance.latency;
     let has_editor = instance.has_editor;
     let editor_open = instance.editor_open.clone();
@@ -1036,6 +1053,7 @@ fn load_vst3(
     Ok(Loaded {
         plugin,
         info,
+        instrument,
         latency,
         has_editor,
         editor_open,
@@ -1046,17 +1064,43 @@ fn load_vst3(
     })
 }
 
-/// Channel counts of the plugin's input and output ports.
-fn ports(instance: &mut PluginInstance<Host>) -> (Vec<u32>, Vec<u32>) {
+/// Channel counts of the plugin's input and output ports, and whether one of
+/// the inputs is its main one.
+fn ports(instance: &mut PluginInstance<Host>) -> (Vec<u32>, Vec<u32>, bool) {
     let handle = instance.plugin_handle();
-    let Some(ext) = handle.get_extension::<PluginAudioPorts>() else { return (Vec::new(), Vec::new()) };
-    let side = |is_input: bool| {
+    let Some(ext) = handle.get_extension::<PluginAudioPorts>() else { return (Vec::new(), Vec::new(), false) };
+    let mut main_in = false;
+    let mut side = |is_input: bool| {
         let mut buf = AudioPortInfoBuffer::default();
         (0..ext.count(&handle, is_input))
-            .filter_map(|i| ext.get(&handle, i, is_input, &mut buf).map(|p| p.channel_count))
+            .filter_map(|i| {
+                let p = ext.get(&handle, i, is_input, &mut buf)?;
+                main_in |= is_input && p.flags.contains(AudioPortFlags::IS_MAIN);
+                Some(p.channel_count)
+            })
             .collect::<Vec<u32>>()
     };
-    (side(true), side(false))
+    let (ins, outs) = (side(true), side(false));
+    (ins, outs, main_in)
+}
+
+/// Whether the plugin describes itself as an instrument.
+fn says_instrument(src: &Source, id: &str) -> bool {
+    let Ok(entry) = src.clap_entry() else { return false };
+    let Some(factory) = entry.get_plugin_factory() else { return false };
+    let found = factory.plugin_descriptors().find(|d| d.id().is_some_and(|i| i.to_bytes() == id.as_bytes()));
+    found.is_some_and(|d| d.features().any(|f| f == clack_host::plugin::features::INSTRUMENT))
+}
+
+/// What an instrument's first note port takes. One without a port is sent
+/// notes all the same.
+fn note_port(instance: &mut PluginInstance<Host>) -> Plays {
+    let handle = instance.plugin_handle();
+    let mut buf = NotePortInfoBuffer::new();
+    let port = handle.get_extension::<PluginNotePorts>().and_then(|ext| ext.get(&handle, 0, true, &mut buf));
+    let takes = port.map_or(NoteDialects::CLAP, |p| p.supported_dialects);
+    let midi = takes.contains(NoteDialects::MIDI);
+    Plays::Instrument { notes: takes.contains(NoteDialects::CLAP) || !midi, midi }
 }
 
 fn list_params(instance: &mut PluginInstance<Host>) -> Vec<ParamState> {
