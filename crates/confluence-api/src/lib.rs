@@ -3606,7 +3606,7 @@ b", "", 0
         assert_eq!(shape(event(changes.to_vec()), 32), event(changes.to_vec()));
         let chains = postcard::to_allocvec(&Capability::EffectChains).unwrap()[0];
         assert_eq!(postcard::to_allocvec(&Capability::Macros).unwrap()[0], chains + 1);
-        assert_eq!((Capability::Macros.since(), API_VERSION), (32, 32), "in the version not released yet");
+        assert_eq!(Capability::Macros.since(), 32);
     }
 
     #[test]

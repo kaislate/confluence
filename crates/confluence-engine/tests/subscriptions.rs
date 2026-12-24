@@ -314,28 +314,60 @@ fn a_store_says_what_kind_of_update_it_made() {
     c.call(Command::Shutdown).unwrap();
 }
 
+/// Two seconds that get steadily louder, from −80 dB to full.
+fn write_rise(path: &std::path::Path) {
+    let level = |i: u32| 10f32.powf((f64::from(i) / 48_000.0 * 40.0 - 80.0) as f32 / 20.0);
+    let sample = |i: u32| (level(i) * 32_000.0) as i16 * if i / 50 % 2 == 0 { 1 } else { -1 };
+    let data: Vec<u8> = (0..96_000).flat_map(|i| sample(i).to_le_bytes()).collect();
+    let mut b = b"RIFF".to_vec();
+    b.extend((36 + data.len() as u32).to_le_bytes());
+    b.extend(b"WAVEfmt ");
+    b.extend(16u32.to_le_bytes());
+    b.extend([1, 0, 1, 0]); // PCM, one channel
+    b.extend(48_000u32.to_le_bytes());
+    b.extend(96_000u32.to_le_bytes());
+    b.extend([2, 0, 16, 0]);
+    b.extend(b"data");
+    b.extend((data.len() as u32).to_le_bytes());
+    b.extend(data);
+    std::fs::write(path, b).unwrap();
+}
+
 #[test]
-fn meter_frames_arrive_about_sixty_times_a_second_only_when_asked_for() {
+fn meter_frames_arrive_about_sixty_times_a_second_while_levels_move_and_only_when_asked_for() {
     let dir = tempfile::tempdir().unwrap();
     let pipe = format!("confluence-meters-{}", std::process::id());
     let _engine = spawn(&pipe, dir.path());
     let (_, mut plain) = Subscription::connect(&pipe, Duration::from_secs(10)).unwrap();
     let (state, mut metered) = Subscription::connect_with_meters(&pipe, Duration::from_secs(10)).unwrap();
     assert!(state.positions.iter().any(|p| p.pos.to_string() == "vasio:A"), "positions are in the state");
-    let start = std::time::Instant::now();
-    let mut frames = 0;
-    while start.elapsed() < Duration::from_secs(1) {
-        if let Event::Meters(_) = metered.recv().unwrap() {
-            frames += 1;
+    let mut count = |from: Duration, long: Duration| {
+        let start = std::time::Instant::now();
+        let mut frames = 0;
+        while start.elapsed() < from + long {
+            if matches!(metered.recv().unwrap(), Event::Meters(_)) && start.elapsed() >= from {
+                frames += 1;
+            }
         }
-    }
+        frames
+    };
+    // In silence there is nothing new to tell.
+    let still = count(Duration::from_millis(500), Duration::from_secs(1));
+    assert!(still <= 5, "{still} meter frames in a second of silence");
+    let clip = dir.path().join("rise.wav");
+    write_rise(&clip);
+    let mut c = Client::connect(&pipe, Duration::from_secs(5)).unwrap();
+    let pad = Box::new(confluence_api::SoundPad::new("Rise", clip.to_str().unwrap()));
+    c.call(Command::LoadSoundClip { pad }).unwrap();
+    let Response::SoundPads(pads) = c.call(Command::ListSoundPads).unwrap() else { panic!() };
+    c.call(Command::PlaySoundClip { id: pads[0].id }).unwrap();
+    let frames = count(Duration::from_millis(500), Duration::from_secs(1));
     assert!((40..=75).contains(&frames), "{frames} meter frames in a second");
     // The plain subscriber got telemetry, never meters.
     let t = std::time::Instant::now();
     while t.elapsed() < Duration::from_millis(300) {
         assert!(!matches!(plain.recv().unwrap(), Event::Meters(_)));
     }
-    let mut c = Client::connect(&pipe, Duration::from_secs(5)).unwrap();
     c.call(Command::Shutdown).unwrap();
 }
 
