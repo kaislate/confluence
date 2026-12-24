@@ -89,14 +89,14 @@ pub const CANDY_DEFAULT: Color32 = DEVICE_PALETTE[0];
 /// colour, graphite and silver mark it with a dot, and the matrix bands take
 /// the same one, so a device looks the same on every screen.
 pub const DEVICE_PALETTE: [Color32; 8] = [
-    Color32::from_rgb(0x4f, 0x8f, 0xe6),
-    Color32::from_rgb(0xe8, 0x96, 0x3a),
-    Color32::from_rgb(0x2f, 0xbf, 0xa6),
-    Color32::from_rgb(0xc8, 0x6b, 0xd1),
-    Color32::from_rgb(0xe6, 0xc8, 0x4a),
-    Color32::from_rgb(0x8f, 0x8f, 0xf0),
-    Color32::from_rgb(0xe0, 0x6a, 0x8f),
-    Color32::from_rgb(0x7c, 0xc0, 0x5a),
+    Color32::from_rgb(0x30, 0x96, 0xff),
+    Color32::from_rgb(0xff, 0x7d, 0x14),
+    Color32::from_rgb(0x00, 0xc9, 0xa0),
+    Color32::from_rgb(0xe0, 0x52, 0xff),
+    Color32::from_rgb(0xff, 0xc8, 0x1a),
+    Color32::from_rgb(0x5a, 0x35, 0xff),
+    Color32::from_rgb(0xff, 0x4a, 0x8d),
+    Color32::from_rgb(0x52, 0xd0, 0x22),
 ];
 
 /// The default colour of the device with palette index `n` (its lowest
@@ -204,9 +204,9 @@ impl GearSkin {
         match finish {
             Finish::Graphite => GearSkin {
                 finish,
-                p1: hex(0x4a4c53),
-                p2: hex(0x34363c),
-                p3: hex(0x26272c),
+                p1: hex(0x2f323c),
+                p2: hex(0x1e2028),
+                p3: hex(0x14161c),
                 ink: hex(0xe8e8ec),
                 oled: OLED_AMBER,
                 light_k: 1.0,
@@ -215,11 +215,11 @@ impl GearSkin {
                 sh: 0.55,
                 band: true,
                 mould: false,
-                ground: hex(0x1f2024),
+                ground: hex(0x101217),
                 ground_ink: hex(0xd8d8de),
-                bed: hex(0x17181b),
-                well: hex(0x1e1f23),
-                accent: hex(0xf3bf3d),
+                bed: hex(0x0a0b0f),
+                well: hex(0x0d0e13),
+                accent: hex(0xffb71a),
                 grain: 0.035,
                 grain_light: true,
                 etch: 0.16,
@@ -290,7 +290,8 @@ impl GearSkin {
             p1: shift(color, 0.25),
             p2: color,
             p3: shift(color, -0.25),
-            ink: shift(color, -0.86),
+            // A deep colour is lettered in light, the rest in their own dark.
+            ink: if contrast(shift(color, -0.86), color) >= 5.0 { shift(color, -0.86) } else { Color32::WHITE },
             oled: OLED_AMBER,
             light_k: 0.62,
             shade_k: 0.68,
@@ -394,7 +395,7 @@ mod tests {
         let blue = candy.for_device(Some(DEVICE_PALETTE[0]));
         assert_eq!(blue.p2, DEVICE_PALETTE[0]);
         assert_eq!(blue.ground, candy.ground, "the ground does not take the device colour");
-        assert_eq!(GearSkin::preset(Finish::Graphite).for_device(Some(DEVICE_PALETTE[1])).p2, hex(0x34363c));
+        assert_eq!(GearSkin::preset(Finish::Graphite).for_device(Some(DEVICE_PALETTE[1])).p2, hex(0x1e2028));
     }
 
     #[test]
