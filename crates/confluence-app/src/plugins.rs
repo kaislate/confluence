@@ -135,7 +135,7 @@ mod tests {
 
     #[test]
     fn every_builtin_effect_is_offered_by_the_picker() {
-        assert_eq!(confluence_builtin::effects().len(), 14, "every built-in is listed once");
+        assert_eq!(confluence_builtin::effects().len(), 24, "every built-in is listed once");
         for name in [
             "prism-shifter",
             "membrane-reverb",
@@ -151,6 +151,16 @@ mod tests {
             "grain-constellation",
             "spectral-memory",
             "mimic",
+            "equalizer",
+            "compressor",
+            "noise-gate",
+            "limiter",
+            "drive",
+            "chorus",
+            "phaser",
+            "tremolo",
+            "amp",
+            "tuner",
         ] {
             let e = confluence_builtin::effect(name).unwrap_or_else(|| panic!("{name} is registered"));
             assert!(matches_filter(e.display, e.vendor, ""), "{name} shows with no filter");
