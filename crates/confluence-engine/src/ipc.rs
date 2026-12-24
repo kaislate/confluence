@@ -448,6 +448,7 @@ mod tests {
             control_bindings: Vec::new(),
             control_learning: None,
             library: Default::default(),
+            playing: Default::default(),
         }
     }
 
@@ -486,7 +487,7 @@ mod tests {
             let levels = vec![confluence_api::EffectLevel { bus: 1, key: 0, peak: 9 }];
             let moved = vec![confluence_api::ModulatedParam { bus: 1, key: 0, param: 0, value: 1.0 }];
             for _ in 0..2 {
-                p.meters(Default::default(), levels.clone(), moved.clone());
+                p.meters(Default::default(), levels.clone(), moved.clone(), &[]);
             }
         }
         for _ in 0..2 {
@@ -509,7 +510,7 @@ mod tests {
             assert!(matches!(first.body, Response::Snapshot(_)), "{first:?}");
 
             // The levels go out first, so they would arrive first.
-            svc.publisher.lock().unwrap().meters(Default::default(), levels.clone(), Vec::new());
+            svc.publisher.lock().unwrap().meters(Default::default(), levels.clone(), Vec::new(), &[]);
             let mut next = empty_state();
             next.notices = vec!["hello".into()];
             svc.publisher.lock().unwrap().publish(next);

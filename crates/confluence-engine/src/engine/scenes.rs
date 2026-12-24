@@ -106,6 +106,12 @@ impl Scenes {
         self.full.contains(scene)
     }
 
+    /// Whether any scene has a route from one of these inputs or to one of
+    /// these outputs.
+    pub(super) fn routes_any(&self, inputs: &std::ops::Range<u32>, outputs: &std::ops::Range<u32>) -> bool {
+        self.list.iter().flat_map(|s| &s.points).any(|p| inputs.contains(&p.input) || outputs.contains(&p.output))
+    }
+
     pub(super) fn safe(&self) -> &RecallSafe {
         &self.safe
     }
@@ -135,6 +141,37 @@ impl Scenes {
     /// The highest effect key any scene has values for on the bus at `at`.
     pub(super) fn last_key(&self, at: u32) -> Option<u32> {
         self.effects.values().flatten().filter(|q| q.bus_at == at).map(|q| q.key).max()
+    }
+
+    /// An effect is on another bus now: (its place, the bus's send column)
+    /// before and after. What the scenes hold for it, and a morph that moves
+    /// it, go along.
+    pub(super) fn effect_renamed(&mut self, (from, at): ((u32, u32), u32), (to, new_at): ((u32, u32), u32)) {
+        if let Some(m) = &mut self.morph {
+            for g in m.params.iter_mut().filter(|g| (g.bus, g.key) == from) {
+                (g.bus, g.key) = to;
+            }
+        }
+        for i in 0..self.list.len() {
+            let mut values = self.values(&self.list[i]);
+            if !values.iter().any(|v| (v.bus_at, v.key) == (at, from.1)) {
+                continue;
+            }
+            // Left over from an effect that is gone.
+            values.retain(|v| (v.bus_at, v.key) != (new_at, to.1));
+            for v in values.iter_mut().filter(|v| (v.bus_at, v.key) == (at, from.1)) {
+                (v.bus_at, v.key) = (new_at, to.1);
+            }
+            let (first, others): (Vec<_>, Vec<_>) = values.into_iter().partition(|v| v.key == 0);
+            let scene = &mut self.list[i];
+            scene.params =
+                first.iter().map(|v| SceneParam { bus_at: v.bus_at, param: v.param, value: v.value }).collect();
+            if others.is_empty() {
+                self.effects.remove(&scene.name);
+            } else {
+                self.effects.insert(scene.name.clone(), others);
+            }
+        }
     }
 
     /// Every parameter value of a scene, each with its effect's key.

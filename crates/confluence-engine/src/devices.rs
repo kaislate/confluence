@@ -508,6 +508,9 @@ pub struct DeviceManager {
     master_now: Option<PosId>,
     /// Filled positions switched off: their devices stay closed (spec: round 8 §5).
     off: BTreeSet<PosId>,
+    /// What each position held when it was last emptied (this run only), and
+    /// whether that was switched off: see [`put_back`](Self::put_back).
+    cleared: BTreeMap<PosId, (Binding, bool)>,
     /// Peers both ends approved as last written to `peers.json`.
     paired_saved: Vec<PairedPeer>,
     /// Positions whose driver asked for a reset: the last attempt and how many
@@ -547,6 +550,7 @@ impl DeviceManager {
             color_rekeys: Vec::new(),
             master_now: None,
             off: BTreeSet::new(),
+            cleared: BTreeMap::new(),
             paired_saved: Vec::new(),
             recovering: BTreeMap::new(),
             gave_up: BTreeSet::new(),
@@ -1151,7 +1155,11 @@ impl DeviceManager {
         let Some(i) = self.bound.iter().position(|b| b.slots.contains(&slot)) else { return Ok(false) };
         let b = self.bound.remove(i);
         if let Some(p) = b.pos {
-            self.off.remove(&p);
+            let off = self.off.remove(&p);
+            let mut was = b.binding.clone();
+            // A sender that changed its rate: come back at the new one.
+            was.rate = b.handles.iter().find_map(handle_new_rate).or(was.rate);
+            self.cleared.insert(p, (was, off));
         }
         self.unplaced.retain(|u| !same_device(u, b.binding.kind, &b.binding.name));
         if let Some(p) = b.pos.filter(|p| p.group.is_virtual()) {
@@ -1475,14 +1483,57 @@ impl DeviceManager {
 
     /// Empties position `pos`: its device is closed and its routes removed.
     pub fn clear_position(&mut self, engine: &mut Engine, pos: PosId) -> Result<(), String> {
-        self.off.remove(&pos);
         if pos.group.is_virtual() {
+            self.off.remove(&pos);
             return self.set_virtual(engine, pos, false, None).map(|_| ());
         }
         let Some(slot) = self.bound.iter().find(|b| b.pos == Some(pos)).and_then(|b| b.slots.first().copied()) else {
             return Err(format!("{} is empty", pos.label()));
         };
         self.remove(engine, slot).map(|_| ())
+    }
+
+    /// The position a command empties, and the command that says what is there:
+    /// for [`put_back`](Self::put_back) (a virtual position is turned on again).
+    pub fn emptied_by(&self, cmd: &Command) -> Option<(PosId, Command)> {
+        let pos = match cmd {
+            Command::ClearPosition { pos } => *pos,
+            Command::RemoveSlot { id } => self.bound.iter().find(|b| b.slots.contains(id))?.pos?,
+            _ => return None,
+        };
+        Some((pos, self.held_by(pos)?))
+    }
+
+    /// What is at a position, as the command that puts it there.
+    pub fn held_by(&self, pos: PosId) -> Option<Command> {
+        if pos.group.is_virtual() {
+            let v = self.table.virtual_state(pos).filter(|v| v.on)?;
+            return Some(Command::SetVirtual { pos, on: true, shape: Some(v.shape) });
+        }
+        let b = &self.bound.iter().find(|b| b.pos == Some(pos))?.binding;
+        Some(Command::FillPosition { pos, kind: b.kind, name: b.name.clone() })
+    }
+
+    /// Undoes a clear: the device has its position and its channels again, but
+    /// is still switched off. Returns whether it was on (then switch it on).
+    pub fn put_back(&mut self, engine: &mut Engine, pos: PosId, kind: DeviceKind, name: &str) -> Result<bool, String> {
+        if self.taken().contains(&pos) {
+            return Err(format!("{} is in use", pos.label()));
+        }
+        let (was, off) = self
+            .cleared
+            .get(&pos)
+            .filter(|(b, _)| same_device(b, kind, name))
+            .cloned()
+            .ok_or_else(|| format!("{}:{name} was not in {}", kind.prefix(), pos.label()))?;
+        self.check_addable(kind, name)?;
+        let mut parked = Self::park_offline(engine, was)?;
+        parked.pos = Some(pos);
+        Self::key_colours(engine, &parked);
+        self.bound.push(parked);
+        self.off.insert(pos);
+        self.save()?;
+        Ok(!off)
     }
 
     /// The ASIO position to use as master from the next start.

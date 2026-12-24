@@ -82,6 +82,11 @@ pub(crate) struct Effect {
     latency: usize,
     /// Per channel, the dry signal's delay (empty without latency).
     dry: Vec<Delay>,
+    /// Its processor is on its way here from another bus: what comes in goes
+    /// on until it arrives.
+    waiting: bool,
+    /// It is leaving for this effect: the bus, and its key there.
+    pub bound_for: Option<(u32, u32)>,
 }
 
 impl Effect {
@@ -93,7 +98,30 @@ impl Effect {
         channels: usize,
     ) -> Effect {
         let dry = if latency > 0 { (0..channels).map(|_| Delay::new(latency)).collect() } else { Vec::new() };
-        Effect { key, processor, watch, faulted: false, bypass: false, wet: 1.0, latency, dry }
+        Effect {
+            key,
+            processor,
+            watch,
+            faulted: false,
+            bypass: false,
+            wet: 1.0,
+            latency,
+            dry,
+            waiting: false,
+            bound_for: None,
+        }
+    }
+
+    /// The place of an effect that is still running on another bus (see
+    /// [`ChainOp::Leave`]); `watch` is its own.
+    pub(crate) fn awaited(key: u32, watch: Arc<Watch>, latency: usize, channels: usize, bypass: bool) -> Effect {
+        Effect { waiting: true, wet: 0.0, bypass, ..Effect::new(key, None, watch, latency, channels) }
+    }
+
+    /// The place of an effect that could not be loaded.
+    pub(crate) fn empty(key: u32, watch: Arc<Watch>, channels: usize, bypass: bool) -> Effect {
+        let wet = if bypass { 0.0 } else { 1.0 };
+        Effect { wet, bypass, ..Effect::new(key, None, watch, 0, channels) }
     }
 
     fn fault(&mut self, bus_faults: &AtomicU64) {
@@ -117,7 +145,7 @@ impl Effect {
     }
 
     fn wet_target(&self) -> f32 {
-        if self.bypass {
+        if self.bypass || self.waiting {
             0.0
         } else {
             1.0
@@ -135,6 +163,12 @@ pub(crate) enum ChainOp {
     Replace(Box<Effect>),
     Remove {
         key: u32,
+    },
+    /// Hands the running effect over to the place kept for it elsewhere: the
+    /// bus, and its key there.
+    Leave {
+        key: u32,
+        to: (u32, u32),
     },
     Move {
         key: u32,
@@ -225,7 +259,7 @@ impl Chain {
                 }
                 ChainOp::Insert { .. } => self.effects.is_empty(),
                 ChainOp::Replace(_) | ChainOp::Remove { .. } => self.effects.len() <= 1,
-                ChainOp::Move { .. } => false,
+                ChainOp::Move { .. } | ChainOp::Leave { .. } => false,
             };
             if at_once && alone {
                 self.apply(op, give_back);
@@ -286,6 +320,13 @@ impl Chain {
                     give_back(old);
                 }
             }
+            ChainOp::Leave { key, to } => {
+                if let Some(i) = self.effects.iter().position(|e| e.key == key) {
+                    let mut e = self.effects.remove(i);
+                    e.bound_for = Some(to);
+                    give_back(e);
+                }
+            }
             ChainOp::Move { key, position } => {
                 if let Some(i) = self.effects.iter().position(|e| e.key == key) {
                     let e = self.effects.remove(i);
@@ -299,6 +340,27 @@ impl Chain {
                 }
             }
         }
+    }
+
+    /// An effect comes from another bus: its processor goes on in the place
+    /// kept for it. Gives the effect back as it is to go to the control side:
+    /// emptied, or with its processor if the place is gone.
+    pub(crate) fn arrive(&mut self, key: u32, mut from: Box<Effect>) -> Box<Effect> {
+        let waiting = self.pending.iter_mut().filter_map(|op| match op {
+            ChainOp::Insert { effect, .. } => Some(effect),
+            _ => None,
+        });
+        if let Some(e) = self.effects.iter_mut().chain(waiting).find(|e| e.waiting && e.key == key) {
+            e.processor = from.processor.take();
+            e.faulted = from.faulted;
+            e.waiting = false;
+        }
+        from
+    }
+
+    /// Makes every waiting change now: the bus is going.
+    pub(crate) fn flush(&mut self, give_back: &mut impl FnMut(Box<Effect>)) {
+        self.settle(give_back);
     }
 
     /// The bus is not processing: nobody hears a change, so make them all.

@@ -1,5 +1,6 @@
 //! Putting a bus in between and taking one out: `SpliceEffect`, `HealBus` and
 //! `CloneBus`. Each is one change to the desk: it is made whole or not at all.
+//! Taking an effect to another bus is in `transfer`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -88,6 +89,12 @@ impl Engine {
 
     /// Where `routes` would go if an effect came in between.
     pub fn splice_plan(&self, ends: Ends) -> Result<SplicePlan, String> {
+        self.plan_between(ends, 0)
+    }
+
+    /// As [`splice_plan`](Self::splice_plan), for a bus of at least `least`
+    /// channels.
+    pub(super) fn plan_between(&self, ends: Ends, least: u32) -> Result<SplicePlan, String> {
         let points: BTreeMap<(u32, u32), PointState> =
             self.settled_points().into_iter().map(|p| ((p.input, p.output), p)).collect();
         let asked: BTreeSet<(u32, u32)> = ends.routes.iter().copied().collect();
@@ -97,7 +104,7 @@ impl Engine {
             .collect::<Result<_, _>>()?;
         let mut plan = plan(&found);
         let widest = ends.from.len().max(ends.to.len()) as u32;
-        plan.channels = match plan.channels.max(widest) {
+        plan.channels = match plan.channels.max(widest).max(least) {
             0 => 2,
             n => n,
         };
@@ -120,12 +127,26 @@ impl Engine {
     pub fn splice(&mut self, ends: Ends, name: &str, parts: PluginParts) -> Result<u32, String> {
         // Asked again: the routes may have changed while the effect loaded.
         let plan = self.splice_plan(ends)?;
+        let mut parts = Some(parts);
+        let made = self.put_between(plan, ends, name, |engine, id| match parts.take() {
+            Some(p) => engine.insert_effect(&BusRef::Id(id), 0, None, p).map(|_| ()).map_err(|e| e.to_string()),
+            None => Ok(()),
+        });
+        self.unused(parts);
+        made
+    }
+
+    /// Makes a bus as `plan` says, has `fill` put its effect in, and moves the
+    /// routes through it; the bus's id. If anything fails nothing has changed.
+    pub(super) fn put_between(
+        &mut self,
+        plan: SplicePlan,
+        ends: Ends,
+        name: &str,
+        fill: impl FnOnce(&mut Engine, u32) -> Result<(), String>,
+    ) -> Result<u32, String> {
         let spec = BusSpec { name: name.to_string(), channels: plan.channels, first_input: None, first_output: None };
         let id = self.add_bus(&spec).map_err(|e| e.to_string())?;
-        if let Err(e) = self.insert_effect(&BusRef::Id(id), 0, None, parts) {
-            let _ = self.remove_slot(id);
-            return Err(e.to_string());
-        }
         let Some((ret, send)) =
             self.slots.iter().find(|s| s.state.id == id).map(|s| &s.state).map(|s| (s.first_input, s.first_output))
         else {
@@ -140,6 +161,10 @@ impl Engine {
                 return Err(e.to_string());
             }
             self.scenes.route_changed(i, o);
+        }
+        if let Err(e) = fill(self, id) {
+            let _ = self.remove_slot(id);
+            return Err(e);
         }
         for &(i, o) in ends.routes {
             let _ = self.matrix.remove_point(i, o);
@@ -202,6 +227,7 @@ impl Engine {
             self.settled_points().into_iter().filter(|p| (at..at + channels).contains(&p.output)).collect();
         let spec = BusSpec { name: name.to_string(), channels, first_input: None, first_output: None };
         let id = self.add_bus(&spec).map_err(|e| e.to_string())?;
+        self.copy_note_input(bus, id);
         let Some((send, _)) = self.bus_place(id) else { return Err("the bus is gone".into()) };
         for p in feeds {
             let (o, to) = (send + p.output - at, PointParams { gain_db: p.gain_db, mute: p.mute, invert: p.invert });
@@ -216,6 +242,12 @@ impl Engine {
     pub(super) fn patch_command(&mut self, cmd: &Command) -> Response {
         const ELSEWHERE: &str = "plugins are loaded by the engine process";
         let made = match cmd {
+            Command::MoveEffectTo { .. } => {
+                // The engine process fills in the version once it has published.
+                let done = self.transfer_command(cmd);
+                return done.map_or_else(Response::Error, |key| Response::EffectAdded { key, version: 0 });
+            }
+            Command::ExtractEffect { .. } => self.transfer_command(cmd),
             Command::HealBus { bus } => return self.heal_bus(bus).map_or_else(Response::Error, |()| Response::Ok),
             Command::SpliceEffect { routes, from, to, source: EffectSource::Builtin { name: effect }, name } => {
                 let ends = Ends { routes, from, to };

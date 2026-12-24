@@ -277,13 +277,18 @@ mod app {
         label: String,
         reach: undo::Reach,
         before: undo::Desk,
+        /// The position it empties, and what was there.
+        device: Option<(confluence_api::PosId, Command)>,
     }
 
     /// Adds this thread's command, if it runs one, to the history.
     fn remember(s: &mut State) {
         let me = std::thread::current().id();
         let Some(i) = s.remembering.iter().position(|r| r.thread == me) else { return };
-        let r = s.remembering.swap_remove(i);
+        let mut r = s.remembering.swap_remove(i);
+        if let Some((pos, held)) = r.device.filter(|(pos, _)| s.devices.held_by(*pos).is_none()) {
+            r.before.insert(undo::Item::Device(pos), vec![held]);
+        }
         let after = undo::capture(&mut s.engine, r.reach);
         s.history.record(r.label, r.before, after, r.reach, Instant::now());
     }
@@ -334,6 +339,9 @@ mod app {
         }
         fn take_edited(&mut self) -> Vec<(u32, f64)> {
             self.0.take_edited()
+        }
+        fn is_instrument(&self) -> bool {
+            self.0.is_instrument()
         }
     }
 
@@ -472,6 +480,7 @@ mod app {
         st.scene_routes = engine.scene_routes();
         st.recall_safe = engine.recall_safe().clone();
         st.soundboard = engine.soundboard_state();
+        st.playing = engine.playing();
         st
     }
 
@@ -666,6 +675,24 @@ mod app {
                         note(self.apply(c));
                         continue;
                     }
+                    // Devices open and close without the lock, too.
+                    Put::Run(Command::FillPosition { pos, kind, name }) => {
+                        let back = {
+                            let State { engine, devices, .. } = &mut *lock(&state);
+                            devices.put_back(engine, *pos, *kind, name)
+                        };
+                        rewrite = true;
+                        note(match back {
+                            Ok(true) => self.apply(&Command::SetEnabled { pos: *pos, on: true }),
+                            Ok(false) => Response::Ok,
+                            Err(e) => Response::Error(e),
+                        });
+                        continue;
+                    }
+                    Put::Run(c @ (Command::SetVirtual { .. } | Command::ClearPosition { .. })) => {
+                        note(self.apply(c));
+                        continue;
+                    }
                     Put::Run(c) => c.clone(),
                     Put::RemoveBus(at) => {
                         let s = lock(&state);
@@ -739,7 +766,12 @@ mod app {
                 let reach = undo::reach(&s.engine, cmd);
                 let before = undo::capture(&mut s.engine, reach);
                 let thread = std::thread::current().id();
-                s.remembering.push(Remembering { thread, label: undo::label(cmd), reach, before });
+                let device = s.devices.emptied_by(cmd);
+                let label = match device {
+                    Some(_) => "device removal".into(),
+                    None => undo::label(cmd),
+                };
+                s.remembering.push(Remembering { thread, label, reach, before, device });
             }
             let resp = self.apply(cmd);
             if let Some(state) = self.state.upgrade() {
@@ -758,7 +790,10 @@ mod app {
                 Command::Redo => return self.step(false),
                 _ => {}
             }
-            let forgets = self.state.upgrade().is_some_and(|state| undo::forgets(&lock(&state).engine, cmd));
+            let forgets = self.state.upgrade().is_some_and(|state| {
+                let s = lock(&state);
+                undo::forgets(&s.engine, cmd) && s.devices.emptied_by(cmd).is_none()
+            });
             if !forgets {
                 return if undo::undoable(cmd) { self.remembered(cmd) } else { self.apply(cmd) };
             }
@@ -1045,6 +1080,8 @@ mod app {
                     cmd,
                     Command::LearnMidi { .. }
                         | Command::LearnControl { .. }
+                        | Command::LearnTrigger { .. }
+                        | Command::Panic
                         | Command::CancelMidiLearn
                         | Command::ShowEditor { .. }
                         | Command::HideEditor { .. }
@@ -1097,6 +1134,7 @@ mod app {
         out.extend(engine.scene_commands());
         // After the scenes: recalling the current one turns macros too.
         out.extend(engine.macro_commands());
+        out.extend(engine.note_commands());
         out.extend(engine.rig_commands());
         out.extend(engine.midi_commands());
         out.extend(engine.control_commands());
@@ -1396,7 +1434,8 @@ mod app {
                     let frame = s.engine.meter_frame();
                     let effects = s.engine.effect_levels();
                     let modulated = s.engine.modulated_params();
-                    s.publisher.meters(frame, effects, modulated);
+                    let notes = s.engine.held_notes();
+                    s.publisher.meters(frame, effects, modulated, &notes);
                 }
             }
             if now < next_tick {
