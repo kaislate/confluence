@@ -475,6 +475,10 @@ impl EventList {
         list.as_com_ref::<IEventList>().map_or(std::ptr::null_mut(), |l| l.as_ptr())
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.count.load(Ordering::Relaxed) == 0
+    }
+
     pub(crate) fn clear(&self) {
         self.count.store(0, Ordering::Relaxed);
     }
@@ -797,6 +801,10 @@ impl EditSlots {
 
     /// Takes every edit recorded since the last call into `out` (which is
     /// cleared). Allocates nothing when `out` has room.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.dirty.load(Ordering::Relaxed) == 0
+    }
+
     pub(crate) fn take(&self, out: &mut Vec<(u32, f64)>) {
         out.clear();
         if self.dirty.load(Ordering::Relaxed) == 0 {

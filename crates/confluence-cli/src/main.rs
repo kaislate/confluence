@@ -1316,7 +1316,7 @@ fn render_change(c: &Change) -> String {
 /// One line per change; telemetry is shown separately (once a second).
 fn render_event(e: &Event) -> Option<String> {
     match e {
-        Event::Meters(_) | Event::EffectMeters(_) | Event::Modulated(_) => None,
+        Event::Meters(_) | Event::EffectMeters(_) | Event::Modulated(_) | Event::EffectLoads(_) => None,
         Event::Changed { version, changes } => {
             Some(changes.iter().map(|c| format!("v{version}  {}", render_change(c))).collect::<Vec<_>>().join("\n"))
         }

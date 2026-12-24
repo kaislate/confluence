@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use confluence_api::{
-    Capability, Change, EffectLevel, EngineStatus, Event, MeterFrame, ModulatedParam, SlotHealth, State,
+    Capability, Change, EffectLevel, EffectLoad, EngineStatus, Event, MeterFrame, ModulatedParam, SlotHealth, State,
 };
 
 use crate::Subscription;
@@ -102,8 +102,9 @@ pub type History = BTreeMap<u32, VecDeque<Option<HealthSample>>>;
 /// Everything a front end draws from, consistent for one frame.
 #[derive(Clone, Debug)]
 pub struct StoreView {
-    /// `None` until the first snapshot.
-    pub state: Option<State>,
+    /// `None` until the first snapshot. Shared: a view is made for every meter
+    /// frame, and the state is large (every plugin on the computer is in it).
+    pub state: Option<Arc<State>>,
     pub conn: ConnState,
     /// The latest status (from the snapshot or telemetry).
     pub status: Option<EngineStatus>,
@@ -117,6 +118,8 @@ pub struct StoreView {
     pub meters: Option<MeterFrame>,
     /// The latest levels inside the chains of more than one effect.
     pub effect_levels: Vec<EffectLevel>,
+    /// What each effect costs the audio thread.
+    pub effect_loads: Vec<EffectLoad>,
     /// Where modulators have the parameters they move (their values in `state`
     /// are the user's). Empty when none runs.
     pub modulated: Vec<ModulatedParam>,
@@ -156,6 +159,7 @@ impl Store {
                 snapshots: 0,
                 meters: None,
                 effect_levels: Vec::new(),
+                effect_loads: Vec::new(),
                 modulated: Vec::new(),
                 capabilities: Vec::new(),
             },
@@ -176,7 +180,7 @@ impl Store {
         let ids: BTreeSet<u32> = s.slots.iter().map(|slot| slot.id).collect();
         self.with_history(|h| h.retain(|id, _| ids.contains(id)));
         self.view.status = Some(s.status.clone());
-        self.view.state = Some(s);
+        self.view.state = Some(Arc::new(s));
         // The engine says where parameters are only while it moves them.
         self.view.modulated.clear();
         self.view.conn = ConnState::Live;
@@ -188,7 +192,7 @@ impl Store {
     pub fn event(&mut self, e: Event, now: Instant) -> Result<(), Gap> {
         match e {
             Event::Changed { version, changes } => {
-                let state = self.view.state.as_mut().ok_or(Gap)?;
+                let state = Arc::make_mut(self.view.state.as_mut().ok_or(Gap)?);
                 if version != state.version + 1 {
                     return Err(Gap);
                 }
@@ -212,6 +216,7 @@ impl Store {
             Event::Meters(frame) => self.view.meters = Some(frame),
             Event::EffectMeters(levels) => self.view.effect_levels = levels,
             Event::Modulated(params) => self.view.modulated = params,
+            Event::EffectLoads(loads) => self.view.effect_loads = loads,
             Event::Telemetry { status, health } => {
                 let gap_pending = self.gap_pending;
                 self.with_history(|history| {
@@ -344,6 +349,7 @@ impl StateStore {
                             Event::Telemetry { .. } => Update::Telemetry,
                             Event::Changed { .. } => Update::State,
                             Event::Meters(_) | Event::EffectMeters(_) | Event::Modulated(_) => Update::Meters,
+                            Event::EffectLoads(_) => Update::Telemetry,
                         };
                         if store.event(e, Instant::now()).is_err() {
                             how = SessionEnd::Gap; // resubscribe for a fresh snapshot

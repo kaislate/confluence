@@ -1121,7 +1121,7 @@ mod display_tests {
             color: None,
         };
         StoreView {
-            state: Some(State {
+            state: Some(std::sync::Arc::new(State {
                 version: 1,
                 status: EngineStatus {
                     master: "internal".into(),
@@ -1167,7 +1167,7 @@ mod display_tests {
                 control_bindings: Vec::new(),
                 control_learning: None,
                 library: Default::default(),
-            }),
+            })),
             conn: ConnState::Live,
             status: None,
             health: Vec::new(),
@@ -1175,6 +1175,7 @@ mod display_tests {
             snapshots: 1,
             meters: None,
             effect_levels: Vec::new(),
+            effect_loads: Vec::new(),
             modulated: Vec::new(),
             capabilities: Vec::new(),
         }
@@ -1182,7 +1183,7 @@ mod display_tests {
 
     fn bus_view(plugin: Option<confluence_api::LoadedPlugin>) -> StoreView {
         let mut view = view_with(PointState { input: 0, output: 0, gain_db: 0.0, mute: false, invert: false });
-        let state = view.state.as_mut().unwrap();
+        let state = std::sync::Arc::make_mut(view.state.as_mut().unwrap());
         state.slots.push(SlotState {
             input_names: Vec::new(),
             output_names: Vec::new(),
@@ -1348,7 +1349,7 @@ mod display_tests {
             .any(|a| matches!(a, Action::Edit(Edit::SetSlotColor { id: 1, color }) if *color == want)));
 
         let mut coloured = view.clone();
-        coloured.state.as_mut().unwrap().slots[0].color = Some([1, 2, 3]);
+        std::sync::Arc::make_mut(coloured.state.as_mut().unwrap()).slots[0].color = Some([1, 2, 3]);
         let reset = slot_panel_click(&coloured, "Default colour");
         assert!(reset.iter().any(|a| matches!(a, Action::Edit(Edit::SetSlotColor { id: 1, color: None }))));
     }
@@ -1470,14 +1471,14 @@ mod display_tests {
         let mut view = view_with(pt.clone());
         let none = route_panel_actions(&view, |h| h.get_by_label("MIDI Learn").click());
         assert_eq!(edits(&none), [&Edit::LearnMidi { input: 0, output: 0 }]);
-        view.state.as_mut().unwrap().midi_bindings =
+        std::sync::Arc::make_mut(view.state.as_mut().unwrap()).midi_bindings =
             vec![confluence_api::MidiBinding { device: "nanoKONTROL2".into(), channel: 1, cc: 7, input: 0, output: 0 }];
         let bound = route_panel_actions(&view, |h| {
             assert!(h.query_by_label("CC 7 · ch 1 · nanoKONTROL2").is_some());
             h.get_by_label("Forget").click();
         });
         assert_eq!(edits(&bound), [&Edit::RemoveMidiBinding { device: "nanoKONTROL2".into(), channel: 1, cc: 7 }]);
-        view.state.as_mut().unwrap().midi_learning = Some((0, 0));
+        std::sync::Arc::make_mut(view.state.as_mut().unwrap()).midi_learning = Some((0, 0));
         let learning = route_panel_actions(&view, |h| {
             assert!(h.query_by_label_contains("Move a control").is_some());
             h.get_by_label("Cancel").click();
@@ -1491,7 +1492,7 @@ mod display_tests {
         let mut view = view_with(pt);
         let control = MidiControl { device: "Pad".into(), channel: 1, cc: 7 };
         {
-            let state = view.state.as_mut().unwrap();
+            let state = std::sync::Arc::make_mut(view.state.as_mut().unwrap());
             state.midi_bindings = vec![MidiBinding { device: "Pad".into(), channel: 1, cc: 7, input: 0, output: 0 }];
             state.midi_curves = vec![confluence_api::MidiCurve { control: control.clone(), curve: ScaleCurve::SCurve }];
         }
@@ -1510,7 +1511,7 @@ mod display_tests {
         assert_eq!(group.name, "Gang 1");
         assert_eq!(group.members, [WidgetMember::direct(control.clone())]);
 
-        view.state.as_mut().unwrap().widget_groups =
+        std::sync::Arc::make_mut(view.state.as_mut().unwrap()).widget_groups =
             vec![WidgetGroup::new("G", WidgetKind::Radio, WidgetMember::direct(control))];
         let deleted = route_panel_actions(&view, |h| h.get_by_label("Delete group").click());
         assert_eq!(edits(&deleted), [&Edit::RemoveWidgetGroup { name: "G".into() }]);
@@ -1548,7 +1549,7 @@ mod display_tests {
         let pt = PointState { input: 0, output: 0, gain_db: 0.0, mute: false, invert: false };
         let mut view = view_with(pt);
         {
-            let state = view.state.as_mut().unwrap();
+            let state = std::sync::Arc::make_mut(view.state.as_mut().unwrap());
             state.rigs = vec![confluence_api::RigInfo { name: "Main".into(), bindings: 1, curves: 0, groups: 0 }];
             state.current_rig = Some("Main".into());
         }
@@ -1582,7 +1583,7 @@ mod display_tests {
         let mut view = view_with(pt);
         let control = MidiControl { device: "Pad".into(), channel: 1, cc: 7 };
         {
-            let state = view.state.as_mut().unwrap();
+            let state = std::sync::Arc::make_mut(view.state.as_mut().unwrap());
             state.midi_bindings = vec![MidiBinding { device: "Pad".into(), channel: 1, cc: 7, input: 0, output: 0 }];
             state.midi_curves = vec![confluence_api::MidiCurve { control: control.clone(), curve: ScaleCurve::Linear }];
         }
@@ -1600,7 +1601,7 @@ mod display_tests {
         let mut view = view_with(pt);
         let control = MidiControl { device: "Pad".into(), channel: 1, cc: 7 };
         {
-            let state = view.state.as_mut().unwrap();
+            let state = std::sync::Arc::make_mut(view.state.as_mut().unwrap());
             state.midi_bindings = vec![MidiBinding { device: "Pad".into(), channel: 1, cc: 7, input: 0, output: 0 }];
             state.widget_groups = vec![WidgetGroup::new("G", WidgetKind::Gang, WidgetMember::direct(control))];
         }
@@ -1615,7 +1616,7 @@ mod display_tests {
         let pt = PointState { input: 0, output: 0, gain_db: 0.0, mute: false, invert: false };
         let mut view = view_with(pt);
         let control = |cc| MidiControl { device: "Pad".into(), channel: 1, cc };
-        view.state.as_mut().unwrap().midi_curves = vec![
+        std::sync::Arc::make_mut(view.state.as_mut().unwrap()).midi_curves = vec![
             confluence_api::MidiCurve { control: control(1), curve: ScaleCurve::Linear },
             confluence_api::MidiCurve { control: control(2), curve: ScaleCurve::SCurve },
         ];
@@ -1692,7 +1693,7 @@ mod display_tests {
     fn unfolding_a_positions_second_slot_names_that_slot() {
         let pt = PointState { input: 0, output: 2, gain_db: 0.0, mute: false, invert: false };
         let mut view = view_with(pt);
-        let state = view.state.as_mut().unwrap();
+        let state = std::sync::Arc::make_mut(view.state.as_mut().unwrap());
         let mut second = state.slots[0].clone();
         (second.id, second.name, second.first_input, second.first_output) = (2, "S2".into(), 2, 2);
         state.slots.push(second);

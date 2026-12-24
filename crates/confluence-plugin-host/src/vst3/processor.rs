@@ -5,6 +5,7 @@
 //! queues and the event lists. `process` only copies samples, drains
 //! preallocated queues and calls the plugin.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use confluence_core::mailbox::{Receiver, Sender};
@@ -49,6 +50,8 @@ pub(crate) struct Processor {
     params: Receiver<(u32, f64)>,
     reported: Sender<(u32, f64)>,
     edits: Arc<EditSlots>,
+    /// Its editor is open: the user may do anything there at any time.
+    editor_open: Arc<AtomicBool>,
     /// Reused by every block: no allocation on the audio thread.
     taken: Vec<(u32, f64)>,
     drained: Vec<(u32, i32, f64)>,
@@ -71,6 +74,7 @@ impl Processor {
         params: Receiver<(u32, f64)>,
         reported: Sender<(u32, f64)>,
         edits: Arc<EditSlots>,
+        editor_open: Arc<AtomicBool>,
     ) -> Processor {
         let buffers = |channels: &[usize], active: &[bool]| -> Vec<Vec<Vec<f32>>> {
             channels
@@ -123,6 +127,7 @@ impl Processor {
             reported,
             taken: Vec::with_capacity(edits.len()),
             edits,
+            editor_open,
             drained: Vec::with_capacity(PARAM_QUEUES * PARAM_POINTS),
             max_frames,
             steady: 0,
@@ -265,6 +270,14 @@ impl BusProcessor for Processor {
             0x80 | 0x90 => self.input_events.push_note(false, channel, key, velocity),
             _ => {}
         }
+    }
+
+    fn may_rest(&self) -> bool {
+        !self.inputs.is_empty()
+            && self.params.is_empty()
+            && self.edits.is_empty()
+            && self.input_events.is_empty()
+            && !self.editor_open.load(Ordering::Relaxed)
     }
 
     fn stop(&mut self) {

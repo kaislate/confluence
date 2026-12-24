@@ -1404,7 +1404,7 @@ fn pipes(ui: &Ui, cabinet: Rect, plates: &[Rect], units: &[(Color32, Levels, boo
     }
     b.paint(&p);
     if moving && !motion.reduce {
-        motion.wake();
+        motion.follow_signal();
     }
 }
 

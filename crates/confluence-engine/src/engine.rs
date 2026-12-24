@@ -869,7 +869,8 @@ impl Engine {
         let id = self.next_id;
         let level = self.macros.add_bus(id);
         let has_processor = processor.is_some();
-        let first = processor.map(|p| Box::new(Effect::new(0, Some(p), Default::default(), 0, ch as usize)));
+        let first = processor
+            .map(|p| Box::new(Effect::new(0, Some(p), Default::default(), 0, ch as usize, self.cfg.sample_rate)));
         let entry = Box::new(BusEntry {
             id,
             first_send: first_output as usize,

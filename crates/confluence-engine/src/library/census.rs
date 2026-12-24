@@ -67,8 +67,12 @@ pub fn module_file(path: &Path) -> PathBuf {
 /// The stamp of the file's module, or of a bundle that has none.
 pub fn stamp(path: &Path) -> Option<Stamp> {
     let m = std::fs::metadata(module_file(path)).or_else(|_| std::fs::metadata(path)).ok()?;
+    Some(stamp_of(&m))
+}
+
+fn stamp_of(m: &std::fs::Metadata) -> Stamp {
     let since = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
-    Some(Stamp { bytes: m.len(), modified_ms: since.map_or(0, |d| d.as_millis() as u64) })
+    Stamp { bytes: m.len(), modified_ms: since.map_or(0, |d| d.as_millis() as u64) }
 }
 
 /// Every plugin file under `dirs`, recursively and sorted: `.clap` files,
@@ -87,10 +91,17 @@ pub fn walk(dirs: &[PathBuf]) -> Vec<Found> {
             }
             left -= 1;
             let path = e.path();
-            // Links are followed: plugin folders are often moved to another drive.
-            let is_dir = path.is_dir();
+            // What the listing itself says costs nothing, and a plugin folder
+            // holds tens of thousands of files that are not plugins. Links are
+            // followed: plugin folders are often moved to another drive.
+            let listed = e.metadata().ok().filter(|m| !m.file_type().is_symlink());
+            let is_dir = listed.as_ref().map_or_else(|| path.is_dir(), std::fs::Metadata::is_dir);
             if has_extension(&path, "vst3") || (!is_dir && has_extension(&path, "clap")) {
-                if let Some(stamp) = stamp(&path) {
+                let stamp = match listed {
+                    Some(m) if !is_dir => Some(stamp_of(&m)),
+                    _ => stamp(&path),
+                };
+                if let Some(stamp) = stamp {
                     out.push(Found { path, folder: folder.clone(), stamp });
                 }
             } else if is_dir && depth < MAX_DEPTH {

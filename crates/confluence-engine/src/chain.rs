@@ -25,6 +25,16 @@ pub(crate) const FADE_S: f64 = 0.01;
 /// Longest wait for old sound to leave the effects after a change.
 const MAX_HOLD_S: f64 = 0.5;
 
+/// How long an effect must have been silent on silence before it rests: longer
+/// than the pause between two echoes.
+const REST_AFTER_S: f64 = 5.0;
+
+/// Below this (-120 dB) is silence to an effect that may rest.
+const SILENCE: f32 = 1.0e-6;
+
+/// Smoothing time constant of an effect's load, in seconds.
+const LOAD_TIME_CONSTANT_S: f64 = 1.0;
+
 /// Most changes waiting for a fade-out. Past it they are all made at once: a
 /// click is better than losing one.
 const MAX_PENDING: usize = 64;
@@ -52,11 +62,20 @@ pub(crate) struct Watch {
     /// Its loudest sample since the last read, as bits. Only measured in a
     /// chain: a bus's lone effect puts out what the bus does.
     peak: AtomicU32,
+    /// The share of a block's time it takes, smoothed, as bits; negative
+    /// while it rests.
+    load: AtomicU32,
 }
 
 impl Watch {
     pub(crate) fn take_peak(&self) -> f32 {
         f32::from_bits(self.peak.swap(0, Ordering::Relaxed))
+    }
+
+    /// The share of a block's time the effect takes, and whether it rests.
+    pub(crate) fn load(&self) -> (f32, bool) {
+        let x = f32::from_bits(self.load.load(Ordering::Relaxed));
+        (x.max(0.0), x < 0.0)
     }
 
     fn measure(&self, out: &PlanarBuffer, channels: usize) {
@@ -82,6 +101,15 @@ pub(crate) struct Effect {
     latency: usize,
     /// Per channel, the dry signal's delay (empty without latency).
     dry: Vec<Delay>,
+    rate: f64,
+    /// Frames it has been silent on silence.
+    quiet: usize,
+    load: f64,
+}
+
+/// Whether every channel is silent. A NaN is not.
+fn silent<'a>(mut channels: impl Iterator<Item = &'a [f32]>) -> bool {
+    channels.all(|c| c.iter().all(|x| x.abs() < SILENCE))
 }
 
 impl Effect {
@@ -91,9 +119,22 @@ impl Effect {
         watch: Arc<Watch>,
         latency: usize,
         channels: usize,
+        rate: f64,
     ) -> Effect {
         let dry = if latency > 0 { (0..channels).map(|_| Delay::new(latency)).collect() } else { Vec::new() };
-        Effect { key, processor, watch, faulted: false, bypass: false, wet: 1.0, latency, dry }
+        Effect {
+            key,
+            processor,
+            watch,
+            faulted: false,
+            bypass: false,
+            wet: 1.0,
+            latency,
+            dry,
+            rate,
+            quiet: 0,
+            load: 0.0,
+        }
     }
 
     fn fault(&mut self, bus_faults: &AtomicU64) {
@@ -109,10 +150,31 @@ impl Effect {
             io.bus().silence();
             return;
         };
+        let (channels, frames) = (io.channels, io.sends.frames());
+        let nothing_in = silent((0..channels).map(|c| &io.sends.channel(io.first_send + c)[..frames]));
+        if !nothing_in {
+            self.quiet = 0;
+        } else if self.quiet as f64 >= self.rate * REST_AFTER_S && p.may_rest() {
+            io.bus().silence();
+            self.load = 0.0;
+            self.watch.load.store((-1.0f32).to_bits(), Ordering::Relaxed);
+            return;
+        }
+        let start = std::time::Instant::now();
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.process(io.bus())));
         if !matches!(ran, Ok(Ok(()))) {
             io.bus().silence();
             self.fault(bus_faults);
+        }
+        if nothing_in {
+            let still = silent((0..channels).map(|c| &io.returns.channel(io.first_return + c)[..frames]));
+            self.quiet = if still { self.quiet.saturating_add(frames) } else { 0 };
+        }
+        let period = frames as f64 / self.rate;
+        if period > 0.0 {
+            let busy = start.elapsed().as_secs_f64() / period;
+            self.load += (period / LOAD_TIME_CONSTANT_S).min(1.0) * (busy - self.load);
+            self.watch.load.store((self.load as f32).to_bits(), Ordering::Relaxed);
         }
     }
 
@@ -312,6 +374,7 @@ impl Chain {
     pub(crate) fn midi(&mut self, bytes: &[u8], bus_faults: &AtomicU64) {
         for e in &mut self.effects {
             let Some(p) = e.processor.as_mut().filter(|_| !e.faulted) else { continue };
+            e.quiet = 0;
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.midi(bytes))).is_err() {
                 e.fault(bus_faults);
             }
@@ -385,5 +448,78 @@ fn toward(x: f32, target: f32, step: f32) -> f32 {
         (x + step).min(target)
     } else {
         (x - step).max(target)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use confluence_core::processor::ProcessError;
+
+    const RATE: f64 = 1_000.0;
+    const BLOCK: usize = 100;
+
+    /// Rings for `tail` blocks after sound, and counts its calls.
+    struct Ringing {
+        calls: Arc<AtomicU64>,
+        tail: u32,
+        left: u32,
+        rests: bool,
+    }
+
+    impl Processor for Ringing {
+        fn process(&mut self, mut io: BusIo<'_>) -> Result<(), ProcessError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            let heard = io.send(0).iter().any(|x| *x != 0.0);
+            self.left = if heard { self.tail } else { self.left.saturating_sub(1) };
+            let y = if self.left > 0 { 0.1 } else { 0.0 };
+            io.ret(0).fill(y);
+            Ok(())
+        }
+
+        fn may_rest(&self) -> bool {
+            self.rests
+        }
+    }
+
+    /// Runs `blocks` of `x` through `e` and returns the last sample out.
+    fn run(e: &mut Effect, x: f32, blocks: usize) -> f32 {
+        let (mut sends, mut returns) = (PlanarBuffer::new(1, BLOCK), PlanarBuffer::new(1, BLOCK));
+        for _ in 0..blocks {
+            sends.channel_mut(0).fill(x);
+            returns.channel_mut(0).fill(9.0);
+            let mut io = Io { sends: &sends, first_send: 0, returns: &mut returns, first_return: 0, channels: 1 };
+            e.run(&mut io, &AtomicU64::new(0));
+        }
+        returns.channel(0)[BLOCK - 1]
+    }
+
+    fn effect(rests: bool, tail: u32) -> (Effect, Arc<AtomicU64>) {
+        let calls = Arc::new(AtomicU64::new(0));
+        let p = Ringing { calls: calls.clone(), tail, left: 0, rests };
+        (Effect::new(1, Some(Box::new(p)), Arc::default(), 0, 1, RATE), calls)
+    }
+
+    #[test]
+    fn an_effect_rests_once_its_tail_is_over_and_wakes_with_the_sound() {
+        // A tail of 8 s, then the 5 s it must have been silent.
+        let (mut e, calls) = effect(true, 80);
+        assert_eq!(run(&mut e, 1.0, 1), 0.1);
+        assert_eq!(run(&mut e, 0.0, 79), 0.1, "the tail rings out whole");
+        assert_eq!(run(&mut e, 0.0, 100), 0.0);
+        let rested = calls.load(Ordering::Relaxed);
+        assert!((130..=131).contains(&rested), "called {rested} times");
+        assert!(e.watch.load().1, "it says it rests");
+        assert_eq!(run(&mut e, 0.5, 1), 0.1, "the first block of sound goes through it");
+        assert_eq!(calls.load(Ordering::Relaxed), rested + 1);
+        assert!(!e.watch.load().1);
+    }
+
+    #[test]
+    fn an_effect_that_may_not_rest_is_always_called() {
+        let (mut e, calls) = effect(false, 0);
+        run(&mut e, 0.0, 200);
+        assert_eq!(calls.load(Ordering::Relaxed), 200);
     }
 }

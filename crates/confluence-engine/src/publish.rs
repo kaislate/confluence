@@ -8,8 +8,8 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::mpsc::TrySendError;
 
 use confluence_api::{
-    diff, Command, DeviceInfo, EffectLevel, EngineStatus, Event, MeterFrame, ModulatedParam, Response, SlotHealth,
-    State,
+    diff, Command, DeviceInfo, EffectLevel, EffectLoad, EngineStatus, Event, MeterFrame, ModulatedParam, Response,
+    SlotHealth, State,
 };
 
 use crate::devices::DeviceManager;
@@ -18,6 +18,9 @@ use crate::Engine;
 /// Events queued per subscriber before it counts as stalled and is dropped.
 pub const SUBSCRIBER_QUEUE: usize = 256;
 
+/// One meter frame: the channels, inside the chains, the moved parameters.
+type Levels = (MeterFrame, Vec<EffectLevel>, Vec<ModulatedParam>);
+
 pub struct Publisher {
     last: State,
     version: u64,
@@ -25,11 +28,23 @@ pub struct Publisher {
     subscribers: Vec<(SyncSender<Event>, bool)>,
     /// The last meters came with modulated parameters.
     modulating: bool,
+    /// The meters last sent: the same again is not sent. Forgotten when
+    /// somebody new asks for them.
+    levels: Option<Levels>,
+    /// The loads last sent, as above.
+    loads: Option<Vec<EffectLoad>>,
 }
 
 impl Publisher {
     pub fn new(initial: State) -> Self {
-        Publisher { last: State { version: 0, ..initial }, version: 0, subscribers: Vec::new(), modulating: false }
+        Publisher {
+            last: State { version: 0, ..initial },
+            version: 0,
+            subscribers: Vec::new(),
+            modulating: false,
+            levels: None,
+            loads: None,
+        }
     }
 
     pub fn version(&self) -> u64 {
@@ -51,6 +66,18 @@ impl Publisher {
         self.version
     }
 
+    /// As [`publish`](Self::publish) for a state whose plugin lists were left
+    /// out because they are the ones published last: they can hold a thousand
+    /// plugins, and this runs ten times a second.
+    pub fn publish_same_plugins(&mut self, mut now: State) -> u64 {
+        let (plugins, bad) = (std::mem::take(&mut self.last.plugins), std::mem::take(&mut self.last.bad_plugins));
+        now.plugins.clear();
+        now.bad_plugins.clear();
+        let version = self.publish(now);
+        (self.last.plugins, self.last.bad_plugins) = (plugins, bad);
+        version
+    }
+
     pub fn state(&self) -> &State {
         &self.last
     }
@@ -59,6 +86,7 @@ impl Publisher {
     /// (with meter frames if `meters`).
     pub fn subscribe(&mut self, meters: bool) -> (State, Receiver<Event>) {
         let (tx, rx) = sync_channel(SUBSCRIBER_QUEUE);
+        (self.levels, self.loads) = (None, None);
         self.subscribers.push((tx, meters));
         (self.last.clone(), rx)
     }
@@ -70,16 +98,44 @@ impl Publisher {
 
     /// Sends a meter frame to the subscribers that asked for meters. A full
     /// queue skips this frame for that subscriber; it is not dropped for it.
+    /// Levels that did not change (silence, mostly) are not sent again.
     pub fn meters(&mut self, frame: MeterFrame, effects: Vec<EffectLevel>, modulated: Vec<ModulatedParam>) {
+        let now = (frame, effects, modulated);
+        if self.levels.as_ref() == Some(&now) {
+            return;
+        }
+        let (frame, effects, modulated) = now.clone();
+        self.levels = Some(now);
         let chains = (!effects.is_empty()).then_some(Event::EffectMeters(effects));
         // Once more when it stops, so nobody goes on drawing it.
         let was = std::mem::replace(&mut self.modulating, !modulated.is_empty());
         let modulated = (was || self.modulating).then_some(Event::Modulated(modulated));
+        let mut missed = false;
         for event in std::iter::once(Event::Meters(frame)).chain(chains).chain(modulated) {
-            self.subscribers.retain(|(tx, meters)| {
-                !*meters || !matches!(tx.try_send(event.clone()), Err(TrySendError::Disconnected(_)))
+            self.subscribers.retain(|(tx, meters)| match if *meters { tx.try_send(event.clone()) } else { Ok(()) } {
+                Ok(()) => true,
+                Err(TrySendError::Full(_)) => {
+                    missed = true;
+                    true
+                }
+                Err(TrySendError::Disconnected(_)) => false,
             });
         }
+        if missed {
+            self.levels = None;
+        }
+    }
+
+    /// What the effects cost, to those who asked for meters, when it changed.
+    pub fn loads(&mut self, loads: Vec<EffectLoad>) {
+        if self.loads.as_ref() == Some(&loads) {
+            return;
+        }
+        let event = Event::EffectLoads(loads.clone());
+        self.loads = Some(loads);
+        self.subscribers.retain(|(tx, meters)| {
+            !*meters || !matches!(tx.try_send(event.clone()), Err(TrySendError::Disconnected(_)))
+        });
     }
 
     /// Ends every subscription (at shutdown).
@@ -156,7 +212,7 @@ pub fn published_state(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use confluence_api::{PointState, State};
+    use confluence_api::{PluginInfo, PointState, State};
 
     fn status() -> EngineStatus {
         EngineStatus {
@@ -226,7 +282,11 @@ mod tests {
             .try_iter()
             .filter_map(|e| match e {
                 Event::Changed { version, .. } => Some(version),
-                Event::Telemetry { .. } | Event::Meters(_) | Event::EffectMeters(_) | Event::Modulated(_) => None,
+                Event::Telemetry { .. }
+                | Event::Meters(_)
+                | Event::EffectMeters(_)
+                | Event::Modulated(_)
+                | Event::EffectLoads(_) => None,
             })
             .collect();
         assert_eq!(versions, vec![1, 2]);
@@ -254,6 +314,54 @@ mod tests {
         let sent: Vec<_> = rx.try_iter().filter(|e| !matches!(e, Event::Meters(_))).collect();
         assert_eq!(sent, [at(0.5), at(0.6), vec![]].map(Event::Modulated));
         assert!(plain.try_iter().next().is_none(), "only for those who asked for meters");
+    }
+
+    #[test]
+    fn levels_are_sent_when_they_change_and_to_whoever_comes_new() {
+        let mut p = Publisher::new(state(vec![]));
+        let (_, rx) = p.subscribe(true);
+        let at = |x| MeterFrame { inputs: vec![[x, x]], ..MeterFrame::default() };
+        for x in [0, 0, 9, 9, 0] {
+            p.meters(at(x), Vec::new(), Vec::new());
+        }
+        let sent: Vec<Event> = rx.try_iter().collect();
+        assert_eq!(sent, [at(0), at(9), at(0)].map(Event::Meters));
+        let (_, new) = p.subscribe(true);
+        p.meters(at(0), Vec::new(), Vec::new());
+        assert_eq!(new.try_iter().count(), 1, "the new one has not seen it");
+    }
+
+    #[test]
+    fn levels_a_full_queue_missed_are_sent_again() {
+        let mut p = Publisher::new(state(vec![]));
+        let (_, rx) = p.subscribe(true);
+        let at = |x| MeterFrame { inputs: vec![[x, x]], ..MeterFrame::default() };
+        for i in 0..=SUBSCRIBER_QUEUE {
+            p.meters(at((i % 2) as u8 + 1), Vec::new(), Vec::new());
+        }
+        p.meters(at(7), Vec::new(), Vec::new());
+        assert!(!rx.try_iter().any(|e| e == Event::Meters(at(7))), "there was no room for it");
+        p.meters(at(7), Vec::new(), Vec::new());
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [Event::Meters(at(7))]);
+    }
+
+    #[test]
+    fn plugins_left_out_because_they_are_the_same_stay_published() {
+        let mut p = Publisher::new(state(vec![]));
+        let plugin = PluginInfo {
+            path: "Echo.clap".into(),
+            id: "echo".into(),
+            name: "Echo".into(),
+            vendor: String::new(),
+            version: String::new(),
+        };
+        p.publish(State { plugins: vec![plugin.clone()], ..state(vec![]) });
+        let (_, rx) = p.subscribe(false);
+        assert_eq!(p.publish_same_plugins(state(vec![])), 1, "nothing changed");
+        assert_eq!(p.publish_same_plugins(state(vec![(0, 0, 0.0)])), 2);
+        let events: Vec<Event> = rx.try_iter().collect();
+        assert!(matches!(&events[..], [Event::Changed { changes, .. }] if changes.len() == 1), "{events:?}");
+        assert_eq!(p.state().plugins, [plugin]);
     }
 
     #[test]

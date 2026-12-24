@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use confluence_api::NetStats;
 use rtrb::{Consumer, RingBuffer};
 
-use crate::host::{prepare_socket, wait_readable, FineTimer, FrameSink, SendSide, SEND_RING_FRAMES};
+use crate::host::{prepare_socket, wait_readable, FineTimer, FrameSink, SendSide, SEND_RING_FRAMES, TICK};
 use crate::packet::{Format, Header};
 use crate::receiver::{Receiver, ReceiverStats};
 use crate::vban::{self, SampleType, Timeline};
@@ -350,7 +350,7 @@ fn run(inner: &Mutex<Inner>, stop: &AtomicBool) {
         }
         timer.get_or_insert_with(FineTimer::start);
         let waiting: Vec<&UdpSocket> = sockets.iter().map(|s| &**s).collect();
-        wait_readable(&waiting);
+        wait_readable(&waiting, TICK);
         let mut g = lock(inner);
         for s in &sockets {
             let Ok(port) = s.local_addr().map(|a| a.port()) else { continue };

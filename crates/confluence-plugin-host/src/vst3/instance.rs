@@ -398,6 +398,7 @@ impl Instance {
             params_rx,
             reported_tx,
             self.edits.clone(),
+            self.editor_open.clone(),
         )
     }
 

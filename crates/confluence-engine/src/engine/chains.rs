@@ -10,8 +10,8 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use confluence_api::{
-    meter_byte, BusChain, BusRef, ChainEffect, Command, EffectLevel, EffectSource, LoadedPlugin, PluginInfo,
-    PluginStatus, Response, MAX_CHAIN,
+    meter_byte, BusChain, BusRef, ChainEffect, Command, EffectLevel, EffectLoad, EffectSource, LoadedPlugin,
+    PluginInfo, PluginStatus, Response, MAX_CHAIN,
 };
 use confluence_core::processor::Processor;
 
@@ -126,7 +126,17 @@ impl Engine {
         let watch = Arc::new(Watch::default());
         let longest = (self.cfg.sample_rate * MAX_DRY_DELAY_S) as usize;
         let channels = self.bus_place(bus).map_or(0, |(_, n)| n as usize);
-        (Box::new(Effect::new(key, processor, watch.clone(), (latency as usize).min(longest), channels)), watch)
+        (
+            Box::new(Effect::new(
+                key,
+                processor,
+                watch.clone(),
+                (latency as usize).min(longest),
+                channels,
+                self.cfg.sample_rate,
+            )),
+            watch,
+        )
     }
 
     fn send_chain(&mut self, bus: u32, op: ChainOp, at_once: bool) -> Result<(), EngineError> {
@@ -464,6 +474,15 @@ impl Engine {
         };
         let chains = self.chains.iter().filter(|(_, c)| c.effects.len() > 1);
         chains.flat_map(|(bus, c)| c.effects.iter().map(|e| level(*bus, e))).collect()
+    }
+
+    /// What every effect costs the audio thread.
+    pub fn effect_loads(&self) -> Vec<EffectLoad> {
+        let load = |bus: u32, e: &EffectSlot| {
+            let (share, resting) = e.watch.load();
+            EffectLoad { bus, key: e.key, permille: (share * 1000.0).round() as u16, resting }
+        };
+        self.chains.iter().flat_map(|(bus, c)| c.effects.iter().map(|e| load(*bus, e))).collect()
     }
 
     /// The first effect of each bus that has one, sorted by bus id.

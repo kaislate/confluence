@@ -52,6 +52,12 @@ pub const HOLD_FALL_DB_PER_S: f32 = 24.0;
 pub const SILENT_DB: f32 = -90.0;
 /// The next frame is asked for this soon while anything moves.
 pub const FRAME: Duration = Duration::from_millis(8);
+/// The time between frames that only the signal asks for (meters, light
+/// running through cables): it plays all day beside everything else, and
+/// levels already fall smoothly at this rate.
+pub const SIGNAL_FRAME: Duration = Duration::from_millis(33);
+/// The same while the user works in another window.
+pub const SIGNAL_FRAME_AWAY: Duration = Duration::from_millis(50);
 
 /// The y of a cubic bezier (0,0)-(x1,y1)-(x2,y2)-(1,1) at `s` along x.
 pub fn bezier(x1: f32, y1: f32, x2: f32, y2: f32, s: f32) -> f32 {
@@ -195,6 +201,8 @@ impl Ppm {
 
 /// Every animation in flight, and whether the next frame is needed.
 pub struct Motion {
+    /// Between frames only the signal asks for.
+    signal_frame: Duration,
     springs: HashMap<Id, Spring>,
     tweens: HashMap<Id, Tween>,
     decays: HashMap<Id, Decay>,
@@ -223,6 +231,7 @@ impl Default for Motion {
             now: 0.0,
             dt: 0.0,
             next: None,
+            signal_frame: SIGNAL_FRAME,
             reduce: false,
             arrived: f64::NEG_INFINITY,
         }
@@ -242,8 +251,9 @@ impl Motion {
         for s in self.springs.values_mut() {
             moving |= s.step(dt);
         }
+        let mut fading = false;
         for d in self.decays.values_mut() {
-            moving |= d.step(dt);
+            fading |= d.step(dt);
         }
         for t in self.tweens.values() {
             moving |= !t.done_at(now);
@@ -251,11 +261,15 @@ impl Motion {
         if moving {
             self.ask(FRAME);
         }
+        if fading {
+            self.follow_signal();
+        }
     }
 
     /// Starts a frame from an egui context.
     pub fn begin_frame(&mut self, ctx: &egui::Context) {
-        let (now, dt) = ctx.input(|i| (i.time, i.stable_dt));
+        let (now, dt, here) = ctx.input(|i| (i.time, i.stable_dt, i.focused));
+        self.signal_frame = if here { SIGNAL_FRAME } else { SIGNAL_FRAME_AWAY };
         self.begin(now, dt);
     }
 
@@ -287,6 +301,16 @@ impl Motion {
     /// Asks for the next frame soon (something is fading on its own clock).
     pub fn wake(&mut self) {
         self.ask(FRAME);
+    }
+
+    /// Asks for the next frame because a signal moves what is drawn.
+    pub fn follow_signal(&mut self) {
+        self.ask(self.signal_frame);
+    }
+
+    /// The time between frames that only the signal asks for.
+    pub fn signal_frame(&self) -> Duration {
+        self.signal_frame
     }
 
     /// True while any animation is in flight.
@@ -363,7 +387,7 @@ impl Motion {
         }
         let (moving, value) = (d.value != d.target, d.value);
         if moving {
-            self.ask(FRAME);
+            self.follow_signal();
         }
         value
     }
@@ -381,7 +405,7 @@ impl Motion {
         }
         let (moving, value) = (d.value != d.target, d.value);
         if moving {
-            self.ask(FRAME);
+            self.follow_signal();
         }
         value
     }
@@ -394,7 +418,7 @@ impl Motion {
         let moving = m.step(target_db, now, dt);
         let out = (m.level, m.hold);
         if moving {
-            self.ask(FRAME);
+            self.follow_signal();
         }
         out
     }

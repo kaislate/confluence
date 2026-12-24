@@ -986,9 +986,18 @@ fn load_clap(
     };
     let (params_tx, params_rx) = mailbox::channel(PARAM_RING);
     let (reported_tx, reported_rx) = mailbox::channel(REPORT_RING);
-    let processor = ClapProcessor::new(plugin, stopped.into(), &ins, &outs, block as usize, params_rx, reported_tx);
     let has_editor = editor::has_editor(instance);
     let editor_open = slot.editor_open.clone();
+    let processor = ClapProcessor::new(
+        plugin,
+        stopped.into(),
+        &ins,
+        &outs,
+        block as usize,
+        params_rx,
+        reported_tx,
+        editor_open.clone(),
+    );
     plugins.insert(plugin, Slot::new(Box::new(slot), &info));
     Ok(Loaded {
         plugin,
