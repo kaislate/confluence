@@ -1,0 +1,7 @@
+finish Slate
+ground #181a1b #d4d6d6
+panel #3a3d40 #2a2d2f #1d1f21
+ink #e0e2e2 bed #111314 well #141617
+accent #c9aa78 on_accent #1c1d21
+oled #d8d6cc
+text 0.55 #808181 / 0.55 #767777

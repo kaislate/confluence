@@ -165,7 +165,7 @@ pub fn slot_head(ui: &mut egui::Ui, view: &StoreView, look: &Look, id: u32, skin
         return;
     }
     let p = ui.painter();
-    let colour = colour_of(state, look, slot);
+    let colour = skin.muted(colour_of(state, look, slot));
     let pic = Rect::from_min_size(r.min + Vec2::new(0.0, 4.0), Vec2::new(r.width(), 88.0));
     let power = if slot.online { 1.0 } else { 0.15 };
     crate::picture::window(p, pic, 9.0, crate::picture::key_of_slot(&slot.device), colour, power);
@@ -200,7 +200,7 @@ pub fn slot_head(ui: &mut egui::Ui, view: &StoreView, look: &Look, id: u32, skin
         let run = well.shrink2(Vec2::new(5.0, 4.0));
         let mut m = egui::epaint::Mesh::default();
         oled_meter::led_run(&mut m, run, (run.width() / 5.0) as usize, now, hold, clip, false);
-        p.add(egui::Shape::mesh(m));
+        p.add(oled_meter::finished(p.ctx(), m));
         if now > 0.02 {
             let at = Pos2::new(run.left() + run.width() * now, run.center().y);
             lit::light(ui.ctx(), at, 34.0, oled_meter::led_color(now), 0.35 * now, 90.0);
@@ -232,7 +232,7 @@ pub fn route_head(
     let ends = [(from, true, input, r.left()), (to, false, output, r.right() - half)];
     for (slot, is_input, ch, x) in ends {
         let Some(slot) = slot else { continue };
-        let colour = colour_of(state, look, slot);
+        let colour = skin.muted(colour_of(state, look, slot));
         let pic = Rect::from_min_size(Pos2::new(x, r.top() + 4.0), Vec2::new(half, 68.0));
         let power = if slot.online { 1.0 } else { 0.15 };
         crate::picture::window(p, pic, 8.0, crate::picture::key_of_slot(&slot.device), colour, power);
@@ -250,7 +250,7 @@ pub fn route_head(
         let run = well.shrink2(Vec2::new(5.0, 4.0));
         let mut m = egui::epaint::Mesh::default();
         oled_meter::led_run(&mut m, run, (run.width() / 5.0) as usize, now, hold, clip, false);
-        p.add(egui::Shape::mesh(m));
+        p.add(oled_meter::finished(p.ctx(), m));
         if now > 0.02 {
             let at = Pos2::new(run.left() + run.width() * now, run.center().y);
             lit::light(ui.ctx(), at, 34.0, oled_meter::led_color(now), 0.35 * now, 90.0);

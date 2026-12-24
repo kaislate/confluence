@@ -384,7 +384,9 @@ impl Batch {
             return;
         }
         if frame(p.ctx()).is_none() {
-            return self.flat(p);
+            let mut plain = self;
+            plain.calm(&super::skin(p.ctx()));
+            return plain.flat(p);
         }
         if let Some(shape) = self.shape(p) {
             p.add(shape);
@@ -398,6 +400,7 @@ impl Batch {
         let frame = frame(p.ctx())?;
         let self_empty = self.is_empty();
         let mut batch = self;
+        batch.calm(&super::skin(p.ctx()));
         let fade = p.opacity();
         if fade < 1.0 {
             batch.shapes.iter_mut().for_each(|s| s.color[3] *= fade);
@@ -415,6 +418,45 @@ impl Batch {
 }
 
 impl Batch {
+    /// Turns its light down and mutes its colours as far as the finish wants.
+    /// Light in the air goes first; a lamp or a knob's pointer says something,
+    /// so it keeps more of its own.
+    fn calm(&mut self, s: &super::skins::GearSkin) {
+        if !s.calm() {
+            return;
+        }
+        let some = |k: f32| s.glow + (1.0 - s.glow) * k;
+        let mute = |c: &mut [f32; 4]| {
+            let [r, g, b, a] = *c;
+            let [r, g, b] = super::skins::limit_chroma([r, g, b], s.chroma);
+            *c = [r, g, b, a];
+        };
+        for shape in &mut self.shapes {
+            // Its panels are matte and their edges narrow; bare metal shines on.
+            if matches!(shape.form[3] as u8, 0 | 1 | 6 | 8) && shape.material[0] < 0.9 {
+                shape.form[1] *= 0.70;
+                shape.material[1] += (0.85 - shape.material[1]).max(0.0) * 0.45;
+            }
+            mute(&mut shape.color);
+            mute(&mut shape.emit);
+            shape.emit[3] *= match shape.form[3] as u8 {
+                0 | 2 => some(0.50),
+                1 => some(0.35),
+                3 => some(0.75),
+                // The colour of a pinboard's pins, not light.
+                7 => 1.0,
+                8 => some(0.12),
+                _ => s.glow,
+            };
+        }
+        for v in &mut self.cables {
+            mute(&mut v.color);
+            mute(&mut v.glow);
+            v.glow[3] *= some(0.30);
+            v.wave[3] *= some(0.30);
+        }
+    }
+
     /// What it is without a GPU: the same shapes, flat.
     fn flat(self, p: &Painter) {
         use egui::{epaint, CornerRadius, Stroke, StrokeKind};
@@ -620,6 +662,8 @@ pub fn light(ctx: &egui::Context, at: Pos2, height: f32, color: Color32, k: f32,
         return;
     }
     let Some(f) = frame(ctx) else { return };
+    let skin = super::skin(ctx);
+    let (color, k) = (skin.muted(color), k * skin.glow);
     let lin = |c: u8| {
         let c = c as f32 / 255.0;
         if c <= 0.04045 {

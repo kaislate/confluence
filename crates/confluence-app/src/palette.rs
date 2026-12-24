@@ -7,7 +7,7 @@ use eframe::egui::{self, Align2, Color32, Id, Key, Pos2, Rect, Sense, Vec2, Widg
 use crate::app::Screen;
 use crate::commands::Edit;
 use crate::gear::icons::{self, Icon};
-use crate::gear::skins::{GearSkin, OLED_CYAN};
+use crate::gear::skins::{Finish, GearSkin, OLED_CYAN};
 use crate::gear::{desk, lit, motion, paint};
 use crate::matrix::Selection;
 use crate::names;
@@ -34,6 +34,8 @@ pub enum Act {
     Open(Tool),
     Inspector,
     Fit,
+    /// Dress the window in a finish.
+    Finish(Finish),
     Send(Edit),
     /// Route edits made together, then what they touched is selected.
     Routes {
@@ -335,6 +337,9 @@ fn commands(state: Option<&State>, tools: &[Tool], history: bool, rack: Option<u
     }
     all.push(item("Inspector", "Show or hide", Act::Inspector));
     all.push(item("Fit the matrix", "Ctrl+0", Act::Fit));
+    for f in Finish::all() {
+        all.push(item(format!("{} finish", f.name()), "The look of the app", Act::Finish(f)));
+    }
     all
 }
 
@@ -359,6 +364,7 @@ fn icon_of(act: &Act) -> Icon {
         Act::Open(_) => Icon::Tools,
         Act::Inspector => Icon::Inspector,
         Act::Fit => Icon::Matrix,
+        Act::Finish(_) => Icon::Palette,
         Act::Routes { .. } => Icon::Flow,
         Act::AddEffect { .. } => Icon::Chip,
         Act::Select(_) => Icon::Devices,

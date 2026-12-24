@@ -745,6 +745,9 @@ fn the_skin_is_chosen_in_settings() {
     h.get_by_label("Silver").click();
     settle(&mut h);
     assert_eq!(h.state().finish(), confluence_app::gear::skins::Finish::Silver);
+    h.get_by_label("Slate").click();
+    settle(&mut h);
+    assert_eq!(h.state().finish(), confluence_app::gear::skins::Finish::Slate);
     client(&d).call(Command::Shutdown).unwrap();
 }
 

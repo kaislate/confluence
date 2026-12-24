@@ -272,7 +272,13 @@ pub fn panel_lifted(p: &Painter, r: Rect, s: &GearSkin, tint: Option<Color32>, l
 /// A raised panel as lit shapes: what [`panel_lifted`] draws, for a screen
 /// that gathers many in one batch.
 pub fn lit_panel(b: &mut Batch, r: Rect, s: &GearSkin, tint: Option<Color32>, lift: f32, radius: f32) {
-    let k = if s.light() { 0.45 } else { 0.85 };
+    let k = if s.light() {
+        0.45
+    } else if s.calm() {
+        0.60
+    } else {
+        0.85
+    };
     b.shadow(r, radius, 22.0 + 10.0 * lift, Vec2::new(7.0 + 4.0 * lift, 11.0 + 6.0 * lift), 0.75 * k);
     b.shadow(r, radius, 4.0, Vec2::new(1.5, 2.5), 0.8 * k);
     let base = if s.light() { s.p2 } else { mix(s.p2, Color32::BLACK, 0.42) };

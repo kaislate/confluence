@@ -228,10 +228,11 @@ pub fn show_bridge(
             let meter_w = widths[i] - if i == 0 { 16.0 } else { 0.0 } + scale_w;
             let dev = Rect::from_min_size(Pos2::new(x, top), Vec2::new(meter_w.max(20.0), line_h));
             let at = Pos2::new(x + scale_w, top);
+            let ink = crate::gear::skin(p.ctx()).muted(d.bay.color());
             if pixel_font::supports(&d.name) {
-                pixel_font::draw(&mut names, at, &d.name.to_uppercase(), NAME_PX, d.bay.color(), false);
+                pixel_font::draw(&mut names, at, &d.name.to_uppercase(), NAME_PX, ink, false);
             } else {
-                p.text(at, Align2::LEFT_TOP, &d.name, name_font(), d.bay.color());
+                p.text(at, Align2::LEFT_TOP, &d.name, name_font(), ink);
             }
             let mrect = Rect::from_min_max(Pos2::new(dev.left(), top + NAME_ROW), dev.max);
             let m = oled_meter::meter_widget(ui, id.with(&d.key), mrect, &d.groups, &geom, look, motion);

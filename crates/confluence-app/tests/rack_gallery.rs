@@ -300,7 +300,13 @@ fn the_shelf_beside_a_live_chain() {
 #[test]
 #[ignore = "renders pictures"]
 fn the_shelf_on_every_finish() {
-    for (finish, tag) in [(Finish::Silver, "silver"), (Finish::Broadcast, "broadcast"), (Finish::Candy, "candy")] {
+    let finishes = [
+        (Finish::Silver, "silver"),
+        (Finish::Broadcast, "broadcast"),
+        (Finish::Candy, "candy"),
+        (Finish::Slate, "slate"),
+    ];
+    for (finish, tag) in finishes {
         let mut g = open(bay(CHAINS, finish), 1_200.0, 800.0);
         snap(&mut g, &format!("docked-{tag}"));
         g.key_press(Key::Tab);

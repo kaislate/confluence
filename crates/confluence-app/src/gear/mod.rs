@@ -1,5 +1,5 @@
 //! The gear visual system: hardware-like panels, OLED wells, glass pills,
-//! recessed trays, LEDs and computed S-slope knobs, in three finishes
+//! recessed trays, LEDs and computed S-slope knobs, in five finishes
 //! (spec: slot model §5), and the motion that makes them respond.
 
 pub mod desk;
@@ -53,9 +53,21 @@ fn skin_id() -> egui::Id {
     egui::Id::new("gear-skin")
 }
 
-/// The finish [`apply_visuals`] last put on this window.
+/// The finish of the window's shared controls and of its light.
 pub fn skin(ctx: &egui::Context) -> GearSkin {
     ctx.data(|d| d.get_temp(skin_id())).unwrap_or_else(|| GearSkin::preset(skins::Finish::Graphite))
+}
+
+/// Makes `s` the finish [`skin`] gives. The desk's shared keys and folds have
+/// been drawn in graphite on the older finishes, and stay so.
+pub fn set_skin(ctx: &egui::Context, s: &GearSkin) {
+    ctx.data_mut(|d| {
+        if s.calm() {
+            d.insert_temp(skin_id(), *s);
+        } else {
+            d.remove::<GearSkin>(skin_id());
+        }
+    });
 }
 
 /// The visuals of egui's own widgets in the finish `s`.
@@ -69,7 +81,7 @@ pub fn visuals(s: &GearSkin) -> egui::Visuals {
     v.extreme_bg_color = s.bed;
     v.faint_bg_color = if light { Color32::from_black_alpha(10) } else { Color32::from_white_alpha(8) };
     v.window_stroke =
-        Stroke::new(1.0, if light { Color32::from_black_alpha(60) } else { paint::alpha(s.accent, 0.45) });
+        Stroke::new(1.0, if light { Color32::from_black_alpha(60) } else { paint::alpha(s.accent, 0.45 * s.glow) });
     v.window_corner_radius = CornerRadius::same(12);
     v.menu_corner_radius = CornerRadius::same(10);
     v.selection.bg_fill = s.accent;
@@ -124,6 +136,7 @@ pub fn visuals(s: &GearSkin) -> egui::Visuals {
 /// egui's own widgets (text fields, sliders, menus, the Scripts window) take
 /// the finish's ground and ink, so nothing on screen is stock grey.
 pub fn apply_visuals(ctx: &egui::Context, s: &GearSkin) {
+    set_skin(ctx, s);
     let (light, v) = (s.light(), visuals(s));
     let theme = if light { egui::Theme::Light } else { egui::Theme::Dark };
     ctx.set_theme(if light { egui::ThemePreference::Light } else { egui::ThemePreference::Dark });

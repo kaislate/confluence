@@ -75,6 +75,7 @@ pub fn cap(s: &GearSkin) -> Color32 {
         Finish::Silver => Color32::from_rgb(0xd6, 0xd8, 0xda),
         Finish::Candy => Color32::from_rgb(0xf4, 0xf0, 0xe8),
         Finish::Broadcast => Color32::from_rgb(0x3a, 0x37, 0x2f),
+        Finish::Slate => Color32::from_rgb(0x36, 0x39, 0x3b),
     }
 }
 

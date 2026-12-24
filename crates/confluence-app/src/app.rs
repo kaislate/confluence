@@ -510,6 +510,12 @@ impl ConfluenceApp {
         GearSkin::preset(self.finish)
     }
 
+    /// The devices' default colours, as the finish shows them.
+    fn palette_colors(&self) -> Vec<egui::Color32> {
+        let skin = self.skin();
+        self.look.skin.slot_colors.iter().map(|c| skin.muted(*c)).collect()
+    }
+
     fn send(&mut self, edit: Edit) {
         match edit {
             Edit::SetParam { bus, param, value } => {
@@ -626,6 +632,7 @@ impl ConfluenceApp {
                 self.screen = Screen::Matrix;
                 self.fit();
             }
+            Some(Act::Finish(f)) => self.finish = f,
             Some(Act::Send(e)) => self.send(e),
             Some(Act::Routes { label, edits, select }) => {
                 self.selection = select;
@@ -1002,8 +1009,9 @@ impl ConfluenceApp {
             crate::gear::apply_visuals(&ctx, &self.skin());
             self.styled_for = Some(self.finish);
         }
+        crate::gear::set_skin(&ctx, &self.skin());
         crate::gear::lit::set_full(&ctx, self.prefs.lighting);
-        crate::gear::lit::begin(&ctx, if self.skin().light() { 0.55 } else { 1.0 });
+        crate::gear::lit::begin(&ctx, self.skin().gloss);
         self.motion.begin_frame(&ctx);
         crate::gear::motion::set_calm(&ctx, self.motion.reduce);
         self.housekeeping(&ctx, now);
@@ -1678,6 +1686,7 @@ impl ConfluenceApp {
     /// The Rack screen: the buses' effects on their faceplates.
     fn rack_screen(&mut self, ui: &mut egui::Ui, view: &StoreView) {
         let skin = self.skin();
+        let palette = self.palette_colors();
         // The rack shows the bus that is selected anywhere; selecting
         // something else leaves the rack where it is.
         if let (Selection::Slot(id), Some(state)) = (self.selection, &view.state) {
@@ -1705,7 +1714,7 @@ impl ConfluenceApp {
                     effect_levels: &view.effect_levels,
                     chains: view.capabilities.contains(&Capability::EffectChains),
                     loading: self.plugin_loading,
-                    palette: &self.look.skin.slot_colors,
+                    palette: &palette,
                     builtins: view.capabilities.contains(&Capability::BuiltinEffects),
                     editable: matches!(self.view.conn, ConnState::Live),
                 };
@@ -1739,7 +1748,7 @@ impl ConfluenceApp {
     fn flow_screen(&mut self, ui: &mut egui::Ui, view: &StoreView) {
         let editable = self.live();
         let skin = self.skin();
-        let palette = self.look.skin.slot_colors.clone();
+        let palette = self.palette_colors();
         let selection = self.selection;
         let actions = egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
@@ -1959,7 +1968,7 @@ impl ConfluenceApp {
                     })
                     .unwrap_or_else(|| ("NO ENGINE".into(), "WAITING\u{2026}".into()));
                 let oled = Rect::from_min_size(r.min + Vec2::new(16.0, 14.0), Vec2::new(r.width() - 32.0, 52.0));
-                paint::oled(ui.painter(), oled, &skin, &l1, &l2, crate::gear::skins::OLED_CYAN);
+                paint::oled(ui.painter(), oled, &skin, &l1, &l2, skin.muted(crate::gear::skins::OLED_CYAN));
                 let body =
                     Rect::from_min_max(Pos2::new(r.left() + 16.0, oled.bottom() + 16.0), r.max - Vec2::new(12.0, 8.0));
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body));
