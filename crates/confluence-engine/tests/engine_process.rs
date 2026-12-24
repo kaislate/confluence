@@ -1322,6 +1322,15 @@ fn a_mixed_chain_survives_an_engine_killed_twice() {
     let name = "Confluence Test Gain";
     assert_eq!(shown, [(3, name, true), (0, name, false), (1, name, false)]);
     assert_eq!(bus_plugins(&pipe).len(), 1, "older clients see one effect per bus");
+    // The whole chain goes and comes back, plugins from files included.
+    must(&mut c, Command::ClearChain { bus });
+    assert!(bus_chain(&pipe).is_empty());
+    must(&mut c, Command::Undo);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while outline(&bus_chain(&pipe)) != want {
+        assert!(std::time::Instant::now() < deadline, "undone to {:?}", outline(&bus_chain(&pipe)));
+        std::thread::sleep(Duration::from_millis(20));
+    }
     child.kill();
 
     for run in ["from its records", "compacted"] {
