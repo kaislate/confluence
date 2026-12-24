@@ -36,6 +36,10 @@ pub enum Act {
     Fit,
     /// Dress the window in a finish.
     Finish(Finish),
+    /// Show buses in series on the matrix by their ends only, or in full.
+    ChainEnds(bool),
+    /// Leave out of the matrix what is hidden on the Flow screen, or show it.
+    LeaveOutHidden(bool),
     Send(Edit),
     /// Route edits made together, then what they touched is selected.
     Routes {
@@ -337,6 +341,14 @@ fn commands(state: Option<&State>, tools: &[Tool], history: bool, rack: Option<u
     }
     all.push(item("Inspector", "Show or hide", Act::Inspector));
     all.push(item("Fit the matrix", "Ctrl+0", Act::Fit));
+    for (name, act) in [
+        ("Chains: Full", Act::ChainEnds(false)),
+        ("Chains: Ends only", Act::ChainEnds(true)),
+        (crate::grid_view::LEAVE_OUT, Act::LeaveOutHidden(true)),
+        ("Show devices hidden on Flow", Act::LeaveOutHidden(false)),
+    ] {
+        all.push(item(name, "Matrix", act));
+    }
     for f in Finish::all() {
         all.push(item(format!("{} finish", f.name()), "The look of the app", Act::Finish(f)));
     }
@@ -363,7 +375,7 @@ fn icon_of(act: &Act) -> Icon {
         Act::Open(Tool::Soundboard) => Icon::Pads,
         Act::Open(_) => Icon::Tools,
         Act::Inspector => Icon::Inspector,
-        Act::Fit => Icon::Matrix,
+        Act::Fit | Act::ChainEnds(_) | Act::LeaveOutHidden(_) => Icon::Matrix,
         Act::Finish(_) => Icon::Palette,
         Act::Routes { .. } => Icon::Flow,
         Act::AddEffect { .. } => Icon::Chip,

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use confluence_api::{Capability, ClockRole, Command, PointState, SlotHealth, SlotState};
+use confluence_api::{Capability, ClockRole, Command, PointState, SlotHealth, SlotState, State};
 use confluence_client::{ConnState, StateStore, StoreView, Update};
 use eframe::egui::{self, Align, Align2, Id, Key, Layout, Pos2, Rect, Vec2};
 
@@ -40,6 +40,8 @@ const OFFER_START_AFTER: Duration = Duration::from_secs(3);
 /// A press that moves further than this before release is a drag, not a
 /// click (spec §4.1; egui's default is 6 px).
 const CLICK_DIST: f32 = 3.0;
+/// How high the matrix has to be for its view bar to stand over it.
+const VIEW_BAR_FROM: f32 = 240.0;
 /// The xrun count flashes for this long after it rises.
 const XRUN_FLASH: Duration = Duration::from_secs(1);
 /// After a restart is asked for, the engine's controls say so for this long
@@ -554,9 +556,14 @@ impl ConfluenceApp {
         }
     }
 
+    /// The grid as the matrix shows it.
+    fn grid_of(&self, state: &State, cell: f32) -> GridLayout {
+        GridLayout::shown(&state.slots, &state.positions, &state.points, cell, &self.prefs.layout)
+    }
+
     fn layout(&self) -> Option<GridLayout> {
         let state = self.view.state.as_ref()?;
-        Some(GridLayout::arranged(&state.slots, &state.positions, self.cell, &self.prefs.layout))
+        Some(self.grid_of(state, self.cell))
     }
 
     /// Every shown route by its crosspoint: the engine's, with what is pending.
@@ -633,6 +640,14 @@ impl ConfluenceApp {
                 self.fit();
             }
             Some(Act::Finish(f)) => self.finish = f,
+            Some(Act::ChainEnds(ends)) => {
+                self.screen = Screen::Matrix;
+                self.prefs.layout.chain_ends = ends;
+            }
+            Some(Act::LeaveOutHidden(out)) => {
+                self.screen = Screen::Matrix;
+                self.prefs.layout.leave_out_hidden = out;
+            }
             Some(Act::Send(e)) => self.send(e),
             Some(Act::Routes { label, edits, select }) => {
                 self.selection = select;
@@ -2179,15 +2194,21 @@ impl ConfluenceApp {
                 );
                 return;
             }
-            let inner = ui.max_rect().shrink(8.0);
+            let mut inner = ui.max_rect().shrink(8.0);
+            // Too low a window keeps its rows: the strips' menus have it all.
+            let short = inner.height() < VIEW_BAR_FROM;
+            let bar = inner.with_max_y(inner.top() + grid_view::VIEW_BAR);
+            if !short {
+                inner.min.y = bar.bottom() + 4.0;
+            }
             self.matrix_area = inner.size() - grid_view::Margin::of(inner.size()).size();
-            let mut layout = GridLayout::arranged(&state.slots, &state.positions, self.cell, &self.prefs.layout);
+            let mut layout = self.grid_of(state, self.cell);
             if self.cell_auto {
                 let of = |a: &crate::matrix::Axis| (a.len, a.bands.len());
                 let fit = roomy_cell(self.matrix_area, of(&layout.rows), of(&layout.cols));
                 if fit != self.cell {
                     self.cell = fit;
-                    layout = GridLayout::arranged(&state.slots, &state.positions, fit, &self.prefs.layout);
+                    layout = self.grid_of(state, fit);
                 }
             }
             // A selected route whose band was folded becomes the folded cell's
@@ -2228,6 +2249,10 @@ impl ConfluenceApp {
             self.grid_state.recall_safe = scoped.then(|| state.recall_safe.clone());
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
             child.set_opacity(reveal);
+            let mut asked = grid_view::GridActions::default();
+            if !short {
+                grid_view::view_bar(ui, bar, &layout.view, &skin, &mut asked);
+            }
             let actions = grid_view::show(
                 &mut child,
                 &layout,
@@ -2261,12 +2286,23 @@ impl ConfluenceApp {
             }
             for (input, key, to) in actions.moves {
                 let axis = if input { &layout.rows } else { &layout.cols };
-                let order: Vec<String> = axis.bands.iter().map(|b| b.key.clone()).collect();
-                let mut new = crate::arrange::moved(&order, &key, to);
-                // Devices that are away keep their saved place for when they come back.
                 let saved = if input { &mut l.matrix_inputs } else { &mut l.matrix_outputs };
-                new.extend(saved.iter().filter(|k| !order.contains(k)).cloned());
-                *saved = new;
+                *saved = axis.moved(saved, &key, to);
+            }
+            if let Some((keys, open)) = actions.open_run {
+                for k in keys {
+                    if open {
+                        l.open_chains.insert(k);
+                    } else {
+                        l.open_chains.remove(&k);
+                    }
+                }
+            }
+            if let Some(ends) = asked.chain_ends.or(actions.chain_ends) {
+                l.chain_ends = ends;
+            }
+            if let Some(out) = asked.leave_out_hidden.or(actions.leave_out_hidden) {
+                l.leave_out_hidden = out;
             }
             if let Some((input, fold)) = actions.fold_all {
                 let axis = if input { &layout.rows } else { &layout.cols };
@@ -2293,8 +2329,11 @@ impl ConfluenceApp {
         let (Some(state), true) = (&view.state, self.live()) else {
             return;
         };
-        let layout = GridLayout::arranged(&state.slots, &state.positions, self.cell, &self.prefs.layout);
-        let Some(at) = selection_cell(&layout, &self.selection) else {
+        let layout = self.grid_of(state, self.cell);
+        // A route inside a chain shown by its ends is selected, but not seen:
+        // the arrows lead away from it and the other keys leave it alone.
+        let hidden = selection_cell(&layout, &self.selection).is_none();
+        let Some(at) = crate::matrix::keys_from(&layout, &state.slots, &self.selection) else {
             return;
         };
         let clipboard = ui.input(|i| {
@@ -2322,7 +2361,7 @@ impl ConfluenceApp {
             .filter(|(k, _)| i.key_pressed(*k))
             .map(|(_, d)| d)
             .collect();
-            (fine, keys, moves)
+            (fine, if hidden { Vec::new() } else { keys }, moves)
         });
         // Keys act on a route; a folded cell's block has none to act on.
         if let Selection::Cell { input, output } = self.selection {

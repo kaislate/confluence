@@ -9,6 +9,7 @@ pub mod arrange;
 pub mod art;
 pub mod bays;
 pub mod bridge;
+pub mod chains;
 pub mod commands;
 pub mod devices;
 pub mod devices_screen;

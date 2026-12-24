@@ -93,6 +93,12 @@ pub struct GridActions {
     pub fold_all: Option<(bool, bool)>,
     /// Something to do to the selected cell or zone.
     pub zone_op: Option<crate::zone::Op>,
+    /// Buses in series to show in full (true) or by their ends: their band keys.
+    pub open_run: Option<(Vec<String>, bool)>,
+    /// Show every such run by its ends (true) or in full.
+    pub chain_ends: Option<bool>,
+    /// Leave out the devices hidden on the Flow screen, or show them.
+    pub leave_out_hidden: Option<bool>,
 }
 
 /// What the grid remembers between frames.
@@ -275,7 +281,7 @@ pub fn route_face(colour: Color32, bed: Color32, gain_db: f32, mute: bool, dim: 
 /// The band's colour on screen (offline bands go grey).
 fn band_colour(look: &Look, skin: &GearSkin, band: &Band) -> Color32 {
     if band.online {
-        look.band(band)
+        skin.muted(look.band(band))
     } else {
         skins::desaturate(paint::mix(skin.bed, skin.ground_ink, 0.35), 1.0)
     }
@@ -661,7 +667,7 @@ pub fn show(
                 if look.has_image("band") {
                     look.paint_band(&painter, strip.shrink2(Vec2::new(1.0, 0.0)), colour);
                 }
-                if selected_slot == Some(band.slot) {
+                if selected_slot.is_some_and(|s| band.holds(s)) {
                     selected_strip(&painter, strip.shrink2(Vec2::new(1.0, 0.0)), skin);
                 }
                 rotated(
@@ -670,13 +676,18 @@ pub fn show(
                     &name,
                     name_font.clone(),
                     skins::ink_on(colour),
-                    strip.height() - SEP - 8.0,
+                    strip.height() - SEP - 8.0 - run_room(band),
                 );
                 let hit = strip.intersect(top);
                 if hit.is_positive() {
                     let at = Rect::from_min_size(hit.left_top() + Vec2::new(0.0, 4.0), Vec2::new(200.0, 22.0));
-                    strip_interact(ui, hit, at, band, false, &name, editable, gs, &mut actions);
+                    strip_interact(ui, hit, at, band, false, &name, editable, &layout.view, gs, &mut actions);
                 }
+                let badge = Rect::from_min_size(
+                    Pos2::new(strip.left() + 2.0, strip.top() + 5.0),
+                    Vec2::new(SEP - 5.0, RUN_BADGE),
+                );
+                run_badge(ui, &painter, badge, top, band, false, skins::ink_on(colour), &mut actions);
                 let chev = Rect::from_min_size(
                     Pos2::new(strip.left() + 2.0, strip.bottom() - SEP + 2.0),
                     Vec2::splat(SEP - 4.0),
@@ -748,7 +759,7 @@ pub fn show(
                 if look.has_image("band") {
                     look.paint_band(&painter, strip.shrink2(Vec2::new(0.0, 1.0)), colour);
                 }
-                if selected_slot == Some(band.slot) {
+                if selected_slot.is_some_and(|s| band.holds(s)) {
                     selected_strip(&painter, strip.shrink2(Vec2::new(0.0, 1.0)), skin);
                 }
                 paint::truncated(
@@ -758,12 +769,17 @@ pub fn show(
                     &name,
                     name_font.clone(),
                     skins::ink_on(colour),
-                    strip.width() - SEP - 10.0,
+                    strip.width() - SEP - 10.0 - run_room(band),
                 );
                 let hit = strip.intersect(left);
                 if hit.is_positive() {
-                    strip_interact(ui, hit, strip, band, true, &name, editable, gs, &mut actions);
+                    strip_interact(ui, hit, strip, band, true, &name, editable, &layout.view, gs, &mut actions);
                 }
+                let badge = Rect::from_min_size(
+                    Pos2::new(strip.right() - 5.0 - RUN_BADGE, strip.top() + 2.0),
+                    Vec2::new(RUN_BADGE, SEP - 5.0),
+                );
+                run_badge(ui, &painter, badge, left, band, true, skins::ink_on(colour), &mut actions);
                 let chev = Rect::from_min_size(strip.min + Vec2::splat(2.0), Vec2::splat(SEP - 4.0));
                 if fold_chevron(ui, &painter, chev.intersect(left), band, "inputs", skins::ink_on(colour)) {
                     actions.fold.push((true, band.key.clone()));
@@ -1214,6 +1230,7 @@ fn strip_interact(
     input: bool,
     name: &str,
     editable: bool,
+    view: &crate::matrix::View,
     gs: &mut GridState,
     actions: &mut GridActions,
 ) {
@@ -1225,7 +1242,15 @@ fn strip_interact(
     if resp.clicked() {
         actions.select = Some(Selection::Slot(band.slot));
     }
-    rename |= resp.double_clicked();
+    // The name of a run is its buses' names: a double-click shows them.
+    match &band.run {
+        Some(run) if !run.open => {
+            if resp.double_clicked() {
+                actions.open_run = Some((run.keys.clone(), true));
+            }
+        }
+        _ => rename |= resp.double_clicked(),
+    }
     if resp.drag_started() {
         gs.strip_drag = Some((input, band.key.clone()));
         gs.strip_drop = None;
@@ -1238,9 +1263,17 @@ fn strip_interact(
         }
     }
     let (first, last) = if input { ("Move to top", "Move to bottom") } else { ("Move to start", "Move to end") };
-    let resp = resp.on_hover_text(format!("{name}: {} {side}", band.channels));
+    let resp = resp.on_hover_text(format!("{name}: {} {side}{}", band.channels, run_says(band, input)));
     resp.context_menu(|ui| {
-        if editable && ui.button("Rename\u{2026}").clicked() {
+        if let Some(run) = &band.run {
+            let what = if run.open { "Show only the chain's ends" } else { "Show the whole chain" };
+            if ui.button(what).clicked() {
+                actions.open_run = Some((run.keys.clone(), !run.open));
+                ui.close();
+            }
+            ui.separator();
+        }
+        if editable && !band.merged() && ui.button("Rename\u{2026}").clicked() {
             rename = true;
             ui.close();
         }
@@ -1268,11 +1301,142 @@ fn strip_interact(
             actions.fold_all = Some((input, false));
             ui.close();
         }
+        ui.separator();
+        for (label, ends) in [("Chains: Full", false), ("Chains: Ends only", true)] {
+            if ui.selectable_label(view.chain_ends == ends, label).clicked() {
+                actions.chain_ends = Some(ends);
+                ui.close();
+            }
+        }
+        if ui.selectable_label(view.leave_out_hidden, LEAVE_OUT).clicked() {
+            actions.leave_out_hidden = Some(!view.leave_out_hidden);
+            ui.close();
+        }
     });
     if rename && editable {
         let custom = (band.name != band.own_name).then(|| band.name.clone());
         gs.renaming = Some(Rename::new(band.slot, band.key.clone(), None, custom, band.own_name.clone(), at));
     }
+}
+
+/// How far the badge of buses in series reaches along the strip.
+const RUN_BADGE: f32 = 27.0;
+/// What the preference is called wherever it is offered.
+pub const LEAVE_OUT: &str = "Leave out devices hidden on Flow";
+
+/// Whether `band` carries its run's badge: it stands for it, or it is the
+/// first of the buses shown.
+fn wears_badge(band: &Band) -> bool {
+    band.run.as_ref().is_some_and(|r| !r.open || r.slots.first() == Some(&band.slot))
+}
+
+/// What a strip's name gives up to the badge.
+fn run_room(band: &Band) -> f32 {
+    if wears_badge(band) {
+        RUN_BADGE + 4.0
+    } else {
+        0.0
+    }
+}
+
+/// What a merged band's channels are, and what happens between its ends.
+fn run_says(band: &Band, input: bool) -> String {
+    let Some(run) = band.run.as_ref().filter(|r| !r.open) else { return String::new() };
+    let whose = if input { "The returns of the last bus" } else { "The sends of the first bus" };
+    let inside: String = run.inside.iter().map(|i| format!("\n{i}")).collect();
+    format!("\n{whose}, of {} in series{inside}", run.slots.len())
+}
+
+/// The badge of buses in series: how many there are, and a chevron that shows
+/// them all or only their ends. A dot says the routes between them do
+/// something of their own.
+#[allow(clippy::too_many_arguments)]
+fn run_badge(
+    ui: &mut egui::Ui,
+    p: &egui::Painter,
+    r: Rect,
+    clip: Rect,
+    band: &Band,
+    input: bool,
+    ink: Color32,
+    actions: &mut GridActions,
+) {
+    let (Some(run), true, true) = (&band.run, wears_badge(band), r.intersect(clip).is_positive()) else { return };
+    let side = if input { "inputs" } else { "outputs" };
+    let what = format!("{} {}, {side}", if run.open { "Close chain" } else { "Open chain" }, run.name);
+    let resp = ui.interact(r.intersect(clip), Id::new(("run", input, band.slot)), Sense::click());
+    resp.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &what));
+    let near = resp.hovered();
+    p.rect_filled(r, 5.0, paint::alpha(ink, if near { 0.34 } else { 0.20 }));
+    let ink = paint::alpha(ink, if near { 1.0 } else { 0.86 });
+    // The count, then two chevrons apart (more to see) or together.
+    let along = if input { Vec2::X } else { Vec2::Y };
+    let (count, marks) = (r.center() - along * 6.0, r.center() + along * 7.0);
+    let font = paint::font(ui.ctx(), "label-bold", 11.0);
+    p.text(count, Align2::CENTER_CENTER, run.slots.len().to_string(), font, ink);
+    for way in [-1.0, 1.0] {
+        let point = if run.open { 0.8 } else { 4.2 };
+        let foot = if run.open { 3.8 } else { 1.2 };
+        let (tip, back) = (marks + along * way * point, marks + along * way * foot);
+        let wide = along.rot90() * 3.0;
+        p.line_segment([back - wide, tip], Stroke::new(1.5, ink));
+        p.line_segment([tip, back + wide], Stroke::new(1.5, ink));
+    }
+    if !run.inside.is_empty() && !run.open {
+        p.circle_filled(r.left_top() + Vec2::splat(3.0), 2.2, ink);
+    }
+    let more = if run.open { "Show only the chain's ends".to_string() } else { "Show the whole chain".to_string() };
+    let resp = resp.on_hover_text(format!("{}\n{more}{}", run.name, run_says(band, input)));
+    if resp.clicked() {
+        actions.open_run = Some((run.keys.clone(), !run.open));
+    }
+}
+
+/// How tall the matrix's view bar is.
+pub const VIEW_BAR: f32 = 32.0;
+
+/// The matrix's view bar over `r`: how buses in series are shown, whether
+/// devices hidden on the Flow screen are, and how many with routes are not.
+pub fn view_bar(ui: &mut egui::Ui, r: Rect, view: &crate::matrix::View, skin: &GearSkin, actions: &mut GridActions) {
+    let layout = egui::Layout::left_to_right(egui::Align::Center);
+    let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(r).layout(layout));
+    ui.spacing_mut().item_spacing.x = 6.0;
+    let label = |ui: &mut egui::Ui, text: &str, strength: f32| {
+        let font = paint::font(ui.ctx(), "label-bold", 11.0);
+        ui.add(egui::Label::new(egui::RichText::new(text).font(font).color(skin.text(skin.ground_ink, strength))))
+    };
+    paint::compact_pills(&mut ui, |ui| {
+        ui.add_space(6.0);
+        label(ui, "CHAINS", 0.7);
+        for (word, ends, tip) in [
+            ("Full", false, "Every insert bus has its own rows and columns"),
+            (
+                "Ends only",
+                true,
+                "Buses patched one after another take one band:\nthe sends of the first, the returns of the last",
+            ),
+        ] {
+            let on = view.chain_ends == ends;
+            if paint::pill_lit(ui, word, &format!("Chains: {word}"), on, skin).on_hover_text(tip).clicked() && !on {
+                actions.chain_ends = Some(ends);
+            }
+        }
+        ui.add_space(12.0);
+        let on = view.leave_out_hidden;
+        let tip = "Devices taken off the Flow screen are not shown here either.\nTheir routes stay and keep working.";
+        if paint::pill_latched(ui, "Leave out hidden", LEAVE_OUT, on, skin).on_hover_text(tip).clicked() {
+            actions.leave_out_hidden = Some(!on);
+        }
+        if !view.hidden.is_empty() {
+            ui.add_space(4.0);
+            let mut names = view.hidden.iter().take(12).cloned().collect::<Vec<_>>().join("\n");
+            if view.hidden.len() > 12 {
+                names.push_str(&format!("\nand {} more", view.hidden.len() - 12));
+            }
+            label(ui, &format!("{} hidden", view.hidden.len()), 0.95)
+                .on_hover_text(format!("With routes, but not shown here:\n{names}"));
+        }
+    });
 }
 
 /// The fold chevron on a band's strip (pointing down while open, along the
@@ -1928,6 +2092,7 @@ mod tests {
             start: 0,
             palette: 1,
             color: None,
+            run: None,
         };
         assert_eq!(channel_text(&band, 0, "in"), "1  Kick", "the custom name wins");
         assert_eq!(channel_text(&band, 1, "in"), "2  Line", "else the device's name");

@@ -912,8 +912,7 @@ fn the_meter_style_is_chosen_in_settings() {
     pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
     h.get_by_label("Settings").click();
     pump_until(&mut h, "the meter choices", LONG, |h| h.query_by_label("Dot-matrix").is_some());
-    click_when_still(&mut h, "Dot-matrix");
-    for label in ["Double line", "Show only custom names"] {
+    for label in ["Dot-matrix", "Double line", "Show only custom names"] {
         h.get_by_label(label).scroll_to_me();
         click_when_still(&mut h, label);
     }
