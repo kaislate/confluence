@@ -308,8 +308,7 @@ fn cells_under_the_sticky_headers_cannot_be_hit() {
     }
     // The minimap fills the corner where the headers meet.
     let corner = h.get_by_label("Matrix overview").rect();
-    let header_bottom = corner.min.y + confluence_app::grid_view::HEADER_H;
-    let header_right = corner.min.x + confluence_app::grid_view::HEADER_W;
+    let (header_bottom, header_right) = (corner.max.y, corner.max.x);
     let cells: Vec<_> = h.query_all_by_label_contains(" → ").map(|n| n.rect()).collect();
     assert!(!cells.is_empty());
     for r in cells {

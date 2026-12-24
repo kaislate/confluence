@@ -195,6 +195,67 @@ fn the_desk_in_pictures() {
 /// A chain of effects on one bus: one bypassed, and the menu of presets open.
 #[test]
 #[ignore = "renders with the GPU; run on a workstation"]
+fn the_matrix_in_pictures() {
+    let d = EngineDir::new("shots-matrix");
+    let _engine = Engine::spawn(&d);
+    let mut c = client(&d);
+    for name in ["1:8x8", "2:4x4"] {
+        let r = c.call(Command::AddDevice { kind: DeviceKind::Vasio, name: name.into() }).unwrap();
+        assert!(matches!(r, Response::Added { .. }), "{r:?}");
+    }
+    let _ = c.call(Command::AddBus { name: "Voice".into(), channels: 2, first_input: None, first_output: None });
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("horn.wav");
+    write_wav(&path, 48_000, 480_000);
+    let _ = c.call(Command::LoadSoundClip {
+        pad: Box::new(confluence_api::SoundPad::new("Airhorn", path.to_str().unwrap())),
+    });
+    let all = slots(&mut c);
+    let named = |n: &str| all.iter().find(|x| x.name == n).unwrap().clone();
+    let (a, b, bus, sb) = (named("VASIO A"), named("VASIO B"), named("Voice"), named("Soundboard"));
+    let mut route = |input: u32, output: u32, gain_db: f32, mute: bool, invert: bool| {
+        let _ = c.call(Command::SetPoint { input, output, gain_db, mute, invert });
+    };
+    for k in 0..8 {
+        route(a.first_input + k, a.first_output + k, 0.0, k == 5, false);
+    }
+    for k in 0..2 {
+        route(sb.first_input + k, a.first_output + k, 0.0, false, false);
+        route(sb.first_input + k, b.first_output + 2 + k, -18.0, false, k == 1);
+        route(sb.first_input + k, bus.first_output + k, -6.0, false, false);
+        route(bus.first_input + k, b.first_output + k, 3.0, false, false);
+        route(a.first_input + 2 + k, bus.first_output + k, -48.0, false, false);
+    }
+    let state = {
+        let mut h = harness(app_for(&d));
+        pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+        h.state().state().unwrap().clone()
+    };
+    for (finish, tag, size) in [
+        (Finish::Graphite, "graphite", (1600.0, 960.0)),
+        (Finish::Silver, "silver", (1600.0, 960.0)),
+        (Finish::Candy, "candy", (1280.0, 800.0)),
+        (Finish::Broadcast, "broadcast", (1100.0, 700.0)),
+        (Finish::Graphite, "smallest", (720.0, 420.0)),
+    ] {
+        let mut app = app_for(&d);
+        app.set_finish(finish);
+        let mut h = harness_sized(app, size.0, size.1);
+        pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+        let _ = c.call(Command::PlaySoundClip { id: state.soundboard.pads[0].id });
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        // One route selected, and the pointer where another could go.
+        h.get_by_label("VASIO A in 3 \u{2192} VASIO A out 3").click();
+        settle(&mut h);
+        h.get_by_label("VASIO A in 5 \u{2192} VASIO A out 3").hover();
+        settle(&mut h);
+        h.snapshot(format!("matrix-lit-{tag}"));
+        let _errors = h.take_snapshot_results().into_inner();
+    }
+}
+
+#[test]
+#[ignore = "renders with the GPU; run on a workstation"]
 fn a_chain_in_pictures() {
     let d = EngineDir::new("chain-shots");
     let _engine = Engine::spawn(&d);
