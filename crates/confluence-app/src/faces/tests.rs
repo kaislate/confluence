@@ -40,6 +40,7 @@ impl Bay {
                     key: (0, 7),
                     name: bay.effect.display,
                     vendor: bay.effect.vendor,
+                    path: "",
                     effect: Some(bay.effect),
                     params: Cow::Borrowed(&bay.params),
                     status: &PluginStatus::Running,

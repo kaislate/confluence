@@ -1565,7 +1565,8 @@ impl ConfluenceApp {
                     editable: matches!(self.view.conn, ConnState::Live),
                 };
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(ui.max_rect()));
-                crate::rack_screen::show(&mut child, &views, &skin, &mut self.rack_state, &mut self.motion)
+                let (rack, lib) = (&mut self.rack_state, &mut self.prefs.rack);
+                crate::rack_screen::show(&mut child, &views, &skin, rack, lib, &mut self.motion)
             })
             .inner;
         for a in actions {

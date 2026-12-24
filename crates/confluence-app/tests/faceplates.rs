@@ -7,6 +7,7 @@ use std::borrow::Cow;
 
 use confluence_api::{ParamState, PluginStatus};
 use confluence_app::faces::{self, Bench, Levels, Memory, Unit};
+use confluence_app::gear::lit;
 use confluence_app::gear::motion::Motion;
 use confluence_app::gear::paint;
 use confluence_app::gear::skins::{Finish, GearSkin};
@@ -48,6 +49,7 @@ fn unit<'a>(key: u32, e: &'static confluence_builtin::EffectInfo, params: &'a [P
         key: (0, key),
         name: e.display,
         vendor: e.vendor,
+        path: "",
         effect: Some(e),
         params: Cow::Borrowed(params),
         status: &PluginStatus::Running,
@@ -83,6 +85,7 @@ fn draw(name: &str, effects: &[&str], finish: Finish, width: f32) {
             |ui, g: &mut Gallery| {
                 if g.tick == 0 {
                     confluence_app::gear::install_fonts(ui.ctx());
+                    lit::enable(ui.ctx(), eframe::egui_wgpu::wgpu::TextureFormat::Rgba8Unorm, 1);
                     ui.ctx().request_repaint();
                     g.tick = 1;
                     return;
@@ -90,6 +93,7 @@ fn draw(name: &str, effects: &[&str], finish: Finish, width: f32) {
                 g.tick += 1;
                 g.motion.begin_frame(ui.ctx());
                 let skin = GearSkin::preset(g.finish);
+                lit::begin(ui.ctx(), if skin.light() { 0.55 } else { 1.0 });
                 paint::ground(ui.painter(), ui.ctx().content_rect(), &skin);
                 let mut inner = ui.new_child(
                     eframe::egui::UiBuilder::new()
@@ -141,16 +145,19 @@ fn a_plugins_faceplate() {
     let mut h = Harness::builder().with_size([900.0, 420.0]).with_step_dt(1.0 / 60.0).wgpu().build_ui(move |ui| {
         if !std::mem::replace(&mut ready, true) {
             confluence_app::gear::install_fonts(ui.ctx());
+            lit::enable(ui.ctx(), eframe::egui_wgpu::wgpu::TextureFormat::Rgba8Unorm, 1);
             ui.ctx().request_repaint();
             return;
         }
         motion.begin_frame(ui.ctx());
         let skin = GearSkin::preset(Finish::Graphite);
+        lit::begin(ui.ctx(), 1.0);
         paint::ground(ui.painter(), ui.ctx().content_rect(), &skin);
         let unit = Unit {
             key: (0, 0),
             name: "Hall Example",
             vendor: "Some Vendor",
+            path: "",
             effect: None,
             params: Cow::Borrowed(&params),
             status: &PluginStatus::Running,
@@ -196,6 +203,7 @@ fn a_full_rack_costs_under_two_milliseconds_a_frame() {
         let mut out = ctx.run_ui(input, |ui| {
             motion.begin_frame(ui.ctx());
             let skin = GearSkin::preset(Finish::Graphite);
+            lit::begin(ui.ctx(), 1.0);
             for (i, (e, params)) in effects.iter().zip(&params).enumerate() {
                 let mut bench = Bench { skin: &skin, motion: &mut motion, sample_rate: 48_000.0 };
                 let levels = Levels { input: -12.0 - (frame % 30) as f32, output: -14.0 };
