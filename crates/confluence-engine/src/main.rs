@@ -48,9 +48,9 @@ mod app {
     use confluence_engine::rt::disable_power_throttling;
     use confluence_engine::undo::{self, History, Put};
     use confluence_engine::{Engine, EngineConfig, ParamRange, PluginControl, PluginParts};
-    use confluence_net::discovery::{Discovery, DnsSd, FakeDiscovery};
+    use confluence_net::discovery::{self, Announcement, Discovery, FakeDiscovery, LanDiscovery};
     use confluence_net::host::NetHost;
-    use confluence_net::identity::Identity;
+    use confluence_net::identity::{fingerprint_bytes, Identity};
     use confluence_plugin_host::{PluginLink, PluginThread, Source};
     use confluence_provider_asio::AsioDevice;
 
@@ -104,7 +104,7 @@ mod app {
         /// This engine's name on the network (default: the computer's name).
         #[arg(long)]
         net_name: Option<String>,
-        /// Do not advertise this engine or look for others (tests; streams by address still work).
+        /// Do not announce this engine or listen for others (streams by address still work).
         #[arg(long)]
         no_net_discovery: bool,
         /// Identity key file for pairing (default: %LOCALAPPDATA%\Confluence\identity.key).
@@ -143,12 +143,34 @@ mod app {
         };
         let name =
             args.net_name.clone().or_else(|| std::env::var("COMPUTERNAME").ok()).unwrap_or_else(|| "Confluence".into());
-        // A loopback-only engine is unreachable from the network: advertising it
-        // would only leak that it exists and send peers to an address they cannot use.
+        let identity_path = args.identity.clone().unwrap_or_else(|| data_dir().join("identity.key"));
+        let fingerprint = match Identity::load_or_create(&identity_path) {
+            Ok(i) => {
+                let f = fingerprint_bytes(&i.public());
+                host.set_identity(i);
+                Some(f)
+            }
+            Err(e) => {
+                eprintln!("confluence-engine: warning: pairing is off: {e}");
+                None
+            }
+        };
+        // An engine that stays on this computer neither announces itself nor
+        // listens: others could not reach it.
         let discovery: Box<dyn Discovery> = if args.no_net_discovery || bind.is_loopback() {
             Box::new(FakeDiscovery::default())
         } else {
-            match DnsSd::start(&name, host.port(), id) {
+            // On every network, or only the one of the address listened on.
+            let on = move || {
+                let mut all = discovery::interfaces();
+                all.retain(|i| bind.is_unspecified() || bind == i.address);
+                all
+            };
+            let started = fingerprint.ok_or("pairing is off".to_string()).and_then(|fingerprint| {
+                let me = Announcement { name: name.clone(), port: host.port(), fingerprint };
+                LanDiscovery::start(me, discovery::PORT, Box::new(on)).map_err(|e| e.to_string())
+            });
+            match started {
                 Ok(d) => Box::new(d),
                 Err(e) => {
                     eprintln!("confluence-engine: warning: other engines will not be found: {e}");
@@ -483,6 +505,7 @@ mod app {
                         .collect(),
                 )
             }),
+            Command::ListFoundPeers => Ok(Response::FoundPeers(devices.found_peers())),
             Command::Unpair { peer } => host().and_then(|h| {
                 if h.unpair(*peer) {
                     Ok(Response::Ok)
@@ -1127,11 +1150,6 @@ mod app {
         let mut net_addr = None;
         if let Some(net) = start_net(&args, bind, &devices_file) {
             net_addr = Some(std::net::SocketAddr::new(bind, net.host.port()).to_string());
-            let identity_path = args.identity.clone().unwrap_or_else(|| data_dir().join("identity.key"));
-            match Identity::load_or_create(&identity_path) {
-                Ok(id) => net.host.set_identity(id),
-                Err(e) => eprintln!("confluence-engine: warning: pairing is off: {e}"),
-            }
             devices = devices.with_net(net);
             warnings.extend(devices.restore_paired());
         }

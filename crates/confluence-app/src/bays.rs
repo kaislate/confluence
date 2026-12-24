@@ -63,7 +63,7 @@ impl Bay {
             Bay::Windows => &[PosGroup::WinIn, PosGroup::WinOut],
             Bay::Virtual => &[PosGroup::Vasio],
             Bay::Vaio => &[PosGroup::Vaio],
-            Bay::Network => &[PosGroup::NetIn, PosGroup::NetOut],
+            Bay::Network => &[PosGroup::NetIn, PosGroup::NetOut, PosGroup::VbanIn, PosGroup::VbanOut],
             Bay::Apps => &[PosGroup::App],
         }
     }
@@ -76,7 +76,7 @@ pub fn bay_of(g: PosGroup) -> Bay {
         PosGroup::WinIn | PosGroup::WinOut => Bay::Windows,
         PosGroup::Vasio => Bay::Virtual,
         PosGroup::Vaio => Bay::Vaio,
-        PosGroup::NetIn | PosGroup::NetOut => Bay::Network,
+        PosGroup::NetIn | PosGroup::NetOut | PosGroup::VbanIn | PosGroup::VbanOut => Bay::Network,
         PosGroup::App => Bay::Apps,
     }
 }

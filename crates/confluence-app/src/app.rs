@@ -1684,7 +1684,8 @@ impl ConfluenceApp {
             let wait = if self.pairing_state.error.is_some() { Duration::from_secs(5) } else { Duration::from_secs(1) };
             self.pairing_state.next_refresh = Some(now + wait);
             if view.state.is_some() {
-                for cmd in [Command::Identity, Command::ListPairings, Command::ListPaired] {
+                let found = view.capabilities.contains(&Capability::NetworkReach).then_some(Command::ListFoundPeers);
+                for cmd in [Command::Identity, Command::ListPairings, Command::ListPaired].into_iter().chain(found) {
                     self.pairing_state.outstanding += 1;
                     self.send(Edit::Pairing(cmd));
                 }

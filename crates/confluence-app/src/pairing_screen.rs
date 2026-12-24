@@ -6,7 +6,7 @@
 
 use std::time::{Duration, Instant};
 
-use confluence_api::{Command, IdentityInfo, PairedInfo, PairingInfo, PairingState, Peer, Response};
+use confluence_api::{Command, FoundPeer, IdentityInfo, PairedInfo, PairingInfo, PairingState, Peer, Response};
 use eframe::egui::{self, Align2, Color32, RichText, Sense, TextEdit, Vec2, WidgetInfo, WidgetType};
 
 use crate::gear::desk;
@@ -26,6 +26,8 @@ pub struct ScreenState {
     pub identity: Option<IdentityInfo>,
     pub pairings: Vec<PairingInfo>,
     pub paired: Vec<PairedInfo>,
+    /// Engines found on the LAN, with the fingerprints they announce.
+    pub found: Vec<FoundPeer>,
     /// The peer address being typed.
     pub address: String,
     /// When to ask the engine again.
@@ -52,6 +54,7 @@ impl ScreenState {
             }
             Response::Pairings(p) => self.pairings = p,
             Response::Paired(p) => self.paired = p,
+            Response::FoundPeers(p) => self.found = p,
             Response::Error(e) => self.error = Some(e),
             Response::Ok => self.error = None,
             _ => {}
@@ -221,10 +224,20 @@ pub fn show(ui: &mut egui::Ui, skin: &GearSkin, st: &mut ScreenState, peers: &[P
         if !peers.is_empty() {
             group(ui, "Found on the network");
             for p in peers {
+                let announced = st.found.iter().find(|f| (&f.peer.address, f.peer.port) == (&p.address, p.port));
+                let announced = announced.map(|f| f.fingerprint.clone());
                 card(ui, skin, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(body(skin, &p.name).strong());
-                        ui.label(caption(skin, peer_address(p)));
+                        ui.vertical(|ui| {
+                            ui.set_max_width(ui.available_width() - 90.0);
+                            ui.horizontal(|ui| {
+                                ui.label(body(skin, &p.name).strong());
+                                ui.label(caption(skin, peer_address(p)));
+                            });
+                            if let Some(f) = &announced {
+                                ui.label(caption(skin, format!("Says its fingerprint is {f}: check it when you pair")));
+                            }
+                        });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if paint::pill_labeled(ui, "Use", "Use this address", skin).clicked() {
                                 st.address = peer_address(p);
@@ -325,6 +338,26 @@ mod tests {
         assert_eq!(st.outstanding, 1);
         assert_eq!(st.error, None);
         assert_eq!(st.identity.unwrap().fingerprint, "aaaa bbbb");
+    }
+
+    #[test]
+    fn a_found_engine_shows_the_fingerprint_it_announces() {
+        use egui_kittest::kittest::Queryable;
+        let skin = GearSkin::preset(crate::gear::skins::Finish::Graphite);
+        let peer = Peer { name: "Lilith".into(), address: "192.168.1.20".into(), port: 6990 };
+        let mut st = ScreenState::default();
+        st.reply(Response::FoundPeers(vec![FoundPeer { peer: peer.clone(), fingerprint: "1111 2222".into() }]));
+        let mut h = egui_kittest::Harness::builder().with_size([900.0, 900.0]).build_ui_state(
+            |ui, st: &mut ScreenState| {
+                show(ui, &skin, st, std::slice::from_ref(&peer));
+            },
+            st,
+        );
+        h.run();
+        assert!(h.query_by_label_contains("1111 2222").is_some());
+        h.get_by_label("Use this address").click();
+        h.run();
+        assert_eq!(h.state().address, "192.168.1.20:6990");
     }
 
     fn screen_actions(st: ScreenState, setup: impl Fn(&mut egui_kittest::Harness<'_, ScreenState>)) -> Vec<Action> {

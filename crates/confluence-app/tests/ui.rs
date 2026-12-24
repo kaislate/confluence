@@ -836,6 +836,33 @@ fn an_empty_network_slot_is_filled_from_its_picker() {
 }
 
 #[test]
+fn a_vban_stream_is_added_from_the_network_section_and_shown_as_not_encrypted() {
+    let d = EngineDir::new("vban");
+    let _engine = Engine::spawn(&d);
+    let mut c = client(&d);
+    let mut h = harness_sized(app_for(&d), 1600.0, 1000.0);
+    pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+    h.get_by_label("Devices").click();
+    pump_until(&mut h, "VBAN OUT 1", LONG, |h| h.query_by_label_contains("VBAN OUT 1 · click").is_some());
+    h.get_by_label_contains("VBAN OUT 1 · click").scroll_to_me();
+    settle(&mut h);
+    h.get_by_label_contains("VBAN OUT 1 · click").click();
+    pump_until(&mut h, "the form", LONG, |h| h.query_by_label("Send as 24-bit").is_some());
+    h.get_by_label("Send as 24-bit").click();
+    settle(&mut h);
+    assert!(h.query_by_label_contains("Not encrypted").is_some());
+    h.get_by(|n| n.placeholder() == Some("Send to (IP address)")).click();
+    settle(&mut h);
+    h.get_by(|n| n.placeholder() == Some("Send to (IP address)")).type_text("127.0.0.1");
+    settle(&mut h);
+    h.get_by_label("Send stream").click();
+    let device = "vban-out:127.0.0.1:6980/Stream1:2:s24";
+    pump_until(&mut h, "the slot", LONG, |_| slots(&mut c).iter().any(|s| s.device == device && s.outputs == 2));
+    pump_until(&mut h, "its card", LONG, |h| h.query_by_label("Turn off VBAN OUT 1").is_some());
+    c.call(Command::Shutdown).unwrap();
+}
+
+#[test]
 fn a_filled_position_is_cleared_after_confirming() {
     let d = EngineDir::new("clear");
     let _engine = Engine::spawn(&d);

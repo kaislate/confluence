@@ -41,6 +41,76 @@ pub const DOUBLE_CLICK_SECS: f64 = 0.45;
 /// The confirmation strip gives up after this long.
 pub const CONFIRM_SECS: f64 = 5.0;
 
+/// A VBAN stream being described in the picker.
+pub struct VbanForm {
+    pub stream: String,
+    /// The other end's IPv4 address.
+    pub address: String,
+    pub port: u16,
+    pub channels: u32,
+    /// How samples are sent (an index into [`VBAN_TYPES`]).
+    pub format: usize,
+}
+
+impl Default for VbanForm {
+    fn default() -> Self {
+        VbanForm { stream: "Stream1".into(), address: String::new(), port: 6980, channels: 2, format: 0 }
+    }
+}
+
+/// The sample types a VBAN stream is sent in: their names, and in a device's name.
+const VBAN_TYPES: [(&str, &str); 4] = [("16-bit", "s16"), ("24-bit", "s24"), ("32-bit", "s32"), ("Float", "f32")];
+
+impl VbanForm {
+    /// The device to add, or what is still missing.
+    fn device(&self, send: bool) -> Result<String, &'static str> {
+        let (stream, address) = (self.stream.trim(), self.address.trim());
+        let plain = stream.bytes().all(|b| (0x20..0x7F).contains(&b) && b != b':');
+        if stream.is_empty() || stream.len() > 16 || !plain {
+            return Err("The stream's name is 1 to 16 plain characters.");
+        }
+        if address.parse::<std::net::Ipv4Addr>().is_err() {
+            return Err(if send { "Type the receiver's IPv4 address." } else { "Type the sender's IPv4 address." });
+        }
+        let name = format!("{address}:{}/{stream}:{}", self.port, self.channels);
+        Ok(if send { format!("{name}:{}", VBAN_TYPES[self.format].1) } else { name })
+    }
+}
+
+/// Describes a VBAN stream; the device to add once its button is pressed.
+fn vban_form(ui: &mut egui::Ui, form: &mut VbanForm, send: bool, skin: &GearSkin) -> Option<String> {
+    let quiet = |text: &str| egui::RichText::new(text).size(11.5).color(skin.text(skin.ink, 0.7));
+    ui.horizontal(|ui| {
+        desk::field(ui, &mut form.stream, "Stream name", 150.0);
+        ui.add(egui::DragValue::new(&mut form.channels).range(1..=8).suffix(" ch"));
+    });
+    ui.horizontal(|ui| {
+        desk::field(ui, &mut form.address, if send { "Send to (IP address)" } else { "From (IP address)" }, 150.0);
+        ui.label(quiet("port"));
+        ui.add(egui::DragValue::new(&mut form.port).range(1..=u16::MAX));
+    });
+    if send {
+        ui.horizontal(|ui| {
+            for (i, (label, _)) in VBAN_TYPES.iter().enumerate() {
+                if paint::pill_latched(ui, label, &format!("Send as {label}"), form.format == i, skin).clicked() {
+                    form.format = i;
+                }
+            }
+        });
+    }
+    ui.label(quiet("Not encrypted: anyone on the network can listen in or send in its place."));
+    let device = form.device(send);
+    let label = if send { "Send stream" } else { "Receive stream" };
+    let pressed = ui.add_enabled_ui(device.is_ok(), |ui| paint::pill_labeled(ui, label, label, skin)).inner.clicked();
+    match device {
+        Ok(name) => pressed.then_some(name),
+        Err(missing) => {
+            ui.label(quiet(missing));
+            None
+        }
+    }
+}
+
 pub struct ScreenState {
     /// The position whose picker is open.
     pub picker: Option<PosId>,
@@ -83,6 +153,7 @@ pub struct ScreenState {
     pub net_stream: String,
     pub net_channels: u32,
     pub net_address: String,
+    pub vban: VbanForm,
     frame: u64,
 }
 
@@ -114,6 +185,7 @@ impl Default for ScreenState {
             net_stream: "Main".into(),
             net_channels: 2,
             net_address: String::new(),
+            vban: VbanForm::default(),
             frame: 0,
         }
     }
@@ -138,6 +210,8 @@ pub fn row_title(g: PosGroup) -> &'static str {
         PosGroup::App => "App capture",
         PosGroup::NetIn => "Network in",
         PosGroup::NetOut => "Network out",
+        PosGroup::VbanIn => "VBAN in",
+        PosGroup::VbanOut => "VBAN out",
     }
 }
 
@@ -170,6 +244,13 @@ pub fn split_name(kind: DeviceKind, raw: &str) -> (String, String) {
             let stream = stream.split(':').next().unwrap_or(stream);
             let dir = if kind == DeviceKind::NetSend { "to" } else { "from" };
             (stream.to_string(), format!("{dir} {peer}"))
+        }
+        DeviceKind::VbanSend | DeviceKind::VbanReceive => {
+            let (address, stream) = raw.split_once('/').unwrap_or((raw, ""));
+            let stream = stream.split(':').next().unwrap_or(stream);
+            let dir = if kind == DeviceKind::VbanSend { "to" } else { "from" };
+            let ip = address.split(':').next().unwrap_or(address);
+            (stream.to_string(), format!("{dir} {ip} \u{b7} not encrypted"))
         }
         DeviceKind::Vasio => (raw.to_string(), "Virtual ASIO".into()),
         DeviceKind::Vaio => ("Windows playback".into(), "Virtual device".into()),
@@ -271,7 +352,10 @@ pub fn face(p: &PositionState, view: &Views, filling: bool) -> Face {
         PositionStatus::Filled { online } => {
             let kind = p.device.as_ref().map(|d| d.kind);
             let net = health.and_then(|h| h.net);
-            let (line1, line2) = if !online {
+            let vban = matches!(kind, Some(DeviceKind::VbanSend | DeviceKind::VbanReceive));
+            let (line1, line2) = if !online && vban {
+                ("OFFLINE".to_string(), "STREAM NOT OPEN".to_string())
+            } else if !online {
                 ("OFFLINE".to_string(), "DEVICE MISSING".to_string())
             } else if let Some(n) = net {
                 let l2 = if n.lost + n.late > 0 {
@@ -280,7 +364,7 @@ pub fn face(p: &PositionState, view: &Views, filling: bool) -> Face {
                     format!("{} PACKETS", n.packets)
                 };
                 (format!("RECEIVING \u{b7} {}", ch(ins, "CH")), l2)
-            } else if kind == Some(DeviceKind::NetSend) {
+            } else if matches!(kind, Some(DeviceKind::NetSend | DeviceKind::VbanSend)) {
                 (format!("SENDING \u{b7} {}", ch(outs, "CH")), health_word(health, p.master))
             } else {
                 let rate = view.sample_rate.map(khz).unwrap_or_default();
@@ -308,9 +392,9 @@ pub fn position_palette(pos: PosId) -> u32 {
         PosGroup::Vasio | PosGroup::Vaio => 0,
         PosGroup::Asio => 1,
         PosGroup::WinIn => 2,
-        PosGroup::NetIn => 3,
+        PosGroup::NetIn | PosGroup::VbanIn => 3,
         PosGroup::WinOut => 4,
-        PosGroup::NetOut => 5,
+        PosGroup::NetOut | PosGroup::VbanOut => 5,
         PosGroup::App => 7,
     };
     (offset + pos.index as u32) % 8
@@ -960,6 +1044,11 @@ fn picker(
                             }
                         });
                     }
+                    g @ (PosGroup::VbanIn | PosGroup::VbanOut) => {
+                        if let Some(name) = vban_form(ui, &mut st.vban, g == PosGroup::VbanOut, skin) {
+                            chosen = Some((kinds(g)[0], name));
+                        }
+                    }
                     g => {
                         let all: Vec<&DeviceInfo> = devices.iter().filter(|d| kinds(g).contains(&d.kind)).collect();
                         if all.len() > 6 {
@@ -1056,6 +1145,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_vban_form_becomes_a_device_once_it_is_complete() {
+        let mut f = VbanForm::default();
+        assert!(f.device(true).is_err_and(|e| e.contains("receiver")));
+        f.address = " 10.0.0.2 ".into();
+        assert_eq!(f.device(false).as_deref(), Ok("10.0.0.2:6980/Stream1:2"));
+        (f.port, f.channels, f.format) = (7000, 8, 3);
+        assert_eq!(f.device(true).as_deref(), Ok("10.0.0.2:7000/Stream1:8:f32"));
+        for bad in ["", "seventeen letters", "a:b", "caf\u{e9}"] {
+            f.stream = bad.into();
+            assert!(f.device(true).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn a_channel_name_is_sent_only_when_edited_and_changed() {
         assert_eq!(name_to_send("Kick", "Snare", false), None, "an untouched draft never overwrites");
         assert_eq!(name_to_send(" Snare ", "Snare", true), None, "unchanged after trimming");
@@ -1088,6 +1191,10 @@ mod tests {
         assert_eq!(split_name(DeviceKind::Asio, "GoXLR ASIO Driver"), ("GoXLR ASIO Driver".into(), "ASIO".into()));
         assert_eq!(split_name(DeviceKind::NetSend, "127.0.0.1:9/Main:2"), ("Main".into(), "to 127.0.0.1:9".into()));
         assert_eq!(split_name(DeviceKind::NetReceive, "studio/Guest"), ("Guest".into(), "from studio".into()));
+        assert_eq!(
+            split_name(DeviceKind::VbanSend, "10.0.0.2:6980/Mix:2:s16"),
+            ("Mix".into(), "to 10.0.0.2 \u{b7} not encrypted".into())
+        );
     }
 
     #[test]

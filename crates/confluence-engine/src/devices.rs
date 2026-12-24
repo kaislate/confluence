@@ -36,6 +36,8 @@ use std::sync::Arc;
 
 use confluence_net::discovery::Discovery;
 use confluence_net::host::{NetHost, PairedPeer, ReceiveHandle, SendHandle, SendSide, SendSpec};
+use confluence_net::vban::{self, SampleType};
+use confluence_net::vban_host::{self, VbanHost, VbanReceive, VbanSend};
 
 /// A device bound to slots, with the channel ranges it occupies.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -71,6 +73,8 @@ enum Handle {
     Wasapi(WasapiStream),
     NetSend(#[allow(dead_code)] Arc<SendHandle>),
     NetReceive(ReceiveHandle),
+    VbanSend(Arc<VbanSend>),
+    VbanReceive(VbanReceive),
 }
 
 struct Bound {
@@ -155,6 +159,7 @@ enum Loaded {
     /// A network stream (the slot opens it), and its peer's address if the
     /// name had to be looked up (discovery is asked again when it is attached).
     Net(NetName, Option<std::net::SocketAddr>),
+    Vban(VbanName),
 }
 
 /// One direction of a placement: its first channel, and the move its routes make.
@@ -193,6 +198,7 @@ fn loaded_shape(kind: DeviceKind, name: &str, loaded: &Loaded) -> Option<(u32, u
         Loaded::Net(n, _) => {
             n.channels.map(|c| if kind == DeviceKind::NetSend { (0, c as u32) } else { (c as u32, 0) })
         }
+        Loaded::Vban(n) => n.channels.map(|c| if kind == DeviceKind::VbanSend { (0, c as u32) } else { (c as u32, 0) }),
         Loaded::Vaio => None,
     }
 }
@@ -209,6 +215,14 @@ fn vasio_pos(n: u32) -> Result<PosId, String> {
 fn handle_client(h: &Handle) -> Option<String> {
     match h {
         Handle::Vasio(s) => s.client_name(),
+        _ => None,
+    }
+}
+
+/// The rate a VBAN stream has to be opened at again, if its sender changed it.
+fn handle_new_rate(h: &Handle) -> Option<u32> {
+    match h {
+        Handle::VbanReceive(r) => r.new_rate(),
         _ => None,
     }
 }
@@ -254,6 +268,7 @@ fn load(
             let looked_up = net.and_then(|net| net.look_up(&n));
             Loaded::Net(n, looked_up)
         }
+        DeviceKind::VbanReceive | DeviceKind::VbanSend => Loaded::Vban(parse_vban(kind, name)?),
         DeviceKind::WasapiRender | DeviceKind::WasapiCapture | DeviceKind::WasapiLoopback | DeviceKind::AppCapture => {
             let target = match kind {
                 DeviceKind::WasapiRender => {
@@ -379,11 +394,14 @@ pub struct NetCtx {
     pub host: NetHost,
     pub discovery: Box<dyn Discovery>,
     lookup: NetLookup,
+    vban: VbanHost,
 }
 
 impl NetCtx {
+    /// VBAN streams reach as far as `host` does.
     pub fn new(host: NetHost, discovery: Box<dyn Discovery>) -> NetCtx {
-        NetCtx { host, discovery, lookup: Arc::new(system_lookup) }
+        let vban = VbanHost::new(host.bind_ip());
+        NetCtx { host, discovery, lookup: Arc::new(system_lookup), vban }
     }
 
     /// Looks names up with `lookup` instead of the system's resolver (tests).
@@ -723,6 +741,11 @@ impl DeviceManager {
     /// Other engines found on the network.
     pub fn peers(&self) -> Vec<confluence_api::Peer> {
         self.net.as_ref().map(|n| n.discovery.peers()).unwrap_or_default()
+    }
+
+    /// Other engines found on the network, with their key fingerprints.
+    pub fn found_peers(&self) -> Vec<confluence_api::FoundPeer> {
+        self.net.as_ref().map(|n| n.discovery.found()).unwrap_or_default()
     }
 
     /// The network host, if network audio is on.
@@ -1382,7 +1405,11 @@ impl DeviceManager {
             return Ok(());
         }
         if !self.bound[i].handles.is_empty() {
-            let Bound { binding, slots, handles, pos: at } = self.bound.remove(i);
+            let Bound { mut binding, slots, handles, pos: at } = self.bound.remove(i);
+            // A sender that changed its rate: come back at the new one.
+            if let Some(rate) = handles.iter().find_map(handle_new_rate) {
+                binding.rate = Some(rate);
+            }
             drop(handles); // stop the device before its slots are detached
             for id in &slots {
                 let _ = engine.detach_slot(*id);
@@ -1496,20 +1523,27 @@ impl DeviceManager {
             .collect()
     }
 
-    /// Re-adds offline network streams whose engine discovery has now found
-    /// (call regularly). Returns whether any came back.
+    /// Re-adds offline network streams whose engine discovery has now found,
+    /// and VBAN streams whose port was taken (call regularly). Returns whether
+    /// any came back.
     pub fn retry_offline_net(&mut self, engine: &mut Engine) -> bool {
         let Some(net) = &self.net else { return false };
         let peers = net.discovery.peers();
         let now = Instant::now();
+        let reachable = |b: &Binding| match b.kind {
+            DeviceKind::NetSend | DeviceKind::NetReceive => {
+                parse_net(&b.name).is_ok_and(|n| peers.iter().any(|p| p.name.eq_ignore_ascii_case(&n.peer)))
+            }
+            DeviceKind::VbanSend | DeviceKind::VbanReceive => {
+                parse_vban(b.kind, &b.name).is_ok_and(|n| net.vban.check_address(*n.address.ip()).is_ok())
+            }
+            _ => false,
+        };
         let due: Vec<(DeviceKind, String)> = self
             .bound
             .iter()
-            .filter(|b| b.handles.is_empty() && matches!(b.binding.kind, DeviceKind::NetSend | DeviceKind::NetReceive))
+            .filter(|b| b.handles.is_empty() && reachable(&b.binding))
             .filter(|b| !b.pos.is_some_and(|p| self.off.contains(&p)))
-            .filter(|b| {
-                parse_net(&b.binding.name).is_ok_and(|n| peers.iter().any(|p| p.name.eq_ignore_ascii_case(&n.peer)))
-            })
             .filter(|b| !self.net_retry_failed.iter().any(|(name, at)| *name == b.binding.name && now < *at))
             .map(|b| (b.binding.kind, b.binding.name.clone()))
             .collect();
@@ -1520,7 +1554,9 @@ impl DeviceManager {
                 Ok(_) => back = true,
                 Err(e) => {
                     eprintln!("confluence-engine: {}:{name} is still offline: {e}", kind.prefix());
-                    self.net_retry_failed.push((name, now + NET_RETRY_AFTER));
+                    let vban = matches!(kind, DeviceKind::VbanSend | DeviceKind::VbanReceive);
+                    let after = if vban { VBAN_RETRY_AFTER } else { NET_RETRY_AFTER };
+                    self.net_retry_failed.push((name, now + after));
                 }
             }
         }
@@ -1680,6 +1716,19 @@ impl DeviceManager {
                 None => "device changes are not being saved".into(),
             });
         }
+        let held_back = |b: &&Bound| {
+            let far = |net: &NetCtx| {
+                parse_vban(b.binding.kind, &b.binding.name)
+                    .is_ok_and(|n| net.vban.check_address(*n.address.ip()).is_err())
+            };
+            b.handles.is_empty()
+                && !b.pos.is_some_and(|p| self.off.contains(&p))
+                && matches!(b.binding.kind, DeviceKind::VbanSend | DeviceKind::VbanReceive)
+                && self.net.as_ref().is_some_and(far)
+        };
+        if self.bound.iter().any(|b| held_back(&b)) {
+            out.push("VBAN streams to other computers are off: turn on Reach other computers in Settings".into());
+        }
         for pos in &self.gave_up {
             out.push(format!("{} keeps asking to reset: switch it off and on in Devices", pos.label()));
         }
@@ -1778,6 +1827,12 @@ impl DeviceManager {
                         lost |= st.silent_ms > NET_SILENT_MS;
                         net = Some(st);
                     }
+                    Handle::VbanReceive(r) => {
+                        let st = r.stats();
+                        lost |= st.silent_ms > NET_SILENT_MS;
+                        net = Some(st);
+                    }
+                    Handle::VbanSend(s) => faults += s.dropped(),
                     Handle::Vasio(_) | Handle::Vaio(_) | Handle::NetSend(_) => {}
                 }
             }
@@ -1900,6 +1955,7 @@ impl DeviceManager {
             Loaded::Vasio => self.open_vasio(engine, name, device, at).map(|b| (b, None)),
             Loaded::Vaio => self.open_vaio(engine, name, device, at).map(|b| (b, None)),
             Loaded::Net(n, looked_up) => self.open_net(engine, kind, name, at, n, looked_up).map(|b| (b, None)),
+            Loaded::Vban(n) => self.open_vban(engine, kind, name, at, n).map(|b| (b, None)),
             Loaded::Wasapi(mut stream, endpoint_id, pid) => {
                 if let (DeviceKind::AppCapture, Some(pid)) = (kind, pid) {
                     self.app_pids.insert(name.to_string(), pid);
@@ -2024,6 +2080,94 @@ impl DeviceManager {
         };
         engine.set_channel_names(id, numbered("Ch", channels), Vec::new());
         Ok(Bound { binding, slots: vec![id], handles: vec![Handle::NetReceive(h)], pos: None })
+    }
+
+    /// A VBAN stream: received through a bridge at the sender's rate; sent
+    /// straight from the engine, or through a bridge to another rate.
+    fn open_vban(
+        &mut self,
+        engine: &mut Engine,
+        kind: DeviceKind,
+        name: &str,
+        at: Option<&Binding>,
+        n: VbanName,
+    ) -> Result<Bound, String> {
+        let device = format!("{}:{}", kind.prefix(), name);
+        let engine_rate = engine.config().sample_rate;
+        let usual = if vban::supported_rate(engine_rate as u32) { engine_rate as u32 } else { 48_000 };
+        let reach = self.net.as_ref().ok_or("network audio is off in this engine")?;
+        reach.vban.check_address(*n.address.ip())?;
+        // As it was, if it comes back.
+        let saved = at.map(|b| if kind == DeviceKind::VbanSend { b.outputs } else { b.inputs } as usize);
+        let channels = n.channels.or(saved.filter(|c| (1..=vban::MAX_CHANNELS).contains(c))).unwrap_or(2);
+        if kind == DeviceKind::VbanReceive {
+            let rate = at.and_then(|b| b.rate).filter(|r| vban::supported_rate(*r)).unwrap_or(usual);
+            let slot_name = format!("{} from {}", n.stream, n.address.ip());
+            let mut spec =
+                self.soft_spec(slot_name, device, channels, rate as f64, vban::MAX_FRAMES, at.map(|b| b.first_input));
+            spec.max_growth_frames = Some((NET_MAX_LATENCY_S * rate as f64) as usize);
+            let (id, side) = engine.add_soft_input(&spec).map_err(|e| e.to_string())?;
+            let spec = vban_host::ReceiveSpec {
+                from: *n.address.ip(),
+                port: n.address.port(),
+                stream: n.stream,
+                channels,
+                rate,
+            };
+            let added = match self.net.as_mut() {
+                Some(net) => net.vban.add_receiver(spec, Box::new(side)),
+                None => Err("network audio is off in this engine".into()),
+            };
+            let h = added.inspect_err(|_| drop(engine.remove_slot(id)))?;
+            engine.set_channel_names(id, numbered("Ch", channels), Vec::new());
+            let first_input = engine.slots().into_iter().find(|s| s.id == id).map_or(0, |s| s.first_input);
+            let binding = Binding { first_input, inputs: channels as u32, rate: Some(rate), ..binding_of(kind, name) };
+            return Ok(Bound { binding, slots: vec![id], handles: vec![Handle::VbanReceive(h)], pos: None });
+        }
+        let slot_name = format!("{} to {}", n.stream, n.address.ip());
+        let rate = n.rate.unwrap_or(usual);
+        let send = vban_host::SendSpec { dest: n.address, stream: n.stream, channels, rate, format: n.format };
+        let first = at.map(|b| b.first_output);
+        let (id, first_output, h) = if rate as f64 == engine_rate {
+            let spec = StrictSlotSpec {
+                name: slot_name,
+                device,
+                inputs: 0,
+                outputs: channels,
+                first_input: None,
+                first_output: first,
+            };
+            let mut handle = None;
+            let net = self.net.as_mut().ok_or("network audio is off in this engine")?;
+            let (id, ch) = engine
+                .add_strict_slot(&spec, |ch| {
+                    let (side, h) = net.vban.add_sender(send)?;
+                    let h = Arc::new(h);
+                    handle = Some(h.clone());
+                    let side = NetSendSide { side, first_output: ch.first_output };
+                    Ok((Box::new(side) as Box<dyn StrictSide>, Arc::new(VbanSendStats(h)) as Arc<dyn StrictStats>))
+                })
+                .map_err(|e| e.to_string())?;
+            (id, ch.first_output as u32, handle)
+        } else {
+            let block = vban::packet_frames(rate, channels, send.format);
+            let mut spec = self.soft_spec(slot_name, device, channels, rate as f64, block, first);
+            // The network thread fetches packets on a 1 ms timer.
+            spec.margin_frames = Some(rate as usize / 250);
+            let (id, mut side) = engine.add_soft_output(&spec).map_err(|e| e.to_string())?;
+            let pull = Box::new(move |buf: &mut [f32], due| side.read_interleaved(buf, due));
+            let added = match self.net.as_mut() {
+                Some(net) => net.vban.add_pulled_sender(send, pull),
+                None => Err("network audio is off in this engine".into()),
+            };
+            let h = added.inspect_err(|_| drop(engine.remove_slot(id)))?;
+            let first_output = engine.slots().into_iter().find(|s| s.id == id).map_or(0, |s| s.first_output);
+            (id, first_output, Some(Arc::new(h)))
+        };
+        engine.set_channel_names(id, Vec::new(), numbered("Ch", channels));
+        let binding = Binding { first_output, outputs: channels as u32, ..binding_of(kind, name) };
+        let handles = h.map(Handle::VbanSend).into_iter().collect();
+        Ok(Bound { binding, slots: vec![id], handles, pos: None })
     }
 
     fn open_vasio(
@@ -2381,6 +2525,12 @@ fn same_device(binding: &Binding, kind: DeviceKind, name: &str) -> bool {
             (Ok(a), Ok(b)) => a.peer.eq_ignore_ascii_case(&b.peer) && a.port == b.port && a.stream == b.stream,
             _ => binding.name == name,
         },
+        DeviceKind::VbanSend | DeviceKind::VbanReceive => {
+            match (parse_vban(kind, &binding.name), parse_vban(kind, name)) {
+                (Ok(a), Ok(b)) => (a.address, a.stream) == (b.address, b.stream),
+                _ => binding.name == name,
+            }
+        }
         _ => binding.name == name,
     }
 }
@@ -2388,6 +2538,8 @@ fn same_device(binding: &Binding, kind: DeviceKind, name: &str) -> bool {
 /// An offline network stream whose engine is found but that fails to open is
 /// tried again after this long.
 const NET_RETRY_AFTER: Duration = Duration::from_secs(5);
+/// The same for a VBAN stream, whose port another program holds.
+const VBAN_RETRY_AFTER: Duration = Duration::from_secs(30);
 
 /// The letter of virtual device instance `n` (1 is A), as its position is named.
 pub fn instance_letter(n: u32) -> char {
@@ -2486,6 +2638,54 @@ pub fn parse_net(name: &str) -> Result<NetName, String> {
     Ok(NetName { peer: peer.trim().to_string(), port, stream: stream.to_string(), channels })
 }
 
+/// A VBAN stream's name: `<ip>[:<port>]/<stream>[:<channels>]`, and for one
+/// sent `[:<type>[:<rate>]]` after that.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VbanName {
+    /// Received: the sender's address and the port listened on. Sent: where to.
+    pub address: std::net::SocketAddrV4,
+    pub stream: String,
+    pub channels: Option<usize>,
+    pub format: SampleType,
+    pub rate: Option<u32>,
+}
+
+pub fn parse_vban(kind: DeviceKind, name: &str) -> Result<VbanName, String> {
+    let send = kind == DeviceKind::VbanSend;
+    let shape = if send { "[:<channels>[:<type>[:<rate>]]]" } else { "[:<channels>]" };
+    let bad = || format!("{name:?}: a VBAN stream is <ip>[:<port>]/<stream>{shape}");
+    let (address, rest) = name.trim().split_once('/').ok_or_else(bad)?;
+    let address = match address.parse::<std::net::SocketAddrV4>() {
+        Ok(a) if a.port() != 0 => a,
+        Ok(_) => return Err(bad()),
+        Err(_) => std::net::SocketAddrV4::new(address.parse().map_err(|_| bad())?, vban::DEFAULT_PORT),
+    };
+    let mut parts = rest.split(':');
+    let stream = parts.next().unwrap_or_default().to_string();
+    vban::check_name(&stream)?;
+    let channels = parts.next().map(|c| c.parse::<usize>().map_err(|_| bad())).transpose()?;
+    if channels.is_some_and(|c| !(1..=vban::MAX_CHANNELS).contains(&c)) {
+        return Err(format!("a VBAN stream has 1 to {} channels here", vban::MAX_CHANNELS));
+    }
+    let mut out = VbanName { address, stream, channels, format: SampleType::I16, rate: None };
+    if send {
+        if let Some(t) = parts.next() {
+            out.format = SampleType::from_code(t).ok_or("a VBAN stream is sent as s16, s24, s32 or f32")?;
+        }
+        if let Some(r) = parts.next() {
+            let rate = r.parse().map_err(|_| bad())?;
+            if !vban::supported_rate(rate) {
+                return Err(format!("a VBAN stream cannot be sent at {rate} Hz"));
+            }
+            out.rate = Some(rate);
+        }
+    }
+    if parts.next().is_some() {
+        return Err(bad());
+    }
+    Ok(out)
+}
+
 /// Where a stream's peer is: an IPv4 address, or an engine found on the network.
 fn resolve(net: &NetCtx, n: &NetName) -> Result<std::net::SocketAddr, String> {
     if let Ok(ip) = n.peer.parse::<std::net::Ipv4Addr>() {
@@ -2517,6 +2717,14 @@ impl StrictSide for NetSendSide {
 struct NetSendStats(Arc<SendHandle>);
 
 impl StrictStats for NetSendStats {
+    fn xruns(&self) -> (u64, u64) {
+        (0, self.0.dropped())
+    }
+}
+
+struct VbanSendStats(Arc<VbanSend>);
+
+impl StrictStats for VbanSendStats {
     fn xruns(&self) -> (u64, u64) {
         (0, self.0.dropped())
     }
@@ -2582,6 +2790,7 @@ fn bound_trouble(b: &Bound) -> (bool, u64) {
                     + hl.rate_changes.load(Ordering::Relaxed);
             }
             Handle::Wasapi(stream) => lost |= stream.health().lost.load(Ordering::Relaxed),
+            Handle::VbanReceive(r) => lost |= r.new_rate().is_some(),
             _ => {}
         }
     }
@@ -2702,6 +2911,37 @@ mod tests {
         assert!(parse_net("Lilith/Main:65").is_err());
         assert!(parse_net(&format!("Lilith/{}", "x".repeat(65))).is_err(), "name too long");
         assert!(parse_net("Lilith/a\nb").is_err());
+    }
+
+    #[test]
+    fn vban_names_parse() {
+        let send = |n: &str| parse_vban(DeviceKind::VbanSend, n);
+        let receive = |n: &str| parse_vban(DeviceKind::VbanReceive, n);
+        let n = send("192.168.1.20/Stream1").unwrap();
+        assert_eq!(n.address.to_string(), "192.168.1.20:6980");
+        assert_eq!((n.stream.as_str(), n.channels, n.format, n.rate), ("Stream1", None, SampleType::I16, None));
+        let n = send("10.0.0.2:7000/My Mix:8:f32:96000").unwrap();
+        assert_eq!((n.address.port(), n.channels), (7000, Some(8)));
+        assert_eq!((n.format, n.rate), (SampleType::F32, Some(96_000)));
+        assert_eq!(receive("10.0.0.2/Mix:1").unwrap().channels, Some(1));
+        for bad in [
+            "10.0.0.2",
+            "host/Mix",
+            "10.0.0.2:0/Mix",
+            "10.0.0.2/",
+            "10.0.0.2/a name that is too long",
+            "10.0.0.2/Mix:0",
+            "10.0.0.2/Mix:9",
+            "10.0.0.2/Mix:2:s8",
+            "10.0.0.2/Mix:2:s16:22050",
+            "10.0.0.2/Mix:2:s16:48000:x",
+        ] {
+            assert!(send(bad).is_err(), "{bad}");
+        }
+        assert!(receive("10.0.0.2/Mix:2:s16").is_err(), "what a sender sends is its own choice");
+        let b = binding_of(DeviceKind::VbanSend, "10.0.0.2/Mix:2");
+        assert!(same_device(&b, DeviceKind::VbanSend, "10.0.0.2:6980/Mix:4:f32"));
+        assert!(!same_device(&b, DeviceKind::VbanSend, "10.0.0.2:6981/Mix:2"));
     }
 
     #[test]

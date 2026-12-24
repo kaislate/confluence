@@ -51,12 +51,23 @@ impl Identity {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| io_error(path, e))?;
         }
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
-            Ok(mut f) => {
-                f.write_all(&bytes).map_err(|e| io_error(path, e))?;
-                f.sync_all().map_err(|e| io_error(path, e))?;
-                Ok(Self { secret: StaticSecret::from(bytes) })
-            }
+        // Written beside its place and then put there whole: neither a reader
+        // nor a crash ever finds half a key.
+        let mut fresh = path.as_os_str().to_owned();
+        fresh.push(format!(".{}-{}.new", std::process::id(), to_hex(&bytes_of_chance()?)));
+        let fresh = std::path::PathBuf::from(fresh);
+        let written = std::fs::OpenOptions::new().write(true).create_new(true).open(&fresh).and_then(|mut f| {
+            f.write_all(&bytes)?;
+            f.sync_all()
+        });
+        // Unlike a rename, a link never takes the place of a key that is there.
+        let placed = written.and_then(|()| match std::fs::hard_link(&fresh, path) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists && !path.exists() => std::fs::rename(&fresh, path),
+            r => r,
+        });
+        let _ = std::fs::remove_file(&fresh);
+        match placed {
+            Ok(()) => Ok(Self { secret: StaticSecret::from(bytes) }),
             // Another process won the race: use what it wrote.
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 Self::load(path)?.ok_or_else(|| IdentityError::Race { path: path.display().to_string() })
@@ -107,16 +118,28 @@ impl Identity {
     }
 }
 
-/// Eight groups of four hex digits from the first 128 bits of SHA-256 of the
-/// public key: short enough to read, long enough that a different key cannot
-/// collide by accident.
+fn bytes_of_chance() -> Result<[u8; 4], IdentityError> {
+    let mut b = [0u8; 4];
+    getrandom::fill(&mut b).map_err(|e| IdentityError::Randomness(e.to_string()))?;
+    Ok(b)
+}
+
+/// The first 128 bits of SHA-256 of the public key.
+pub fn fingerprint_bytes(peer: &PublicKey) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&Sha256::digest(peer.as_bytes())[..16]);
+    out
+}
+
+/// A key's fingerprint as eight groups of four hex digits: short enough to
+/// read, long enough that a different key cannot collide by accident.
 pub fn fingerprint(peer: &PublicKey) -> String {
-    let digest = Sha256::digest(peer.as_bytes());
-    digest[..16]
-        .chunks(2)
-        .map(|c| c.iter().map(|b| format!("{b:02x}")).collect::<String>())
-        .collect::<Vec<_>>()
-        .join(" ")
+    fingerprint_text(&fingerprint_bytes(peer))
+}
+
+/// How a fingerprint is written on screens.
+pub fn fingerprint_text(bytes: &[u8; 16]) -> String {
+    bytes.chunks(2).map(to_hex).collect::<Vec<_>>().join(" ")
 }
 
 /// Bytes as lowercase hex (keys, tags, fingerprints).
@@ -170,6 +193,18 @@ mod tests {
         assert!(matches!(Identity::load(&path), Err(IdentityError::Size { found: 3, .. })));
         assert!(Identity::load_or_create(&path).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), [1, 2, 3], "left for its owner to inspect");
+    }
+
+    #[test]
+    fn engines_starting_together_share_one_whole_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("identity.key");
+        let keys: Vec<_> = std::thread::scope(|s| {
+            let all: Vec<_> = (0..8).map(|_| s.spawn(|| Identity::load_or_create(&path).unwrap().public())).collect();
+            all.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert!(keys.iter().all(|k| k.as_bytes() == keys[0].as_bytes()));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "nothing is left beside it");
     }
 
     #[test]

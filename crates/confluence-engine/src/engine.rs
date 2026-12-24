@@ -1719,6 +1719,7 @@ impl Engine {
             | Command::DenyPairing { .. }
             | Command::ListPairings
             | Command::ListPaired
+            | Command::ListFoundPeers
             | Command::Unpair { .. }
             | Command::Identity
             | Command::OpenPairingWindow { .. } => Response::Error("pairing is handled by the engine process".into()),
