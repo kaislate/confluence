@@ -2,7 +2,7 @@
 //! sign of each kind, and badges for plugins that have no picture.
 
 use confluence_api::LibraryPlugin;
-use eframe::egui::{self, Align2, Color32, Mesh, Painter, Pos2, Rect, Shape, Stroke, TextureId, Vec2};
+use eframe::egui::{self, Align2, Color32, Mesh, Painter, Pos2, Rect, Shape, Stroke, Vec2};
 
 use super::model::{monogram, Kind};
 use crate::gear::lit::{self, Batch, Material};
@@ -87,9 +87,11 @@ pub fn spill(ctx: &egui::Context, r: Rect, color: Color32, k: f32) {
     lit::light(ctx, r.center_bottom() + Vec2::new(0.0, 4.0), 30.0, color, k, r.width().max(90.0) * 1.7);
 }
 
-/// The picture of plugin `p`, once there are any.
-pub fn picture(_ctx: &egui::Context, _p: &LibraryPlugin) -> Option<TextureId> {
-    None
+/// The picture of plugin `one` over `r`, lit at `power`; false without one.
+pub fn picture(p: &Painter, r: Rect, radius: f32, one: &LibraryPlugin, power: f32) -> bool {
+    let Some(t) = crate::picture::picture(p.ctx(), super::kind_of(one).art(), r.width()) else { return false };
+    crate::picture::cover(p, r, radius, &t, power);
+    true
 }
 
 /// The sign of a kind, in lines.

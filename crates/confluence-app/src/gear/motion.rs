@@ -37,6 +37,10 @@ pub enum Curve {
 /// Durations of the two tweens.
 pub const ENTER: f32 = 0.220;
 pub const EXIT: f32 = 0.140;
+/// How long a part of a newly opened screen takes to arrive, and how long
+/// after the one before it.
+pub const ARRIVE: f32 = 0.34;
+pub const STAGGER: f64 = 0.040;
 /// Phosphor fall-off time constant (LED off, OLED text dimming).
 pub const PHOSPHOR_TAU: f32 = 0.090;
 /// Meter release time constant: about 20 dB/s over the top 10 dB.
@@ -204,6 +208,8 @@ pub struct Motion {
     /// Reduce motion: tweens and springs land at once; meters, LEDs and
     /// blinks keep their electronic timing.
     pub reduce: bool,
+    /// When the screen shown was opened: see [`Motion::arrival`].
+    arrived: f64,
 }
 
 impl Default for Motion {
@@ -218,6 +224,7 @@ impl Default for Motion {
             dt: 0.0,
             next: None,
             reduce: false,
+            arrived: f64::NEG_INFINITY,
         }
     }
 }
@@ -411,6 +418,24 @@ impl Motion {
         0.5 - 0.5 * (phase * std::f32::consts::TAU).cos()
     }
 
+    /// Another screen is up: its parts arrive from now on.
+    pub fn arrive(&mut self) {
+        self.arrived = self.now;
+    }
+
+    /// How far in part `k` of a newly opened screen is (0..1, eased): each
+    /// starts a moment after the one before it.
+    pub fn arrival(&mut self, k: usize) -> f32 {
+        if self.reduce {
+            return 1.0;
+        }
+        let s = (self.now - self.arrived - STAGGER * k.min(14) as f64) as f32 / ARRIVE;
+        if s < 1.0 {
+            self.ask(FRAME);
+        }
+        Curve::Enter.at(s)
+    }
+
     /// A one-shot progress 0..1 that started at `since` and lasts `secs`
     /// (e.g. a flash); asks for frames until it ends.
     pub fn since(&mut self, since: f64, secs: f32) -> f32 {
@@ -420,6 +445,65 @@ impl Motion {
         }
         s
     }
+}
+
+// ---------------------------------------------------------------------------
+// Without a Motion at hand: egui's own widgets, menus and floating windows
+// ---------------------------------------------------------------------------
+
+fn calm_id() -> Id {
+    Id::new("motion-calm")
+}
+
+/// Tells the widgets that have no [`Motion`] whether motion is reduced.
+pub fn set_calm(ctx: &egui::Context, calm: bool) {
+    ctx.data_mut(|d| d.insert_temp(calm_id(), calm));
+}
+
+/// Unit tests start calm: they are about what a control does, not how it gets
+/// there, and the harness gives a frame count to settle in. A test of movement
+/// asks for it.
+pub fn calm(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp(calm_id())).unwrap_or(cfg!(test))
+}
+
+/// A spring kept in `ctx`, stepped once a frame, that starts at `target`.
+/// Asks for frames until it rests.
+pub fn spring(ctx: &egui::Context, id: Id, target: f32, params: SpringParams) -> f32 {
+    let id = id.with("ctx-spring");
+    let (frame, dt) = (ctx.cumulative_frame_nr(), ctx.input(|i| i.stable_dt));
+    let mut s = ctx
+        .data(|d| d.get_temp::<Spring>(id))
+        // One nothing drew for a while is a new one.
+        .filter(|s| frame <= s.seen + 1)
+        .unwrap_or(Spring { value: target, velocity: 0.0, target, params, seen: frame });
+    if calm(ctx) {
+        (s.value, s.velocity) = (target, 0.0);
+    } else if s.seen != frame {
+        s.step(dt);
+    }
+    (s.target, s.params, s.seen) = (target, params, frame);
+    if s.value != target || s.velocity != 0.0 {
+        ctx.request_repaint();
+    }
+    ctx.data_mut(|d| d.insert_temp(id, s));
+    s.value
+}
+
+/// How far a thing that opened a moment ago is on its way (0..1, eased over
+/// `secs`); it opens anew when it was not drawn the frame before.
+pub fn opening(ctx: &egui::Context, id: Id, secs: f32) -> f32 {
+    let id = id.with("ctx-opening");
+    let (frame, now) = (ctx.cumulative_frame_nr(), ctx.input(|i| i.time));
+    let (since, seen) = ctx.data(|d| d.get_temp::<(f64, u64)>(id)).unwrap_or((now, frame));
+    let since = if frame > seen + 1 { now } else { since };
+    ctx.data_mut(|d| d.insert_temp(id, (since, frame)));
+    let s = (now - since) as f32 / secs;
+    if calm(ctx) || s >= 1.0 {
+        return 1.0;
+    }
+    ctx.request_repaint();
+    Curve::Enter.at(s)
 }
 
 #[cfg(test)]
@@ -434,6 +518,47 @@ mod tests {
             m.end();
         }
         v
+    }
+
+    #[test]
+    fn a_screens_parts_arrive_one_after_the_other_and_then_rest() {
+        let mut m = Motion::default();
+        m.begin(5.0, 0.016);
+        assert_eq!(m.arrival(3), 1.0, "nothing moves until a screen is opened");
+        assert_eq!(m.end(), None);
+        m.arrive();
+        m.begin(5.1, 0.016);
+        let (first, third) = (m.arrival(0), m.arrival(2));
+        assert!(first > third && third >= 0.0 && first < 1.0, "{first} {third}");
+        assert!(m.end().is_some(), "frames until they are all in");
+        m.begin(6.5, 0.016);
+        assert_eq!((m.arrival(0), m.arrival(40)), (1.0, 1.0));
+        assert_eq!(m.end(), None, "and none after");
+        m.reduce = true;
+        m.arrive();
+        assert_eq!(m.arrival(9), 1.0);
+    }
+
+    #[test]
+    fn a_spring_in_the_context_moves_rests_and_is_calm_when_asked() {
+        let ctx = egui::Context::default();
+        set_calm(&ctx, false);
+        let id = Id::new("k");
+        let frame = |t: f64, target: f32| {
+            let input = egui::RawInput { time: Some(t), ..Default::default() };
+            let mut v = 0.0;
+            let mut out = ctx.run_ui(input, |ui| v = spring(ui.ctx(), id, target, SETTLE));
+            out.textures_delta.clear();
+            v
+        };
+        assert_eq!(frame(0.0, 0.0), 0.0);
+        frame(0.016, 1.0);
+        let v = frame(0.032, 1.0);
+        assert!(v > 0.0 && v < 1.0, "on its way: {v}");
+        let v = (3..200).map(|k| frame(k as f64 * 0.016, 1.0)).fold(0.0, |_, v| v);
+        assert_eq!(v, 1.0);
+        set_calm(&ctx, true);
+        assert_eq!(frame(4.0, 0.0), 0.0, "at once");
     }
 
     #[test]

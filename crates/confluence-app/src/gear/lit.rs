@@ -270,7 +270,9 @@ impl Batch {
         let was = self.opacity;
         self.opacity = was * density;
         let bevel = (r.size().min_elem() * 0.16).clamp(1.5, 5.0);
-        self.push(r, [radius, bevel, bevel, 8.0], &Material::matte(tint), Some((edge, k)), [1.0, gleam, 0.0, 0.0]);
+        // On a large pane the reflections would read as haze: they thin out.
+        let shine = 1.0 - 0.75 * ((r.size().min_elem() - 60.0) / 180.0).clamp(0.0, 1.0);
+        self.push(r, [radius, bevel, bevel, 8.0], &Material::matte(tint), Some((edge, k)), [shine, gleam, 0.0, 0.0]);
         self.opacity = was;
         self
     }
@@ -372,11 +374,23 @@ impl Batch {
 
     /// Draws it, clipped as `p` is.
     pub fn paint(self, p: &Painter) {
-        let clip = p.clip_rect();
-        if self.is_empty() || !clip.intersects(self.bounds) {
+        if self.is_empty() || !p.clip_rect().intersects(self.bounds) {
             return;
         }
-        let Some(frame) = frame(p.ctx()) else { return self.flat(p) };
+        if frame(p.ctx()).is_none() {
+            return self.flat(p);
+        }
+        if let Some(shape) = self.shape(p) {
+            p.add(shape);
+        }
+    }
+
+    /// It as one shape, to put under something already drawn (`Painter::set`).
+    /// None where there is nothing to see, or no GPU renderer.
+    pub fn shape(self, p: &Painter) -> Option<egui::Shape> {
+        let clip = p.clip_rect();
+        let frame = frame(p.ctx())?;
+        let self_empty = self.is_empty();
         let mut batch = self;
         let fade = p.opacity();
         if fade < 1.0 {
@@ -385,12 +399,12 @@ impl Batch {
         }
         // egui only wants a rectangle that is on the screen.
         let on_screen = batch.bounds.intersect(clip).intersect(p.ctx().content_rect());
-        if !on_screen.is_positive() {
-            return;
+        if self_empty || !on_screen.is_positive() {
+            return None;
         }
         let draw =
             Draw { shapes: batch.shapes, cables: batch.cables, frame, first: [AtomicU32::new(0), AtomicU32::new(0)] };
-        p.add(egui_wgpu::Callback::new_paint_callback(on_screen, draw));
+        Some(egui::Shape::Callback(egui_wgpu::Callback::new_paint_callback(on_screen, draw)))
     }
 }
 
@@ -527,12 +541,32 @@ pub fn disable(ctx: &egui::Context) {
 
 /// Whether surfaces are lit in this window.
 pub fn on(ctx: &egui::Context) -> bool {
+    available(ctx) && !ctx.data(|d| d.get_temp::<bool>(simple_id())).unwrap_or(false)
+}
+
+/// Whether there is a renderer to light surfaces with.
+pub fn available(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<Enabled>(enabled_id())).is_some()
+}
+
+fn simple_id() -> Id {
+    Id::new("lit-simple")
+}
+
+/// The user's choice: lit surfaces where there is a renderer for them, or
+/// plain shapes. What [`enable`] was told is kept, so it can go back.
+pub fn set_full(ctx: &egui::Context, full: bool) {
+    ctx.data_mut(|d| d.insert_temp(simple_id(), !full));
 }
 
 /// Starts a window's frame: the lights are out again but the pointer's own.
 /// `sheen` is how strong reflections are (a light finish wants fewer).
 pub fn begin(ctx: &egui::Context, sheen: f32) {
+    if !on(ctx) {
+        // Last frame's would still answer to `frame`.
+        let id = frame_id(ctx);
+        return ctx.data_mut(|d| d.remove::<Arc<Frame>>(id));
+    }
     let Some(e) = ctx.data(|d| d.get_temp::<Enabled>(enabled_id())) else { return };
     let (time, pointer) = ctx.input(|i| (i.time, i.pointer.hover_pos()));
     let f = Frame {
@@ -901,6 +935,75 @@ mod tests {
         let _gpu = Gpu::new(&device, wgpu::TextureFormat::Rgba8Unorm, 1);
         let error = pollster(scope.pop());
         assert!(error.is_none(), "{error:?}");
+    }
+
+    /// What a full window costs the GPU: every pixel shaded five times over
+    /// (ground, bed, board, plate, glass) with no lights and with all of them.
+    #[test]
+    #[ignore = "a measurement; run on a workstation"]
+    fn the_cost_of_a_window() {
+        let instance = wgpu::Instance::default();
+        let adapter = pollster(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).unwrap();
+        let (device, queue) = pollster(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut gpu = Gpu::new(&device, format, 1);
+        let all = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0));
+        let mut b = Batch::new();
+        b.slab(all, 0.0, 0.01, 0.0, Material::brushed(Color32::DARK_GRAY));
+        b.recess(all, 10.0, 6.0, Material::matte(Color32::BLACK));
+        b.pinboard(all, 6.0, 30.0, Vec2::ZERO, Material::coat(Color32::DARK_GRAY), Color32::GOLD);
+        b.pane(all, 8.0, Color32::BLACK, 0.9, Color32::RED, 0.5, 0.5);
+        b.glass(all, 8.0, 1.0);
+        let count = b.shapes.len() as u32;
+        upload(&device, &queue, &mut gpu.shape_buffer, &mut b.shapes);
+        let size = wgpu::Extent3d { width: 1920, height: 1080, depth_or_array_layers: 1 };
+        let view = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        for lights in [0usize, 12, 48] {
+            let mut g = Globals::zeroed();
+            (g.screen, g.ppp, g.n) = ([1920.0, 1080.0], 1.0, [lights as f32, 0.0, 1.0, 0.0]);
+            for (i, l) in g.lights.iter_mut().enumerate() {
+                l.at = [(i % 8) as f32 * 240.0, (i / 8) as f32 * 180.0, 24.0, 160.0];
+                l.color = [1.0; 4];
+            }
+            queue.write_buffer(&gpu.globals, 0, bytemuck::bytes_of(&g));
+            let mut best = f64::MAX;
+            for _ in 0..12 {
+                let from = std::time::Instant::now();
+                for _ in 0..10 {
+                    let mut e = device.create_command_encoder(&Default::default());
+                    {
+                        let mut pass = e.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &view,
+                                resolve_target: None,
+                                depth_slice: None,
+                                ops: Default::default(),
+                            })],
+                            ..Default::default()
+                        });
+                        pass.set_bind_group(0, &gpu.bind, &[]);
+                        pass.set_pipeline(&gpu.shapes);
+                        pass.set_vertex_buffer(0, gpu.shape_buffer.slice(..));
+                        pass.draw(0..4, 0..count);
+                    }
+                    queue.submit([e.finish()]);
+                }
+                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+                best = best.min(from.elapsed().as_secs_f64() * 100.0);
+            }
+            eprintln!("{}: {lights} lights, {best:.2} ms a frame", adapter.get_info().name);
+        }
     }
 
     /// Runs a future that is ready soon.

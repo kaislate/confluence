@@ -745,12 +745,8 @@ impl WallView {
                 Pos2::new(q.right() - q.height() * 0.78, q.top() + q.height() * 0.16),
                 Pos2::new(q.right() - pad * 1.4, q.bottom() - q.height() * 0.24),
             );
-            match parts::picture(p.ctx(), one) {
-                Some(t) => {
-                    let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-                    p.image(t, art, uv, Color32::WHITE.gamma_multiply(k));
-                }
-                None => parts::sign(p, art, kind_of(one), Stroke::new((h * 0.05).max(1.2), alpha(shade, 0.75 * k))),
+            if !parts::picture(p, art, 6.0 * self.camera.zoom, one, k.min(1.0)) {
+                parts::sign(p, art, kind_of(one), Stroke::new((h * 0.05).max(1.2), alpha(shade, 0.75 * k)));
             }
         } else if h >= 24.0 && q.width() > 70.0 {
             parts::sign(p, sign, kind_of(one), Stroke::new((h * 0.03).max(1.0), alpha(shade, 0.8 * k)));

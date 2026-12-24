@@ -41,14 +41,14 @@ pub fn show(ui: &mut egui::Ui, state: &State, skin: &GearSkin, editable: bool) -
                 let name = display_name(state, file);
                 ui.horizontal(|ui| {
                     ui.label(format!("{}. {name}", i + 1));
-                    let up = ui.add_enabled(i > 0, egui::Button::new("Up"));
+                    let up = ui.add_enabled(i > 0, desk::key("Up"));
                     up.widget_info(|| WidgetInfo::labeled(WidgetType::Button, i > 0, format!("Move {name} up")));
                     if up.clicked() {
                         let mut chain = state.scriptlet_chain.clone();
                         chain.swap(i, i - 1);
                         edits.push(Edit::SetScriptletChain { chain });
                     }
-                    let down = ui.add_enabled(i + 1 < state.scriptlet_chain.len(), egui::Button::new("Down"));
+                    let down = ui.add_enabled(i + 1 < state.scriptlet_chain.len(), desk::key("Down"));
                     down.widget_info(|| {
                         WidgetInfo::labeled(
                             WidgetType::Button,
@@ -61,7 +61,7 @@ pub fn show(ui: &mut egui::Ui, state: &State, skin: &GearSkin, editable: bool) -
                         chain.swap(i, i + 1);
                         edits.push(Edit::SetScriptletChain { chain });
                     }
-                    let remove = ui.small_button("Remove");
+                    let remove = ui.add(desk::small("Remove"));
                     remove.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, format!("Remove {name}")));
                     if remove.clicked() {
                         let mut chain = state.scriptlet_chain.clone();
@@ -108,7 +108,7 @@ pub fn show(ui: &mut egui::Ui, state: &State, skin: &GearSkin, editable: bool) -
                         word.on_hover_text(why);
                     }
                     if !state.scriptlet_chain.contains(&s.file) {
-                        let add = ui.small_button("Add");
+                        let add = ui.add(desk::small("Add"));
                         add.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, format!("Add {}", s.name)));
                         if add.clicked() {
                             let mut chain = state.scriptlet_chain.clone();

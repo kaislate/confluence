@@ -195,6 +195,67 @@ fn the_desk_in_pictures() {
 /// A chain of effects on one bus: one bypassed, and the menu of presets open.
 #[test]
 #[ignore = "renders with the GPU; run on a workstation"]
+fn the_matrix_in_pictures() {
+    let d = EngineDir::new("shots-matrix");
+    let _engine = Engine::spawn(&d);
+    let mut c = client(&d);
+    for name in ["1:8x8", "2:4x4"] {
+        let r = c.call(Command::AddDevice { kind: DeviceKind::Vasio, name: name.into() }).unwrap();
+        assert!(matches!(r, Response::Added { .. }), "{r:?}");
+    }
+    let _ = c.call(Command::AddBus { name: "Voice".into(), channels: 2, first_input: None, first_output: None });
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("horn.wav");
+    write_wav(&path, 48_000, 480_000);
+    let _ = c.call(Command::LoadSoundClip {
+        pad: Box::new(confluence_api::SoundPad::new("Airhorn", path.to_str().unwrap())),
+    });
+    let all = slots(&mut c);
+    let named = |n: &str| all.iter().find(|x| x.name == n).unwrap().clone();
+    let (a, b, bus, sb) = (named("VASIO A"), named("VASIO B"), named("Voice"), named("Soundboard"));
+    let mut route = |input: u32, output: u32, gain_db: f32, mute: bool, invert: bool| {
+        let _ = c.call(Command::SetPoint { input, output, gain_db, mute, invert });
+    };
+    for k in 0..8 {
+        route(a.first_input + k, a.first_output + k, 0.0, k == 5, false);
+    }
+    for k in 0..2 {
+        route(sb.first_input + k, a.first_output + k, 0.0, false, false);
+        route(sb.first_input + k, b.first_output + 2 + k, -18.0, false, k == 1);
+        route(sb.first_input + k, bus.first_output + k, -6.0, false, false);
+        route(bus.first_input + k, b.first_output + k, 3.0, false, false);
+        route(a.first_input + 2 + k, bus.first_output + k, -48.0, false, false);
+    }
+    let state = {
+        let mut h = harness(app_for(&d));
+        pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+        h.state().state().unwrap().clone()
+    };
+    for (finish, tag, size) in [
+        (Finish::Graphite, "graphite", (1600.0, 960.0)),
+        (Finish::Silver, "silver", (1600.0, 960.0)),
+        (Finish::Candy, "candy", (1280.0, 800.0)),
+        (Finish::Broadcast, "broadcast", (1100.0, 700.0)),
+        (Finish::Graphite, "smallest", (720.0, 420.0)),
+    ] {
+        let mut app = app_for(&d);
+        app.set_finish(finish);
+        let mut h = harness_sized(app, size.0, size.1);
+        pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+        let _ = c.call(Command::PlaySoundClip { id: state.soundboard.pads[0].id });
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        // One route selected, and the pointer where another could go.
+        h.get_by_label("VASIO A in 3 \u{2192} VASIO A out 3").click();
+        settle(&mut h);
+        h.get_by_label("VASIO A in 5 \u{2192} VASIO A out 3").hover();
+        settle(&mut h);
+        h.snapshot(format!("matrix-lit-{tag}"));
+        let _errors = h.take_snapshot_results().into_inner();
+    }
+}
+
+#[test]
+#[ignore = "renders with the GPU; run on a workstation"]
 fn a_chain_in_pictures() {
     let d = EngineDir::new("chain-shots");
     let _engine = Engine::spawn(&d);
@@ -434,6 +495,230 @@ fn the_stage_in_pictures() {
         }
         h.snapshot(name);
         let _errors = h.take_snapshot_results().into_inner();
+    }
+    let _ = c.call(Command::Shutdown);
+}
+
+/// Whether the picture `name` is asked for: all are, unless `SHOTS` lists
+/// parts of the names wanted (`SHOTS=desk-devices,settings`).
+fn wanted(name: &str) -> bool {
+    std::env::var("SHOTS").map_or(true, |s| s.split(',').any(|part| name.contains(part)))
+}
+
+/// A desk in use, screen by screen: every kind of device the test may open
+/// (none of this PC's own), sound on its meters, the tool windows, and the
+/// desk switched off and coming up.
+#[test]
+#[ignore = "renders with the GPU; run on a workstation"]
+fn the_shell_in_pictures() {
+    use confluence_api::{Action, ActionList, Setlist, Song, SoundPad, Trigger};
+    use confluence_app::app::Screen;
+    const EVERY: [(Finish, &str); 4] = [
+        (Finish::Graphite, "graphite"),
+        (Finish::Silver, "silver"),
+        (Finish::Broadcast, "broadcast"),
+        (Finish::Candy, "candy"),
+    ];
+    let shot = |h: &mut egui_kittest::Harness<'static, confluence_app::app::ConfluenceApp>, name: &str| {
+        h.snapshot(name);
+        let _errors = h.take_snapshot_results().into_inner();
+    };
+    let d = EngineDir::new("shell-shots");
+    // Off: every finish, and the smallest window.
+    for (finish, tag) in EVERY {
+        for (w, h_, size) in [(1200.0, 800.0, ""), (720.0, 420.0, "-smallest")] {
+            let name = format!("off-{tag}{size}");
+            if !wanted(&name) || (!size.is_empty() && finish != Finish::Graphite) {
+                continue;
+            }
+            let mut app = app_for(&d);
+            app.set_finish(finish);
+            let mut h = harness_sized(app, w, h_);
+            pump_until(&mut h, "Start engine", LONG, |h| h.query_by_label("Start engine").is_some());
+            settle(&mut h);
+            shot(&mut h, &name);
+        }
+    }
+    let mut waiting = harness_sized(app_for(&d), 1200.0, 800.0);
+    pump_until(&mut waiting, "Start engine", LONG, |h| h.query_by_label("Start engine").is_some());
+
+    let _engine = Engine::spawn(&d);
+    let mut c = client(&d);
+    let mut ok = |command: Command| {
+        let r = c.call(command).unwrap();
+        assert!(!matches!(r, Response::Error { .. }), "{r:?}");
+        r
+    };
+    for name in ["1", "2:16x16", "3"] {
+        ok(Command::AddDevice { kind: DeviceKind::Vasio, name: name.into() });
+    }
+    for (pos, kind, name) in [
+        ("net-out:1", DeviceKind::NetSend, "127.0.0.1:9/Main:2"),
+        ("vban-out:1", DeviceKind::VbanSend, "127.0.0.1:6980/Stream1:2:s24"),
+    ] {
+        ok(Command::FillPosition { pos: pos.parse().unwrap(), kind, name: name.into() });
+    }
+    ok(Command::AddBus { name: "Voice".into(), channels: 2, first_input: None, first_output: None });
+    for name in ["Intro", "Verse", "Chorus", "Quiet end"] {
+        ok(Command::SaveScene { name: name.into(), morph_ms: 1500 });
+    }
+    let songs = vec![Song { name: "Low Tide".into(), parts: vec!["Verse".into(), "Chorus".into()] }];
+    ok(Command::PutSetlist { setlist: Setlist { songs } });
+    let list = ActionList {
+        name: "Bridge".into(),
+        trigger: Trigger::SongPart { song: "Low Tide".into(), part: "Chorus".into() },
+        actions: vec![Action::RecallScene { name: "Chorus".into() }],
+    };
+    ok(Command::PutActionList { list });
+    // A tone at several levels.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tone.wav");
+    write_wav(&path, 48_000, 48_000 * 120);
+    for (name, color) in [
+        ("Tone", None),
+        ("Airhorn", Some([0xff, 0x6b, 0x4a])),
+        ("Applause", Some([0x9b, 0x6b, 0xff])),
+        ("Rimshot", None),
+    ] {
+        let mut pad = SoundPad::new(name, path.to_str().unwrap());
+        pad.color = color;
+        ok(Command::LoadSoundClip { pad: Box::new(pad) });
+    }
+    let Response::SoundPads(pads) = ok(Command::ListSoundPads) else { panic!("no pads") };
+    let Response::Slots(all) = ok(Command::ListSlots) else { panic!("no slots") };
+    let named = |n: &str| all.iter().find(|s| s.name == n).unwrap().clone();
+    let from = named("Soundboard").first_input;
+    let (a, b) = (named("VASIO A"), named("VASIO B"));
+    for k in 0..8u32 {
+        let gain_db = 6.0 - 5.0 * k as f32;
+        ok(Command::SetPoint {
+            input: from + k % 2,
+            output: a.first_output + k % 8,
+            gain_db,
+            mute: false,
+            invert: false,
+        });
+        ok(Command::SetPoint { input: from + k % 2, output: b.first_output + k, gain_db, mute: false, invert: false });
+    }
+    ok(Command::PlaySoundClip { id: pads[0].id });
+
+    if wanted("power-up") {
+        pump_until(&mut waiting, "Live", LONG, |h| h.query_by_label("Live").is_some());
+        for k in 1..=4 {
+            shot(&mut waiting, &format!("power-up-{k}"));
+            waiting.step();
+        }
+    }
+    drop(waiting);
+
+    let open = |finish: Finish, w: f32, h_: f32, screen: Screen, inspector: bool| {
+        let mut app = app_for(&d);
+        app.set_finish(finish);
+        app.inspector_open = inspector;
+        app.set_screen(screen);
+        let mut h = harness_sized(app, w, h_);
+        pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+        for _ in 0..8 {
+            h.step();
+        }
+        h
+    };
+    let sizes = [(1100.0, 700.0, "-small"), (720.0, 420.0, "-smallest"), (1920.0, 1080.0, "-large")];
+    for (screen, what) in [(Screen::Devices, "devices"), (Screen::Settings, "settings"), (Screen::Pairing, "pairing")] {
+        let shots = EVERY
+            .into_iter()
+            .map(|(f, tag)| (f, 1400.0, 900.0, format!("desk-{what}-{tag}")))
+            .chain(sizes.map(|(w, h, tag)| (Finish::Graphite, w, h, format!("desk-{what}{tag}"))));
+        for (finish, w, h_, name) in shots {
+            if wanted(&name) {
+                let mut h = open(finish, w, h_, screen, false);
+                shot(&mut h, &name);
+            }
+        }
+    }
+    // The inspector: a route, a device, nothing.
+    for (finish, tag) in EVERY {
+        for (what, label) in [("route", Some("Soundboard in 1 \u{2192} VASIO A out 1")), ("device", None)] {
+            let name = format!("inspector-{what}-{tag}");
+            if !wanted(&name) {
+                continue;
+            }
+            let mut h = open(finish, 1200.0, 1100.0, Screen::Matrix, true);
+            match label {
+                Some(label) => h.get_by_label(label).click(),
+                None => {
+                    h.key_press_modifiers(eframe::egui::Modifiers::COMMAND, eframe::egui::Key::K);
+                    settle(&mut h);
+                    h.get_by_label("Find or route").type_text("VASIO B");
+                    settle(&mut h);
+                    h.key_press(eframe::egui::Key::Enter);
+                }
+            }
+            for _ in 0..8 {
+                h.step();
+            }
+            shot(&mut h, &name);
+        }
+    }
+    // The tool windows, the picker and the palette.
+    for (finish, tag) in EVERY {
+        for (tool, what) in [
+            ("Soundboard\u{2026}", "soundboard"),
+            ("Actions\u{2026}", "actions"),
+            ("Scripts\u{2026}", "scripts"),
+            ("Scriptlets\u{2026}", "scriptlets"),
+        ] {
+            let name = format!("tool-{what}-{tag}");
+            if wanted(&name) && (finish != Finish::Broadcast) {
+                let mut h = open(finish, 1200.0, 800.0, Screen::Matrix, false);
+                open_tool(&mut h, tool);
+                for _ in 0..4 {
+                    h.step();
+                }
+                shot(&mut h, &name);
+            }
+        }
+        let name = format!("picker-{tag}");
+        if wanted(&name) {
+            let mut h = open(finish, 1200.0, 800.0, Screen::Devices, false);
+            let bay = "WIN OUT 3 \u{b7} click to choose a device";
+            h.get_by_label(bay).scroll_to_me();
+            settle(&mut h);
+            h.get_by_label(bay).click();
+            for _ in 0..4 {
+                h.step();
+            }
+            shot(&mut h, &name);
+        }
+        // What the pointer does: a unit's menu, and each kind of thing hovered.
+        let name = format!("touch-menu-{tag}");
+        if wanted(&name) {
+            let mut h = open(finish, 1200.0, 800.0, Screen::Devices, false);
+            h.get_by_label("Menu of VASIO A").click();
+            for _ in 0..4 {
+                h.step();
+            }
+            h.get_by_label("Rename channels\u{2026}").hover();
+            settle(&mut h);
+            shot(&mut h, &name);
+        }
+        for (what, label) in [("unit", "Channels of VASIO A"), ("tab", "Flow"), ("scene", "Scene Verse")] {
+            let name = format!("touch-{what}-{tag}");
+            if wanted(&name) && finish == Finish::Graphite {
+                let mut h = open(finish, 1200.0, 800.0, Screen::Devices, false);
+                h.get_by_label(label).hover();
+                settle(&mut h);
+                shot(&mut h, &name);
+            }
+        }
+        let name = format!("palette-{tag}");
+        if wanted(&name) {
+            let mut h = open(finish, 1200.0, 800.0, Screen::Matrix, false);
+            h.key_press_modifiers(eframe::egui::Modifiers::COMMAND, eframe::egui::Key::K);
+            settle(&mut h);
+            settle(&mut h);
+            shot(&mut h, &name);
+        }
     }
     let _ = c.call(Command::Shutdown);
 }

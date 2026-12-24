@@ -11,7 +11,7 @@ use crate::devices_screen::{device_groups, split_name, Views};
 use crate::gear::motion::Motion;
 use crate::gear::oled_meter::{self, Geom, Group, MeterLook};
 use crate::gear::skins::GearSkin;
-use crate::gear::{paint, pixel_font};
+use crate::gear::{desk, paint, pixel_font};
 use crate::prefs::BridgePrefs;
 
 /// One device on the bridge.
@@ -93,6 +93,10 @@ const NAME_PX: f32 = 2.0;
 const DEVICE_GAP: f32 = 16.0;
 const CONTROLS_H: f32 = 22.0;
 
+/// The controls' corner, and the least a line of devices is worth drawing in.
+const CONTROLS_W: f32 = 230.0;
+const LEAST_LINE: f32 = 58.0;
+
 /// Draws the bridge in `r`. `all` lists every device (hidden ones too) for
 /// the menu; `shown` the devices to meter.
 #[allow(clippy::too_many_arguments)]
@@ -130,38 +134,40 @@ pub fn show_bridge(
         out.toggle_popout = true;
     }
     let menu = paint::pill_labeled(&mut row, "Channels", "Bridge channels", pills);
-    egui::Popup::menu(&menu).show(|ui| {
-        ui.set_min_width(220.0);
-        for d in all {
-            let mut on = !prefs.hidden_devices.contains(&d.key);
-            let label = format!("Show {} \u{b7} {}", d.tag, d.name);
-            if ui.checkbox(&mut on, label).changed() {
-                if on {
-                    prefs.hidden_devices.remove(&d.key);
-                } else {
-                    prefs.hidden_devices.insert(d.key.clone());
+    egui::Popup::menu(&menu).frame(desk::menu_frame()).show(|ui| {
+        desk::unfold(ui, |ui| {
+            ui.set_min_width(220.0);
+            for d in all {
+                let mut on = !prefs.hidden_devices.contains(&d.key);
+                let label = format!("Show {} \u{b7} {}", d.tag, d.name);
+                if desk::check(ui, &mut on, &label).changed() {
+                    if on {
+                        prefs.hidden_devices.remove(&d.key);
+                    } else {
+                        prefs.hidden_devices.insert(d.key.clone());
+                    }
                 }
-            }
-            if on {
-                ui.collapsing(format!("{} channels", d.tag), |ui| {
-                    for g in &d.groups {
-                        let dir = if g.label.starts_with("IN") { "in" } else { "out" };
-                        for c in &g.channels {
-                            let key = format!("{}/{dir}/{}", d.key, c.number);
-                            let mut ch_on = !prefs.hidden_channels.contains(&key);
-                            let text = format!("{} {} \u{b7} {}", dir.to_uppercase(), c.number, c.name);
-                            if ui.checkbox(&mut ch_on, text).changed() {
-                                if ch_on {
-                                    prefs.hidden_channels.remove(&key);
-                                } else {
-                                    prefs.hidden_channels.insert(key);
+                if on {
+                    ui.collapsing(format!("{} channels", d.tag), |ui| {
+                        for g in &d.groups {
+                            let dir = if g.label.starts_with("IN") { "in" } else { "out" };
+                            for c in &g.channels {
+                                let key = format!("{}/{dir}/{}", d.key, c.number);
+                                let mut ch_on = !prefs.hidden_channels.contains(&key);
+                                let text = format!("{} {} \u{b7} {}", dir.to_uppercase(), c.number, c.name);
+                                if desk::check(ui, &mut ch_on, &text).changed() {
+                                    if ch_on {
+                                        prefs.hidden_channels.remove(&key);
+                                    } else {
+                                        prefs.hidden_channels.insert(key);
+                                    }
                                 }
                             }
                         }
-                    }
-                });
+                    });
+                }
             }
-        }
+        })
     });
     // The devices: laid out left to right, wrapping onto further lines.
     let content =
@@ -186,7 +192,9 @@ pub fn show_bridge(
     let mut used = 16.0; // the first line's scale
     for (i, w) in widths.iter().enumerate() {
         let need = if lines.last().is_some_and(|l| l.is_empty()) { *w } else { DEVICE_GAP + w };
-        if used + need > content.width() && lines.last().is_some_and(|l| !l.is_empty()) {
+        // The first line leaves the controls their corner.
+        let room = content.width() - if lines.len() == 1 { CONTROLS_W } else { 0.0 };
+        if used + need > room && lines.last().is_some_and(|l| !l.is_empty()) {
             lines.push(Vec::new());
             used = 16.0;
         }
@@ -195,6 +203,10 @@ pub fn show_bridge(
             l.push(i);
         }
     }
+    // Only as many lines as leave the bars tall enough to read.
+    let most = (((content.height() + 8.0) / (LEAST_LINE + 8.0)) as usize).max(1);
+    let left_out: usize = lines.iter().skip(most).map(Vec::len).sum();
+    lines.truncate(most);
     let n = lines.len().max(1) as f32;
     let line_h = ((content.height() - (n - 1.0) * 8.0) / n).max(30.0);
     if look.style == oled_meter::MeterStyle::DotMatrix {
@@ -230,6 +242,17 @@ pub fn show_bridge(
         }
     }
     p.add(egui::Shape::mesh(names));
+    if left_out > 0 {
+        let text = format!("+{left_out} MORE: DRAG THIS EDGE DOWN");
+        let ink = paint::alpha(skin.oled, 0.7);
+        p.text(
+            r.right_bottom() - Vec2::new(12.0, 5.0),
+            Align2::RIGHT_BOTTOM,
+            text,
+            paint::font(ui.ctx(), "oled", 14.0),
+            ink,
+        );
+    }
     if shown.is_empty() {
         paint::oled_text(
             &p,

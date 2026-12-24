@@ -268,14 +268,9 @@ impl Deck {
         let side = q.height() * if tight { 0.40 } else { 0.42 };
         let art =
             Rect::from_min_size(Pos2::new(q.right() - pad - side * 1.15, q.top() + pad), Vec2::new(side * 1.15, side));
-        match parts::picture(ctx, one) {
-            Some(t) => {
-                p.image(t, art, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
-            }
-            None => {
-                for (w, a) in [(9.0 * u, 0.10), (5.0 * u, 0.20), (2.2 * u, 0.95)] {
-                    parts::sign(p, art.shrink(6.0), kind, Stroke::new(w, alpha(bright, a)));
-                }
+        if !parts::picture(p, art, 10.0 * u, one, 1.0) {
+            for (w, a) in [(9.0 * u, 0.10), (5.0 * u, 0.20), (2.2 * u, 0.95)] {
+                parts::sign(p, art.shrink(6.0), kind, Stroke::new(w, alpha(bright, a)));
             }
         }
         let x = q.left() + pad;

@@ -28,6 +28,27 @@ pub enum Kind {
 }
 
 impl Kind {
+    /// The picture that stands for it.
+    pub fn art(self) -> &'static str {
+        match self {
+            Kind::Instrument => "choir-of-one",
+            Kind::Dynamics => "compressor",
+            Kind::Eq => "equalizer",
+            Kind::Filter => "morphing-ladder",
+            Kind::Reverb => "membrane-reverb",
+            Kind::Delay => "tesseract-delay",
+            Kind::Distortion => "drive",
+            Kind::Modulation => "chorus",
+            Kind::Pitch => "prism-shifter",
+            Kind::Spatial => "orbit-spatial",
+            Kind::Channel => "amp",
+            Kind::Meter => "tuner",
+            Kind::Restoration => "noise-gate",
+            Kind::Utility => "matrix-mutator",
+            Kind::Other => "plugin",
+        }
+    }
+
     pub const ALL: [Kind; 15] = [
         Kind::Instrument,
         Kind::Dynamics,
