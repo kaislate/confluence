@@ -1098,6 +1098,47 @@ fn two_engines_stream_to_each_other_over_the_network() {
 }
 
 #[test]
+fn a_vban_stream_and_its_routes_survive_an_engine_that_is_killed() {
+    use confluence_api::DeviceKind;
+    let dir = tempfile::tempdir().unwrap();
+    let journal = dir.path().join("journal.bin");
+    let pipe = format!("confluence-vban-test-{}", std::process::id());
+    let port = free_udp_port();
+    let mut child = spawn(&pipe, &journal);
+    let mut c = Client::connect(&pipe, Duration::from_secs(10)).unwrap();
+    assert_eq!(c.call(Command::ListFoundPeers).unwrap(), Response::FoundPeers(vec![]));
+    let name = format!("127.0.0.1:{port}/Mix:2");
+    for kind in [DeviceKind::VbanSend, DeviceKind::VbanReceive] {
+        let r = c.call(Command::AddDevice { kind, name: name.clone() }).unwrap();
+        assert!(matches!(r, Response::Added { .. } | Response::SlotsAdded(_)), "{r:?}");
+    }
+    let state = scenes_now(&pipe);
+    let first = |device: String| state.slots.iter().find(|s| s.device == device).unwrap().clone();
+    let (send, receive) = (first(format!("vban-out:{name}")), first(format!("vban-in:{name}")));
+    let set = Command::SetPoint {
+        input: receive.first_input,
+        output: send.first_output + 1,
+        gain_db: -7.0,
+        mute: false,
+        invert: false,
+    };
+    assert!(matches!(c.call(set).unwrap(), Response::Applied { .. }));
+    let points = scenes_now(&pipe).points;
+    child.kill();
+
+    let child = spawn(&pipe, &journal);
+    let mut c = Client::connect(&pipe, Duration::from_secs(10)).unwrap();
+    assert_eq!(scenes_now(&pipe).points, points);
+    let device = format!("vban-in:{name}");
+    wait_until("packets after the restart", || {
+        net_health(&mut c, &pipe, &device).and_then(|h| h.net).is_some_and(|n| n.packets > 100)
+    });
+    let n = net_health(&mut c, &pipe, &device).unwrap().net.unwrap();
+    assert_eq!((n.lost, n.malformed, n.mismatched), (0, 0, 0), "{n:?}");
+    shutdown(child, &mut c);
+}
+
+#[test]
 fn a_devices_colour_survives_a_killed_engine_and_a_restart() {
     let dir = tempfile::tempdir().unwrap();
     let journal = dir.path().join("journal.bin");

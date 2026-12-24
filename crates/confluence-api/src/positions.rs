@@ -16,18 +16,29 @@ pub enum PosGroup {
     App,
     NetIn,
     NetOut,
+    VbanIn,
+    VbanOut,
 }
 
 impl PosGroup {
-    pub fn all() -> [PosGroup; 8] {
+    pub fn all() -> [PosGroup; 10] {
         use PosGroup::*;
-        [Vasio, Vaio, Asio, WinIn, WinOut, App, NetIn, NetOut]
+        [Vasio, Vaio, Asio, WinIn, WinOut, App, NetIn, NetOut, VbanIn, VbanOut]
     }
     pub fn capacity(self) -> u8 {
         match self {
             PosGroup::Vasio | PosGroup::Asio | PosGroup::WinIn | PosGroup::WinOut => 8,
+            PosGroup::VbanIn | PosGroup::VbanOut => 8,
             PosGroup::Vaio => 1,
             _ => 4,
+        }
+    }
+    /// The API version that introduced it: an older client cannot read the
+    /// name of a position in it (see [`crate::shape`]).
+    pub fn since(self) -> u16 {
+        match self {
+            PosGroup::VbanIn | PosGroup::VbanOut => 32,
+            _ => 13,
         }
     }
     fn prefix(self) -> &'static str {
@@ -40,6 +51,8 @@ impl PosGroup {
             PosGroup::App => "app",
             PosGroup::NetIn => "net-in",
             PosGroup::NetOut => "net-out",
+            PosGroup::VbanIn => "vban-in",
+            PosGroup::VbanOut => "vban-out",
         }
     }
     pub fn label(self) -> &'static str {
@@ -52,6 +65,8 @@ impl PosGroup {
             PosGroup::App => "APP",
             PosGroup::NetIn => "NET IN",
             PosGroup::NetOut => "NET OUT",
+            PosGroup::VbanIn => "VBAN IN",
+            PosGroup::VbanOut => "VBAN OUT",
         }
     }
     pub fn is_virtual(self) -> bool {
@@ -71,6 +86,8 @@ impl PosGroup {
             PosGroup::App => &[DeviceKind::AppCapture],
             PosGroup::NetIn => &[DeviceKind::NetReceive],
             PosGroup::NetOut => &[DeviceKind::NetSend],
+            PosGroup::VbanIn => &[DeviceKind::VbanReceive],
+            PosGroup::VbanOut => &[DeviceKind::VbanSend],
         }
     }
     pub fn for_kind(k: DeviceKind) -> PosGroup {
@@ -83,6 +100,8 @@ impl PosGroup {
             DeviceKind::AppCapture => PosGroup::App,
             DeviceKind::NetReceive => PosGroup::NetIn,
             DeviceKind::NetSend => PosGroup::NetOut,
+            DeviceKind::VbanReceive => PosGroup::VbanIn,
+            DeviceKind::VbanSend => PosGroup::VbanOut,
         }
     }
 }
@@ -209,7 +228,7 @@ mod tests {
         assert!("vasio:I".parse::<PosId>().is_err());
         assert!("asio:0".parse::<PosId>().is_err());
         assert!("bogus:1".parse::<PosId>().is_err());
-        assert_eq!(all_positions().len(), 8 + 1 + 8 + 8 + 8 + 4 + 4 + 4);
+        assert_eq!(all_positions().len(), 8 + 1 + 8 + 8 + 8 + 4 + 4 + 4 + 8 + 8);
     }
 
     #[test]
@@ -224,6 +243,8 @@ mod tests {
             DeviceKind::NetSend,
             DeviceKind::NetReceive,
             DeviceKind::WasapiLoopback,
+            DeviceKind::VbanReceive,
+            DeviceKind::VbanSend,
         ] {
             assert!(PosGroup::for_kind(k).kinds().contains(&k), "{k:?}");
         }

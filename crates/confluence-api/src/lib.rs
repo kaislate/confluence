@@ -57,6 +57,8 @@ pub enum Capability {
     SceneRoutes,
     /// Chains of effects on insert buses, per-effect bypass, and presets.
     EffectChains,
+    /// Engines found on the LAN with their fingerprints, and VBAN streams.
+    NetworkReach,
 }
 
 impl Capability {
@@ -79,6 +81,7 @@ impl Capability {
             Capability::EngineSettings => 29,
             Capability::History | Capability::SceneRoutes => 30,
             Capability::EffectChains => 31,
+            Capability::NetworkReach => 32,
         }
     }
 }
@@ -101,16 +104,41 @@ pub fn shape(resp: Response, version: u16) -> Response {
         // subscription: send only what this client knows.
         Response::Event(Event::Changed { version: v, mut changes }) => {
             changes.retain(|c| c.since() <= version);
+            for c in &mut changes {
+                match c {
+                    Change::PositionsChanged(p) => known_positions(p, version),
+                    Change::DevicesChanged(d) => known_devices(d, version),
+                    _ => {}
+                }
+            }
             Response::Event(Event::Changed { version: v, changes })
         }
-        // An older client ignores the chains at the end of the state, but they
-        // count towards the frame size it accepts: do not send them.
-        Response::Snapshot(mut st) if version < Capability::EffectChains.since() => {
-            st.bus_chains.clear();
+        Response::Devices(mut d) => {
+            known_devices(&mut d, version);
+            Response::Devices(d)
+        }
+        Response::Snapshot(mut st) if version < Capability::NetworkReach.since() => {
+            known_positions(&mut st.positions, version);
+            known_devices(&mut st.devices, version);
+            // An older client ignores the chains at the end of the state, but
+            // they count towards the frame size it accepts: do not send them.
+            if version < Capability::EffectChains.since() {
+                st.bus_chains.clear();
+            }
             Response::Snapshot(st)
         }
         other => other,
     }
+}
+
+/// Leaves out positions a client at `version` cannot name.
+fn known_positions(positions: &mut Vec<PositionState>, version: u16) {
+    positions.retain(|p| p.pos.group.since() <= version);
+}
+
+/// Leaves out devices of a kind a client at `version` cannot decode.
+fn known_devices(devices: &mut Vec<DeviceInfo>, version: u16) {
+    devices.retain(|d| d.kind.since() <= version);
 }
 
 /// What an engine says about itself when a client introduces itself.
@@ -642,6 +670,9 @@ pub enum Command {
     DeleteChainPreset {
         name: String,
     },
+    /// Lists the engines found on the LAN with their key fingerprints (not
+    /// saved). Replies [`Response::FoundPeers`].
+    ListFoundPeers,
 }
 
 /// Channels a scene recall leaves alone: their routes keep their values, and
@@ -1360,6 +1391,15 @@ pub struct Peer {
     pub port: u16,
 }
 
+/// An engine found on the LAN, as it described itself: nothing of it is
+/// proved until both ends have compared fingerprints in a pairing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FoundPeer {
+    pub peer: Peer,
+    /// The fingerprint its pairing request must show.
+    pub fingerprint: String,
+}
+
 /// Kinds of device the engine can open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DeviceKind {
@@ -1384,9 +1424,27 @@ pub enum DeviceKind {
     /// Loopback capture of a Windows playback endpoint: what apps play to it
     /// becomes engine inputs. `name` is the endpoint's friendly name.
     WasapiLoopback,
+    /// A VBAN stream taken from one address (not encrypted).
+    /// `<ip>[:<listen port>]/<stream>[:<channels>]`; the port is 6980 unless
+    /// given, and the sample rate and type follow the sender.
+    VbanReceive,
+    /// A VBAN stream sent to one address (not encrypted).
+    /// `<ip>[:port]/<stream>[:<channels>[:<type>[:<rate>]]]`: type `s16`,
+    /// `s24`, `s32` or `f32` (default `s16`), rate in Hz (default: the
+    /// engine's).
+    VbanSend,
 }
 
 impl DeviceKind {
+    /// The API version that introduced it (see [`shape`]).
+    pub fn since(self) -> u16 {
+        match self {
+            DeviceKind::VbanReceive | DeviceKind::VbanSend => 32,
+            // Every other kind is older than what `shape` ever had to filter.
+            _ => 13,
+        }
+    }
+
     /// Prefix used in device bindings (`asio:<name>`).
     pub fn prefix(self) -> &'static str {
         match self {
@@ -1399,6 +1457,8 @@ impl DeviceKind {
             DeviceKind::NetSend => "net-out",
             DeviceKind::NetReceive => "net-in",
             DeviceKind::WasapiLoopback => "wasapi-loop",
+            DeviceKind::VbanReceive => "vban-in",
+            DeviceKind::VbanSend => "vban-out",
         }
     }
 
@@ -1414,6 +1474,8 @@ impl DeviceKind {
             DeviceKind::NetSend,
             DeviceKind::NetReceive,
             DeviceKind::WasapiLoopback,
+            DeviceKind::VbanReceive,
+            DeviceKind::VbanSend,
         ]
         .into_iter()
         .find(|k| k.prefix() == p)
@@ -1560,6 +1622,8 @@ pub enum Response {
     EffectPresets(Vec<EffectPresetInfo>),
     /// The reply to [`Command::ListChainPresets`]: factory presets first.
     ChainPresets(Vec<ChainPresetInfo>),
+    /// The reply to [`Command::ListFoundPeers`], sorted by name.
+    FoundPeers(Vec<FoundPeer>),
 }
 
 /// Live engine numbers: in snapshots and in every telemetry event.
@@ -3249,5 +3313,67 @@ b", "", 0
         assert_eq!(shape(event(changes.to_vec()), 30), event(Vec::new()), "a v30 client cannot decode them");
         assert_eq!(shape(event(changes.to_vec()), 31), event(changes.to_vec()));
         assert_eq!(Capability::EffectChains.since(), 31);
+    }
+
+    #[test]
+    fn network_reach_is_appended_and_kept_from_older_clients() {
+        let first = |b: Vec<u8>| b[0];
+        let last = first(postcard::to_allocvec(&Command::DeleteChainPreset { name: String::new() }).unwrap());
+        assert_eq!(first(postcard::to_allocvec(&Command::ListFoundPeers).unwrap()), last + 1);
+        assert!(!Command::ListFoundPeers.is_mutation());
+        let last = first(postcard::to_allocvec(&Response::ChainPresets(Vec::new())).unwrap());
+        let found = Response::FoundPeers(vec![FoundPeer {
+            peer: Peer { name: "Lilith".into(), address: "192.168.50.12".into(), port: 6990 },
+            fingerprint: "0102 0304".into(),
+        }]);
+        let b = postcard::to_allocvec(&found).unwrap();
+        assert_eq!(b[0], last + 1);
+        assert_eq!(postcard::from_bytes::<Response>(&b).unwrap(), found);
+        let last = first(postcard::to_allocvec(&Capability::EffectChains).unwrap());
+        assert_eq!(first(postcard::to_allocvec(&Capability::NetworkReach).unwrap()), last + 1);
+        let last = first(postcard::to_allocvec(&DeviceKind::WasapiLoopback).unwrap());
+        for (i, k) in [DeviceKind::VbanReceive, DeviceKind::VbanSend].into_iter().enumerate() {
+            assert_eq!(first(postcard::to_allocvec(&k).unwrap()), last + 1 + i as u8);
+            assert_eq!(DeviceKind::from_prefix(k.prefix()), Some(k));
+            assert!(k.since() == 32 && PosGroup::for_kind(k).since() == 32);
+        }
+        assert_eq!(Capability::NetworkReach.since(), 32);
+
+        let device = |kind| DeviceInfo { kind, name: "x".into(), inputs: 2, outputs: 0 };
+        let devices = |with: bool| {
+            let mut d = vec![device(DeviceKind::NetReceive)];
+            d.extend(with.then(|| device(DeviceKind::VbanReceive)));
+            d
+        };
+        let positions = |with: bool| -> Vec<PositionState> {
+            all_positions()
+                .into_iter()
+                .filter(|p| with || p.group.since() < 32)
+                .map(|pos| PositionState {
+                    pos,
+                    status: PositionStatus::Empty,
+                    device: None,
+                    shape: None,
+                    daw: None,
+                    master: false,
+                    color: None,
+                    slots: Vec::new(),
+                })
+                .collect()
+        };
+        assert_eq!(positions(true).len(), positions(false).len() + 16);
+        let all = |with| {
+            [
+                Response::Devices(devices(with)),
+                Response::Event(Event::Changed {
+                    version: 1,
+                    changes: vec![Change::PositionsChanged(positions(with)), Change::DevicesChanged(devices(with))],
+                }),
+            ]
+        };
+        for (new, old) in all(true).into_iter().zip(all(false)) {
+            assert_eq!(shape(new.clone(), 32), new);
+            assert_eq!(shape(new, 31), old, "one unknown name would fail the whole frame");
+        }
     }
 }

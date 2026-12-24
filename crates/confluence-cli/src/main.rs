@@ -470,6 +470,10 @@ enum Kind {
     Vaio,
     NetOut,
     NetIn,
+    /// A VBAN stream to an address (not encrypted).
+    VbanOut,
+    /// A VBAN stream from an address (not encrypted).
+    VbanIn,
 }
 
 impl From<Kind> for DeviceKind {
@@ -484,6 +488,8 @@ impl From<Kind> for DeviceKind {
             Kind::Vaio => DeviceKind::Vaio,
             Kind::NetOut => DeviceKind::NetSend,
             Kind::NetIn => DeviceKind::NetReceive,
+            Kind::VbanOut => DeviceKind::VbanSend,
+            Kind::VbanIn => DeviceKind::VbanReceive,
         }
     }
 }
@@ -975,6 +981,7 @@ fn render(resp: &Response) -> String {
             .map(|r| format!("{}  {:?}  {}  peer {}", r.address, r.state, r.fingerprint, hex(&r.peer)))
             .collect::<Vec<_>>()
             .join("\n"),
+        Response::FoundPeers(found) => render_peers(&found.iter().map(|f| f.peer.clone()).collect::<Vec<_>>()),
         Response::Paired(p) if p.is_empty() => "no paired peers".into(),
         Response::Paired(p) => {
             p.iter().map(|r| format!("{}  {}", hex(&r.peer), r.address)).collect::<Vec<_>>().join("\n")
@@ -1506,6 +1513,11 @@ v7  slot #3 removed"
         assert_eq!(
             cli.command.to_command(),
             Command::AddDevice { kind: DeviceKind::NetReceive, name: "Lilith/Main".into() }
+        );
+        let cli = Cli::try_parse_from(["confluence-cli", "add-device", "vban-in", "10.0.0.2/Mix:2"]).unwrap();
+        assert_eq!(
+            cli.command.to_command(),
+            Command::AddDevice { kind: DeviceKind::VbanReceive, name: "10.0.0.2/Mix:2".into() }
         );
         assert_eq!(render_peers(&[]), "no other engines found");
         let lilith = confluence_api::Peer { name: "Lilith".into(), address: "192.168.50.12".into(), port: 6990 };
