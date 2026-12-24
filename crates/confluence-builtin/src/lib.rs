@@ -3,20 +3,34 @@
 //! audio thread through the same `Processor` interface as a hosted plugin;
 //! their parameters reach the inspector through the same control surface.
 
+mod amp;
 mod choir_of_one;
+mod chorus;
+mod compressor;
+mod drive;
+mod equalizer;
+mod filter;
 mod grain_constellation;
 mod impact;
 mod infinity_comb;
+mod limiter;
 mod matrix_mutator;
 mod membrane;
 mod mimic;
 mod morphing_ladder;
+mod noise_gate;
 mod orbit;
+mod oversample;
 pub mod params;
+mod phaser;
 mod prism;
 mod shards;
 mod spectral_memory;
 mod tesseract;
+#[cfg(test)]
+mod testkit;
+mod tremolo;
+mod tuner;
 mod util;
 mod variable_tape;
 
@@ -76,6 +90,16 @@ pub const EFFECTS: &[EffectInfo] = &[
     grain_constellation::GRAIN_CONSTELLATION,
     spectral_memory::SPECTRAL_MEMORY,
     mimic::MIMIC,
+    equalizer::EQUALIZER,
+    compressor::COMPRESSOR,
+    noise_gate::NOISE_GATE,
+    limiter::LIMITER,
+    drive::DRIVE,
+    chorus::CHORUS,
+    phaser::PHASER,
+    tremolo::TREMOLO,
+    amp::AMP,
+    tuner::TUNER,
 ];
 
 /// Every built-in effect.
