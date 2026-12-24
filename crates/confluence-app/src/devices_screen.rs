@@ -253,7 +253,7 @@ pub fn split_name(kind: DeviceKind, raw: &str) -> (String, String) {
             (stream.to_string(), format!("{dir} {ip} \u{b7} not encrypted"))
         }
         DeviceKind::Vasio => (raw.to_string(), "Virtual ASIO".into()),
-        DeviceKind::Vaio => ("Windows playback".into(), "Virtual device".into()),
+        DeviceKind::Vaio => ("Windows apps".into(), "Virtual playback & recording".into()),
         _ => (raw.to_string(), crate::devices::kind_title(kind).to_string()),
     }
 }
@@ -344,8 +344,12 @@ pub fn face(p: &PositionState, view: &Views, filling: bool) -> Face {
             tag,
             name,
             sub,
-            line1: if online { "CAPTURING".into() } else { "IDLE".into() },
-            line2: if online { join(&[ch(ins, "IN"), health_word(health, false)]) } else { "NO APP PLAYING".into() },
+            line1: if online { "IN USE".into() } else { "IDLE".into() },
+            line2: if online {
+                join(&[ch(ins, "IN"), ch(outs, "OUT"), health_word(health, false)])
+            } else {
+                "NO APP USING IT".into()
+            },
             led: Some(if online { GREEN } else { AMBER }),
             blink: false,
         },
@@ -1213,6 +1217,9 @@ mod tests {
         let f = face(&st("vasio:B", PositionStatus::Off), &views, false);
         assert_eq!(f.line1, "OFF");
         assert_eq!(f.led, None);
+        let f = face(&st("vaio:A", PositionStatus::On { online: false }), &views, false);
+        assert_eq!((f.name.as_str(), f.line2.as_str()), ("Windows apps", "NO APP USING IT"), "it plays and records");
+        assert_eq!(face(&st("vaio:A", PositionStatus::On { online: true }), &views, false).line1, "IN USE");
         let f = face(&st("asio:1", PositionStatus::Empty), &views, true);
         assert!(f.blink && f.led == Some(AMBER));
         assert_eq!(khz(44_100.0), "44.1 kHz");

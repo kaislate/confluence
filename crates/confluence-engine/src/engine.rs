@@ -396,7 +396,7 @@ pub trait StrictStats: Send + Sync {
         None
     }
 
-    /// What to tell the user while nothing is attached (e.g. "no app playing").
+    /// What to tell the user while nothing is attached (e.g. "no app playing or recording").
     fn idle_note(&self) -> Option<&'static str> {
         None
     }

@@ -21,6 +21,7 @@ use crate::gear::paint;
 use crate::gear::skins::{self, GearSkin};
 use crate::prefs::ViewPrefs;
 use crate::rack::{self, SectionSize, GAP};
+use confluence_api::positions::VAIO_CHANNELS;
 
 /// The rail at a section's left, with its name reading upward.
 pub const RAIL_W: f32 = 26.0;
@@ -931,6 +932,26 @@ fn tray_menu(
                         ui.close();
                     }
                 });
+            });
+        }
+        if p.pos.group == PosGroup::Vaio && !off {
+            let (playback, recording) = p.shape.unwrap_or((2, 2));
+            ui.menu_button("VAIO channels", |ui| {
+                for (label, now, other_way) in [("Apps play", playback, false), ("Apps record", recording, true)] {
+                    ui.label(label);
+                    ui.horizontal(|ui| {
+                        for n in VAIO_CHANNELS {
+                            if ui.selectable_label(now == n, n.to_string()).clicked() {
+                                let shape = if other_way { (playback, n) } else { (n, recording) };
+                                actions.push(ScreenAction::Edit(Edit::SetVirtual {
+                                    pos: p.pos,
+                                    on: true,
+                                    shape: Some(shape),
+                                }));
+                            }
+                        }
+                    });
+                }
             });
         }
         if p.pos.group == PosGroup::Asio && !p.master && ui.button("Make master").clicked() {

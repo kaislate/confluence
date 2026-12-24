@@ -31,8 +31,7 @@ pub fn vaio_enabled() -> bool {
 /// VAIO's shape unless asked otherwise: stereo from apps, stereo to them.
 const VAIO_SHAPE: (u32, u32) = (2, 2);
 
-/// The channel counts either VAIO endpoint may have (its driver's formats).
-pub const VAIO_CHANNELS: [u32; 4] = [2, 4, 6, 8];
+pub use confluence_api::positions::VAIO_CHANNELS;
 
 /// Whether a VAIO shape (playback, recording channels) is one the driver has.
 pub fn valid_vaio_shape(s: (u32, u32)) -> bool {
