@@ -466,14 +466,16 @@ pub fn show(
                     let born = gs.born.get(&p).map_or(1.0, |at| ((now - at) / BORN_SECS) as f32);
                     let face = Face { colour: row_colour, bed: skin.bed, ink, dim, scale, blink, pending, level, born };
                     let hovered = resp.hovered() && editable;
+                    if is_selected {
+                        let halo = rect.shrink(1.0);
+                        caps.glow(halo, 5.0, cell * 0.5, skin.accent, 0.35);
+                        lit::light(ui.ctx(), rect.center(), 40.0, skin.accent, 0.10, cell * 4.0);
+                    }
                     cap(ui.ctx(), &mut caps, rect, cur.as_ref(), &face, hovered);
                     if cur.is_some() || pending || hovered {
                         marks.push(Cap { rect, route: cur.clone(), face });
                     }
                     if is_selected {
-                        let halo = rect.shrink(1.0);
-                        caps.glow(halo, 5.0, cell * 0.5, skin.accent, 0.35);
-                        lit::light(ui.ctx(), rect.center(), 40.0, skin.accent, 0.10, cell * 4.0);
                         rings.push(rect);
                     }
                 }
