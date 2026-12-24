@@ -3777,8 +3777,10 @@ b", "", 0
 
         let notes = Event::Notes(vec![HeldNotes { bus: 7, held: 1, last: 60, played: 9 }]);
         let moved = first(postcard::to_allocvec(&Event::Modulated(Vec::new())).unwrap());
+        let loads = first(postcard::to_allocvec(&Event::EffectLoads(Vec::new())).unwrap());
+        assert_eq!((loads, Event::EffectLoads(Vec::new()).since()), (moved + 1, 33));
         let b = postcard::to_allocvec(&notes).unwrap();
-        assert_eq!((b[0], notes.since()), (moved + 1, 33));
+        assert_eq!((b[0], notes.since()), (loads + 1, 33));
         assert_eq!(postcard::from_bytes::<Event>(&b).unwrap(), notes);
     }
 
