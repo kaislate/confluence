@@ -1118,7 +1118,13 @@ fn data_dir(arg: Option<std::path::PathBuf>) -> std::path::PathBuf {
 fn backup(file: &std::path::Path, dir: Option<std::path::PathBuf>) -> ExitCode {
     match confluence_backup::backup(&data_dir(dir), file) {
         Ok(s) => {
-            println!("backed up to {} ({} devices, {} journal bytes)", file.display(), s.devices, s.journal_bytes);
+            println!(
+                "backed up to {} ({} devices, {} journal bytes, {} presets)",
+                file.display(),
+                s.devices,
+                s.journal_bytes,
+                s.presets
+            );
             ExitCode::SUCCESS
         }
         Err(e) => {
