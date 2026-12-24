@@ -2011,11 +2011,11 @@ fn a_chain_is_built_bypassed_given_a_preset_and_undone_from_the_rack() {
         chains.iter().filter(|c| c.bus == ids[0]).flat_map(|c| c.effects.clone()).collect::<Vec<_>>()
     };
     for (n, (search, name)) in [("compressor", "Compressor"), ("noise gate", "Noise Gate")].into_iter().enumerate() {
-        h.get_by(|n| n.placeholder() == Some("Search effects")).click();
+        h.get_by_role(Role::TextInput).click();
         h.step();
         h.key_press_modifiers(eframe::egui::Modifiers::COMMAND, eframe::egui::Key::A);
         h.step();
-        h.get_by(|n| n.placeholder() == Some("Search effects")).type_text(search);
+        h.get_by_role(Role::TextInput).type_text(search);
         settle(&mut h);
         double_click(&mut h, &format!("Load {name}"));
         pump_until(&mut h, "the effect", LONG, |h| chain(h).len() == n + 1);

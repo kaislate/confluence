@@ -148,7 +148,9 @@ fn a_chain_in_pictures() {
         settle(&mut h);
         settle(&mut h);
         h.snapshot(tag);
-        h.get_by_label("Presets for Compressor").click();
+        // The second unit is out of sight in the small window.
+        let unit = if w > 1000.0 { "Compressor" } else { "Noise Gate" };
+        h.get_by_label(&format!("Presets for {unit}")).click();
         settle(&mut h);
         settle(&mut h);
         h.snapshot(format!("{tag}-presets"));

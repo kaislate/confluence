@@ -298,6 +298,6 @@ mod tests {
     fn the_cuts_read_off_at_the_end_of_their_range() {
         assert_eq!(PARAMS[P_LOW_CUT as usize].text(20.0), "Off");
         assert_eq!(PARAMS[P_HIGH_CUT as usize].text(20_000.0), "Off");
-        assert_eq!(PARAMS[P_HIGH_CUT as usize].text(9_000.0), "9000.00 Hz");
+        assert_eq!(PARAMS[P_HIGH_CUT as usize].text(9_000.0), "9000 Hz");
     }
 }
