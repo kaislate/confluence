@@ -289,7 +289,7 @@ mod tests {
         assert_eq!(develop(picture(640, 300)).unwrap().dimensions(), (640, 300));
         assert_eq!(develop(picture(2000, 1000)).unwrap().dimensions(), (1024, 512));
         assert_eq!(develop(picture(500, 1500)).unwrap().dimensions(), (341, 1024));
-        assert_eq!(develop(picture(100, 100)).unwrap().get_pixel(0, 0).0, [200, 0, 0], "red stays red");
+        assert_eq!(develop(picture(400, 300)).unwrap().get_pixel(0, 0).0, [200, 0, 0], "red stays red");
     }
 
     #[test]

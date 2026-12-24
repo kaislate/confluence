@@ -46,7 +46,8 @@ impl Picture {
             *counts.entry(p.map(|v| v / 4)).or_default() += 1;
             all += 1;
         }
-        let Some((most, _)) = counts.into_iter().max_by_key(|(_, n)| *n) else { return true };
+        // Of equals the brightest: the same picture must always get the same answer.
+        let Some((most, _)) = counts.into_iter().max_by_key(|(c, n)| (*n, *c)) else { return true };
         let most = most.map(|v| v * 4 + 2);
         let same = self.samples().filter(|p| near(*p, most)).count();
         same as f32 >= all as f32 * FLAT
