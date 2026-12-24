@@ -1,7 +1,7 @@
 //! The command palette (Ctrl+K): type what you want. "mic to stream" makes
 //! the route; screens, scenes and tools are found by name.
 
-use confluence_api::{PointState, SlotState, State};
+use confluence_api::{Command, PointState, SlotState, State};
 use eframe::egui::{self, Align2, Color32, Id, Key, Pos2, Rect, Sense, Vec2, WidgetInfo, WidgetType};
 
 use crate::app::Screen;
@@ -299,6 +299,7 @@ fn commands(state: Option<&State>, tools: &[Tool], history: bool, rack: Option<u
                 all.push(item(format!("Redo {what}"), "Ctrl+Y", Act::Send(Edit::Redo)));
             }
         }
+        all.push(item(crate::hotkeys::PANIC, "Panic", Act::Send(Edit::Fx(Command::Panic))));
         for s in &state.scenes {
             all.push(item(
                 format!("Recall {}", s.name),

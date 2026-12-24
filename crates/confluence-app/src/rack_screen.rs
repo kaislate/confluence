@@ -205,6 +205,8 @@ pub struct Views<'a> {
     pub effect_levels: &'a [EffectLevel],
     /// Whether a bus of this engine holds a chain.
     pub chains: bool,
+    /// Whether this engine takes an effect from one bus to another as it is.
+    pub taking: bool,
     /// The bus a plugin is being loaded into.
     pub loading: Option<u32>,
     pub palette: &'a [Color32],
@@ -687,9 +689,11 @@ fn bus_strip(
                             c.lib.used(&held.key);
                         }
                     }
-                    // A unit let go on another bus is copied there.
+                    // A unit let go on another bus goes there; with Ctrl a
+                    // copy of it does.
                     if let Some(g) = released::<Grip>(&key).filter(|g| g.0 != slot.id) {
-                        c.edit(copy(*g, slot.id, end));
+                        let copies = !views.taking || ui.input(|i| i.modifiers.command);
+                        c.edit(if copies { copy(*g, slot.id, end) } else { take(*g, slot.id, end) });
                         c.out.push(RackAction::Select(slot.id));
                     }
                 }
@@ -701,6 +705,31 @@ fn bus_strip(
     let add = ui.add_enabled_ui(views.editable, |ui| paint::pill_labeled(ui, "+ Bus", "Add a bus", s)).inner;
     if add.clicked() && views.editable {
         open_tray(st, buses);
+    }
+    if !views.editable {
+        return;
+    }
+    // What is let go here gets a bus of its own.
+    if views.taking {
+        if let Some(g) = released::<Grip>(&add) {
+            let held = units(views.state, g.0).into_iter().find(|h| h.key == Some(g.1));
+            let name = held.map_or("Effect".into(), |h| h.plugin.info.name.clone());
+            let effect = BusRef::IdFx(g.0, g.1);
+            let (routes, from, to) = (Vec::new(), Vec::new(), Vec::new());
+            c.fx(Command::ExtractEffect { effect, routes, from, to, name });
+        }
+        if let Some(pick) = released::<Pick>(&add) {
+            let held = Carried::get(ui.ctx());
+            let name = held.as_ref().map_or("Effect".into(), |h| h.name.clone());
+            let (routes, from, to) = (Vec::new(), Vec::new(), Vec::new());
+            c.fx(Command::SpliceEffect { routes, from, to, source: pick.source(), name });
+            if let Some(h) = held {
+                c.lib.used(&h.key);
+            }
+        }
+        if dragging(&ui) && ui.rect_contains_pointer(add.rect) {
+            ui.painter().rect_stroke(add.rect.expand(2.0), 9.0, Stroke::new(2.0, s.accent), egui::StrokeKind::Outside);
+        }
     }
 }
 
@@ -941,6 +970,11 @@ fn dragging(ui: &Ui) -> bool {
 /// throws the payload away.)
 fn released<T: std::any::Any + Send + Sync>(r: &egui::Response) -> Option<std::sync::Arc<T>> {
     DragAndDrop::has_payload_of_type::<T>(&r.ctx).then(|| r.dnd_release_payload::<T>())?
+}
+
+fn take(g: Grip, to: u32, position: usize) -> Edit {
+    let effect = BusRef::IdFx(g.0, g.1);
+    Edit::Fx(Command::MoveEffectTo { effect, to: BusRef::Id(to), position: position as u32 })
 }
 
 fn copy(g: Grip, to: u32, position: usize) -> Edit {
@@ -1712,6 +1746,7 @@ mod tests {
                     modulated: &[],
                     effect_levels: &[],
                     chains: b.chains,
+                    taking: true,
                     loading: None,
                     palette: &[Color32::RED, Color32::GREEN],
                     builtins: true,
@@ -1948,11 +1983,19 @@ mod tests {
         let bypass = Command::SetEffectBypass { bus: BusRef::IdFx(1, 10), bypass: true };
         assert_eq!(h.state().done, [fx(bypass)]);
         h.state_mut().done.clear();
-        // Let go on another bus: a copy.
+        // Let go on another bus: it goes there.
         let bus = h.get_by_label("Bus B").rect().center();
         drag_to(&mut h, tuner, bus);
-        let copy = Command::CopyEffect { from: BusRef::IdFx(1, 0), to: BusRef::Id(2), position: 0 };
-        assert_eq!(h.state().done, [fx(copy), RackAction::Select(2)]);
+        let effect = BusRef::IdFx(1, 0);
+        let there = Command::MoveEffectTo { effect, to: BusRef::Id(2), position: 0 };
+        assert_eq!(h.state().done, [fx(there), RackAction::Select(2)]);
+        h.state_mut().done.clear();
+        // On the key that adds a bus: one of its own.
+        let add = h.get_by_label("Add a bus").rect().center();
+        drag_to(&mut h, tuner, add);
+        let (routes, from, to) = (vec![], vec![], vec![]);
+        let own = Command::ExtractEffect { effect, routes, from, to, name: "Tuner".into() };
+        assert_eq!(h.state().done, [fx(own)]);
     }
 
     #[test]
@@ -2101,6 +2144,7 @@ mod tests {
             modulated: &[],
             effect_levels: &effect_levels,
             chains: true,
+            taking: true,
             loading: None,
             palette: &[],
             builtins: true,

@@ -155,6 +155,9 @@ impl From<Chord> for String {
 // Actions and bindings
 // ---------------------------------------------------------------------------
 
+/// What [`Action::Panic`] is called everywhere.
+pub const PANIC: &str = "Silence hanging notes and sounds";
+
 /// What a hotkey does.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -172,6 +175,8 @@ pub enum Action {
         input: u32,
         output: u32,
     },
+    /// Lets go of every note and stops the soundboard.
+    Panic,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -253,6 +258,7 @@ impl Action {
                 let slots = state.map(|s| s.slots.as_slice()).unwrap_or_default();
                 format!("Mute or unmute {}", point_label(slots, *input, *output))
             }
+            Action::Panic => PANIC.into(),
         }
     }
 
@@ -293,13 +299,14 @@ impl Action {
                     invert: p.invert,
                 })
                 .ok_or_else(|| "That route is gone".into()),
+            Action::Panic => Ok(Edit::Fx(confluence_api::Command::Panic)),
         }
     }
 
     /// Why this would do nothing now, if so. The ends of a setlist do not count.
     fn missing(&self, state: &State) -> Option<String> {
         match self {
-            Action::ToggleWindow => None,
+            Action::ToggleWindow | Action::Panic => None,
             Action::NextPart | Action::PreviousPart if !state.setlist.songs.is_empty() => None,
             _ => self.edit(state, &mut None, Instant::now()).err(),
         }
@@ -310,6 +317,7 @@ impl Action {
 pub fn choices(state: Option<&State>, selection: Selection) -> Vec<Action> {
     let mut out = vec![Action::ToggleWindow];
     let Some(s) = state else { return out };
+    out.push(Action::Panic);
     out.extend(s.scenes.iter().map(|x| Action::Scene(x.name.clone())));
     if !s.setlist.songs.is_empty() {
         out.extend([Action::NextPart, Action::PreviousPart]);

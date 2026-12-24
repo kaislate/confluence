@@ -123,6 +123,7 @@ fn views<'a>(s: &'a State, health: &'a [SlotHealth], meters: Option<&'a MeterFra
         meters,
         effect_levels: &[],
         loads: &[],
+        notes: &[],
         pending: &none.0,
         fx_pending: &none.1,
         palette: &skins::DEVICE_PALETTE,

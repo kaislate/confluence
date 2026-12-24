@@ -47,6 +47,7 @@ pub enum Entry {
 const SHOW: usize = 1;
 const QUIT: usize = 2;
 const STOP: usize = 3;
+const PANIC: usize = 4;
 const FIRST_SCENE: usize = 100;
 
 /// `text` as a menu shows it: `&` would underline a letter, a tab would push
@@ -69,6 +70,7 @@ pub fn menu(w: &Wanted) -> Vec<Entry> {
     if w.live {
         out.extend([
             Entry::Rule,
+            Entry::Item(PANIC, crate::hotkeys::PANIC.into(), false),
             Entry::Item(QUIT, "Quit (audio keeps running)".into(), false),
             Entry::Item(STOP, "Stop the audio and quit".into(), false),
         ]);
@@ -84,6 +86,7 @@ pub fn chosen(w: &Wanted, id: usize) -> Option<Event> {
         SHOW => Some(Event::Show),
         QUIT => Some(Event::Quit),
         STOP => Some(Event::StopAndQuit),
+        PANIC => Some(Event::Do(Action::Panic)),
         _ => {
             let (name, _) = w.scenes.get(id.checked_sub(FIRST_SCENE)?)?;
             Some(Event::Do(Action::Scene(name.clone())))

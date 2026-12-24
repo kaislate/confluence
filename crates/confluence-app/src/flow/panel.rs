@@ -24,6 +24,8 @@ pub const GAP: f32 = 8.0;
 pub const PAD: f32 = 12.0;
 /// The slot under the tiles that takes another effect.
 pub const ADD: f32 = 34.0;
+/// The strip that says what plays a bus's instruments.
+pub const KEYS: f32 = 34.0;
 /// The line that opens all channels of a big device.
 pub const MORE: f32 = 26.0;
 /// A pair's jack stands this far outside the panel, on its ear; the two mono
@@ -90,6 +92,8 @@ pub struct Panel {
     pub opened: bool,
     /// The effects on a bus, by key.
     pub tiles: Vec<u32>,
+    /// One of them is an instrument.
+    pub plays: bool,
     pub size: Vec2,
 }
 
@@ -144,7 +148,8 @@ pub fn panels(state: &State, flow: &Flow, used: &HashSet<(bool, u32)>, opened: &
         let tiles: Vec<u32> =
             if bus { units(state, n.slot).iter().map(|h| h.key.unwrap_or(0)).collect() } else { Vec::new() };
         let more = if hidden > 0 || (open && count > ROOMY) { MORE } else { 0.0 };
-        let body = rows.len() as f32 * ROW + more;
+        let plays = bus && state.playing.plays(n.slot);
+        let body = rows.len() as f32 * ROW + more + if plays { KEYS + GAP } else { 0.0 };
         let size = if bus {
             Vec2::new(BUS_W, TOP + body + tiles.len() as f32 * (TILE + GAP) + ADD + PAD)
         } else {
@@ -158,6 +163,7 @@ pub fn panels(state: &State, flow: &Flow, used: &HashSet<(bool, u32)>, opened: &
             hidden,
             opened: open && count > ROOMY,
             tiles,
+            plays,
             size,
         }
     })
@@ -195,8 +201,18 @@ impl Panel {
         (self.hidden > 0 || self.opened).then_some(r)
     }
 
-    fn tiles_top(&self) -> f32 {
+    fn rows_end(&self) -> f32 {
         self.more().map_or(self.rows_top() + self.rows.len() as f32 * ROW, |r| r.bottom())
+    }
+
+    /// The strip that says what plays the instruments.
+    pub fn keys(&self) -> Option<Rect> {
+        let size = Vec2::new(self.size.x - 2.0 * PAD, KEYS);
+        self.plays.then(|| Rect::from_min_size(Pos2::new(PAD, self.rows_end()), size))
+    }
+
+    fn tiles_top(&self) -> f32 {
+        self.keys().map_or(self.rows_end(), |r| r.bottom() + GAP)
     }
 
     /// The effect at `i` in the chain.

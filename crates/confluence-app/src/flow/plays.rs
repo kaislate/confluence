@@ -107,7 +107,10 @@ pub fn strip(
     }
     for i in [0, 1, 3, 4, 5] {
         let x = keys.left() + (i as f32 + 1.0) * w;
-        let k = Rect::from_center_size(Pos2::new(x, keys.top() + keys.height() * 0.3), Vec2::new(w * 0.62, keys.height() * 0.6));
+        let k = Rect::from_center_size(
+            Pos2::new(x, keys.top() + keys.height() * 0.3),
+            Vec2::new(w * 0.62, keys.height() * 0.6),
+        );
         pen.p.rect_filled(k, 0.8 * z, Color32::from_gray(14));
     }
     let ink = Color32::from_gray(232);
@@ -116,7 +119,15 @@ pub fn strip(
     let mut b = Batch::new();
     paint::lit_led(&mut b, Pos2::new(x, r.center().y), 3.6 * z, GREEN, 0.10 + 1.2 * lit);
     b.paint(pen.p);
-    pen.text(Pos2::new(x - 10.0 * z, r.center().y), Align2::RIGHT_CENTER, &last, 11.0, true, paint::alpha(GREEN, lit), 40.0);
+    pen.text(
+        Pos2::new(x - 10.0 * z, r.center().y),
+        Align2::RIGHT_CENTER,
+        &last,
+        11.0,
+        true,
+        paint::alpha(GREEN, lit),
+        40.0,
+    );
     let left = keys.right() + 10.0 * z;
     let room = (x - left) / z - 46.0;
     pen.text(Pos2::new(left, r.center().y), Align2::LEFT_CENTER, &words, 12.0, true, ink, room);

@@ -639,3 +639,20 @@ pub fn ranked_outputs(v: &Views) -> Vec<OutputRank> {
     out.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| b.master.cmp(&a.master)).then_with(|| a.name.cmp(&b.name)));
     out
 }
+
+/// The output most is heard on: one that is there, of this PC rather than
+/// another program's, with the most routes.
+pub fn heard_on(v: &Views) -> Option<u32> {
+    let on = |o: &&OutputRank| {
+        let p = v.state.positions.iter().find(|p| p.pos == o.pos);
+        !o.slots.is_empty()
+            && p.is_some_and(|p| {
+                matches!(p.status, PositionStatus::Filled { online: true } | PositionStatus::On { online: true })
+            })
+    };
+    let key = |o: &&OutputRank| {
+        let real = matches!(o.pos.group, confluence_api::PosGroup::WinOut | confluence_api::PosGroup::Asio);
+        (real && o.routes > 0, o.routes > 0, real, o.routes, o.score)
+    };
+    ranked_outputs(v).iter().filter(on).max_by_key(key)?.slots.first().copied()
+}

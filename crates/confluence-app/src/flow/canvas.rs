@@ -96,6 +96,9 @@ pub struct ScreenState {
     /// The device that is brought into view as soon as it is there.
     reveal: Option<(u32, f64)>,
     swap: Option<Swap>,
+    /// Buses that were not there before something was added, until then: one
+    /// with an instrument is connected to where the rest is heard.
+    unheard: Option<(BTreeSet<u32>, f64)>,
     follow: Option<Follow>,
     opened: BTreeSet<Key>,
     /// Where the view is going, and where it is.
@@ -823,6 +826,7 @@ pub fn show(ui: &mut Ui, v: &Views, skin: &GearSkin, st: &mut ScreenState, motio
     }
     follow(v, st, &scene, now, &mut actions);
     swap(v, st, now, &mut actions);
+    hear(v, st, now, &mut actions);
     into_view(st, &scene, &cam, view, now);
     if !v.editable {
         let still = |a: &FlowAction| !matches!(a, FlowAction::Edit(_) | FlowAction::Together { .. });
@@ -1433,20 +1437,40 @@ fn drops(
     }
     if let Some(g) = DragAndDrop::payload::<Grip>(ui.ctx()) {
         DragAndDrop::clear_payload(ui.ctx());
-        let Some((bus, at)) = chain else { return };
-        let from = BusRef::IdFx(g.0, g.1);
-        if bus != g.0 {
-            let c = Command::CopyEffect { from, to: BusRef::Id(bus), position: at as u32 };
+        let effect = BusRef::IdFx(g.0, g.1);
+        let copies = ui.input(|i| i.modifiers.command);
+        let Some((bus, at)) = chain else {
+            // Out of its chain: into a cable, or onto a bus of its own.
+            if !v.taking {
+                return st.say("This engine is too old for that", now);
+            }
+            let name = units(v.state, g.0).iter().find(|h| h.key == Some(g.1)).map(|h| h.plugin.info.name.clone());
+            let routes = cable.and_then(|id| scene.cable(id)).map(Cable::ends).unwrap_or_default();
+            let c = Command::ExtractEffect {
+                effect,
+                routes,
+                from: Vec::new(),
+                to: Vec::new(),
+                name: name.unwrap_or_else(|| "Effect".into()),
+            };
             actions.push(FlowAction::Edit(Edit::Fx(c)));
-            st.say("Copied to the other bus", now);
-            return;
+            return st.put_next(Some(cam.to_bench(view, p)), false, now);
+        };
+        if copies || bus != g.0 && !v.taking {
+            let c = Command::CopyEffect { from: effect, to: BusRef::Id(bus), position: at as u32 };
+            actions.push(FlowAction::Edit(Edit::Fx(c)));
+            return st.say(if bus == g.0 { "A second one" } else { "Copied to the other bus" }, now);
+        }
+        if bus != g.0 {
+            let c = Command::MoveEffectTo { effect, to: BusRef::Id(bus), position: at as u32 };
+            return actions.push(FlowAction::Edit(Edit::Fx(c)));
         }
         let was =
             scene.panel(Key { slot: bus, side: SideKey::Bus }).and_then(|p| p.tiles.iter().position(|k| *k == g.1));
         let Some(was) = was else { return };
         let to = if at > was { at - 1 } else { at };
         if to != was {
-            actions.push(FlowAction::Edit(Edit::Fx(Command::MoveEffect { bus: from, position: to as u32 })));
+            actions.push(FlowAction::Edit(Edit::Fx(Command::MoveEffect { bus: effect, position: to as u32 })));
         }
         return;
     }
@@ -1507,6 +1531,9 @@ fn chosen(
             let c = Command::SpliceEffect { routes, from: ends(true), to: ends(false), source: pick.source(), name };
             actions.push(FlowAction::Edit(Edit::Fx(c)));
             st.put_next(place, false, now);
+            if matches!(what, For::Bench(_)) {
+                st.unheard = Some((known(), now + 30.0));
+            }
         }
         (Choice::Effect(..), _) => st.say("This engine is too old for that: make a bus first", now),
         (Choice::NewBus, _) => {
@@ -1588,6 +1615,31 @@ fn swap(v: &Views, st: &mut ScreenState, now: f64, actions: &mut Vec<FlowAction>
         st.swap = None;
     } else if gone || now > s.until {
         st.swap = None;
+    }
+}
+
+/// An instrument on a new bus of its own is connected to the output most is
+/// heard on: nothing would be, else.
+fn hear(v: &Views, st: &mut ScreenState, now: f64, actions: &mut Vec<FlowAction>) {
+    let Some((known, until)) = &st.unheard else { return };
+    let bus = v.state.slots.iter().find(|s| s.is_bus() && !known.contains(&s.id) && v.state.playing.plays(s.id));
+    let Some(bus) = bus else {
+        if now > *until {
+            st.unheard = None;
+        }
+        return;
+    };
+    st.unheard = None;
+    let back = bus.first_input..bus.first_input + bus.inputs;
+    if v.points.iter().any(|p| back.contains(&p.input)) {
+        return;
+    }
+    let Some(to) = model::heard_on(v).and_then(|id| v.state.slots.iter().find(|s| s.id == id)) else { return };
+    let jack = |source, first, n: u32| Jack { source, first, wide: n.min(2) };
+    let (a, b) = (jack(true, bus.first_input, bus.inputs), jack(false, to.first_output, to.outputs));
+    if let Ok(l) = patch::connect(v.state, v.points, a, b, false) {
+        actions.extend(act(l.deed));
+        st.say(format!("Connected to {}", model::slot_name(v.state, to.id)), now);
     }
 }
 
@@ -1823,6 +1875,7 @@ fn touched(
         }
         Touch::Fix(IssueFix::Edit(e)) | Touch::Edit(e) => actions.push(FlowAction::Edit(e)),
         Touch::Fix(IssueFix::Focus(id)) => actions.push(FlowAction::Select(Selection::Slot(id))),
+        Touch::Play(a) => actions.push(a),
         Touch::Issues => st.health = true,
     }
 }
@@ -2156,6 +2209,9 @@ fn hints(ui: &Ui, st: &ScreenState, view: Rect, skin: &GearSkin, now: f64, motio
     let list: &[(&str, &str)] = match &st.grab {
         Grab::Wire(w) if w.moving.is_some() => &[("Drop", "on a jack: move it"), ("Esc", "put it back")],
         Grab::Wire(_) => &[("Shift", "stereo pair"), ("Alt", "keep going"), ("Esc", "cancel")],
+        _ if DragAndDrop::has_payload_of_type::<Grip>(ui.ctx()) => {
+            &[("Drop", "on the bench: its own bus"), ("Drop", "on a cable: in between"), ("Ctrl", "copy to a bus")]
+        }
         Grab::Modules(..) => &[("Shift", "drop a bus into a cable"), ("Alt", "no snapping")],
         _ if cable => &[
             ("\u{2191} \u{2193}", "gain"),

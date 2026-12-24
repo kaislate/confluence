@@ -1,7 +1,9 @@
 //! The actions window: action lists (triggered by a scene recall, a setlist
 //! part change or a marker) and the setlist they can follow.
 
-use confluence_api::{Action, ActionList, MidiTrigger, Setlist, Song, State, Trigger, MAX_ACTION_WAIT_MS};
+use confluence_api::{
+    Action, ActionList, MidiTrigger, MidiTriggerOn, Setlist, Song, State, Trigger, MAX_ACTION_WAIT_MS,
+};
 use eframe::egui::{self, ComboBox, RichText, TextEdit, WidgetInfo, WidgetType};
 
 use crate::commands::Edit;
@@ -177,6 +179,19 @@ pub fn summary(a: &Action) -> String {
 
 fn number(ui: &mut egui::Ui, text: &mut String, hint: &str, width: f32) -> egui::Response {
     desk::text(ui, TextEdit::singleline(text).margin(desk::FIELD).hint_text(hint).desired_width(width))
+}
+
+/// What a MIDI trigger waits for, in a few words.
+pub fn midi_words(m: &MidiTrigger) -> String {
+    let mut out = match m.on {
+        MidiTriggerOn::Note(n) => format!("Key {}", crate::flow::note_name(n)),
+        MidiTriggerOn::Control(n) => format!("Control {n}"),
+        MidiTriggerOn::Program(n) => format!("Program {}", u16::from(n) + 1),
+    };
+    if let Some(d) = &m.device {
+        out += &format!(" of {d}");
+    }
+    out
 }
 
 fn trigger_form(ui: &mut egui::Ui, w: &mut ActionsUi) {

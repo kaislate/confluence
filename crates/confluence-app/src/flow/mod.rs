@@ -8,6 +8,7 @@
 //! - `cables`, `stubs`, `bench`, `tag`: the cables, those to hidden devices, the
 //!   bench and its map, a cable's tag.
 //! - `fx`: what moves for a moment: arrivals, sparks, a cut cable.
+//! - `plays`: what plays a bus's instruments.
 //! - `picker`, `hidden`, `drawer`, `keys`: the quick add, the devices taken off
 //!   the bench, the health drawer, the keys.
 //! - `canvas`: puts them together and turns what is done into actions.
@@ -28,6 +29,8 @@ mod parts;
 pub mod patch;
 mod pen;
 pub mod picker;
+mod plays;
+pub use plays::note_name;
 mod stubs;
 mod tag;
 #[cfg(test)]
@@ -35,7 +38,7 @@ pub(crate) mod tests;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use confluence_api::{EffectLevel, EffectLoad, MeterFrame, PointState, PosId, SlotHealth, State};
+use confluence_api::{EffectLevel, EffectLoad, HeldNotes, MeterFrame, PointState, PosId, SlotHealth, State};
 use eframe::egui::{Color32, Key};
 
 pub use canvas::{show, ScreenState};
@@ -56,6 +59,8 @@ pub struct Views<'a> {
     pub effect_levels: &'a [EffectLevel],
     /// What each effect costs.
     pub loads: &'a [EffectLoad],
+    /// The notes of every bus that was given any.
+    pub notes: &'a [HeldNotes],
     /// Parameter edits the engine has not answered yet: by bus and parameter,
     /// and by bus, effect and parameter.
     pub pending: &'a HashMap<(u32, u32), f64>,

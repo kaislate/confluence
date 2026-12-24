@@ -15,7 +15,7 @@ use super::panel::{Key, Panel, SideKey, FOOT, HEAD, IN, PAD, SCREEN};
 use super::parts::{self, Turn, Turned};
 use super::patch::{Cable, Jack};
 use super::pen::{self, Mood, Pen};
-use super::Views;
+use super::{plays, FlowAction, Views};
 use crate::commands::Edit;
 use crate::faces::glass::{Pulse, HISTORY};
 use crate::faces::picture::{maker_color, Portrait};
@@ -70,6 +70,8 @@ pub enum Touch {
     Trim(Key, f32),
     Fix(IssueFix),
     Edit(Edit),
+    /// A choice of the keyboard, or a note of the one on the screen.
+    Play(FlowAction),
     Issues,
 }
 
@@ -100,6 +102,8 @@ pub struct Look<'a> {
 pub struct Kept {
     pub pulses: HashMap<Key, Pulse>,
     pub memories: HashMap<(u32, u32), Memory>,
+    /// The key of the screen that is held.
+    pub pressed: Option<plays::Pressed>,
 }
 
 /// The bar with a module's name.
@@ -181,6 +185,12 @@ impl Stage<'_> {
         }
         self.header(ui, &pen, m, r, colour, slot, look);
         self.screen(&pen, m, r, colour, slot);
+        if let Some(at) = m.keys() {
+            let mut out = Vec::new();
+            let (at, held) = (place(r, at, z), &mut self.kept.pressed);
+            plays::strip(ui, &pen, at, m.key.slot, &m.title, self.v, colour, held, &mut out);
+            self.out.extend(out.into_iter().map(Touch::Play));
+        }
         if m.is_bus() {
             for i in 0..m.tiles.len() {
                 self.tile(ui, &pen, m, r, i, look);

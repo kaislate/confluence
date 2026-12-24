@@ -513,6 +513,9 @@ impl ConfluenceApp {
     }
 
     fn send(&mut self, edit: Edit) {
+        // An engine without notes to let go of still has a soundboard.
+        let old = !self.view.capabilities.contains(&Capability::Instruments);
+        let edit = if old && edit == Edit::Fx(Command::Panic) { Edit::StopAllClips } else { edit };
         match edit {
             Edit::SetParam { bus, param, value } => {
                 self.param_pending.insert((bus, param), value);
@@ -725,8 +728,15 @@ impl ConfluenceApp {
             }
         }
         if let Edit::Fx(c) = edit {
-            if let (Command::SpliceEffect { .. } | Command::CloneBus { .. }, Some(id)) = (c, ids.first()) {
+            if let (Command::SpliceEffect { .. } | Command::ExtractEffect { .. } | Command::CloneBus { .. }, Some(id)) =
+                (c, ids.first())
+            {
                 self.selection = Selection::Slot(*id);
+                // What the Rack puts on a bus of its own is what it shows next.
+                if self.screen == Screen::Rack {
+                    self.rack_state.bus_added(Some(*id));
+                    self.notes.info("It has its own bus now. Connect it on Flow or on the matrix".into(), now);
+                }
             }
             let said = match c {
                 Command::SaveEffectPreset { name, .. } => Some(format!("Saved preset {name}")),
@@ -1203,8 +1213,9 @@ impl ConfluenceApp {
         let editable = self.live();
         let skin = self.skin();
         let (bar, motion) = (&mut self.scene_bar, &mut self.motion);
-        let (history, scoped) =
-            (view.capabilities.contains(&Capability::History), view.capabilities.contains(&Capability::SceneRoutes));
+        let knows = |c| view.capabilities.contains(&c);
+        let (history, scoped, taught) =
+            (knows(Capability::History), knows(Capability::SceneRoutes), knows(Capability::Instruments));
         let edits = egui::Panel::bottom("scene-bar")
             .frame(egui::Frame::NONE)
             .exact_size(shell::SCENE_RAIL_H)
@@ -1227,7 +1238,7 @@ impl ConfluenceApp {
                 let mut child =
                     ui.new_child(egui::UiBuilder::new().max_rect(room).layout(Layout::left_to_right(Align::Center)));
                 child.set_clip_rect(room.expand2(Vec2::new(0.0, 8.0)).intersect(ui.clip_rect()));
-                let mut edits = crate::scenes::show(&mut child, state, bar, &skin, motion, editable, scoped);
+                let mut edits = crate::scenes::show(&mut child, state, bar, &skin, motion, editable, scoped, taught);
                 edits.extend(asked.map(|undo| if undo { Edit::Undo } else { Edit::Redo }));
                 edits
             })
@@ -1705,6 +1716,7 @@ impl ConfluenceApp {
                     modulated: &view.modulated,
                     effect_levels: &view.effect_levels,
                     chains: view.capabilities.contains(&Capability::EffectChains),
+                    taking: view.capabilities.contains(&Capability::Instruments),
                     loading: self.plugin_loading,
                     palette: &self.look.skin.slot_colors,
                     builtins: view.capabilities.contains(&Capability::BuiltinEffects),
@@ -1766,13 +1778,14 @@ impl ConfluenceApp {
                     meters: view.meters.as_ref().filter(|_| heard),
                     effect_levels: if heard { &view.effect_levels } else { &[] },
                     loads: if heard { &view.effect_loads } else { &[] },
+                    notes: if heard { &view.notes } else { &[] },
                     pending: &self.param_pending,
                     fx_pending: &self.fx_pending,
                     palette: &palette,
                     selection,
                     editable,
                     patching: view.capabilities.contains(&Capability::Patching),
-                    taking: false,
+                    taking: view.capabilities.contains(&Capability::Instruments),
                     builtins: view.capabilities.contains(&Capability::BuiltinEffects),
                     places: &self.prefs.layout.flow,
                     hidden: &self.prefs.layout.hidden,
