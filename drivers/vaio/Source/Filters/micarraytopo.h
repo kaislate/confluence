@@ -52,16 +52,6 @@ public:
 
     IMP_IMiniportTopology;
 
-    NTSTATUS            PropertyHandlerMicArrayGeometry
-    (
-        _In_ PPCPROPERTY_REQUEST  PropertyRequest
-    );
-
-    NTSTATUS            PropertyHandlerMicProperties
-    (
-        _In_ PPCPROPERTY_REQUEST  PropertyRequest
-    );
-
     NTSTATUS            PropertyHandlerJackDescription
     (
         _In_ PPCPROPERTY_REQUEST  PropertyRequest
@@ -92,6 +82,5 @@ CreateMicArrayMiniportTopology(
 );
 
 NTSTATUS PropertyHandler_MicArrayTopoFilter(_In_ PPCPROPERTY_REQUEST PropertyRequest);
-NTSTATUS PropertyHandler_MicArrayTopology(_In_ PPCPROPERTY_REQUEST PropertyRequest);
 
 #endif // _SIMPLEAUDIOSAMPLE_MICARRAYTOPO_H_

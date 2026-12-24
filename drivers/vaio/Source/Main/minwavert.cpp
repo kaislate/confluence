@@ -1108,10 +1108,13 @@ CMiniportWaveRT::IsFormatSupported
         if (!IsEqualGUIDAligned(pFormat->DataFormat.MajorFormat, _pDataFormat->MajorFormat)) { continue; }
         if (!IsEqualGUIDAligned(pFormat->DataFormat.SubFormat, _pDataFormat->SubFormat)) { continue; }
         if (!IsEqualGUIDAligned(pFormat->DataFormat.Specifier, _pDataFormat->Specifier)) { continue; }
-        if (pFormat->DataFormat.FormatSize < sizeof(KSDATAFORMAT_WAVEFORMATEX)) { continue; }
+        // Confluence VAIO: the caller's size (the sample checked its own table's).
+        if (_pDataFormat->FormatSize < sizeof(KSDATAFORMAT_WAVEFORMATEX)) { continue; }
 
         // WAVEFORMATEX VALIDATION
         PWAVEFORMATEX pWaveFormat = reinterpret_cast<PWAVEFORMATEX>(_pDataFormat + 1);
+        // NewStream copies cbSize bytes past the WAVEFORMATEX: they must be there.
+        if (pWaveFormat->cbSize > _pDataFormat->FormatSize - sizeof(KSDATAFORMAT_WAVEFORMATEX)) { continue; }
         
         if (pWaveFormat->wFormatTag != WAVE_FORMAT_EXTENSIBLE)
         {
@@ -1128,6 +1131,7 @@ CMiniportWaveRT::IsFormatSupported
         }
 
         // WAVEFORMATEXTENSIBLE VALIDATION
+        if (_pDataFormat->FormatSize < sizeof(KSDATAFORMAT_WAVEFORMATEXTENSIBLE)) { continue; }
         if (pWaveFormat->cbSize < sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX)) { continue; }
 
         PWAVEFORMATEXTENSIBLE pWaveFormatExt = reinterpret_cast<PWAVEFORMATEXTENSIBLE>(pWaveFormat);

@@ -34,6 +34,23 @@ Return Value:
 --*/
 {
     PAGED_CODE();
+    // Confluence VAIO: the timer goes first, since its callback uses everything freed below.
+    if (m_pNotificationTimer)
+    {
+        ExDeleteTimer
+        (
+            m_pNotificationTimer, 
+            TRUE, // Cancel the timer if it is currently set.
+            TRUE, // Wait for the timer to finish expiring and for any callback to a ExTimerCallback routine to finish.
+            NULL
+         );
+    }
+
+    // Since we just cancelled the notification timer, wait for all queued 
+    // DPCs to complete before we free the notification DPC.
+    //
+    KeFlushQueuedDpcs();
+
     if (NULL != m_pMiniport)
     {
     
@@ -82,79 +99,11 @@ Return Value:
         ExFreePoolWithTag( m_pWfExt, MINWAVERTSTREAM_POOLTAG );
         m_pWfExt = NULL;
     }
-    if (m_pNotificationTimer)
-    {
-        ExDeleteTimer
-        (
-            m_pNotificationTimer, 
-            TRUE, // Cancel the timer if it is currently set.
-            TRUE, // Wait for the timer to finish expiring and for any callback to a ExTimerCallback routine to finish.
-            NULL
-         );
-    }
-
-    // Since we just cancelled the notification timer, wait for all queued 
-    // DPCs to complete before we free the notification DPC.
-    //
-    KeFlushQueuedDpcs();
-
     DPF_ENTER(("[CMiniportWaveRTStream::~CMiniportWaveRTStream]"));
 } // ~CMiniportWaveRTStream
 
 //=============================================================================
 #pragma code_seg("PAGE")
-
-NTSTATUS CMiniportWaveRTStream::ReadRegistrySettings()
-{
-    PAGED_CODE();
-
-    NTSTATUS                    ntStatus;
-    PDRIVER_OBJECT              DriverObject;
-    HANDLE                      DriverKey;
-    RTL_QUERY_REGISTRY_TABLE    paramTable[] = {
-        // QueryRoutine     Flags                                               Name                            EntryContext                            DefaultType                                                     DefaultData                                 DefaultLength
-        { NULL,   RTL_QUERY_REGISTRY_DIRECT | RTL_QUERY_REGISTRY_TYPECHECK, L"HostCaptureToneFrequency",        &m_ulHostCaptureToneFrequency,          (REG_DWORD << RTL_QUERY_REGISTRY_TYPECHECK_SHIFT) | REG_DWORD,  &m_ulHostCaptureToneFrequency,              sizeof(DWORD) },
-        { NULL,   RTL_QUERY_REGISTRY_DIRECT | RTL_QUERY_REGISTRY_TYPECHECK, L"HostCaptureToneAmplitude",        &m_dwHostCaptureToneAmplitude,          (REG_DWORD << RTL_QUERY_REGISTRY_TYPECHECK_SHIFT) | REG_DWORD,  &m_dwHostCaptureToneAmplitude,              sizeof(DWORD) },
-        { NULL,   RTL_QUERY_REGISTRY_DIRECT | RTL_QUERY_REGISTRY_TYPECHECK, L"HostCaptureToneDCOffset",         &m_dwHostCaptureToneDCOffset,           (REG_DWORD << RTL_QUERY_REGISTRY_TYPECHECK_SHIFT) | REG_DWORD,  &m_dwHostCaptureToneDCOffset,               sizeof(DWORD) },
-        { NULL,   RTL_QUERY_REGISTRY_DIRECT | RTL_QUERY_REGISTRY_TYPECHECK, L"HostCaptureToneInitialPhase",     &m_dwHostCaptureToneInitialPhase,       (REG_DWORD << RTL_QUERY_REGISTRY_TYPECHECK_SHIFT) | REG_DWORD,  &m_dwHostCaptureToneInitialPhase,           sizeof(DWORD) },
-        { NULL,   0,                                                        NULL,                               NULL,                                   0,                                                              NULL,                                       0 }
-    };
-
-    DriverObject = WdfDriverWdmGetDriverObject(WdfGetDriver());
-    DriverKey = NULL;
-    ntStatus = IoOpenDriverRegistryKey(DriverObject, 
-                                 DriverRegKeyParameters,
-                                 KEY_READ,
-                                 0,
-                                 &DriverKey);
-
-    if (!NT_SUCCESS(ntStatus))
-    {
-        return ntStatus;
-    }
-
-    ntStatus = RtlQueryRegistryValues(RTL_REGISTRY_HANDLE,
-                                  (PCWSTR) DriverKey,
-                                  &paramTable[0],
-                                  NULL,
-                                  NULL);
-
-    if (!NT_SUCCESS(ntStatus)) 
-    {
-        DPF(D_VERBOSE, ("RtlQueryRegistryValues failed, using default values, 0x%x", ntStatus));
-        //
-        // Don't return error because we will operate with default values.
-        //
-    }
-
-    if (DriverKey)
-    {
-        ZwClose(DriverKey);
-    }
-
-    return ntStatus;
-}
-
 NTSTATUS
 CMiniportWaveRTStream::Init
 ( 
@@ -231,11 +180,6 @@ Return Value:
     m_bEoSReceived = FALSE;
     m_bLastBufferRendered = FALSE;
 
-    m_ulHostCaptureToneFrequency = IsEqualGUID(SignalProcessingMode, AUDIO_SIGNALPROCESSINGMODE_RAW) ? 1000 : 2000;
-    m_dwHostCaptureToneAmplitude = 50;
-    m_dwHostCaptureToneDCOffset = 0;
-    m_dwHostCaptureToneInitialPhase = 0;
-
     m_pPortStream = PortStream_;
     InitializeListHead(&m_NotificationList);
     m_ulNotificationIntervalMs = 0;
@@ -271,7 +215,13 @@ Return Value:
     }
     m_ulPin = Pin_;
     m_bCapture = Capture_;
-    m_ulDmaMovementRate = pWfEx->nAvgBytesPerSec;
+    // Confluence VAIO: not the caller's nAvgBytesPerSec, which nothing has
+    // checked and which is divided by later.
+    m_ulDmaMovementRate = pWfEx->nSamplesPerSec * pWfEx->nBlockAlign;
+    if (m_ulDmaMovementRate == 0)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
 
     m_pDpc = (PRKDPC)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(KDPC), MINWAVERTSTREAM_POOLTAG);
     if (!m_pDpc)
@@ -285,6 +235,7 @@ Return Value:
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     RtlCopyMemory(m_pWfExt, pWfEx, sizeof(WAVEFORMATEX) + pWfEx->cbSize);
+    m_pWfExt->Format.nAvgBytesPerSec = m_ulDmaMovementRate;
 
     m_pbMuted = (PBOOL)ExAllocatePool2(POOL_FLAG_NON_PAGED, m_pWfExt->Format.nChannels * sizeof(BOOL), MINWAVERTSTREAM_POOLTAG);
     if (m_pbMuted == NULL)
@@ -304,61 +255,7 @@ Return Value:
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    if (m_bCapture)
-    {
-        ReadRegistrySettings();
-        DWORD toneFrequency = 0;
-        DWORD toneAmplitude = 0;
-        DWORD toneDCOffset = 0;
-        DWORD toneInitialPhase = 0;
-
-        double toneAmplitudeDouble = 0;
-        double toneDCOffsetDouble = 0;
-        double toneInitialPhaseDouble = 0;
-
-        toneFrequency = m_ulHostCaptureToneFrequency;
-        toneAmplitude = m_dwHostCaptureToneAmplitude;
-        toneDCOffset = m_dwHostCaptureToneDCOffset;
-        toneInitialPhase = m_dwHostCaptureToneInitialPhase;
-
-        if (labs(toneAmplitude) > 100)
-        {
-            toneAmplitude = toneAmplitude > 0 ? 100 : -100;
-        }
-
-        if (labs(toneDCOffset) > 100)
-        {
-            toneDCOffset = toneDCOffset > 0 ? 100 : -100;
-        }
-
-        DWORD abssum = labs(toneAmplitude) + labs(toneDCOffset);
-
-        if (abssum > 100)
-        {
-            toneAmplitudeDouble = ((double)toneAmplitude) / abssum;
-            toneDCOffsetDouble = ((double)toneDCOffset) / abssum;
-        }
-        else
-        {
-            toneAmplitudeDouble = ((double)toneAmplitude) / 100.0;
-            toneDCOffsetDouble = ((double)toneDCOffset) / 100.0;
-        }
-
-        if (labs(toneInitialPhase) > 31416)
-        {
-            toneInitialPhase = toneInitialPhase > 0 ? 31416 : -31416;
-        }
-
-        toneInitialPhaseDouble = (double)toneInitialPhase / 10000;
-
-        ntStatus = m_ToneGenerator.Init(toneFrequency, toneAmplitudeDouble, toneDCOffsetDouble, toneInitialPhaseDouble, m_pWfExt);
-
-        if (!NT_SUCCESS(ntStatus))
-        {
-            return ntStatus;
-        }
-    }
-    else if (!g_DoNotCreateDataFiles)
+    if (!m_bCapture && !g_DoNotCreateDataFiles)
     {
         //
         // Create an output file for the render data.
@@ -528,7 +425,7 @@ NTSTATUS CMiniportWaveRTStream::AllocateBufferWithNotification
     m_pDmaBuffer = (BYTE*)m_pPortStream->MapAllocatedPages(pBufferMdl, MmCached);
     m_ulNotificationsPerBuffer = NotificationCount_;
     m_ulDmaBufferSize = RequestedSize_;
-    ulBufferDurationMs = (RequestedSize_ * 1000) / m_ulDmaMovementRate;
+    ulBufferDurationMs = (ULONG)(((ULONGLONG)RequestedSize_ * 1000) / m_ulDmaMovementRate);
     m_ulNotificationIntervalMs = ulBufferDurationMs / NotificationCount_;
 
     *AudioBufferMdl_ = pBufferMdl;
@@ -569,16 +466,14 @@ VOID CMiniportWaveRTStream::FreeBufferWithNotification
 }
 
 //=============================================================================
-#pragma code_seg("PAGE")
+// Confluence VAIO: the timer walks the notification list at DISPATCH_LEVEL, so
+// the list only changes under the position lock (and this code is not paged).
+#pragma code_seg()
 NTSTATUS CMiniportWaveRTStream::RegisterNotificationEvent
 (
     _In_ PKEVENT NotificationEvent_
 )
 {
-    UNREFERENCED_PARAMETER(NotificationEvent_);
-
-    PAGED_CODE();
-
     NotificationListEntry *nleNew = (NotificationListEntry*)ExAllocatePool2( 
         POOL_FLAG_NON_PAGED,
         sizeof(NotificationListEntry),
@@ -590,59 +485,61 @@ NTSTATUS CMiniportWaveRTStream::RegisterNotificationEvent
 
     nleNew->NotificationEvent = NotificationEvent_;
 
+    BOOLEAN found = FALSE;
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&m_PositionSpinLock, &oldIrql);
     // Fail if the notification event already exists in our list.
-    if (!IsListEmpty(&m_NotificationList))
+    for (PLIST_ENTRY le = m_NotificationList.Flink; le != &m_NotificationList; le = le->Flink)
     {
-        PLIST_ENTRY leCurrent = m_NotificationList.Flink;
-        while (leCurrent != &m_NotificationList)
+        if (CONTAINING_RECORD(le, NotificationListEntry, ListEntry)->NotificationEvent == NotificationEvent_)
         {
-            NotificationListEntry* nleCurrent = CONTAINING_RECORD( leCurrent, NotificationListEntry, ListEntry);
-            if (nleCurrent->NotificationEvent == NotificationEvent_)
-            {
-                ExFreePoolWithTag( nleNew, MINWAVERTSTREAM_POOLTAG );
-                return STATUS_UNSUCCESSFUL;
-            }
-
-            leCurrent = leCurrent->Flink;
+            found = TRUE;
+            break;
         }
     }
+    if (!found)
+    {
+        InsertTailList(&m_NotificationList, &(nleNew->ListEntry));
+    }
+    KeReleaseSpinLock(&m_PositionSpinLock, oldIrql);
 
-    InsertTailList(&m_NotificationList, &(nleNew->ListEntry));
-    
+    if (found)
+    {
+        ExFreePoolWithTag( nleNew, MINWAVERTSTREAM_POOLTAG );
+        return STATUS_UNSUCCESSFUL;
+    }
     return STATUS_SUCCESS;
 }
 
 //=============================================================================
-#pragma code_seg("PAGE")
+#pragma code_seg()
 NTSTATUS CMiniportWaveRTStream::UnregisterNotificationEvent
 (
     _In_ PKEVENT NotificationEvent_
 )
 {
-    UNREFERENCED_PARAMETER(NotificationEvent_);
-
-    PAGED_CODE();
-
-    if (!IsListEmpty(&m_NotificationList))
+    NotificationListEntry *nleOld = NULL;
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&m_PositionSpinLock, &oldIrql);
+    for (PLIST_ENTRY le = m_NotificationList.Flink; le != &m_NotificationList; le = le->Flink)
     {
-        PLIST_ENTRY leCurrent = m_NotificationList.Flink;
-        while (leCurrent != &m_NotificationList)
+        NotificationListEntry *nleCurrent = CONTAINING_RECORD(le, NotificationListEntry, ListEntry);
+        if (nleCurrent->NotificationEvent == NotificationEvent_)
         {
-            NotificationListEntry* nleCurrent = CONTAINING_RECORD( leCurrent, NotificationListEntry, ListEntry);
-            if (nleCurrent->NotificationEvent == NotificationEvent_)
-            {
-                RemoveEntryList( leCurrent );
-                ExFreePoolWithTag( nleCurrent, MINWAVERTSTREAM_POOLTAG );
-                return STATUS_SUCCESS;
-            }
-
-            leCurrent = leCurrent->Flink;
+            RemoveEntryList(le);
+            nleOld = nleCurrent;
+            break;
         }
     }
+    KeReleaseSpinLock(&m_PositionSpinLock, oldIrql);
 
-    return STATUS_NOT_FOUND;
+    if (nleOld == NULL)
+    {
+        return STATUS_NOT_FOUND;
+    }
+    ExFreePoolWithTag( nleOld, MINWAVERTSTREAM_POOLTAG );
+    return STATUS_SUCCESS;
 }
-
 
 //=============================================================================
 #pragma code_seg("PAGE")
@@ -889,7 +786,10 @@ NTSTATUS CMiniportWaveRTStream::GetReadPacket
     ULONGLONG deltaLinearPosition = ullLinearPosition + carryForwardBytes - linearPositionOfAvailablePacket;
     ULONGLONG deltaTimeInHns = deltaLinearPosition * 10000000 / m_ulDmaMovementRate;
     ULONGLONG timeOfAvailablePacketInHns = ullDmaTimeStamp - deltaTimeInHns;
-    ULONGLONG timeOfAvailablePacketInQpc = timeOfAvailablePacketInHns * m_ullPerformanceCounterFrequency.QuadPart / 10000000;
+    // Confluence VAIO: in two parts, as the plain product overflows 64 bits after two days of uptime.
+    ULONGLONG timeOfAvailablePacketInQpc =
+        timeOfAvailablePacketInHns / 10000000 * m_ullPerformanceCounterFrequency.QuadPart
+        + timeOfAvailablePacketInHns % 10000000 * m_ullPerformanceCounterFrequency.QuadPart / 10000000;
 
     *PerformanceCounterValue = timeOfAvailablePacketInQpc;
 
@@ -1202,10 +1102,7 @@ NTSTATUS CMiniportWaveRTStream::SetState
 
             KeReleaseSpinLock(&m_PositionSpinLock, oldIrql);
 
-            if (!m_bCapture)
-            {
-                VaioSetStreaming(FALSE);   // Confluence VAIO
-            }
+            VaioSetRunning(FALSE);   // Confluence VAIO
 
             // Wait until all work items are completed.
             if (!m_bCapture && !g_DoNotCreateDataFiles)
@@ -1230,31 +1127,25 @@ NTSTATUS CMiniportWaveRTStream::SetState
                 //
 
                 // Pause DMA
-                if (m_ulNotificationIntervalMs > 0 || !m_bCapture)
+                ExCancelTimer(m_pNotificationTimer, NULL);
+                KeFlushQueuedDpcs(); 
+
+                // If pin is transitioning from RUN, save the time since last buffer completion event was sent 
+                // so if the pin goes to RUN state again we can send the buffer completion event at correct time.
+                if (m_ullLastDPCTimeStamp > 0)
                 {
-                    ExCancelTimer(m_pNotificationTimer, NULL);
-                    KeFlushQueuedDpcs(); 
+                    LARGE_INTEGER qpc;
+                    LARGE_INTEGER qpcFrequency;
+                    LONGLONG  hnsCurrentTime;
 
-                    // If pin is transitioning from RUN, save the time since last buffer completion event was sent 
-                    // so if the pin goes to RUN state again we can send the buffer completion event at correct time.
-                    if (m_ullLastDPCTimeStamp > 0)
-                    {
-                        LARGE_INTEGER qpc;
-                        LARGE_INTEGER qpcFrequency;
-                        LONGLONG  hnsCurrentTime;
+                    qpc = KeQueryPerformanceCounter(&qpcFrequency);
 
-                        qpc = KeQueryPerformanceCounter(&qpcFrequency);
-
-                        // Convert ticks to 100ns units.
-                        hnsCurrentTime = KSCONVERT_PERFORMANCE_TIME(m_ullPerformanceCounterFrequency.QuadPart, qpc);
-                        m_hnsDPCTimeCarryForward = hnsCurrentTime - m_ullLastDPCTimeStamp + m_hnsDPCTimeCarryForward;
-                    }
+                    // Convert ticks to 100ns units.
+                    hnsCurrentTime = KSCONVERT_PERFORMANCE_TIME(m_ullPerformanceCounterFrequency.QuadPart, qpc);
+                    m_hnsDPCTimeCarryForward = hnsCurrentTime - m_ullLastDPCTimeStamp + m_hnsDPCTimeCarryForward;
                 }
             }
-            if (!m_bCapture)
-            {
-                VaioSetStreaming(FALSE);   // Confluence VAIO
-            }
+            VaioSetRunning(FALSE);   // Confluence VAIO
             // This call updates the linear buffer and presentation positions.
             GetPositions(NULL, NULL, NULL);
             break;
@@ -1265,28 +1156,23 @@ NTSTATUS CMiniportWaveRTStream::SetState
             ullPerfCounterTemp = KeQueryPerformanceCounter(&m_ullPerformanceCounterFrequency);
             m_ullLastDPCTimeStamp = m_ullDmaTimeStamp = KSCONVERT_PERFORMANCE_TIME(m_ullPerformanceCounterFrequency.QuadPart, ullPerfCounterTemp);
 
-            if (m_ulNotificationIntervalMs > 0 || !m_bCapture)
-            {
-                // Set timer for 1 ms. This will cause DPC to run every 1 ms but driver will send out 
-                // notification events only after notification interval. This timer is used by Simple Audio Sample to 
-                // emulate hardware and send out notification event. Real hardware should not use this
-                // timer to fire notification event as it will drain power if the timer is running at 1 msec.
-                ExSetTimer
-                (
-                    m_pNotificationTimer,
-                    (-1) * HNSTIME_PER_MILLISECOND,
-                    HNSTIME_PER_MILLISECOND, // 1 ms 
-                    NULL
-                 );
+            // Confluence VAIO: before the timer, so a recording starts on fresh audio.
+            VaioSetRunning(TRUE);
 
-            }
+            // Set timer for 1 ms. This will cause DPC to run every 1 ms but driver will send out 
+            // notification events only after notification interval. This timer is used by Simple Audio Sample to 
+            // emulate hardware and send out notification event. Real hardware should not use this
+            // timer to fire notification event as it will drain power if the timer is running at 1 msec.
+            // Confluence VAIO: every stream needs it, with or without notifications, to move audio
+            // between its buffer and the engine's rings.
+            ExSetTimer
+            (
+                m_pNotificationTimer,
+                (-1) * HNSTIME_PER_MILLISECOND,
+                HNSTIME_PER_MILLISECOND, // 1 ms 
+                NULL
+             );
 
-            if (!m_bCapture)
-            {
-                // Confluence VAIO: a render stream always needs the 1 ms timer to
-                // fill the engine's ring.
-                VaioSetStreaming(TRUE);
-            }
 
             break;
     }
@@ -1294,6 +1180,21 @@ NTSTATUS CMiniportWaveRTStream::SetState
     m_KsState = State_;
 
     return ntStatus;
+}
+
+//=============================================================================
+// Confluence VAIO: tells the engine's side whether this stream runs.
+#pragma code_seg()
+VOID CMiniportWaveRTStream::VaioSetRunning(_In_ BOOLEAN On)
+{
+    if (m_bCapture)
+    {
+        VaioSetRecording(On);
+    }
+    else
+    {
+        VaioSetStreaming(On);
+    }
 }
 
 //=============================================================================
@@ -1344,14 +1245,27 @@ VOID CMiniportWaveRTStream::UpdatePosition
     //
     // need to divide by 1000 because m_ulDmaMovementRate is average bytes per sec.
 
-    ULONG ByteDisplacement = ((m_ulDmaMovementRate * TimeElapsedInMS) + m_byteDisplacementCarryForward) / 1000 ;
-    m_byteDisplacementCarryForward = ((m_ulDmaMovementRate * TimeElapsedInMS) + m_byteDisplacementCarryForward) % 1000;
+    // Confluence VAIO: in 64 bits, and never more than fits (after a long stop, say in a debugger).
+    ULONGLONG displacement = (ULONGLONG)m_ulDmaMovementRate * TimeElapsedInMS + m_byteDisplacementCarryForward;
+    m_byteDisplacementCarryForward = (ULONG)(displacement % 1000);
+    displacement /= 1000;
+    ULONG ByteDisplacement = displacement > MAXLONG ? MAXLONG : (ULONG)displacement;
+
+    // Confluence VAIO: no buffer, nothing to move (and nothing to divide by).
+    const ULONG frameBytes = m_pWfExt->Format.nBlockAlign;
+    const ULONG bufferFrames = m_ulDmaBufferSize / frameBytes;
+    if (m_pDmaBuffer == NULL || bufferFrames == 0)
+    {
+        m_ullDmaTimeStamp = hnsCurrentTime;
+        return;
+    }
+    const ULONG frame = (ULONG)((m_ullLinearPosition % m_ulDmaBufferSize) / frameBytes);
 
     // Confluence VAIO: while an engine is attached and alive, the stream moves
     // by what was copied into its ring, which follows the engine's clock,
     // instead of by elapsed time.
     m_bVaioDriven = FALSE;
-    if (!m_bCapture && m_pDmaBuffer != NULL && m_ulDmaBufferSize != 0)
+    if (!m_bCapture)
     {
         ULONG limit = m_ulDmaBufferSize;
         if (m_bEoSReceived)
@@ -1360,23 +1274,25 @@ VOID CMiniportWaveRTStream::UpdatePosition
             limit = (m_ulCurrentWritePosition + m_ulDmaBufferSize - (ULONG)m_ullWritePosition) % m_ulDmaBufferSize;
         }
         ULONG pumped = 0;
-        if (VaioAdvance(ByteDisplacement, limit, m_pDmaBuffer, m_ulDmaBufferSize,
-                        (ULONG)(m_ullLinearPosition % m_ulDmaBufferSize), &pumped))
+        if (VaioAdvance(ByteDisplacement / frameBytes, limit / frameBytes, m_pDmaBuffer, bufferFrames,
+                        m_pWfExt->Format.nChannels, frame, &pumped))
         {
-            ByteDisplacement = pumped;
+            ByteDisplacement = pumped * frameBytes;
             m_bVaioDriven = TRUE;
         }
+    }
+    else
+    {
+        // A recording moves by what was put in its buffer: the engine's audio
+        // on the engine's clock, or silence in real time.
+        ByteDisplacement = frameBytes * VaioRecord(ByteDisplacement / frameBytes, m_pDmaBuffer, bufferFrames,
+                                                   m_pWfExt->Format.nChannels, frame);
     }
 
     // Increment presentation position even after last buffer is rendered.
     m_ullPresentationPosition += ByteDisplacement;
 
-    if (m_bCapture)
-    {
-        // Write sine wave to buffer.
-        WriteBytes(ByteDisplacement);
-    }
-    else
+    if (!m_bCapture)
     {
 
         if (m_bEoSReceived)
@@ -1426,39 +1342,6 @@ VOID CMiniportWaveRTStream::UpdatePosition
     // Update the DMA time stamp for the next call to GetPosition()
     //
     m_ullDmaTimeStamp = hnsCurrentTime;
-}
-
-//=============================================================================
-#pragma code_seg()
-VOID CMiniportWaveRTStream::WriteBytes
-(
-    _In_ ULONG ByteDisplacement
-)
-/*++
-
-Routine Description:
-
-This function writes the audio buffer using a sine wave generator
-
-Arguments:
-
-ByteDisplacement - # of bytes to process.
-
---*/
-{
-    ULONG bufferOffset = m_ullLinearPosition % m_ulDmaBufferSize;
-
-    // Normally this will loop no more than once for a single wrap, but if
-    // many bytes have been displaced then this may loops many times.
-    while (ByteDisplacement > 0)
-    {
-        ULONG runWrite = min(ByteDisplacement, m_ulDmaBufferSize - bufferOffset);
-        
-        m_ToneGenerator.GenerateSine(m_pDmaBuffer + bufferOffset, runWrite);
-           	
-        bufferOffset = (bufferOffset + runWrite) % m_ulDmaBufferSize;
-        ByteDisplacement -= runWrite;
-    }
 }
 
 //=============================================================================
@@ -1627,7 +1510,26 @@ TimerNotifyRT
         _this->UpdatePosition(qpc);
     }
 
-    if (vaio && _this->m_bVaioDriven)
+    if (_this->m_bCapture)
+    {
+        // A packet is ready when the position passed its end, whichever clock
+        // moved it. GetReadPacket counts packets the same way.
+        _this->UpdatePosition(qpc);
+        ULONG recordPacket = _this->m_ulNotificationsPerBuffer > 0
+            ? _this->m_ulDmaBufferSize / _this->m_ulNotificationsPerBuffer : 0;
+        if (recordPacket == 0)
+        {
+            goto End;
+        }
+        LONGLONG packets = (LONGLONG)(_this->m_ullLinearPosition / recordPacket);
+        if (packets == _this->m_llPacketCounter)
+        {
+            goto End;
+        }
+        _this->m_llPacketCounter = packets;
+        bufferCompleted = TRUE;
+    }
+    else if (vaio && _this->m_bVaioDriven)
     {
         // Engine-driven: a packet completes when the position crosses a
         // packet boundary, not when time says so.
@@ -1689,7 +1591,7 @@ TimerNotifyRT
     PADAPTERCOMMON  pAdapterComm = _this->m_pMiniport->GetAdapterCommObj();
 
     // Simple buffer underrun detection.
-    if (!_this->IsCurrentWaveRTWritePositionUpdated() && !_this->m_bEoSReceived)
+    if (!_this->m_bCapture && !_this->IsCurrentWaveRTWritePositionUpdated() && !_this->m_bEoSReceived)
     {
         //Event type: eMINIPORT_GLITCH_REPORT
         //Parameter 1: Current linear buffer position 

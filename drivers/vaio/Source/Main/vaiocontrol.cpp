@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-// Confluence VAIO: control device, attach IOCTL and the link the stream timer
-// pumps through.
+// Confluence VAIO: control device, attach IOCTL and the link the stream timers
+// (playback and recording) pump through.
 //
 // Lifetime of the engine's memory: the engine's attach IOCTL stays pending.
 // Its output buffer (the shared region) is locked by the I/O manager for as
@@ -52,6 +52,7 @@ static KSPIN_LOCK       g_Lock;
 static vaio::Link       g_Link = {};
 static PIRP             g_AttachIrp = NULL;
 static BOOLEAN          g_Streaming = FALSE;
+static BOOLEAN          g_Recording = FALSE;
 
 static LONGLONG NowMs()
 {
@@ -152,6 +153,7 @@ static NTSTATUS Attach(PIRP Irp)
     g_AttachIrp = Irp;
     g_Link = link;
     vaio::set_streaming(g_Link, g_Streaming != FALSE);
+    vaio::set_recording(g_Link, g_Recording != FALSE);
     KeReleaseSpinLock(&g_Lock, irql);
     return STATUS_PENDING;
 }
@@ -256,32 +258,40 @@ void VaioControlDelete()
 }
 
 _Use_decl_annotations_
-BOOLEAN VaioAdvance(ULONG timeBytes, ULONG limitBytes, const UCHAR* src, ULONG srcSize, ULONG srcOffset,
-                    ULONG* advanced)
+BOOLEAN VaioAdvance(ULONG timeFrames, ULONG limitFrames, const UCHAR* src, ULONG srcFrames, ULONG channels,
+                    ULONG srcFrame, ULONG* advanced)
 {
     *advanced = 0;
     BOOLEAN driven = FALSE;
     KIRQL irql;
     KeAcquireSpinLock(&g_Lock, &irql);
-    if (g_Link.header != NULL && src != NULL && srcSize != 0)
+    if (g_Link.header != NULL && src != NULL && srcFrames != 0)
     {
         if (vaio::engine_alive(g_Link, NowMs()))
         {
-            ULONG limit = limitBytes < srcSize ? limitBytes : srcSize;
-            ULONG paced = vaio::pace(timeBytes);
+            ULONG limit = limitFrames < srcFrames ? limitFrames : srcFrames;
+            ULONG paced = vaio::pace(timeFrames);
             limit = paced < limit ? paced : limit;
-            ULONG bytes = vaio::plan(g_Link, limit);
-            vaio::copy(g_Link, src, srcSize, srcOffset, bytes);
-            *advanced = bytes;
+            *advanced = vaio::copy(g_Link, src, srcFrames, channels, srcFrame, limit);
             driven = TRUE;
         }
         else
         {
-            vaio::note_free_run(g_Link, timeBytes);
+            vaio::note_free_run(g_Link, timeFrames);
         }
     }
     KeReleaseSpinLock(&g_Lock, irql);
     return driven;
+}
+
+_Use_decl_annotations_
+ULONG VaioRecord(ULONG timeFrames, UCHAR* dst, ULONG dstFrames, ULONG channels, ULONG dstFrame)
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&g_Lock, &irql);
+    ULONG advanced = vaio::record(g_Link, dst, dstFrames, channels, dstFrame, timeFrames, NowMs());
+    KeReleaseSpinLock(&g_Lock, irql);
+    return advanced;
 }
 
 BOOLEAN VaioIsAttached()
@@ -299,5 +309,14 @@ void VaioSetStreaming(BOOLEAN on)
     KeAcquireSpinLock(&g_Lock, &irql);
     g_Streaming = on;
     vaio::set_streaming(g_Link, on != FALSE);
+    KeReleaseSpinLock(&g_Lock, irql);
+}
+
+void VaioSetRecording(BOOLEAN on)
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&g_Lock, &irql);
+    g_Recording = on;
+    vaio::set_recording(g_Link, on != FALSE);
     KeReleaseSpinLock(&g_Lock, irql);
 }

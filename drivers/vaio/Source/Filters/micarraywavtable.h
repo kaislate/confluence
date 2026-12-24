@@ -67,7 +67,7 @@ static
 MODE_AND_DEFAULT_FORMAT MicArrayPinSupportedDeviceModes[] =
 {
     {
-        STATIC_AUDIO_SIGNALPROCESSINGMODE_RAW,
+        STATIC_AUDIO_SIGNALPROCESSINGMODE_DEFAULT,
         &MicArrayPinSupportedDeviceFormats[0].DataFormat
     }
 };
