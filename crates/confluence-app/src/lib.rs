@@ -6,6 +6,7 @@ pub mod actions;
 pub mod app;
 pub mod app_icon;
 pub mod arrange;
+pub mod art;
 pub mod bays;
 pub mod bridge;
 pub mod commands;

@@ -937,6 +937,75 @@ mod tests {
         assert!(error.is_none(), "{error:?}");
     }
 
+    /// What a full window costs the GPU: every pixel shaded five times over
+    /// (ground, bed, board, plate, glass) with no lights and with all of them.
+    #[test]
+    #[ignore = "a measurement; run on a workstation"]
+    fn the_cost_of_a_window() {
+        let instance = wgpu::Instance::default();
+        let adapter = pollster(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).unwrap();
+        let (device, queue) = pollster(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut gpu = Gpu::new(&device, format, 1);
+        let all = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0));
+        let mut b = Batch::new();
+        b.slab(all, 0.0, 0.01, 0.0, Material::brushed(Color32::DARK_GRAY));
+        b.recess(all, 10.0, 6.0, Material::matte(Color32::BLACK));
+        b.pinboard(all, 6.0, 30.0, Vec2::ZERO, Material::coat(Color32::DARK_GRAY), Color32::GOLD);
+        b.pane(all, 8.0, Color32::BLACK, 0.9, Color32::RED, 0.5, 0.5);
+        b.glass(all, 8.0, 1.0);
+        let count = b.shapes.len() as u32;
+        upload(&device, &queue, &mut gpu.shape_buffer, &mut b.shapes);
+        let size = wgpu::Extent3d { width: 1920, height: 1080, depth_or_array_layers: 1 };
+        let view = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        for lights in [0usize, 12, 48] {
+            let mut g = Globals::zeroed();
+            (g.screen, g.ppp, g.n) = ([1920.0, 1080.0], 1.0, [lights as f32, 0.0, 1.0, 0.0]);
+            for (i, l) in g.lights.iter_mut().enumerate() {
+                l.at = [(i % 8) as f32 * 240.0, (i / 8) as f32 * 180.0, 24.0, 160.0];
+                l.color = [1.0; 4];
+            }
+            queue.write_buffer(&gpu.globals, 0, bytemuck::bytes_of(&g));
+            let mut best = f64::MAX;
+            for _ in 0..12 {
+                let from = std::time::Instant::now();
+                for _ in 0..10 {
+                    let mut e = device.create_command_encoder(&Default::default());
+                    {
+                        let mut pass = e.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &view,
+                                resolve_target: None,
+                                depth_slice: None,
+                                ops: Default::default(),
+                            })],
+                            ..Default::default()
+                        });
+                        pass.set_bind_group(0, &gpu.bind, &[]);
+                        pass.set_pipeline(&gpu.shapes);
+                        pass.set_vertex_buffer(0, gpu.shape_buffer.slice(..));
+                        pass.draw(0..4, 0..count);
+                    }
+                    queue.submit([e.finish()]);
+                }
+                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+                best = best.min(from.elapsed().as_secs_f64() * 100.0);
+            }
+            eprintln!("{}: {lights} lights, {best:.2} ms a frame", adapter.get_info().name);
+        }
+    }
+
     /// Runs a future that is ready soon.
     fn pollster<F: std::future::Future>(f: F) -> F::Output {
         let mut f = Box::pin(f);

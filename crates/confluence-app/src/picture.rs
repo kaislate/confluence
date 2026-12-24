@@ -5,14 +5,18 @@
 use confluence_api::{DeviceKind, PosGroup};
 use eframe::egui::{self, Color32, Painter, Pos2, Rect, TextureHandle, Vec2};
 
+use crate::art;
 use crate::gear::icons::{self, Icon};
 use crate::gear::lit::{self, Batch, Cable, Material};
 use crate::gear::paint;
 
-/// The rendered picture for `key` (512x320), if there is one. The one place
-/// that knows where pictures come from.
-fn picture(_ctx: &egui::Context, _key: &str) -> Option<TextureHandle> {
-    None
+/// The rendered picture for `key`, sharp at `width` points, if there is one.
+fn picture(ctx: &egui::Context, key: &str, width: f32) -> Option<TextureHandle> {
+    if width * ctx.pixels_per_point() < 200.0 {
+        art::thumbnail(ctx, key)
+    } else {
+        art::texture(ctx, key)
+    }
 }
 
 /// The picture key of what stands in a position.
@@ -60,7 +64,7 @@ pub fn icon_of(key: &str) -> Icon {
 /// at `power` (0 off, 1 on).
 pub fn window(p: &Painter, r: Rect, radius: f32, key: &str, colour: Color32, power: f32) {
     let ctx = p.ctx();
-    let texture = picture(ctx, key);
+    let texture = picture(ctx, key, r.width());
     if !lit::on(ctx) {
         p.rect_filled(r, radius, paint::mix(Color32::from_rgb(12, 13, 17), colour, 0.16 * power));
         match texture {
