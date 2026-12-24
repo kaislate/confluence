@@ -121,12 +121,13 @@ impl LibraryUi {
             self.learn.folders.extend(files.into_iter().map(|f| f.display().to_string()));
             self.learn.folders.dedup();
         }
-        let small = |t: &str| RichText::new(t).font(paint::font(ui.ctx(), "label", 12.5)).color(s.text(s.ink, 0.78));
+        let (font, ink) = (paint::font(ui.ctx(), "label", 12.5), s.text(s.ink, 0.78));
+        let small = |t: &str| RichText::new(t).font(font.clone()).color(ink);
         ui.label(small("Point at the folders your music projects are in. Confluence reads the project files (.als, .rpp, .song, .dawproject, .flp, .cpr and others) to see which plugins they use. Only the counts are remembered."));
         let mut gone = None;
         for (i, f) in self.learn.folders.iter().enumerate() {
             ui.horizontal(|ui| {
-                if paint::pill_labeled(ui, "\u{2715}", &format!("Remove folder {f}"), s).clicked() {
+                if paint::pill_labeled(ui, "\u{d7}", &format!("Remove folder {f}"), s).clicked() {
                     gone = Some(i);
                 }
                 ui.add(egui::Label::new(f).truncate());

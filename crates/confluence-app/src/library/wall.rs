@@ -11,9 +11,9 @@ use eframe::egui::{
 };
 
 use super::layout::{self, Tile, Wall};
-use super::model::{kind_of, maker_color, Group, Grouping};
+use super::model::{kind_of, Group, Grouping, MakerColors};
 use super::parts::{self, ink, Stand};
-use crate::gear::lit::{self, Batch, Material};
+use crate::gear::lit::{Batch, Material};
 use crate::gear::motion::{Curve, Motion};
 use crate::gear::paint::{self, alpha, mix};
 use crate::gear::skins::GearSkin;
@@ -74,7 +74,6 @@ struct Pane {
 struct Wave {
     at: Pos2,
     start: f64,
-    color: Color32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -104,6 +103,7 @@ pub enum Event {
 
 pub struct WallView {
     pub groups: Vec<Group>,
+    pub colors: MakerColors,
     wall: Wall,
     sizes: Vec<u8>,
     panes: Vec<Pane>,
@@ -123,7 +123,8 @@ pub struct WallView {
     /// Regrouping flies until then: no tile answers the pointer.
     flying: f64,
     galleys: HashMap<(usize, u8, u16, u16), Arc<Galley>>,
-    galleys_for: f32,
+    /// Laid out anew only when the font atlas was: then every galley is stale.
+    probe: Option<Arc<Galley>>,
     pub cursor: Option<usize>,
     pub hovered: Option<usize>,
 }
@@ -132,6 +133,7 @@ impl Default for WallView {
     fn default() -> Self {
         WallView {
             groups: Vec::new(),
+            colors: MakerColors::default(),
             wall: Wall::default(),
             sizes: Vec::new(),
             panes: Vec::new(),
@@ -147,7 +149,7 @@ impl Default for WallView {
             busy: 0.0,
             flying: 0.0,
             galleys: HashMap::new(),
-            galleys_for: 0.0,
+            probe: None,
             cursor: None,
             hovered: None,
         }
@@ -168,6 +170,7 @@ impl WallView {
         let old = std::mem::take(&mut self.panes);
         let places: Vec<Rect> = old.iter().map(|o| self.place(o, now)).collect();
         self.groups = super::model::groups(lib, by);
+        self.colors = MakerColors::new(lib);
         self.sizes = super::model::sizes(lib);
         self.wall = self.packed();
         self.galleys.clear();
@@ -244,6 +247,17 @@ impl WallView {
         lerp_rect(p.from, tile.rect, Curve::Enter.at(k))
     }
 
+    /// How much of a tile's lettering is there, 0..1: none while it flies, as
+    /// tiles cross over each other.
+    fn landed(&self, i: usize, now: f64) -> f32 {
+        let p = &self.panes[i];
+        let still = now >= self.flying || self.wall.tiles.get(p.tile).is_some_and(|t| t.rect == p.from);
+        if still {
+            return 1.0;
+        }
+        (((now - p.left) as f32 / REGROUP - 0.7) / 0.3).clamp(0.0, 1.0)
+    }
+
     /// Shows up what `found` says (`None`: everything is as usual), a wave
     /// running out from the first match.
     pub fn show_up(&mut self, found: Option<&[bool]>, motion: &Motion) {
@@ -279,18 +293,17 @@ impl WallView {
             let far = self.tile(*i).map_or(0.0, |t| (t.rect.center() - origin).length());
             self.turn(*i, *keep, (far / WAVE_SPEED).min(0.6), motion);
         }
-        let lit = changes.iter().find(|(_, k)| *k == Keep::Kept);
-        self.wave(origin, lit.and_then(|(i, _)| self.color(*i)).unwrap_or(Color32::from_gray(90)), motion);
+        self.wave(origin, motion);
     }
 
-    fn wave(&mut self, at: Pos2, color: Color32, motion: &Motion) {
+    fn wave(&mut self, at: Pos2, motion: &Motion) {
         if motion.reduce {
             return;
         }
         if self.waves.len() >= 6 {
             self.waves.remove(0);
         }
-        self.waves.push(Wave { at, start: motion.now(), color });
+        self.waves.push(Wave { at, start: motion.now() });
         self.busy = self.busy.max(motion.now() + f64::from(WAVE_FOR));
     }
 
@@ -503,14 +516,13 @@ impl WallView {
         stroke.done.push((i, p.keep));
         (p.keep, p.decided) = (stroke.keep, true);
         self.turn(i, stroke.keep, 0.0, motion);
-        if let (Some(t), Some(c)) = (self.tile(i).copied(), self.color(i)) {
-            self.wave(t.rect.center(), if stroke.keep == Keep::Kept { c } else { Color32::from_gray(80) }, motion);
+        if let Some(t) = self.tile(i).copied() {
+            self.wave(t.rect.center(), motion);
         }
     }
 
     /// Draws the wall in `r` and takes what the pointer does on it.
     pub fn show(&mut self, ui: &mut Ui, r: Rect, lib: &mut Library, by: Grouping, s: &GearSkin, motion: &mut Motion) -> Vec<Event> {
-        let ctx = ui.ctx().clone();
         let resized = (r.size() - self.view.size()).abs().max_elem() > 0.5 || !self.placed;
         self.view = r;
         if resized {
@@ -538,8 +550,7 @@ impl WallView {
         if now < self.busy {
             motion.wake();
         }
-        if self.galleys_for != ctx.pixels_per_point() || self.galleys.len() > 12_000 {
-            self.galleys_for = ctx.pixels_per_point();
+        if self.galleys.len() > 12_000 {
             self.galleys.clear();
         }
         self.draw(ui, r, lib, by, s, now);
@@ -585,7 +596,11 @@ impl WallView {
     fn draw(&mut self, ui: &mut Ui, r: Rect, lib: &Library, by: Grouping, s: &GearSkin, now: f64) {
         let ctx = ui.ctx().clone();
         let p = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
-        let is_lit = lit::on(&ctx);
+        let probe = p.layout_no_wrap("Library".into(), paint::font(&ctx, "label", 12.0), Color32::PLACEHOLDER);
+        if !self.probe.as_ref().is_some_and(|q| Arc::ptr_eq(q, &probe)) {
+            self.galleys.clear();
+            self.probe = Some(probe);
+        }
         let z = self.camera.zoom;
         let mut b = Batch::new();
         // The plots, and their light: the more is kept, the brighter.
@@ -599,11 +614,9 @@ impl WallView {
         for (g, q) in &plots {
             let color = self.groups[*g].color;
             let floor = mix(parts::dark(s), color, 0.05 + 0.05 * bright(*g));
-            if is_lit {
-                b.recess(*q, 12.0 * z, 5.0 * z, Material { rough: 0.45, ..Material::brushed(floor) });
-                parts::spill(&ctx, *q, color, 0.42 * bright(*g));
-            } else {
-                p.rect_filled(*q, 12.0 * z, floor);
+            b.recess(*q, 12.0 * z, 5.0 * z, Material { rough: 0.45, ..Material::brushed(floor) });
+            if ui.is_enabled() {
+                parts::spill(&ctx, *q, color, 0.36 * bright(*g));
             }
         }
         b.paint(&p);
@@ -640,24 +653,12 @@ impl WallView {
             for (i, q, st) in part {
                 let color = self.tint(*i, lib, by);
                 let radius = (8.0 * z).min(q.height() * 0.3);
-                if is_lit {
-                    parts::pane(&mut b, *q, radius, color, st, s);
-                } else {
-                    parts::flat_pane(&p, *q, radius, color, st, s);
-                }
-                if st.hover > 0.02 {
-                    parts::spill(&ctx, *q, color, 0.7 * st.hover * (0.3 + 0.7 * st.on));
-                }
+                parts::pane(&mut b, *q, radius, color, st, s);
             }
             b.paint(&p);
             for (i, q, st) in part {
-                self.face(&p, *i, *q, lib, by, st);
+                self.face(&p, *i, *q, lib, by, st, now);
             }
-        }
-        for w in &self.waves {
-            let at = self.to_screen(Rect::from_center_size(w.at, Vec2::ZERO)).center();
-            let k = 1.0 - ((now - w.start) as f32 / WAVE_FOR);
-            lit::light(&ctx, at, 40.0, w.color, 0.9 * k, 260.0 * z.max(0.6));
         }
         if let Some(q) = self.cursor.and_then(|c| seen.iter().find(|s| s.0 == c)).map(|s| s.1) {
             p.rect_stroke(q.expand(3.0), 10.0 * z, Stroke::new(2.0, Color32::WHITE), egui::StrokeKind::Outside);
@@ -672,7 +673,7 @@ impl WallView {
     fn tint(&self, i: usize, lib: &Library, by: Grouping) -> Color32 {
         match by {
             Grouping::Maker | Grouping::Kind => self.color(i).unwrap_or(Color32::GRAY),
-            Grouping::Use | Grouping::Folder => maker_color(&lib.plugins[i].maker),
+            Grouping::Use | Grouping::Folder => self.colors.of(&lib.plugins[i].maker),
         }
     }
 
@@ -711,12 +712,12 @@ impl WallView {
     }
 
     /// What is written on a tile, as much as its size on the screen allows.
-    fn face(&mut self, p: &Painter, i: usize, q: Rect, lib: &Library, by: Grouping, st: &Stand) {
+    fn face(&mut self, p: &Painter, i: usize, q: Rect, lib: &Library, by: Grouping, st: &Stand, now: f64) {
         let one = &lib.plugins[i];
         let h = layout::TILE.y * self.camera.zoom;
         let color = self.tint(i, lib, by);
         let lit = st.on.max(st.waiting * 0.7);
-        let k = (0.42 + 0.55 * lit + 0.2 * st.hover + 0.25 * st.rise) * (1.0 - 0.62 * st.dim);
+        let k = self.landed(i, now) * (0.42 + 0.55 * lit + 0.2 * st.hover + 0.25 * st.rise) * (1.0 - 0.62 * st.dim);
         let tall = q.height() > h * 1.5;
         let pad = (7.0 * self.camera.zoom).max(3.0);
         if h < 13.0 {
@@ -795,7 +796,6 @@ impl WallView {
     fn plates(&mut self, ui: &mut Ui, p: &Painter, plots: &[(usize, Rect)], kept: &[usize], s: &GearSkin, now: f64) {
         let z = self.camera.zoom;
         let h = layout::PLATE * z;
-        let is_lit = lit::on(p.ctx());
         let mut b = Batch::new();
         let mut words = Vec::new();
         let fade = if now < self.flying { 1.0 - ((self.flying - now) as f32 / (REGROUP + 0.35)).clamp(0.0, 1.0) } else { 1.0 };
@@ -808,18 +808,12 @@ impl WallView {
             if h > 7.0 {
                 let badge = Rect::from_min_size(r.min, Vec2::splat(r.height()));
                 let face = mix(mix(parts::dark(s), Color32::from_rgb(0x30, 0x34, 0x40), 0.75), group.color, 0.12 + 0.25 * warm);
-                if is_lit {
-                    b.fade(fade);
-                    b.shadow(r, 5.0 * z, 5.0 + 5.0 * warm, Vec2::new(1.5, 3.0), 0.7);
-                    b.lamp(r, 5.0 * z, 2.2 * z, 2.2 * z, Material::brushed(face), group.color, 0.05 + 0.20 * warm, 1.0);
-                    b.fade(1.0);
-                } else {
-                    p.rect_filled(r, 5.0 * z, face);
-                }
-                if warm > 0.02 {
-                    parts::spill(p.ctx(), r, group.color, 0.6 * warm);
-                }
-                words.push((*g, r, badge, parts::badge(p, &mut b, badge.shrink(2.0 * z), &group.title, group.color, share), warm));
+                b.fade(fade);
+                b.glow(r, 5.0 * z, 26.0, group.color, 0.45 * warm);
+                b.shadow(r, 5.0 * z, 5.0 + 5.0 * warm, Vec2::new(1.5, 3.0), 0.7);
+                b.pane(r, 5.0 * z, face, 0.96, group.color, 0.25 + 0.75 * warm, warm);
+                b.fade(1.0);
+                words.push((*g, r, badge, parts::badge(&mut b, badge.shrink(2.0 * z), &group.title, group.color, share), warm));
             }
             let title = format!("{}: {} of {} kept", group.title, kept[*g], group.plugins.len());
             let seen = r.intersect(self.view);

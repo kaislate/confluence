@@ -205,7 +205,7 @@ pub fn show(ui: &mut egui::Ui, state: &State, sb: &mut SoundboardUi, skin: &Gear
                 sb.base = Some(d.clone());
             }
         }
-        None => {}
+        Some((Ask::Folder, _)) | None => {}
     }
 
     let (w, h) = (ui.available_width(), ui.available_height().max(220.0));

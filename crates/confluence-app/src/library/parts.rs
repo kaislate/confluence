@@ -49,15 +49,18 @@ impl Stand {
     }
 }
 
-/// A pane of glass over `r` tinted `color`. Without a GPU, see [`flat_pane`].
+/// A pane of glass over `r` tinted `color`.
 pub fn pane(b: &mut Batch, r: Rect, radius: f32, color: Color32, st: &Stand, s: &GearSkin) {
     let bevel = (r.height() * 0.09).clamp(1.0, 7.0);
     let lit = st.on.max(st.waiting * 0.5);
     let seen = 1.0 - 0.72 * st.dim;
     if lit < 0.99 {
         // The pane pressed into the wall.
-        let floor = mix(dark(s), color, 0.10 + 0.10 * st.hover + 0.35 * st.wave);
+        let floor = mix(dark(s), color, 0.08 + 0.14 * st.hover + 0.35 * st.wave);
         b.fade(1.0 - lit).recess(r, radius, bevel * 0.9, Material { rough: 0.5, ..Material::plastic(floor) }).fade(1.0);
+        if st.hover > 0.0 {
+            b.pane(r, radius, floor, 0.3 * (1.0 - lit), color, 0.7 * st.hover, st.hover);
+        }
     }
     if lit <= 0.01 {
         return;
@@ -65,34 +68,26 @@ pub fn pane(b: &mut Batch, r: Rect, radius: f32, color: Color32, st: &Stand, s: 
     b.fade(lit);
     let lift = st.hover + 0.6 * st.rise;
     b.shadow(r, radius, 5.0 + 9.0 * lift, Vec2::new(1.5 + 3.0 * lift, 3.0 + 6.0 * lift), 0.8 * seen);
-    let glow = (0.34 + 0.30 * st.hover + 0.26 * st.rise + 0.6 * st.wave) * seen * st.on;
-    let body = mix(color, Color32::BLACK, 0.70 - 0.12 * st.hover + 0.18 * st.dim - 0.2 * st.wave.min(1.0));
-    let body = mix(body, Color32::from_rgb(0x2a, 0x2e, 0x3a), st.waiting * 0.8);
-    let glass = Material { rough: 0.12, ..Material::plastic(body) };
-    b.lamp(r, radius, bevel, bevel * (1.0 - 0.6 * st.press), glass, color, glow, 1.0);
-    b.glass(r, radius, (0.35 + 0.4 * st.hover) * seen);
     if st.on > 0.0 {
-        b.glow(r, radius, 7.0 + 12.0 * lift, color, (0.10 + 0.22 * lift + 0.3 * st.wave) * seen);
+        b.glow(r, radius, 7.0 + 12.0 * lift, color, (0.12 + 0.25 * lift + 0.4 * st.wave) * seen);
+        // Light on its neighbours.
+        b.glow(r, radius, 48.0, color, 0.20 * st.hover);
     }
+    // Colour deepens toward black, never toward white.
+    let body = mix(color, Color32::BLACK, (0.62 - 0.14 * st.hover + 0.22 * st.dim - 0.3 * st.wave.min(1.0)).max(0.0));
+    let body = mix(body, Color32::from_rgb(0x1a, 0x1d, 0x27), st.waiting * 0.8);
+    let rim = (0.45 + 0.45 * st.hover + 0.25 * st.rise + 0.5 * st.wave - 0.15 * st.press) * seen;
+    b.pane(r, radius, body, 0.92, color, rim, st.hover.max(st.wave.min(1.0)));
     b.fade(1.0);
 }
 
-/// A pane as plain shapes, where nothing is lit.
-pub fn flat_pane(p: &Painter, r: Rect, radius: f32, color: Color32, st: &Stand, s: &GearSkin) {
-    let base = mix(dark(s), Color32::BLACK, 0.3);
-    let lit = (0.55 + 0.2 * st.hover + 0.3 * st.wave).min(1.0) * (1.0 - 0.6 * st.dim);
-    let fill = mix(mix(base, color, 0.08), mix(color, Color32::BLACK, 1.0 - lit), st.on);
-    p.rect_filled(r, radius, mix(fill, Color32::from_rgb(0x2a, 0x2e, 0x3a), st.waiting * 0.7));
-    let rim = mix(alpha(color, 0.25), color, st.on * (1.0 - st.dim));
-    p.rect_stroke(r, radius, Stroke::new(1.0 + st.hover, rim), egui::StrokeKind::Inside);
-}
-
-/// The light a pane throws on what is near it.
+/// The light a pane throws on what is near it. It stands just below the pane:
+/// over glass it would show as a dot.
 pub fn spill(ctx: &egui::Context, r: Rect, color: Color32, k: f32) {
-    lit::light(ctx, r.center(), 26.0, color, k, r.width().max(90.0) * 1.7);
+    lit::light(ctx, r.center_bottom() + Vec2::new(0.0, 4.0), 30.0, color, k, r.width().max(90.0) * 1.7);
 }
 
-/// A plugin's own picture, once there are any.
+/// The picture of plugin `p`, once there are any.
 pub fn picture(_ctx: &egui::Context, _p: &LibraryPlugin) -> Option<TextureId> {
     None
 }
@@ -178,6 +173,7 @@ pub fn sign(p: &Painter, r: Rect, kind: Kind, stroke: Stroke) {
 
 /// A five-pointed star of `radius`, filled.
 pub fn star(p: &Painter, c: Pos2, radius: f32, color: Color32) {
+    p.circle_filled(c, radius * 1.45, alpha(Color32::BLACK, 0.55 * f32::from(color.a()) / 255.0));
     let mut m = Mesh::default();
     m.colored_vertex(c, color);
     for i in 0..10 {
@@ -191,16 +187,10 @@ pub fn star(p: &Painter, c: Pos2, radius: f32, color: Color32) {
 }
 
 /// A lit badge with a name's letters.
-pub fn badge(p: &Painter, b: &mut Batch, r: Rect, name: &str, color: Color32, k: f32) -> impl FnOnce(&Painter) {
+pub fn badge(b: &mut Batch, r: Rect, name: &str, color: Color32, k: f32) -> impl FnOnce(&Painter) {
     let radius = r.height() * 0.28;
-    if lit::on(p.ctx()) {
-        let m = Material { rough: 0.12, ..Material::plastic(mix(color, Color32::BLACK, 0.55)) };
-        b.shadow(r, radius, 5.0, Vec2::new(1.5, 2.5), 0.7);
-        b.lamp(r, radius, r.height() * 0.12, r.height() * 0.12, m, color, 0.2 + 0.5 * k, 1.0);
-        b.glass(r, radius, 0.5);
-    } else {
-        p.rect_filled(r, radius, mix(color, Color32::BLACK, 0.5));
-    }
+    b.shadow(r, radius, 5.0, Vec2::new(1.5, 2.5), 0.7);
+    b.pane(r, radius, mix(color, Color32::BLACK, 0.45 - 0.2 * k), 1.0, color, 0.6 + 0.4 * k, 0.0);
     let text = monogram(name);
     let size = r.height() * if text.chars().count() > 1 { 0.46 } else { 0.58 };
     let ink = mix(color, Color32::WHITE, 0.55 + 0.35 * k);
@@ -240,5 +230,16 @@ pub fn turned(p: &Painter, r: Rect, radius: f32, angle: f32, color: Color32, k: 
         m.add_triangle(0, 1 + i, 1 + (i + 1) % n);
     }
     p.add(Shape::mesh(m));
-    p.add(Shape::closed_line(edge.into_iter().map(turn).collect(), Stroke::new(1.5, alpha(mix(color, Color32::WHITE, 0.4), k))));
+    // Two windows laid across it, and light in its edge.
+    let slant = r.height() * 0.5;
+    for (x, w, a) in [(0.30, 0.16, 0.13), (0.52, 0.05, 0.08)] {
+        let x = r.left() + r.width() * x;
+        let w = r.width() * w;
+        let band = [Pos2::new(x + slant, r.top()), Pos2::new(x + slant + w, r.top()), Pos2::new(x + w, r.bottom()), Pos2::new(x, r.bottom())];
+        p.add(Shape::convex_polygon(band.map(turn).to_vec(), alpha(Color32::WHITE, a * k), Stroke::NONE));
+    }
+    let edge: Vec<Pos2> = edge.into_iter().map(turn).collect();
+    for (w, a) in [(12.0, 0.10), (6.0, 0.22), (2.0, 1.0)] {
+        p.add(Shape::closed_line(edge.clone(), Stroke::new(w, alpha(color, a * k))));
+    }
 }

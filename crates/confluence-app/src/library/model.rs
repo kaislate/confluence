@@ -68,30 +68,30 @@ impl Kind {
 
     pub fn color(self) -> Color32 {
         let hue = match self {
-            Kind::Instrument => 0.88,
-            Kind::Dynamics => 0.08,
-            Kind::Eq => 0.55,
-            Kind::Filter => 0.47,
+            Kind::Instrument => 0.85,
+            Kind::Dynamics => 0.06,
+            Kind::Eq => 0.56,
+            Kind::Filter => 0.45,
             Kind::Reverb => 0.62,
-            Kind::Delay => 0.42,
-            Kind::Distortion => 0.02,
-            Kind::Modulation => 0.78,
-            Kind::Pitch => 0.94,
-            Kind::Spatial => 0.70,
+            Kind::Delay => 0.39,
+            Kind::Distortion => 0.0,
+            Kind::Modulation => 0.77,
+            Kind::Pitch => 0.93,
+            Kind::Spatial => 0.69,
             Kind::Channel => 0.12,
-            Kind::Meter => 0.33,
-            Kind::Restoration => 0.50,
-            Kind::Utility => 0.58,
+            Kind::Meter => 0.3,
+            Kind::Restoration => 0.505,
+            Kind::Utility => 0.19,
             Kind::Other => return Color32::from_rgb(0x9c, 0xa4, 0xb4),
         };
         neon(hue)
     }
 }
 
-/// A bright colour of `hue`, about equally bright whichever it is.
+/// The full colour of `hue`.
 fn neon(hue: f32) -> Color32 {
     let blue = 1.0 - ((hue - 0.67).abs() * 5.0).min(1.0);
-    Hsva::new(hue, 0.74 - 0.18 * blue, 0.96, 1.0).into()
+    Hsva::new(hue, 1.0 - 0.28 * blue, 1.0, 1.0).into()
 }
 
 /// Words that say a kind, in the order they are tried.
@@ -141,14 +141,59 @@ pub fn kind_of(p: &LibraryPlugin) -> Kind {
     }
 }
 
-/// A maker's own colour, the same every time.
-pub fn maker_color(maker: &str) -> Color32 {
-    if maker.is_empty() {
-        return Kind::Other.color();
+/// The colours makers are told apart by: full ones, far enough from each other.
+const JEWELS: [[u8; 3]; 13] = [
+    [0xff, 0x1f, 0x5a],
+    [0xff, 0x56, 0x0a],
+    [0xff, 0x92, 0x00],
+    [0xff, 0xc4, 0x00],
+    [0x94, 0xe0, 0x00],
+    [0x00, 0xd6, 0x4e],
+    [0x00, 0xd2, 0xa8],
+    [0x00, 0xb8, 0xff],
+    [0x1c, 0x72, 0xff],
+    [0x56, 0x3c, 0xff],
+    [0x98, 0x2e, 0xff],
+    [0xe0, 0x1c, 0xf0],
+    [0xff, 0x24, 0xa4],
+];
+
+/// Each maker's colour. The thirteen largest all differ, then the next
+/// thirteen: neighbours on the wall are told apart.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MakerColors(HashMap<String, Color32>);
+
+impl MakerColors {
+    pub fn new(lib: &Library) -> MakerColors {
+        let mut count: BTreeMap<String, usize> = BTreeMap::new();
+        for p in lib.plugins.iter().filter(|p| !p.maker.is_empty()) {
+            *count.entry(p.maker.to_lowercase()).or_default() += 1;
+        }
+        let mut makers: Vec<(String, usize)> = count.into_iter().collect();
+        makers.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+        let mut out = HashMap::new();
+        for some in makers.chunks(JEWELS.len()) {
+            let mut taken = [false; JEWELS.len()];
+            for (m, _) in some {
+                // The one its name asks for, or the nearest that is free.
+                let at = (0..JEWELS.len()).map(|k| (jewel(m) + k * 5) % JEWELS.len()).find(|k| !taken[*k]).unwrap_or(0);
+                taken[at] = true;
+                let [r, g, b] = JEWELS[at];
+                out.insert(m.clone(), Color32::from_rgb(r, g, b));
+            }
+        }
+        MakerColors(out)
     }
-    let h = maker.to_lowercase().bytes().fold(0x811c_9dc5u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193));
-    let h = (h ^ (h >> 15)).wrapping_mul(0x85eb_ca6b);
-    neon((h >> 8) as f32 / (1u32 << 24) as f32)
+
+    pub fn of(&self, maker: &str) -> Color32 {
+        self.0.get(&maker.to_lowercase()).copied().unwrap_or(Kind::Other.color())
+    }
+}
+
+/// The jewel a name asks for, the same every time.
+fn jewel(name: &str) -> usize {
+    let h = name.bytes().fold(0x811c_9dc5u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193));
+    ((h ^ (h >> 15)).wrapping_mul(0x85eb_ca6b) >> 16) as usize % JEWELS.len()
 }
 
 /// One or two letters for a name's badge.
@@ -285,10 +330,11 @@ pub struct Group {
 /// The library's plugins in clusters, the largest first.
 pub fn groups(lib: &Library, by: Grouping) -> Vec<Group> {
     let mut all: BTreeMap<(u8, String), (String, Color32, Vec<usize>)> = BTreeMap::new();
+    let colors = MakerColors::new(lib);
     for (i, p) in lib.plugins.iter().enumerate() {
         let maker = || if p.maker.is_empty() { "Maker not said".to_string() } else { p.maker.clone() };
         let (rank, title, color) = match by {
-            Grouping::Maker => (0, maker(), maker_color(&p.maker)),
+            Grouping::Maker => (0, maker(), colors.of(&p.maker)),
             Grouping::Kind => {
                 let k = kind_of(p);
                 (0, k.label().to_string(), k.color())
@@ -307,8 +353,8 @@ pub fn groups(lib: &Library, by: Grouping) -> Vec<Group> {
             Grouping::Folder => {
                 let top = p.folder.split('/').next().unwrap_or_default();
                 let title = if top.is_empty() { format!("{} folder", p.format.label()) } else { top.to_string() };
-                let color = maker_color(&title);
-                (0, title, color)
+                let [r, g, b] = JEWELS[jewel(&title.to_lowercase())];
+                (0, title, Color32::from_rgb(r, g, b))
             }
         };
         let g = all.entry((rank, title.to_lowercase())).or_insert_with(|| (title, color, Vec::new()));
@@ -332,7 +378,7 @@ pub fn sizes(lib: &Library) -> Vec<u8> {
     let size = |p: &LibraryPlugin| {
         if p.projects >= huge {
             2
-        } else if p.projects >= large || p.star || !p.in_use.is_empty() {
+        } else if p.projects >= large || !p.in_use.is_empty() {
             1
         } else {
             0
@@ -394,10 +440,11 @@ pub fn shelves(lib: &Library) -> Vec<Shelf<'_>> {
     for p in all.iter().filter(|p| !p.maker.is_empty()) {
         makers.entry(&p.maker).or_default().push(p);
     }
+    let colors = MakerColors::new(lib);
     let mut makers: Vec<_> = makers.into_iter().collect();
     makers.sort_by_key(|(name, of)| (std::cmp::Reverse(of.len()), name.to_lowercase()));
     for (name, of) in makers {
-        add(name.into(), ShelfKind::Maker, Some(maker_color(name)), of);
+        add(name.into(), ShelfKind::Maker, Some(colors.of(name)), of);
     }
     out
 }
@@ -458,7 +505,7 @@ mod tests {
     fn a_search_takes_makers_names_kinds_and_minus_words() {
         let finds = |q: &str, p: &LibraryPlugin| Query::new(q).finds(p);
         let r = plugin("Pro-R 2", "FabFilter", &["Fx", "Reverb"]);
-        assert!(finds("", &r) && finds("reverb fab", &r) && finds("PRO vst3", &r) && finds("-", &r));
+        assert!(finds("", &r) && finds("reverb fab", &r) && finds("PRO clap", &r) && !finds("PRO vst3", &r) && finds("-", &r));
         assert!(finds("fab -mono", &r) && !finds("fab -reverb", &r) && !finds("reverb valhalla", &r));
     }
 
@@ -467,8 +514,14 @@ mod tests {
         for (name, m) in [("FabFilter", "FF"), ("Plugin Alliance", "PA"), ("Waves", "W"), ("u-he", "UH"), ("", "?"), ("IK", "I")] {
             assert_eq!(monogram(name), m, "{name}");
         }
-        assert_eq!(maker_color("Waves"), maker_color("WAVES"));
-        assert_ne!(maker_color("Waves"), maker_color("FabFilter"));
+        let mut lib = Library::default();
+        for i in 0..30 {
+            lib.plugins.push(plugin("P", &format!("Maker {}", i % 13), &[]));
+        }
+        let c = MakerColors::new(&lib);
+        assert_eq!(c.of("Maker 3"), c.of("MAKER 3"));
+        let all: std::collections::HashSet<_> = (0..13).map(|i| c.of(&format!("Maker {i}"))).collect();
+        assert_eq!(all.len(), 13);
     }
 
     #[test]

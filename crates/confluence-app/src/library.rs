@@ -3,7 +3,7 @@
 //!
 //! For a plugin browser: [`kept`] and [`shelves`] are the plugins to offer
 //! and the filters over them, [`Query`] a search over them, [`kind_of`],
-//! [`maker_color`] and [`picture`] what to show of each. The library itself
+//! [`MakerColors`] and [`picture`] what to show of each. The library itself
 //! is [`LibraryUi::library`].
 
 use std::collections::HashMap;
@@ -15,7 +15,7 @@ use eframe::egui::{self, Align, Align2, Color32, Id, Key, Layout, Modifiers, Pos
 use crate::commands::Edit;
 use crate::gear::lit;
 use crate::gear::motion::Motion;
-use crate::gear::paint::{self, alpha, mix};
+use crate::gear::paint::{self, alpha};
 use crate::gear::skins::{GearSkin, OLED_CYAN};
 
 mod deck;
@@ -25,7 +25,7 @@ mod parts;
 mod sheets;
 mod wall;
 
-pub use model::{ago, groups, kept, kind_of, maker_color, monogram, shelves, size_text, Chip, Group, Grouping, Kind, Query, Shelf, ShelfKind};
+pub use model::{ago, groups, kept, kind_of, monogram, shelves, size_text, Chip, Group, Grouping, Kind, MakerColors, Query, Shelf, ShelfKind};
 pub use parts::{picture, sign};
 use wall::{Event, WallView};
 
@@ -434,13 +434,9 @@ impl LibraryUi {
     /// The dark cabinet everything stands in.
     fn showcase(&self, ui: &Ui, r: Rect, s: &GearSkin) {
         let p = ui.painter();
-        if lit::on(ui.ctx()) {
-            let mut b = lit::Batch::new();
-            b.recess(r, 14.0, 9.0, lit::Material { rough: 0.35, ..lit::Material::brushed(parts::dark(s)) });
-            b.paint(p);
-        } else {
-            p.rect_filled(r, 14.0, parts::dark(s));
-        }
+        let mut b = lit::Batch::new();
+        b.recess(r, 14.0, 9.0, lit::Material { rough: 0.35, ..lit::Material::brushed(parts::dark(s)) });
+        b.paint(p);
     }
 
     fn show_wall(&mut self, ui: &mut Ui, r: Rect, s: &GearSkin, motion: &mut Motion, out: &mut Vec<Action>) {
@@ -482,7 +478,7 @@ impl LibraryUi {
     fn show_deck(&mut self, ui: &mut Ui, r: Rect, keys: bool, s: &GearSkin, motion: &mut Motion, out: &mut Vec<Action>) {
         let (Some(deck), Some(lib)) = (&mut self.deck, &self.lib) else { return };
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
-        match deck.show(&mut child, r.shrink(3.0), lib, now_secs(), keys, s, motion) {
+        match deck.show(&mut child, r.shrink(3.0), lib, &self.wall.colors, now_secs(), keys, s, motion) {
             Some(deck::Move::Decide(these, keep)) => self.choose(&these, keep, None, motion, out),
             Some(deck::Move::Leave) => self.deal(false),
             None => {}
@@ -494,7 +490,7 @@ impl LibraryUi {
         let inner = r.shrink2(Vec2::new(12.0, 0.0));
         let mut end = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::right_to_left(Align::Center)));
         end.spacing_mut().item_spacing.x = 6.0;
-        if paint::pill_labeled(&mut end, "\u{2715}", "Close the plugin library", s).clicked() {
+        if paint::pill_labeled(&mut end, "\u{d7}", "Close the plugin library", s).clicked() {
             out.push(Action::Close);
         }
         let open = self.sheet == Some(Sheet::Options);
@@ -536,6 +532,7 @@ impl LibraryUi {
         let kept = self.lib.as_ref().map_or(status.kept as usize, |l| l.plugins.iter().filter(|p| p.keep == Keep::Kept).count());
         let all = self.lib.as_ref().map_or((status.kept + status.resting + status.undecided) as usize, |l| l.plugins.len());
         let text = match work {
+            Some((_, w)) if r.width() < 200.0 => format!("{}/{} {}", (w.done + 1).min(w.total.max(1)), w.total, w.name),
             Some((what, w)) => format!("{what} {} of {} \u{b7} {}", (w.done + 1).min(w.total.max(1)), w.total, w.name),
             None => format!("{kept} of {all} kept"),
         };
@@ -582,14 +579,16 @@ impl LibraryUi {
         let mut field = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(Vec2::new(10.0, 5.0))));
         let font = paint::font(ui.ctx(), "oled", 18.0);
         let before = self.query.clone();
-        let hint = egui::RichText::new("reverb fab -mono").font(font.clone()).color(alpha(OLED_CYAN, 0.4));
+        if self.query.is_empty() {
+            let at = Pos2::new(r.left() + 10.0, r.center().y);
+            ui.painter().text(at, Align2::LEFT_CENTER, "/ reverb -mono", font.clone(), alpha(OLED_CYAN, 0.5));
+        }
         let text = field.add(
             egui::TextEdit::singleline(&mut self.query)
                 .id(id)
                 .frame(egui::Frame::NONE)
                 .font(font)
                 .text_color(OLED_CYAN)
-                .hint_text(hint)
                 .desired_width(f32::INFINITY),
         );
         text.widget_info(|| WidgetInfo::labeled(WidgetType::TextEdit, true, "Search the plugin library"));
@@ -676,7 +675,7 @@ impl LibraryUi {
                     out.push(send(Command::PutShelf { name: name.clone(), paths: paths(self) }));
                     out.push(Action::Say(format!("Saved shelf {name}")));
                     self.naming = None;
-                } else if esc || paint::pill_labeled(ui, "\u{2715}", "No new shelf", s).clicked() {
+                } else if esc || paint::pill_labeled(ui, "\u{d7}", "No new shelf", s).clicked() {
                     self.naming = None;
                 }
             }
@@ -741,10 +740,10 @@ impl LibraryUi {
         match shown {
             Some(i) => {
                 let one = &lib.plugins[i];
-                let c = maker_color(&one.maker);
+                let c = self.wall.colors.of(&one.maker);
                 let face = Rect::from_center_size(Pos2::new(inner.left() + 11.0, r.center().y), Vec2::splat(22.0));
                 let mut b = lit::Batch::new();
-                let letters = parts::badge(p, &mut b, face, &one.maker, c, 1.0);
+                let letters = parts::badge(&mut b, face, &one.maker, c, 1.0);
                 b.paint(p);
                 letters(p);
                 let name = paint::truncated(p, Pos2::new(face.right() + 9.0, r.center().y), Align2::LEFT_CENTER, &one.name, bold, ink(1.0), room * 0.4);

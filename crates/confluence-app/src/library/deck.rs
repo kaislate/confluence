@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use confluence_api::{Keep, Library, LibraryPlugin};
 use eframe::egui::{self, epaint::TextShape, Align2, Color32, Id, Key, Painter, Pos2, Rect, Sense, Stroke, Ui, Vec2, WidgetInfo, WidgetType};
 
-use super::model::{ago, kind_of, maker_color, size_text};
+use super::model::{ago, kind_of, size_text, MakerColors};
 use super::parts::{self, ink, Stand};
 use crate::gear::lit::{self, Batch, Material};
 use crate::gear::motion::{Motion, POP, SETTLE};
@@ -72,17 +72,12 @@ impl Deck {
         out
     }
 
-    /// The plugin on top.
-    pub fn top(&self, lib: &Library) -> Option<usize> {
-        self.queue(lib).first().copied()
-    }
-
     pub fn moving(&self) -> bool {
         !self.flown.is_empty()
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn show(&mut self, ui: &mut Ui, r: Rect, lib: &Library, now_secs: u64, keys: bool, s: &GearSkin, motion: &mut Motion) -> Option<Move> {
+    pub fn show(&mut self, ui: &mut Ui, r: Rect, lib: &Library, colors: &MakerColors, now_secs: u64, keys: bool, s: &GearSkin, motion: &mut Motion) -> Option<Move> {
         let ctx = ui.ctx().clone();
         let p = ui.painter().with_clip_rect(r);
         let queue = self.queue(lib);
@@ -101,7 +96,7 @@ impl Deck {
             let text = "What you install from now on is dealt here.";
             p.text(c + Vec2::new(0.0, 14.0), Align2::CENTER_CENTER, text, paint::font(&ctx, "label", 14.0), ink(0.7));
             let at = Rect::from_center_size(c + Vec2::new(0.0, 54.0), Vec2::new(150.0, 30.0));
-            let back = ui.scope_builder(egui::UiBuilder::new().max_rect(at), |ui| paint::pill_lit(ui, "Back to the wall", "Back to the wall", true, s));
+            let back = ui.scope_builder(egui::UiBuilder::new().max_rect(at), |ui| paint::pill_lit(ui, "Back to the wall", "All decided: back to the wall", true, s));
             let leave = back.inner.clicked() || (keys && ui.input(|i| i.key_pressed(Key::Escape)));
             return leave.then_some(Move::Leave);
         };
@@ -112,16 +107,15 @@ impl Deck {
         // The cards under it.
         let size = Vec2::new((r.width() * 0.62).clamp(280.0, 470.0), (table.height() - if small { 30.0 } else { 76.0 }).clamp(170.0, 330.0));
         let home = Rect::from_center_size(table.center() + Vec2::new(0.0, if small { 4.0 } else { 10.0 }), size);
-        let is_lit = lit::on(&ctx);
         for (k, i) in queue.iter().enumerate().skip(1).take(3).collect::<Vec<_>>().into_iter().rev() {
             let k = motion.spring(Id::new(("deck-under", i)), k as f32, SETTLE);
             let q = home.scale_from_center(1.0 - 0.055 * k).translate(Vec2::new(0.0, -(size.y * 0.062) * k));
-            let color = mix(maker_color(&lib.plugins[*i].maker), Color32::BLACK, (0.22 * k).min(0.7));
-            self.pane(&p, q, color, &Stand { on: 0.8, dim: (0.25 * k).min(1.0), ..Stand::default() }, s, is_lit);
+            let color = mix(colors.of(&lib.plugins[*i].maker), Color32::BLACK, (0.22 * k).min(0.7));
+            self.pane(&p, q, color, &Stand { on: 0.8, dim: (0.25 * k).min(1.0), ..Stand::default() }, s);
         }
 
         // The card itself: it follows the pointer sideways.
-        let color = maker_color(&one.maker);
+        let color = colors.of(&one.maker);
         let id = Id::new("deck-card");
         let hold = ui.interact(home.translate(Vec2::new(self.drag, 0.0)), id, Sense::click_and_drag());
         let label = format!("{}, card on top", super::spoken(one));
@@ -141,11 +135,11 @@ impl Deck {
         let st = Stand { on: 1.0, hover: warm, press: press * 0.4, rise: lean.abs().min(1.0) * 0.5, ..Stand::default() };
         let q = st.rect(q);
         if let Some(way) = (lean.abs() > 0.05).then_some(if lean > 0.0 { KEEP } else { REST }) {
-            lit::light(&ctx, q.center(), 60.0, way, 1.1 * lean.abs().min(1.0), 420.0);
+            lit::light(&ctx, q.center_bottom() + Vec2::new(0.0, 44.0), 60.0, way, 1.1 * lean.abs().min(1.0), 420.0);
         }
-        lit::light(&ctx, q.center_top(), 50.0, color, 0.8 + 0.4 * warm, 460.0);
-        self.pane(&p, q, color, &st, s, is_lit);
-        self.card(&p, q, lib, top, &same, now_secs, lean);
+        lit::light(&ctx, q.center_bottom() + Vec2::new(0.0, 40.0), 60.0, color, 0.8 + 0.4 * warm, 460.0);
+        self.pane(&p, q, color, &st, s);
+        self.card(&p, q, lib, color, top, &same, now_secs, lean);
         self.flying(&p, motion);
 
         // Keys, the drag, and the row of buttons.
@@ -186,7 +180,7 @@ impl Deck {
                 let these = if self.maker { same } else { vec![top] };
                 if !motion.reduce {
                     for (n, i) in these.iter().take(8).enumerate() {
-                        let (name, color) = (lib.plugins[*i].name.clone(), maker_color(&lib.plugins[*i].maker));
+                        let (name, color) = (lib.plugins[*i].name.clone(), colors.of(&lib.plugins[*i].maker));
                         let from = if n == 0 { q } else { home };
                         self.flown.push(Flown { name, color, to: keep, from, start: now + 0.045 * n as f64 });
                     }
@@ -222,23 +216,18 @@ impl Deck {
         motion.wake();
     }
 
-    fn pane(&self, p: &Painter, r: Rect, color: Color32, st: &Stand, s: &GearSkin, is_lit: bool) {
-        if is_lit {
-            let mut b = Batch::new();
-            parts::pane(&mut b, r, 20.0, color, st, s);
-            b.paint(p);
-        } else {
-            parts::flat_pane(p, r, 20.0, color, st, s);
-        }
+    fn pane(&self, p: &Painter, r: Rect, color: Color32, st: &Stand, s: &GearSkin) {
+        let mut b = Batch::new();
+        parts::pane(&mut b, r, 20.0, color, st, s);
+        b.paint(p);
     }
 
     /// All that is known about plugin `i`.
     #[allow(clippy::too_many_arguments)]
-    fn card(&self, p: &Painter, q: Rect, lib: &Library, i: usize, same: &[usize], now: u64, lean: f32) {
+    fn card(&self, p: &Painter, q: Rect, lib: &Library, color: Color32, i: usize, same: &[usize], now: u64, lean: f32) {
         let one = &lib.plugins[i];
         let ctx = p.ctx();
-        let color = maker_color(&one.maker);
-        let bright = mix(color, Color32::WHITE, 0.45);
+        let bright = mix(color, Color32::WHITE, 0.30);
         let tight = q.height() < 230.0;
         let pad = if tight { 18.0 } else { 26.0 };
         let kind = kind_of(one);
@@ -328,7 +317,7 @@ impl Deck {
             let rot = egui::emath::Rot2::from_angle(angle);
             let at = c + rot * (-g.size() / 2.0);
             p.add(TextShape::new(at, g, ink(k)).with_angle(angle));
-            lit::light(p.ctx(), c, 40.0, if way > 0.0 { KEEP } else { REST }, 0.9 * k, 300.0);
+            lit::light(p.ctx(), Pos2::new(c.x, r.bottom() + 20.0), 40.0, if way > 0.0 { KEEP } else { REST }, 0.9 * k, 300.0);
         }
     }
 
@@ -336,7 +325,6 @@ impl Deck {
         if r.width() < 640.0 {
             return;
         }
-        let is_lit = lit::on(ctx);
         for (n, text, c, x) in [(self.rested, "Resting", REST, r.left() + r.width() * 0.09), (self.kept, "Kept", KEEP, r.right() - r.width() * 0.09)] {
             let size = Vec2::new(86.0, 62.0) * if small { 0.8 } else { 1.0 };
             let at = Pos2::new(x, r.center().y + 10.0);
@@ -344,13 +332,9 @@ impl Deck {
                 let q = Rect::from_center_size(at - Vec2::new(0.0, 5.0 * k as f32), size);
                 let color = mix(c, Color32::BLACK, 0.45 - 0.05 * k as f32);
                 let st = Stand { on: 1.0, dim: 0.5, ..Stand::default() };
-                if is_lit {
-                    let mut b = Batch::new();
-                    parts::pane(&mut b, q, 9.0, color, &st, s);
-                    b.paint(p);
-                } else {
-                    parts::flat_pane(p, q, 9.0, color, &st, s);
-                }
+                let mut b = Batch::new();
+                parts::pane(&mut b, q, 9.0, color, &st, s);
+                b.paint(p);
             }
             if n == 0 {
                 p.rect_stroke(Rect::from_center_size(at, size), 9.0, Stroke::new(1.5, alpha(c, 0.35)), egui::StrokeKind::Inside);
@@ -372,15 +356,10 @@ impl Deck {
         let st = Stand { on: if can { 1.0 } else { 0.0 }, hover: warm, press, ..Stand::default() };
         let q = st.rect(r);
         let p = ui.painter();
-        if lit::on(ui.ctx()) {
-            let mut b = Batch::new();
-            b.recess(r.expand(2.0), 12.0, 3.0, Material::plastic(parts::dark(s)));
-            parts::pane(&mut b, q, 10.0, tint, &st, s);
-            b.paint(p);
-            parts::spill(ui.ctx(), q, tint, 0.15 + 0.6 * warm);
-        } else {
-            parts::flat_pane(p, q, 10.0, tint, &st, s);
-        }
+        let mut b = Batch::new();
+        b.recess(r.expand(2.0), 12.0, 3.0, Material::plastic(parts::dark(s)));
+        parts::pane(&mut b, q, 10.0, tint, &st, s);
+        b.paint(p);
         let k = if can { 1.0 } else { 0.45 };
         let keyed = p.text(Pos2::new(q.right() - 10.0, q.center().y), Align2::RIGHT_CENTER, key, paint::font(ui.ctx(), "label", 11.0), ink(0.75 * k));
         let room = keyed.left() - q.left() - 16.0;

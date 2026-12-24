@@ -13,8 +13,6 @@ pub const PLATE: f32 = 26.0;
 pub const PAD: f32 = 10.0;
 /// Between plots.
 const STREET: f32 = 14.0;
-/// Plots are placed on columns this far apart.
-const STEP: f32 = 16.0;
 
 const PITCH: Vec2 = Vec2::new(TILE.x + GAP, TILE.y + GAP);
 
@@ -43,31 +41,74 @@ fn span(size: u8) -> (usize, usize) {
     }
 }
 
-/// Fits the groups' tiles in a wall about `width` wide.
+/// How many cells a group's tiles take, and how many columns at least.
+fn cells(g: &Group, sizes: &[u8]) -> (usize, usize) {
+    let spans = g.plugins.iter().map(|i| span(sizes.get(*i).copied().unwrap_or(0)));
+    spans.fold((0, 1), |(n, least), (w, h)| (n + w * h, least.max(w)))
+}
+
+fn plot_width(cols: usize) -> f32 {
+    cols as f32 * PITCH.x - GAP + 2.0 * PAD
+}
+
+/// Fits the groups' tiles in a wall `width` wide: shelves of plots about
+/// equally high, each shelf stretched to the wall's whole width.
 pub fn pack(groups: &[Group], sizes: &[u8], width: f32) -> Wall {
-    let plots: Vec<Plot> = groups.iter().map(|g| Plot::new(g, sizes, width)).collect();
-    let widest = plots.iter().map(|p| p.size.x).fold(0.0, f32::max);
-    let steps = ((width.max(widest) + STREET) / STEP).ceil() as usize;
-    let mut skyline = vec![0.0f32; steps.max(1)];
+    let need: Vec<(usize, usize)> = groups.iter().map(|g| cells(g, sizes)).collect();
+    let most = (((width - 2.0 * PAD + GAP) / PITCH.x) as usize).max(1);
     let mut out = Wall::default();
-    for (n, plot) in plots.iter().enumerate() {
-        let wide = (((plot.size.x + STREET) / STEP).ceil() as usize).min(skyline.len());
-        // The highest place it fits; further left when equal.
-        let (at, top) = (0..=skyline.len() - wide)
-            .map(|i| (i, skyline[i..i + wide].iter().copied().fold(0.0, f32::max)))
-            .min_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)))
-            .unwrap_or((0, 0.0));
-        let min = Pos2::new(at as f32 * STEP, top);
-        skyline[at..at + wide].fill(top + plot.size.y + STREET);
-        let r = Rect::from_min_size(min, plot.size);
-        out.plots.push(r);
-        let inner = min + Vec2::new(PAD, PLATE + PAD);
-        out.tiles.extend(plot.tiles.iter().map(|(plugin, r)| Tile {
-            plugin: *plugin,
-            plot: n,
-            rect: r.translate(inner.to_vec2()),
-        }));
-        out.size = out.size.max(r.max.to_vec2());
+    let (mut from, mut top) = (0, 0.0);
+    while from < groups.len() {
+        // The shelf height that wastes the least, not too flat nor too tall.
+        let lowest = need[from].0.div_ceil(most.max(need[from].1));
+        let mut best = (f32::INFINITY, Vec::new());
+        for high in lowest..=lowest.max(9) {
+            let (mut cols, mut used, mut full) = (Vec::new(), 0.0, 0);
+            for (n, least) in &need[from..] {
+                let c = n.div_ceil(high).max(*least);
+                let w = plot_width(c) + if cols.is_empty() { 0.0 } else { STREET };
+                if !cols.is_empty() && used + w > width {
+                    break;
+                }
+                used += w;
+                full += n;
+                cols.push(c);
+            }
+            let last = from + cols.len() == groups.len();
+            let empty = 1.0 - full as f32 * PITCH.x / (width.max(used) * high as f32);
+            let odd = (high as f32 - 4.5).abs() * 0.03 + if last { 0.0 } else { (width - used).max(0.0) / width };
+            if empty + odd < best.0 {
+                best = (empty + odd, cols);
+            }
+        }
+        let cols = best.1;
+        let used: f32 = cols.iter().map(|c| plot_width(*c)).sum::<f32>() + STREET * (cols.len() - 1) as f32;
+        let wider = (width - used).max(0.0) / cols.iter().sum::<usize>() as f32;
+        let wide = PITCH.x + wider.min(PITCH.x * 0.6);
+        let plots: Vec<Plot> = cols.iter().enumerate().map(|(k, c)| Plot::new(&groups[from + k], sizes, *c)).collect();
+        let rows = plots.iter().map(|p| p.rows).max().unwrap_or(1);
+        let high = rows as f32 * PITCH.y - GAP;
+        let mut left = 0.0;
+        for (k, plot) in plots.iter().enumerate() {
+            // Plots with fewer rows have somewhat higher tiles.
+            let tall = ((high + GAP) / plot.rows as f32).min(PITCH.y * 1.4);
+            let min = Pos2::new(left, top);
+            let size = Vec2::new(cols[k] as f32 * wide - GAP + 2.0 * PAD, high + PLATE + 2.0 * PAD);
+            out.plots.push(Rect::from_min_size(min, size));
+            let inner = min + Vec2::new(PAD, PLATE + PAD);
+            out.tiles.extend(plot.tiles.iter().map(|(plugin, r)| Tile {
+                plugin: *plugin,
+                plot: from + k,
+                rect: Rect::from_min_max(
+                    inner + Vec2::new(r.min.x * wide, r.min.y * tall),
+                    inner + Vec2::new(r.max.x * wide - GAP, r.max.y * tall - GAP),
+                ),
+            }));
+            left += size.x + STREET;
+            out.size = out.size.max((min + size).to_vec2());
+        }
+        top += high + PLATE + 2.0 * PAD + STREET;
+        from += cols.len();
     }
     out
 }
@@ -75,9 +116,9 @@ pub fn pack(groups: &[Group], sizes: &[u8], width: f32) -> Wall {
 /// The width at which the packed wall has the proportions of `view`.
 pub fn width_for(groups: &[Group], sizes: &[u8], view: Vec2) -> f32 {
     let aspect = (view.x / view.y.max(1.0)).clamp(0.4, 4.0);
-    let area: f32 = groups.iter().map(|g| Plot::new(g, sizes, f32::INFINITY).size).map(|s| (s.x + STREET) * (s.y + STREET)).sum();
+    let area: f32 = groups.iter().map(|g| cells(g, sizes).0 as f32 * PITCH.x * PITCH.y * 1.25).sum();
     let mut best = ((area * aspect).sqrt(), f32::INFINITY);
-    for k in [0.85, 0.95, 1.05, 1.15, 1.3] {
+    for k in [0.8, 0.9, 1.0, 1.1, 1.2, 1.35] {
         let w = (area * aspect).sqrt() * k;
         let size = pack(groups, sizes, w).size;
         // How far apart the two shapes are, and how much wall is wasted.
@@ -89,25 +130,20 @@ pub fn width_for(groups: &[Group], sizes: &[u8], view: Vec2) -> f32 {
     best.0
 }
 
+/// One group's tiles, in cells.
 struct Plot {
-    size: Vec2,
+    rows: usize,
     tiles: Vec<(usize, Rect)>,
 }
 
 impl Plot {
-    fn new(g: &Group, sizes: &[u8], width: f32) -> Plot {
+    fn new(g: &Group, sizes: &[u8], cols: usize) -> Plot {
         let size_of = |i: usize| sizes.get(i).copied().unwrap_or(0);
         let mut order = g.plugins.clone();
         // Large ones first: small ones fill what they leave.
         order.sort_by_key(|i| std::cmp::Reverse(size_of(*i)));
-        let cells: usize = order.iter().map(|i| span(size_of(*i))).map(|(w, h)| w * h).sum();
-        let least = order.iter().map(|i| span(size_of(*i)).0).max().unwrap_or(1);
-        // About three times as wide as it is high in tiles, so squarish to see.
-        let ideal = (cells as f32 * 0.75).sqrt().round() as usize;
-        let most = (((width - 2.0 * PAD + GAP) / PITCH.x) as usize).max(1);
-        let cols = ideal.min(most).clamp(least, cells.max(least));
         let mut taken: Vec<Vec<bool>> = Vec::new();
-        let mut tiles = Vec::with_capacity(order.len());
+        let mut placed: Vec<(usize, usize, usize, usize, usize)> = Vec::with_capacity(order.len());
         let mut from = 0;
         for i in order {
             let (w, h) = span(size_of(i));
@@ -128,25 +164,30 @@ impl Plot {
             while taken.get(from).is_some_and(|r| r.iter().all(|t| *t)) {
                 from += 1;
             }
-            let min = Pos2::new(at as f32 * PITCH.x, row as f32 * PITCH.y);
-            let size = Vec2::new(w as f32 * PITCH.x - GAP, h as f32 * PITCH.y - GAP);
-            tiles.push((i, Rect::from_min_size(min, size)));
+            placed.push((i, at, row, w, h));
         }
-        let rows = taken.len().max(1);
-        // The last tiles of a plot stretch over what is left of their row.
-        for t in 0..tiles.len() {
-            let r: Rect = tiles[t].1;
-            let (col, row) = ((r.left() / PITCH.x).round() as usize, (r.top() / PITCH.y).round() as usize);
-            let (w, h) = (((r.width() + GAP) / PITCH.x).round() as usize, ((r.height() + GAP) / PITCH.y).round() as usize);
-            let mut end = col + w;
-            while end < cols && end < col + w + 1 && (row..row + h).all(|r| !taken[r][end]) {
-                (row..row + h).for_each(|r| taken[r][end] = true);
-                end += 1;
+        let cell = |x: f32, y: usize, w: f32, h: usize| Rect::from_min_size(Pos2::new(x, y as f32), Vec2::new(w, h as f32));
+        let mut tiles: Vec<(usize, Rect)> =
+            placed.iter().map(|(i, x, y, w, h)| (*i, cell(*x as f32, *y, *w as f32, *h))).collect();
+        // What is left at the end of a row is shared by the tiles before it.
+        for (row, taken) in taken.iter().enumerate() {
+            let end = cols - taken.iter().rev().take_while(|t| !**t).count();
+            if end == cols {
+                continue;
             }
-            tiles[t].1.max.x = end as f32 * PITCH.x - GAP;
+            let mut run: Vec<usize> = Vec::new();
+            let mut left = end;
+            while let Some(t) = placed.iter().position(|p| p.2 == row && p.4 == 1 && p.1 + p.3 == left) {
+                run.push(t);
+                left = placed[t].1;
+            }
+            let k = ((cols - left) as f32 / (end - left).max(1) as f32).min(2.4);
+            for t in run {
+                let (_, x, y, w, h) = placed[t];
+                tiles[t].1 = cell(left as f32 + (x - left) as f32 * k, y, w as f32 * k, h);
+            }
         }
-        let size = Vec2::new(cols as f32 * PITCH.x - GAP + 2.0 * PAD, rows as f32 * PITCH.y - GAP + PLATE + 2.0 * PAD);
-        Plot { size, tiles }
+        Plot { rows: taken.len().max(1), tiles }
     }
 }
 
@@ -207,6 +248,18 @@ mod tests {
     }
 
     #[test]
+    fn shelves_leave_little_of_the_wall_empty() {
+        let g = groups(&[42, 31, 27, 24, 21, 18, 16, 14, 13, 12, 11, 10, 9, 8, 7, 6, 6, 5, 5, 4, 4, 3, 3, 2, 1, 1]);
+        let sizes: Vec<u8> = (0..310).map(|i| (i % 6 == 0) as u8 + (i % 24 == 0) as u8).collect();
+        for width in [760.0, 1280.0, 2060.0] {
+            let w = pack(&g, &sizes, width);
+            let used: f32 = w.plots.iter().map(|p| p.area()).sum();
+            let whole = w.size.x * w.size.y;
+            assert!(used / whole > 0.84, "{width}: {} of {whole}", used);
+        }
+    }
+
+    #[test]
     fn the_wall_takes_the_window_s_shape() {
         let g = groups(&[60, 40, 30, 30, 20, 12, 8, 8, 6, 5, 4, 4, 3, 2, 2, 1, 1, 1]);
         let sizes = vec![0; 300];
@@ -219,7 +272,7 @@ mod tests {
 
     #[test]
     fn arrows_go_to_the_neighbour() {
-        let w = pack(&groups(&[9]), &[0; 9], 2000.0);
+        let w = pack(&groups(&[9]), &[0; 9], 400.0);
         let (right, down) = (step(&w.tiles, 0, Vec2::X).unwrap(), step(&w.tiles, 0, Vec2::Y).unwrap());
         assert_eq!(w.tiles[right].rect.top(), w.tiles[0].rect.top());
         assert_eq!(w.tiles[down].rect.left(), w.tiles[0].rect.left());
