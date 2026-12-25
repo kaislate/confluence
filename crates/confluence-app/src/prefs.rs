@@ -28,6 +28,8 @@ pub struct ViewPrefs {
     pub layout: LayoutPrefs,
     /// Closing the window hides it; its tray icon brings it back.
     pub close_to_tray: bool,
+    /// Opening the window starts the engine if none is running.
+    pub start_engine: bool,
     /// Global hotkeys, each chord once.
     #[serde(deserialize_with = "crate::hotkeys::lenient")]
     pub hotkeys: Vec<crate::hotkeys::Binding>,
@@ -49,6 +51,7 @@ impl Default for ViewPrefs {
             short_bay_titles: false,
             layout: LayoutPrefs::default(),
             close_to_tray: false,
+            start_engine: true,
             hotkeys: Vec::new(),
             rack: Default::default(),
             lighting: true,
@@ -179,7 +182,10 @@ mod tests {
         let p = ViewPrefs { close_to_tray: true, hotkeys: vec![hotkey.clone()], ..ViewPrefs::default() };
         assert_eq!(ViewPrefs::from_storage(Some(&p.to_storage())), p);
         let old = ViewPrefs::from_storage(Some(r#"{"advanced":true}"#));
-        assert!(old.advanced && !old.close_to_tray && old.hotkeys.is_empty(), "older saves close as before");
+        assert!(
+            old.start_engine && old.advanced && !old.close_to_tray && old.hotkeys.is_empty(),
+            "older saves close as before"
+        );
         let odd = p.to_storage().replace("[{\"chord\"", "[{\"chord\":\"Hyper+Q\",\"action\":\"dance\"},{\"chord\"");
         let read = ViewPrefs::from_storage(Some(&odd));
         assert!(read.close_to_tray, "the rest still reads");
