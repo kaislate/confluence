@@ -47,6 +47,7 @@ pub enum Entry {
 const SHOW: usize = 1;
 const QUIT: usize = 2;
 const STOP: usize = 3;
+const PANIC: usize = 4;
 const FIRST_SCENE: usize = 100;
 
 /// `text` as a menu shows it: `&` would underline a letter, a tab would push
@@ -69,6 +70,7 @@ pub fn menu(w: &Wanted) -> Vec<Entry> {
     if w.live {
         out.extend([
             Entry::Rule,
+            Entry::Item(PANIC, crate::hotkeys::PANIC.into(), false),
             Entry::Item(QUIT, "Quit (audio keeps running)".into(), false),
             Entry::Item(STOP, "Stop the audio and quit".into(), false),
         ]);
@@ -84,6 +86,7 @@ pub fn chosen(w: &Wanted, id: usize) -> Option<Event> {
         SHOW => Some(Event::Show),
         QUIT => Some(Event::Quit),
         STOP => Some(Event::StopAndQuit),
+        PANIC => Some(Event::Do(Action::Panic)),
         _ => {
             let (name, _) = w.scenes.get(id.checked_sub(FIRST_SCENE)?)?;
             Some(Event::Do(Action::Scene(name.clone())))
@@ -670,13 +673,14 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(items.len(), 5);
+        assert_eq!(items.len(), 6);
         assert_eq!(chosen(&w, items[0].0), Some(Event::Show));
         assert!(items[1].2 && !items[2].2, "the current scene is ticked");
         assert_eq!(items[2].1, "Q&&A late");
         assert_eq!(chosen(&w, items[2].0), Some(Event::Do(Action::Scene("Q&A\tlate".into()))), "its real name");
-        assert_eq!(chosen(&w, items[3].0), Some(Event::Quit));
-        assert_eq!(chosen(&w, items[4].0), Some(Event::StopAndQuit));
+        assert_eq!(chosen(&w, items[3].0), Some(Event::Do(Action::Panic)));
+        assert_eq!(chosen(&w, items[4].0), Some(Event::Quit));
+        assert_eq!(chosen(&w, items[5].0), Some(Event::StopAndQuit));
         assert_eq!(chosen(&w, 0), None, "nothing chosen");
         assert_eq!(chosen(&w, 5000), None);
     }

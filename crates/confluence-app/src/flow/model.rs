@@ -154,6 +154,8 @@ pub fn position_of(state: &State, slot: u32) -> Option<&PositionState> {
     state.positions.iter().find(|p| p.slots.contains(&slot))
 }
 
+const NO_DAW: &str = "no DAW attached";
+
 /// Why a slot cannot carry audio right now: its position's state, or the
 /// device missing. `None` while it can.
 pub fn unavailable(state: &State, slot: &SlotState) -> Option<(Option<PosId>, &'static str)> {
@@ -165,7 +167,7 @@ pub fn unavailable(state: &State, slot: &SlotState) -> Option<(Option<PosId>, &'
             // A VASIO position with no DAW attached carries no audio either;
             // a VAIO with no app using it is its normal idle, not a fault.
             PositionStatus::On { online: false } if p.pos.group == confluence_api::PosGroup::Vasio => {
-                return Some((Some(p.pos), "no DAW attached"));
+                return Some((Some(p.pos), NO_DAW));
             }
             _ => {}
         }
@@ -312,6 +314,13 @@ fn issue(
     Issue { id: id.into(), severity, title: title.into(), detail: detail.into(), fix, fix_label }
 }
 
+/// How many things are wrong, and whether one of them is a fault.
+pub fn ailing(v: &Views) -> (usize, bool) {
+    let all = issues(v);
+    let wrong = all.iter().filter(|i| i.severity != Severity::Info);
+    (wrong.count(), all.iter().any(|i| i.severity == Severity::Fault))
+}
+
 /// A slot's display name by id.
 pub fn slot_name(state: &State, id: u32) -> String {
     state.slots.iter().find(|s| s.id == id).map(node_name).unwrap_or_else(|| format!("slot {id}"))
@@ -359,7 +368,12 @@ pub fn issues(v: &Views) -> Vec<Issue> {
         };
         out.push(issue(
             format!("route:{}:{}", p.input, p.output),
-            if off.is_some() { Severity::Fault } else { Severity::Warning },
+            match off {
+                Some(_) => Severity::Fault,
+                // A DAW that is not open is no trouble.
+                None if bad.iter().all(|(_, _, why)| *why == NO_DAW) => Severity::Info,
+                None => Severity::Warning,
+            },
             label,
             detail,
             fix,
@@ -374,7 +388,8 @@ pub fn issues(v: &Views) -> Vec<Issue> {
         let fed = state.points.iter().any(|p| sends.contains(&p.output));
         let used = state.points.iter().any(|p| returns.contains(&p.input));
         let name = node_name(b);
-        if b.outputs > 0 && !fed {
+        // An instrument needs no sound sent to it.
+        if b.outputs > 0 && !fed && !state.playing.plays(b.id) {
             out.push(issue(
                 format!("bus-send:{}", b.id),
                 Severity::Warning,
@@ -638,4 +653,21 @@ pub fn ranked_outputs(v: &Views) -> Vec<OutputRank> {
     }
     out.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| b.master.cmp(&a.master)).then_with(|| a.name.cmp(&b.name)));
     out
+}
+
+/// The output most is heard on: one that is there, of this PC rather than
+/// another program's, with the most routes.
+pub fn heard_on(v: &Views) -> Option<u32> {
+    let on = |o: &&OutputRank| {
+        let p = v.state.positions.iter().find(|p| p.pos == o.pos);
+        !o.slots.is_empty()
+            && p.is_some_and(|p| {
+                matches!(p.status, PositionStatus::Filled { online: true } | PositionStatus::On { online: true })
+            })
+    };
+    let key = |o: &&OutputRank| {
+        let real = matches!(o.pos.group, confluence_api::PosGroup::WinOut | confluence_api::PosGroup::Asio);
+        (real && o.routes > 0, o.routes > 0, real, o.routes, o.score)
+    };
+    ranked_outputs(v).iter().filter(on).max_by_key(key)?.slots.first().copied()
 }

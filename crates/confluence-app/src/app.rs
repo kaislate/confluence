@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use confluence_api::{Capability, ClockRole, Command, PointState, SlotHealth, SlotState};
+use confluence_api::{Capability, ClockRole, Command, PointState, SlotHealth, SlotState, State};
 use confluence_client::{ConnState, StateStore, StoreView, Update};
 use eframe::egui::{self, Align, Align2, Id, Key, Layout, Pos2, Rect, Vec2};
 
@@ -40,11 +40,15 @@ const OFFER_START_AFTER: Duration = Duration::from_secs(3);
 /// A press that moves further than this before release is a drag, not a
 /// click (spec §4.1; egui's default is 6 px).
 const CLICK_DIST: f32 = 3.0;
+/// How high the matrix has to be for its view bar to stand over it.
+const VIEW_BAR_FROM: f32 = 240.0;
 /// The xrun count flashes for this long after it rises.
 const XRUN_FLASH: Duration = Duration::from_secs(1);
 /// After a restart is asked for, the engine's controls say so for this long
 /// instead of offering to start a second engine.
 const RESTART_WAIT: Duration = Duration::from_secs(15);
+/// How often the lamp for what is wrong looks again.
+const AILING_EVERY: Duration = Duration::from_millis(500);
 /// Ctrl and one of these opens the tab in that place.
 const TAB_KEYS: [Key; 9] =
     [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
@@ -274,6 +278,8 @@ pub struct ConfluenceApp {
     screen: Screen,
     screen_state: crate::devices_screen::ScreenState,
     flow_state: crate::flow::ScreenState,
+    /// How many things were wrong when last counted, and whether one is a fault.
+    ailing: Option<(Instant, (usize, bool))>,
     rack_state: crate::rack_screen::RackState,
     stage: crate::stage::ScreenState,
     /// Something had the keyboard last frame: Esc was its key, not ours.
@@ -446,6 +452,7 @@ impl ConfluenceApp {
             screen: Screen::Matrix,
             screen_state: crate::devices_screen::ScreenState::default(),
             flow_state: crate::flow::ScreenState::default(),
+            ailing: None,
             rack_state: crate::rack_screen::RackState::default(),
             stage: crate::stage::ScreenState::default(),
             had_focus: false,
@@ -512,7 +519,20 @@ impl ConfluenceApp {
         GearSkin::preset(self.finish)
     }
 
+    /// The devices' default colours, as the finish shows them.
+    fn palette_colors(&self) -> Vec<egui::Color32> {
+        let skin = self.skin();
+        self.look.skin.slot_colors.iter().map(|c| skin.muted(*c)).collect()
+    }
+
+    fn undoes_removal(&self) -> bool {
+        self.view.capabilities.contains(&Capability::Instruments)
+    }
+
     fn send(&mut self, edit: Edit) {
+        // An engine without notes to let go of still has a soundboard.
+        let old = !self.view.capabilities.contains(&Capability::Instruments);
+        let edit = if old && edit == Edit::Fx(Command::Panic) { Edit::StopAllClips } else { edit };
         match edit {
             Edit::SetParam { bus, param, value } => {
                 self.param_pending.insert((bus, param), value);
@@ -550,9 +570,14 @@ impl ConfluenceApp {
         }
     }
 
+    /// The grid as the matrix shows it.
+    fn grid_of(&self, state: &State, cell: f32) -> GridLayout {
+        GridLayout::shown(&state.slots, &state.positions, &state.points, cell, &self.prefs.layout)
+    }
+
     fn layout(&self) -> Option<GridLayout> {
         let state = self.view.state.as_deref()?;
-        Some(GridLayout::arranged(&state.slots, &state.positions, self.cell, &self.prefs.layout))
+        Some(self.grid_of(state, self.cell))
     }
 
     /// Every shown route by its crosspoint: the engine's, with what is pending.
@@ -627,6 +652,15 @@ impl ConfluenceApp {
             Some(Act::Fit) => {
                 self.screen = Screen::Matrix;
                 self.fit();
+            }
+            Some(Act::Finish(f)) => self.finish = f,
+            Some(Act::ChainEnds(ends)) => {
+                self.screen = Screen::Matrix;
+                self.prefs.layout.chain_ends = ends;
+            }
+            Some(Act::LeaveOutHidden(out)) => {
+                self.screen = Screen::Matrix;
+                self.prefs.layout.leave_out_hidden = out;
             }
             Some(Act::Send(e)) => self.send(e),
             Some(Act::Routes { label, edits, select }) => {
@@ -725,8 +759,15 @@ impl ConfluenceApp {
             }
         }
         if let Edit::Fx(c) = edit {
-            if let (Command::SpliceEffect { .. } | Command::CloneBus { .. }, Some(id)) = (c, ids.first()) {
+            if let (Command::SpliceEffect { .. } | Command::ExtractEffect { .. } | Command::CloneBus { .. }, Some(id)) =
+                (c, ids.first())
+            {
                 self.selection = Selection::Slot(*id);
+                // What the Rack puts on a bus of its own is what it shows next.
+                if self.screen == Screen::Rack {
+                    self.rack_state.bus_added(Some(*id));
+                    self.notes.info("It has its own bus now. Connect it on Flow or on the matrix".into(), now);
+                }
             }
             let said = match c {
                 Command::SaveEffectPreset { name, .. } => Some(format!("Saved preset {name}")),
@@ -760,7 +801,11 @@ impl ConfluenceApp {
             self.notes.info(format!("{what} {}", pos.label()), now);
         }
         if let Edit::ClearPosition { pos } = edit {
-            self.notes.info(format!("Cleared {}", pos.label()), now);
+            let what = self.screen_state.removed.remove(pos).unwrap_or_else(|| pos.label());
+            if !what.is_empty() {
+                let back = if self.undoes_removal() { ". Ctrl+Z brings it back" } else { "" };
+                self.notes.info(format!("Removed {what}{back}"), now);
+            }
         }
         if let Edit::SetMaster { pos } = edit {
             let what = pos.map_or("the internal clock".to_string(), |p| p.label());
@@ -1004,8 +1049,9 @@ impl ConfluenceApp {
             crate::gear::apply_visuals(&ctx, &self.skin());
             self.styled_for = Some(self.finish);
         }
+        crate::gear::set_skin(&ctx, &self.skin());
         crate::gear::lit::set_full(&ctx, self.prefs.lighting);
-        crate::gear::lit::begin(&ctx, if self.skin().light() { 0.55 } else { 1.0 });
+        crate::gear::lit::begin(&ctx, self.skin().gloss);
         self.motion.begin_frame(&ctx);
         crate::gear::motion::set_calm(&ctx, self.motion.reduce);
         self.housekeeping(&ctx, now);
@@ -1053,6 +1099,7 @@ impl ConfluenceApp {
             // picker (and stops its running-app reader).
             self.screen_state.picker = None;
             self.screen_state.apps = None;
+            self.screen_state.offline_asked = None;
         }
         if self.screen != Screen::Settings {
             self.hotkeys.cancel();
@@ -1198,13 +1245,54 @@ impl ConfluenceApp {
         }
     }
 
+    /// How many things are wrong, for the lamp on every screen: counted twice
+    /// a second.
+    fn ailing(&mut self, view: &StoreView, state: &State) -> (usize, bool) {
+        let now = Instant::now();
+        if let Some((_, was)) = self.ailing.filter(|(at, _)| now.saturating_duration_since(*at) < AILING_EVERY) {
+            return was;
+        }
+        let has = |c| view.capabilities.contains(&c);
+        let known = has(Capability::PluginLibrary);
+        let library = crate::rack_screen::stock::Stock::new(&mut self.prefs.rack, self.library.library(), known);
+        let is = crate::flow::model::ailing(&crate::flow::Views {
+            state,
+            points: &state.points,
+            health: &view.health,
+            meters: None,
+            effect_levels: &[],
+            loads: &[],
+            notes: &[],
+            pending: &self.param_pending,
+            fx_pending: &self.fx_pending,
+            palette: &[],
+            selection: Selection::None,
+            editable: false,
+            patching: false,
+            taking: false,
+            builtins: false,
+            places: &self.prefs.layout.flow,
+            hidden: &self.prefs.layout.hidden,
+            shelf: false,
+            library: &library,
+            taken: &[],
+            silent: true,
+        });
+        self.ailing = Some((now, is));
+        is
+    }
+
     fn scene_rail(&mut self, ui: &mut egui::Ui, view: &StoreView) {
         let Some(state) = &view.state else { return };
+        // Flow has it in its own bar, with the list.
+        let ailing = (self.screen != Screen::Flow && self.live()).then(|| self.ailing(view, state));
         let editable = self.live();
         let skin = self.skin();
         let (bar, motion) = (&mut self.scene_bar, &mut self.motion);
-        let (history, scoped) =
-            (view.capabilities.contains(&Capability::History), view.capabilities.contains(&Capability::SceneRoutes));
+        let knows = |c| view.capabilities.contains(&c);
+        let (history, scoped, taught) =
+            (knows(Capability::History), knows(Capability::SceneRoutes), knows(Capability::Instruments));
+        let mut look = false;
         let edits = egui::Panel::bottom("scene-bar")
             .frame(egui::Frame::NONE)
             .exact_size(shell::SCENE_RAIL_H)
@@ -1223,15 +1311,30 @@ impl ConfluenceApp {
                     let (undo, redo) = (state.undo.as_deref(), state.redo.as_deref());
                     end.add_enabled_ui(editable, |ui| asked = shell::history(ui, &skin, undo, redo));
                 }
+                if let Some((n, fault)) = ailing {
+                    let says = format!("Health \u{b7} {n} issue{} \u{b7} show", if n == 1 { "" } else { "s" });
+                    let key = if n > 0 {
+                        let hue = if fault { crate::gear::skins::RED } else { crate::gear::skins::AMBER };
+                        paint::pill_tinted(&mut end, &format!("Health  {n}"), &says, hue, &skin)
+                    } else {
+                        paint::pill_labeled(&mut end, "Health", &says, &skin)
+                    };
+                    let hint = if n > 0 { "Something needs a look: show it on Flow" } else { "Nothing is wrong" };
+                    look = key.on_hover_text(hint).clicked();
+                }
                 let room = Rect::from_min_max(inner.min, Pos2::new(end.min_rect().left() - 12.0, inner.bottom()));
                 let mut child =
                     ui.new_child(egui::UiBuilder::new().max_rect(room).layout(Layout::left_to_right(Align::Center)));
                 child.set_clip_rect(room.expand2(Vec2::new(0.0, 8.0)).intersect(ui.clip_rect()));
-                let mut edits = crate::scenes::show(&mut child, state, bar, &skin, motion, editable, scoped);
+                let mut edits = crate::scenes::show(&mut child, state, bar, &skin, motion, editable, scoped, taught);
                 edits.extend(asked.map(|undo| if undo { Edit::Undo } else { Edit::Redo }));
                 edits
             })
             .inner;
+        if look {
+            self.screen = Screen::Flow;
+            self.flow_state.show_health();
+        }
         for e in edits {
             self.send(e);
         }
@@ -1587,7 +1690,12 @@ impl ConfluenceApp {
         let editable = self.live();
         let skin = self.skin();
         let palette = self.look.skin.slot_colors.clone();
+        self.screen_state.selected = match self.selection {
+            Selection::Slot(id) => Some(id),
+            _ => None,
+        };
         let list = view.state.as_ref().map(|s| s.devices.clone()).unwrap_or_default();
+        self.screen_state.undoes = self.undoes_removal();
         let (screen_state, motion, prefs) = (&mut self.screen_state, &mut self.motion, &mut self.prefs);
         let actions = egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
@@ -1679,6 +1787,7 @@ impl ConfluenceApp {
     /// The Rack screen: the buses' effects on their faceplates.
     fn rack_screen(&mut self, ui: &mut egui::Ui, view: &StoreView) {
         let skin = self.skin();
+        let palette = self.palette_colors();
         // The rack shows the bus that is selected anywhere; selecting
         // something else leaves the rack where it is.
         if let (Selection::Slot(id), Some(state)) = (self.selection, &view.state) {
@@ -1705,8 +1814,9 @@ impl ConfluenceApp {
                     modulated: &view.modulated,
                     effect_levels: &view.effect_levels,
                     chains: view.capabilities.contains(&Capability::EffectChains),
+                    taking: view.capabilities.contains(&Capability::Instruments),
                     loading: self.plugin_loading,
-                    palette: &self.look.skin.slot_colors,
+                    palette: &palette,
                     builtins: view.capabilities.contains(&Capability::BuiltinEffects),
                     editable: matches!(self.view.conn, ConnState::Live),
                 };
@@ -1740,7 +1850,7 @@ impl ConfluenceApp {
     fn flow_screen(&mut self, ui: &mut egui::Ui, view: &StoreView) {
         let editable = self.live();
         let skin = self.skin();
-        let palette = self.look.skin.slot_colors.clone();
+        let palette = self.palette_colors();
         let selection = self.selection;
         let actions = egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
@@ -1757,20 +1867,28 @@ impl ConfluenceApp {
                 let pads = if self.soundboard_open { &state.soundboard.pads[..] } else { &[] };
                 let of = |p: &confluence_api::SoundPad| p.shortcut.as_deref().and_then(crate::soundboard::shortcut_key);
                 let taken: Vec<Key> = pads.iter().filter_map(of).collect();
+                let known = view.capabilities.contains(&Capability::PluginLibrary);
+                let stock = crate::rack_screen::stock::Stock::new(&mut self.prefs.rack, self.library.library(), known);
                 let views = crate::flow::Views {
                     state,
                     points: &shown,
                     health: &view.health,
                     meters: view.meters.as_ref().filter(|_| heard),
                     effect_levels: if heard { &view.effect_levels } else { &[] },
+                    loads: if heard { &view.effect_loads } else { &[] },
+                    notes: if heard { &view.notes } else { &[] },
                     pending: &self.param_pending,
                     fx_pending: &self.fx_pending,
                     palette: &palette,
                     selection,
                     editable,
                     patching: view.capabilities.contains(&Capability::Patching),
+                    taking: view.capabilities.contains(&Capability::Instruments),
                     builtins: view.capabilities.contains(&Capability::BuiltinEffects),
                     places: &self.prefs.layout.flow,
+                    hidden: &self.prefs.layout.hidden,
+                    shelf: self.prefs.layout.flow_shelf,
+                    library: &stock,
                     taken: &taken,
                     silent: self.palette.is_some(),
                 };
@@ -1790,6 +1908,17 @@ impl ConfluenceApp {
                 }
                 crate::flow::FlowAction::Devices => self.screen = Screen::Devices,
                 crate::flow::FlowAction::Places(p) => self.prefs.layout.flow = p,
+                crate::flow::FlowAction::Hidden(h) => self.prefs.layout.hidden = h,
+                crate::flow::FlowAction::TakeAway(pos) if self.undoes_removal() => {
+                    self.send(Edit::ClearPosition { pos });
+                }
+                // Its routes are gone for good: the question is on its card.
+                crate::flow::FlowAction::TakeAway(_) => self.screen = Screen::Devices,
+                crate::flow::FlowAction::Shelf(on) => self.prefs.layout.flow_shelf = on,
+                crate::flow::FlowAction::Used(key) => {
+                    use crate::rack_screen::stock::Library;
+                    self.prefs.rack.used(&key);
+                }
             }
         }
     }
@@ -1960,7 +2089,7 @@ impl ConfluenceApp {
                     })
                     .unwrap_or_else(|| ("NO ENGINE".into(), "WAITING\u{2026}".into()));
                 let oled = Rect::from_min_size(r.min + Vec2::new(16.0, 14.0), Vec2::new(r.width() - 32.0, 52.0));
-                paint::oled(ui.painter(), oled, &skin, &l1, &l2, crate::gear::skins::OLED_CYAN);
+                paint::oled(ui.painter(), oled, &skin, &l1, &l2, skin.muted(crate::gear::skins::OLED_CYAN));
                 let body =
                     Rect::from_min_max(Pos2::new(r.left() + 16.0, oled.bottom() + 16.0), r.max - Vec2::new(12.0, 8.0));
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body));
@@ -2171,15 +2300,21 @@ impl ConfluenceApp {
                 );
                 return;
             }
-            let inner = ui.max_rect().shrink(8.0);
+            let mut inner = ui.max_rect().shrink(8.0);
+            // Too low a window keeps its rows: the strips' menus have it all.
+            let short = inner.height() < VIEW_BAR_FROM;
+            let bar = inner.with_max_y(inner.top() + grid_view::VIEW_BAR);
+            if !short {
+                inner.min.y = bar.bottom() + 4.0;
+            }
             self.matrix_area = inner.size() - grid_view::Margin::of(inner.size()).size();
-            let mut layout = GridLayout::arranged(&state.slots, &state.positions, self.cell, &self.prefs.layout);
+            let mut layout = self.grid_of(state, self.cell);
             if self.cell_auto {
                 let of = |a: &crate::matrix::Axis| (a.len, a.bands.len());
                 let fit = roomy_cell(self.matrix_area, of(&layout.rows), of(&layout.cols));
                 if fit != self.cell {
                     self.cell = fit;
-                    layout = GridLayout::arranged(&state.slots, &state.positions, fit, &self.prefs.layout);
+                    layout = self.grid_of(state, fit);
                 }
             }
             // A selected route whose band was folded becomes the folded cell's
@@ -2220,6 +2355,10 @@ impl ConfluenceApp {
             self.grid_state.recall_safe = scoped.then(|| state.recall_safe.clone());
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
             child.set_opacity(reveal);
+            let mut asked = grid_view::GridActions::default();
+            if !short {
+                grid_view::view_bar(ui, bar, &layout.view, &skin, &mut asked);
+            }
             let actions = grid_view::show(
                 &mut child,
                 &layout,
@@ -2253,12 +2392,23 @@ impl ConfluenceApp {
             }
             for (input, key, to) in actions.moves {
                 let axis = if input { &layout.rows } else { &layout.cols };
-                let order: Vec<String> = axis.bands.iter().map(|b| b.key.clone()).collect();
-                let mut new = crate::arrange::moved(&order, &key, to);
-                // Devices that are away keep their saved place for when they come back.
                 let saved = if input { &mut l.matrix_inputs } else { &mut l.matrix_outputs };
-                new.extend(saved.iter().filter(|k| !order.contains(k)).cloned());
-                *saved = new;
+                *saved = axis.moved(saved, &key, to);
+            }
+            if let Some((keys, open)) = actions.open_run {
+                for k in keys {
+                    if open {
+                        l.open_chains.insert(k);
+                    } else {
+                        l.open_chains.remove(&k);
+                    }
+                }
+            }
+            if let Some(ends) = asked.chain_ends.or(actions.chain_ends) {
+                l.chain_ends = ends;
+            }
+            if let Some(out) = asked.leave_out_hidden.or(actions.leave_out_hidden) {
+                l.leave_out_hidden = out;
             }
             if let Some((input, fold)) = actions.fold_all {
                 let axis = if input { &layout.rows } else { &layout.cols };
@@ -2285,8 +2435,11 @@ impl ConfluenceApp {
         let (Some(state), true) = (&view.state, self.live()) else {
             return;
         };
-        let layout = GridLayout::arranged(&state.slots, &state.positions, self.cell, &self.prefs.layout);
-        let Some(at) = selection_cell(&layout, &self.selection) else {
+        let layout = self.grid_of(state, self.cell);
+        // A route inside a chain shown by its ends is selected, but not seen:
+        // the arrows lead away from it and the other keys leave it alone.
+        let hidden = selection_cell(&layout, &self.selection).is_none();
+        let Some(at) = crate::matrix::keys_from(&layout, &state.slots, &self.selection) else {
             return;
         };
         let clipboard = ui.input(|i| {
@@ -2314,7 +2467,7 @@ impl ConfluenceApp {
             .filter(|(k, _)| i.key_pressed(*k))
             .map(|(_, d)| d)
             .collect();
-            (fine, keys, moves)
+            (fine, if hidden { Vec::new() } else { keys }, moves)
         });
         // Keys act on a route; a folded cell's block has none to act on.
         if let Selection::Cell { input, output } = self.selection {

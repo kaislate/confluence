@@ -628,7 +628,7 @@ fn level_bars(ui: &egui::Ui, p: &egui::Painter, r: Rect, outs: &[OutMeter], u: f
         paint::truncated(p, at, Align2::LEFT_BOTTOM, &o.name, label.clone(), ink, width);
         x += width + DEVICE_GAP * u;
     }
-    p.add(egui::Shape::mesh(mesh));
+    p.add(oled_meter::finished(p.ctx(), mesh));
     if fit.shown < outs.len() {
         p.text(Pos2::new(x, r.bottom()), Align2::LEFT_BOTTOM, more(outs.len() - fit.shown), label, ink);
     }

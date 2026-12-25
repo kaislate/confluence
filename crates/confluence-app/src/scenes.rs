@@ -1,7 +1,7 @@
 //! The scene rail: one pad per scene (click to recall, the current one lit;
 //! a light runs along it while the desk glides there), and a form to save the current mix as a scene.
 
-use confluence_api::{State, MAX_MORPH_MS};
+use confluence_api::{Action, ActionList, Command, State, Trigger, MAX_MORPH_MS};
 use eframe::egui::{self, Align2, Color32, DragValue, Pos2, Rect, TextEdit, Vec2, WidgetInfo, WidgetType};
 
 use crate::commands::Edit;
@@ -99,8 +99,63 @@ fn pad(ui: &mut egui::Ui, name: &str, said: &str, current: bool, run: Option<f32
     resp
 }
 
+/// The action list by which a MIDI button recalls the scene `name`: one that
+/// does nothing else.
+fn button<'a>(state: &'a State, name: &str) -> Option<&'a ActionList> {
+    state.action_lists.iter().find(|l| {
+        let recalls = matches!(&l.actions[..], [Action::RecallScene { name: n }] if n == name);
+        recalls && (matches!(l.trigger, Trigger::Midi(_)) || l.name == list_name(name))
+    })
+}
+
+fn list_name(scene: &str) -> String {
+    format!("Button for {scene}")
+}
+
+/// What starts the learning of a MIDI button for the scene `name`.
+fn learn(state: &State, name: &str) -> Vec<Edit> {
+    let learn = |list: String| Edit::Fx(Command::LearnTrigger { list: Some(list) });
+    if let Some(l) = button(state, name) {
+        return vec![learn(l.name.clone())];
+    }
+    // Nothing fires this marker: the button takes its place.
+    let list = ActionList {
+        name: list_name(name),
+        trigger: Trigger::Marker(list_name(name)),
+        actions: vec![Action::RecallScene { name: name.to_string() }],
+    };
+    vec![Edit::PutActionList { list: list.clone() }, learn(list.name)]
+}
+
+/// The menu's lines about the MIDI button of the scene `name`.
+fn button_menu(ui: &mut egui::Ui, state: &State, name: &str, edits: &mut Vec<Edit>) {
+    let list = button(state, name);
+    if list.is_some_and(|l| state.playing.learning.as_ref() == Some(&l.name)) {
+        if desk::item(ui, Some(Icon::Close), "Stop waiting for a MIDI button", false).clicked() {
+            edits.push(Edit::Fx(Command::LearnTrigger { list: None }));
+            ui.close();
+        }
+        return;
+    }
+    let has = list.and_then(|l| if let Trigger::Midi(m) = &l.trigger { Some((l, m)) } else { None });
+    let text = if has.is_some() { "Learn another MIDI button" } else { "Learn a MIDI button" };
+    let hint = "Then press a pad, a pedal or a key, or send a program change: it recalls this scene from now on.";
+    if desk::item(ui, Some(Icon::Midi), text, false).on_hover_text(hint).clicked() {
+        edits.extend(learn(state, name));
+        ui.close();
+    }
+    if let Some((l, m)) = has {
+        let text = format!("Forget {}", crate::actions::midi_words(m));
+        if desk::item(ui, Some(Icon::Close), &text, false).clicked() {
+            edits.push(Edit::DeleteActionList { name: l.name.clone() });
+            ui.close();
+        }
+    }
+}
+
 /// Draws the rail; returns what the user asked for. `scoped`: the engine knows
-/// scenes that restore routes.
+/// scenes that restore routes; `taught`: and buttons that recall them.
+#[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut egui::Ui,
     state: &State,
@@ -109,6 +164,7 @@ pub fn show(
     motion: &mut Motion,
     editable: bool,
     scoped: bool,
+    taught: bool,
 ) -> Vec<Edit> {
     let routes = scoped.then_some(&state.scene_routes);
     let mut edits = Vec::new();
@@ -158,6 +214,14 @@ pub fn show(
                 if r.clicked() {
                     edits.push(Edit::RecallScene { name: s.name.clone() });
                 }
+                let waits = state.playing.learning.is_some()
+                    && button(state, &s.name).map(|l| &l.name) == state.playing.learning.as_ref();
+                if waits {
+                    // Until the button is pressed.
+                    let k = 0.35 + 0.65 * motion.pulse(1.1);
+                    let line = egui::Stroke::new(2.0, paint::alpha(skin.accent, k));
+                    ui.painter().rect_stroke(r.rect.expand(2.0), 9.0, line, egui::StrokeKind::Outside);
+                }
                 egui::Popup::context_menu(&r).frame(desk::menu_frame()).show(|ui| {
                     desk::unfold(ui, |ui| {
                         if desk::item(ui, Some(Icon::Fader), "Update with the current mix", false).clicked() {
@@ -183,12 +247,38 @@ pub fn show(
                                 ui.close();
                             }
                         }
+                        if taught {
+                            button_menu(ui, state, &s.name, &mut edits);
+                        }
                         if desk::item(ui, Some(Icon::Close), "Delete", false).clicked() {
                             edits.push(Edit::DeleteScene { name: s.name.clone() });
+                            // Its button would go on asking for it.
+                            edits.extend(
+                                button(state, &s.name).map(|l| Edit::DeleteActionList { name: l.name.clone() }),
+                            );
                             ui.close();
                         }
                     })
                 });
+            }
+            if state.playing.learning.is_some() && taught {
+                let words = "PRESS A PAD, A PEDAL OR A KEY";
+                let (r, l) = ui.allocate_exact_size(Vec2::new(214.0, paint::PILL_H), egui::Sense::hover());
+                l.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, "Waiting for a MIDI button"));
+                let k = 0.5 + 0.5 * motion.pulse(1.1);
+                let at = r.left_center();
+                paint::etched_text(
+                    ui.painter(),
+                    at,
+                    Align2::LEFT_CENTER,
+                    words,
+                    skin,
+                    skin.accent,
+                    10.5,
+                    true,
+                    0.14,
+                    k,
+                );
             }
             if state.morphing {
                 let k = 0.5 + 0.5 * motion.pulse(1.0);
@@ -306,7 +396,7 @@ mod tests {
         Harness::new_ui_state(
             move |ui, (bar, edits, motion): &mut (SceneBar, Vec<Edit>, Motion)| {
                 motion.begin_frame(ui.ctx());
-                edits.extend(show(ui, &st, bar, &skin, motion, true, true));
+                edits.extend(show(ui, &st, bar, &skin, motion, true, true, true));
                 motion.end_frame(ui.ctx());
             },
             (SceneBar::default(), Vec::new(), Motion::default()),

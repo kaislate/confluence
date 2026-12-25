@@ -140,18 +140,39 @@ fn cached(ctx: &egui::Context, id: String, make: impl FnOnce() -> Option<image::
     texture
 }
 
+/// A calm finish mutes the pictures as it does everything else: the mark its
+/// copies are kept under, and how their colours are changed.
+fn toned(ctx: &egui::Context) -> (&'static str, impl Fn(image::RgbaImage) -> image::RgbaImage) {
+    let skin = crate::gear::skin(ctx);
+    let calm = skin.calm();
+    let tone = move |mut img: image::RgbaImage| {
+        if calm {
+            for p in img.pixels_mut() {
+                let [r, g, b, a] = p.0;
+                let c = skin.muted(egui::Color32::from_rgb(r, g, b));
+                p.0 = [c.r(), c.g(), c.b(), a];
+            }
+        }
+        img
+    };
+    (if calm { "calm-" } else { "" }, tone)
+}
+
 /// The picture `key` as a texture, decoded the first time it is asked for.
 /// For anything drawn less than about 200 points wide use [`thumbnail`].
 pub fn texture(ctx: &egui::Context, key: &str) -> Option<TextureHandle> {
-    cached(ctx, format!("art/{key}"), || decode(key))
+    let (mark, tone) = toned(ctx);
+    cached(ctx, format!("{mark}art/{key}"), || decode(key).map(tone))
 }
 
 /// The picture `key` scaled down to [`THUMBNAIL`]: egui's wgpu renderer makes
 /// no mipmaps, so the full picture would shimmer at 64 pixels.
 pub fn thumbnail(ctx: &egui::Context, key: &str) -> Option<TextureHandle> {
-    cached(ctx, format!("art-thumbnail/{key}"), || {
+    let (mark, tone) = toned(ctx);
+    cached(ctx, format!("{mark}art-thumbnail/{key}"), || {
         let [w, h] = THUMBNAIL;
-        Some(image::imageops::resize(&decode(key)?, w as u32, h as u32, image::imageops::FilterType::Lanczos3))
+        let small = image::imageops::resize(&decode(key)?, w as u32, h as u32, image::imageops::FilterType::Lanczos3);
+        Some(tone(small))
     })
 }
 

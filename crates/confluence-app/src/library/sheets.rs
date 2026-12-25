@@ -210,7 +210,7 @@ impl LibraryUi {
         note(
             ui,
             format!(
-                "{} plugins say they are instruments: they take no sound in, so they do nothing on an effect bus.",
+                "{} plugins say they are instruments: a MIDI keyboard plays them, on top of what comes into their bus.",
                 instruments.len()
             ),
         );

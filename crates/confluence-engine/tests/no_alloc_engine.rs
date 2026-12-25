@@ -442,6 +442,11 @@ fn taking_an_effect_to_another_bus_does_not_allocate() {
             let r = engine.handle(c);
             assert!(!matches!(r, Response::Error(_)), "{c:?}: {r:?}");
         }
+        // Played while it is on its way.
+        for key in 0..100 {
+            let bytes = vec![0x90, key, 100];
+            engine.midi_event(&confluence_engine::midi::MidiEvent { device: "Keys".into(), bytes });
+        }
         engine.tick();
         assert_no_alloc(|| {
             for _ in 0..60 {

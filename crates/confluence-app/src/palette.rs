@@ -1,13 +1,13 @@
 //! The command palette (Ctrl+K): type what you want. "mic to stream" makes
 //! the route; screens, scenes and tools are found by name.
 
-use confluence_api::{PointState, SlotState, State};
+use confluence_api::{Command, PointState, SlotState, State};
 use eframe::egui::{self, Align2, Color32, Id, Key, Pos2, Rect, Sense, Vec2, WidgetInfo, WidgetType};
 
 use crate::app::Screen;
 use crate::commands::Edit;
 use crate::gear::icons::{self, Icon};
-use crate::gear::skins::{GearSkin, OLED_CYAN};
+use crate::gear::skins::{Finish, GearSkin, OLED_CYAN};
 use crate::gear::{desk, lit, motion, paint};
 use crate::matrix::Selection;
 use crate::names;
@@ -34,6 +34,12 @@ pub enum Act {
     Open(Tool),
     Inspector,
     Fit,
+    /// Dress the window in a finish.
+    Finish(Finish),
+    /// Show buses in series on the matrix by their ends only, or in full.
+    ChainEnds(bool),
+    /// Leave out of the matrix what is hidden on the Flow screen, or show it.
+    LeaveOutHidden(bool),
     Send(Edit),
     /// Route edits made together, then what they touched is selected.
     Routes {
@@ -299,6 +305,7 @@ fn commands(state: Option<&State>, tools: &[Tool], history: bool, rack: Option<u
                 all.push(item(format!("Redo {what}"), "Ctrl+Y", Act::Send(Edit::Redo)));
             }
         }
+        all.push(item(crate::hotkeys::PANIC, "Panic", Act::Send(Edit::Fx(Command::Panic))));
         for s in &state.scenes {
             all.push(item(
                 format!("Recall {}", s.name),
@@ -335,6 +342,17 @@ fn commands(state: Option<&State>, tools: &[Tool], history: bool, rack: Option<u
     }
     all.push(item("Inspector", "Show or hide", Act::Inspector));
     all.push(item("Fit the matrix", "Ctrl+0", Act::Fit));
+    for (name, act) in [
+        ("Chains: Full", Act::ChainEnds(false)),
+        ("Chains: Ends only", Act::ChainEnds(true)),
+        (crate::grid_view::LEAVE_OUT, Act::LeaveOutHidden(true)),
+        ("Show devices hidden on Flow", Act::LeaveOutHidden(false)),
+    ] {
+        all.push(item(name, "Matrix", act));
+    }
+    for f in Finish::all() {
+        all.push(item(format!("{} finish", f.name()), "The look of the app", Act::Finish(f)));
+    }
     all
 }
 
@@ -358,7 +376,8 @@ fn icon_of(act: &Act) -> Icon {
         Act::Open(Tool::Soundboard) => Icon::Pads,
         Act::Open(_) => Icon::Tools,
         Act::Inspector => Icon::Inspector,
-        Act::Fit => Icon::Matrix,
+        Act::Fit | Act::ChainEnds(_) | Act::LeaveOutHidden(_) => Icon::Matrix,
+        Act::Finish(_) => Icon::Palette,
         Act::Routes { .. } => Icon::Flow,
         Act::AddEffect { .. } => Icon::Chip,
         Act::Select(_) => Icon::Devices,

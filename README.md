@@ -9,7 +9,7 @@ Status: Milestone 0 in progress. Done so far:
 - ASIO (several drivers in one process), WASAPI and per-application capture;
 - VASIO, a virtual ASIO driver that connects DAWs to the engine;
 - VAIO, a virtual Windows playback and recording device connected to the engine (test-signed for now);
-- a desktop window (matrix, effect rack, devices, signal flow, stage, pairing, settings), with four finishes;
+- a desktop window (matrix, effect rack, devices, signal flow, stage, pairing, settings), with five finishes, from bright to subdued (Slate);
 - insert buses that run chains of up to eight CLAP and VST3 plugins and built-in effects, with bypass, presets and delay compensation;
 - scenes, MIDI control, Luau scripts, a soundboard, and encrypted network audio between paired engines.
 
@@ -32,17 +32,23 @@ Status: Milestone 0 in progress. Done so far:
 - cells open as large as the window lets them; Ctrl and the wheel zooms;
 - drag from an empty cell (or hold Ctrl and drag from any), or hold Shift and click or use the arrows, to select a zone. Ctrl+C, Ctrl+X and Ctrl+V copy, cut and paste its routes, Space patches it one to one, and its menu has more patterns; each is one step to undo;
 - Ctrl+K finds anything by name and makes routes: type `mic to stream`, `mic to stream -6`, `mute mic to stream` or `remove mic to stream`;
-- Ctrl+Z takes back the last change (routes, effects, buses, names, scenes, a recall) and Ctrl+Y makes it again; opening and closing devices is not undone, and clears the list;
+- Ctrl+Z takes back the last change (routes, effects, buses, names, scenes, a recall) and Ctrl+Y makes it again; a device taken out comes back with its routes;
 - the pads along the bottom are scenes: a click glides the whole mix there, making and removing routes as needed (a scene's menu can limit it to levels), and **Safe from scenes** in a channel's menu keeps that channel out of every recall;
+- **Chains: Ends only** shows buses patched in series as one band, from the first one's sends to the last one's returns, and **Leave out hidden** drops the devices you hid on Flow;
+- a scene's menu can **learn a MIDI button** (a pad, a pedal, a key or a program change) that recalls it;
+- **Health** beside Undo counts what is wrong, on every screen; a click shows it;
 - with a cell selected: arrows move, `+`/`-` change gain by 1 dB (hold Alt for 0.1 dB), `M` mutes, `I` inverts, Delete removes.
 
-Click a slot's header to see its clock health. The inspector's sections fold with a click on their titles and stay as you leave them (the MIDI monitor starts folded). The **Rack** screen holds the effects of each insert bus: add a bus, drag an effect into it from the gallery on the left, and turn its knobs (hold Shift for fine steps, double-click for the default, click a value to type one). The **Devices** screen shows each device as a unit with its state and meters; the "+" bays under a section are its free positions, and a click on one picks a device for it. **Tools** opens the soundboard, actions and scripts. Ctrl and a number switch screens, in the order of their tabs, and F11 fills the screen. **Settings > Lighting** switches from lit surfaces (Full) to plain ones (Simple), for a slow or shared graphics card. **Settings > Engine** sets the internal clock's sample rate and buffer; they apply when the engine restarts. If no engine is running, **Start engine** starts the one next to the window's executable. Closing the window never stops the audio.
+Click a slot's header to see its clock health. The inspector's sections fold with a click on their titles and stay as you leave them (the MIDI monitor starts folded). The **Rack** screen holds the effects of each insert bus: add a bus, drag an effect into it from the gallery on the left, and turn its knobs (hold Shift for fine steps, double-click for the default, click a value to type one). The **Devices** screen shows each device as a unit with its state and meters; the "+" bays under a section are its free positions, and a click on one picks a device for it. The bin on a card (or Delete, or dragging the card to the bin that appears) takes the device out, and Ctrl+Z brings it back. **Tools** opens the soundboard, actions and scripts. Ctrl and a number switch screens, in the order of their tabs, and F11 fills the screen. **Settings > Lighting** switches from lit surfaces (Full) to plain ones (Simple), for a slow or shared graphics card. **Settings > Engine** sets the internal clock's sample rate and buffer; they apply when the engine restarts. If no engine is running, **Start engine** starts the one next to the window's executable. Closing the window never stops the audio.
 
 **Flow** shows every device and insert bus as a module on a bench, joined by cables; light moves along a cable only while signal passes.
 - Drag from jack to jack, in either direction, or drop the cable on a module. The big jack is the stereo pair. Hold Shift to connect the pair from a mono jack, and do it again to disconnect it; hold Alt to keep the cable for more jacks.
 - Pull a plug out to move that end, or drop it on the bench to delete the cable. Drop a new cable on the bench to add what it should go to.
 - Point at a cable for its level, gain, mute, invert and delete, and for **+ Effect**, which puts an effect in between. Enter does the same for the selected cable, an effect can be dragged out of the list onto a cable or between two others, and a bus dropped on a cable with Shift goes in between. Deleting a bus closes its path. Each is one step to undo.
-- `A`, Tab or a double-click on the bench adds an effect, a bus or a device by name. Delete removes, `M` mutes, `I` inverts, `B` bypasses, Ctrl+D duplicates a bus, Ctrl+A selects everything; the up and down arrows change a selected cable's gain by 1 dB (with Shift 0.1 dB), and walk between the modules otherwise; Enter opens one.
+- `A`, Tab or a double-click on the bench adds an effect, an instrument, a bus or a device by name; `P` keeps the list open beside the bench. Everything in it can be dragged out. Delete removes a bus and hides a device, `M` mutes, `I` inverts, `B` bypasses, Ctrl+D duplicates a bus, Ctrl+A selects everything; the up and down arrows change a selected cable's gain by 1 dB (with Shift 0.1 dB), and walk between the modules otherwise; Enter opens one.
+- A hidden device goes on working, and short stubs show where its cables go; a click on one, or **Hidden**, brings it back. **Remove the device** in its menu takes it out altogether.
+- Drag an effect out of its chain onto the bench for a bus of its own, onto a cable to put it in between, or onto another bus; with Ctrl a copy goes.
+- A bus with an instrument has a strip that says what plays it: a click chooses the keyboard and its keys, and has a few keys to try it with.
 - Ctrl and the wheel, `+` and `-` zoom, the wheel, the middle button or Space with a drag move the view, `F` fits everything and Shift+F the selection, `L` tidies up. Where you put the modules is remembered.
 - `H` opens the list of problems and the outputs ranked by health. `?` or F1 shows every key.
 
@@ -50,7 +56,7 @@ Click a slot's header to see its clock health. The inspector's sections fold wit
 
 The engine keeps the sound running after the window closes. **Settings > Engine > Stop engine** (two presses) or **Stop the audio and quit** in the tray menu stops it, with everything saved for the next start.
 
-A tray icon shows the window, recalls scenes and quits. **Settings > Tray and hotkeys** can make closing the window hide it there instead (off by default), and binds global hotkeys, which work in every program: show or hide the window, recall a scene, next or previous setlist part, play a soundboard pad, mute the selected route. It says so when another program already has the keys.
+A tray icon shows the window, recalls scenes and quits. **Settings > Tray and hotkeys** can make closing the window hide it there instead (off by default), and binds global hotkeys, which work in every program: show or hide the window, recall a scene, next or previous setlist part, silence hanging notes, play a soundboard pad, mute the selected route. It says so when another program already has the keys.
 
 `--skin <folder>` loads a skin: a `skin.toml` (colours, slot colours, sizes) plus PNG images for the background, panels, cells and slot bands. Anything a skin leaves out uses the built-in look, and problems show as warnings rather than errors.
 

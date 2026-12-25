@@ -40,10 +40,11 @@ pub enum Icon {
     Play,
     Close,
     Undo,
+    Bin,
 }
 
 impl Icon {
-    pub const ALL: [Icon; 35] = [
+    pub const ALL: [Icon; 36] = [
         Icon::Matrix,
         Icon::Rack,
         Icon::Devices,
@@ -79,6 +80,7 @@ impl Icon {
         Icon::Play,
         Icon::Close,
         Icon::Undo,
+        Icon::Bin,
     ];
 }
 
@@ -311,6 +313,13 @@ pub fn draw(p: &Painter, r: Rect, icon: Icon, ink: Color32) {
         Icon::Undo => {
             k.arc(0.52, 0.56, 0.34, -140.0, 120.0);
             k.line(&[(0.22, 0.08), (0.24, 0.36), (0.52, 0.34)]);
+        }
+        Icon::Bin => {
+            k.line(&[(0.12, 0.24), (0.88, 0.24)]);
+            k.line(&[(0.37, 0.22), (0.37, 0.09), (0.63, 0.09), (0.63, 0.22)]);
+            k.line(&[(0.21, 0.27), (0.27, 0.91), (0.73, 0.91), (0.79, 0.27)]);
+            k.line(&[(0.42, 0.42), (0.43, 0.75)]);
+            k.line(&[(0.58, 0.42), (0.57, 0.75)]);
         }
     }
 }

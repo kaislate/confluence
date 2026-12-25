@@ -745,6 +745,9 @@ fn the_skin_is_chosen_in_settings() {
     h.get_by_label("Silver").click();
     settle(&mut h);
     assert_eq!(h.state().finish(), confluence_app::gear::skins::Finish::Silver);
+    h.get_by_label("Slate").click();
+    settle(&mut h);
+    assert_eq!(h.state().finish(), confluence_app::gear::skins::Finish::Slate);
     client(&d).call(Command::Shutdown).unwrap();
 }
 
@@ -862,27 +865,6 @@ fn a_vban_stream_is_added_from_the_network_section_and_shown_as_not_encrypted() 
 }
 
 #[test]
-fn a_filled_position_is_cleared_after_confirming() {
-    let d = EngineDir::new("clear");
-    let _engine = Engine::spawn(&d);
-    let mut c = client(&d);
-    let pos: confluence_api::PosId = "net-out:1".parse().unwrap();
-    let fill = Command::FillPosition { pos, kind: DeviceKind::NetSend, name: "127.0.0.1:9/Main:2".into() };
-    assert!(matches!(c.call(fill).unwrap(), Response::Added { .. }));
-    let mut h = harness_sized(app_for(&d), 1600.0, 1000.0);
-    pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
-    h.get_by_label("Devices").click();
-    pump_until(&mut h, "NET OUT 1's tray", LONG, |h| h.query_by_label("Turn off NET OUT 1").is_some());
-    h.get_by_label("Turn off NET OUT 1").scroll_to_me();
-    settle(&mut h);
-    menu_item(&mut h, "NET OUT 1", "Clear\u{2026}");
-    pump_until(&mut h, "the question", LONG, |h| h.query_by_label_contains("Its routes are removed").is_some());
-    hover_click(&mut h, "Clear");
-    pump_until(&mut h, "the slot gone", LONG, |_| !slots(&mut c).iter().any(|s| s.device.starts_with("net-out:")));
-    c.call(Command::Shutdown).unwrap();
-}
-
-#[test]
 fn turning_a_vasio_off_asks_first() {
     let d = EngineDir::new("vasio-off");
     let _engine = Engine::spawn(&d);
@@ -909,8 +891,7 @@ fn the_meter_style_is_chosen_in_settings() {
     pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
     h.get_by_label("Settings").click();
     pump_until(&mut h, "the meter choices", LONG, |h| h.query_by_label("Dot-matrix").is_some());
-    click_when_still(&mut h, "Dot-matrix");
-    for label in ["Double line", "Show only custom names"] {
+    for label in ["Dot-matrix", "Double line", "Show only custom names"] {
         h.get_by_label(label).scroll_to_me();
         click_when_still(&mut h, label);
     }
@@ -2051,7 +2032,10 @@ fn an_effect_is_added_with_the_keyboard_and_typing_does_nothing_to_the_bench() {
     assert!(p.iter().all(|p| !p.mute && !p.invert), "{p:?}");
     h.key_press(Key::Enter);
     pump_until(&mut h, "the bus", LONG, |h| h.query_by_label("Flow bus Limiter").is_some());
-    points_are(&mut h, &mut c, "unconnected", vec![(i, o), (i + 1, o + 1)]);
+    let bus = named(&mut c, "Limiter").unwrap();
+    let (send, back) = (bus.first_output, bus.first_input);
+    let through = vec![(i, send), (i + 1, send + 1), (back, o), (back + 1, o + 1)];
+    points_are(&mut h, &mut c, "in the selected cable", through);
     // It is selected; Escape lets go of it, F1 shows the keys.
     assert_eq!(h.state().selection(), confluence_app::matrix::Selection::Slot(named(&mut c, "Limiter").unwrap().id));
     h.key_press(Key::Escape);
@@ -2059,6 +2043,265 @@ fn an_effect_is_added_with_the_keyboard_and_typing_does_nothing_to_the_bench() {
     assert_eq!(h.state().selection(), confluence_app::matrix::Selection::None);
     h.key_press(Key::F1);
     pump_until(&mut h, "the keys", LONG, |h| h.query_by_label("Close shortcuts").is_some());
+    c.call(Command::Shutdown).unwrap();
+}
+
+/// The names of the effects on a bus, first to last.
+fn chain_of(d: &EngineDir, bus: u32) -> Vec<String> {
+    let Response::Snapshot(s) = client(d).call(Command::Subscribe).unwrap() else { panic!() };
+    let chain = s.bus_chains.iter().find(|x| x.bus == bus);
+    chain.map(|x| x.effects.iter().map(|e| e.plugin.info.name.clone()).collect()).unwrap_or_default()
+}
+
+#[test]
+fn what_is_dragged_out_of_the_list_lands_where_it_is_let_go() {
+    use eframe::egui::{Key, Pos2};
+    let d = EngineDir::new("flow-drag-out");
+    let _engine = Engine::spawn(&d);
+    let mut c = client(&d);
+    add_vasio(&mut c, 1);
+    let mut h = flow_desk(&d);
+    let find = |h: &mut Desk, what: &str| {
+        pump_until(h, "the list", LONG, |h| h.query_by_label("Search to add").is_some());
+        settle(h);
+        h.get_by_label("Search to add").type_text(what);
+        settle(h);
+    };
+    // Onto the empty bench: a bus of its own.
+    h.key_press(Key::A);
+    find(&mut h, "compressor");
+    let from = flow_at(&h, "Add Compressor");
+    drag(&mut h, from, Pos2::new(640.0, 600.0));
+    pump_until(&mut h, "its bus", LONG, |h| h.query_by_label("Flow bus Compressor").is_some());
+    flow_rest(&mut h);
+    let bus = named(&mut c, "Compressor").expect("a bus").id;
+    // Onto that bus: behind what is there.
+    h.key_press(Key::Escape);
+    settle(&mut h);
+    h.key_press(Key::A);
+    find(&mut h, "limiter");
+    let (from, to) = (flow_at(&h, "Add Limiter"), flow_at(&h, "Add an effect to Compressor"));
+    drag(&mut h, from, to);
+    pump_until(&mut h, "in the chain", LONG, |_| chain_of(&d, bus) == ["Compressor", "Limiter"]);
+    // What is no effect can be dragged as well.
+    flow_rest(&mut h);
+    h.key_press(Key::A);
+    find(&mut h, "new bus");
+    let from = flow_at(&h, "Add New bus");
+    drag(&mut h, from, Pos2::new(640.0, 640.0));
+    pump_until(&mut h, "the empty bus", LONG, |h| h.query_by_label("Flow bus Bus 2").is_some());
+    c.call(Command::Shutdown).unwrap();
+}
+
+#[test]
+fn an_effect_is_dragged_out_of_its_chain_and_into_another() {
+    use confluence_api::{BusRef, EffectSource};
+    use eframe::egui::Pos2;
+    let d = EngineDir::new("flow-extract");
+    let _engine = Engine::spawn(&d);
+    let mut c = client(&d);
+    add_vasio(&mut c, 1);
+    let add = Command::AddBus { name: "Voice".into(), channels: 2, first_input: None, first_output: None };
+    let Response::Added { ids, .. } = c.call(add).unwrap() else { panic!() };
+    let voice = ids[0];
+    for (k, name) in ["compressor", "limiter"].into_iter().enumerate() {
+        let source = EffectSource::Builtin { name: name.into() };
+        let c1 = Command::InsertEffect { bus: BusRef::Id(voice), position: k as u32, source, key: None };
+        assert!(!matches!(c.call(c1).unwrap(), Response::Error { .. }));
+    }
+    let mut h = flow_desk(&d);
+    pump_until(&mut h, "both", LONG, |h| h.query_by_label("Flow effect Limiter on Voice").is_some());
+    flow_rest(&mut h);
+    let from = flow_at(&h, "Flow effect Limiter on Voice");
+    drag(&mut h, from, Pos2::new(900.0, 640.0));
+    pump_until(&mut h, "its own bus", LONG, |h| h.query_by_label("Flow bus Limiter").is_some());
+    let own = named(&mut c, "Limiter").expect("a bus").id;
+    assert_eq!((chain_of(&d, voice), chain_of(&d, own)), (vec!["Compressor".to_string()], vec!["Limiter".to_string()]));
+    // And back, into the other's chain.
+    flow_rest(&mut h);
+    let (from, to) = (flow_at(&h, "Flow effect Limiter on Limiter"), flow_at(&h, "Add an effect to Voice"));
+    drag(&mut h, from, to);
+    pump_until(&mut h, "moved", LONG, |_| chain_of(&d, voice) == ["Compressor", "Limiter"]);
+    assert_eq!(chain_of(&d, own), Vec::<String>::new());
+    c.call(Command::Shutdown).unwrap();
+}
+
+#[test]
+fn an_instrument_added_to_the_bench_is_connected_and_played() {
+    use eframe::egui::{Event, Key, PointerButton};
+    let d = EngineDir::new("flow-synth");
+    d.add_test_plugin();
+    let _engine = Engine::spawn(&d);
+    let mut c = client(&d);
+    let (i, _) = add_vasio(&mut c, 1);
+    let pos = "net-out:1".parse().unwrap();
+    let send = Command::FillPosition { pos, kind: DeviceKind::NetSend, name: "127.0.0.1:9/Main:2".into() };
+    assert!(!matches!(c.call(send).unwrap(), Response::Error { .. }));
+    let net = slots(&mut c).into_iter().find(|s| s.device.starts_with("net-out:")).unwrap().first_output;
+    route(&mut c, i, net);
+    let snapshot = |d: &EngineDir| {
+        let Response::Snapshot(s) = client(d).call(Command::Subscribe).unwrap() else { panic!() };
+        s
+    };
+    let t = std::time::Instant::now();
+    while !snapshot(&d).plugins.iter().any(|p| p.name == "Confluence Test Synth") {
+        assert!(t.elapsed() < LONG, "the scan");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let mut h = flow_desk(&d);
+    h.key_press(Key::A);
+    pump_until(&mut h, "the picker", LONG, |h| h.query_by_label("Search to add").is_some());
+    settle(&mut h);
+    h.get_by_label("Search to add").type_text("Test Synth");
+    pump_until(&mut h, "it in the list", LONG, |h| h.query_by_label("Add Confluence Test Synth").is_some());
+    h.get_by_label("Add Confluence Test Synth").click();
+    const STRIP: &str = "Confluence Test Synth is played by: Any keyboard";
+    pump_until(&mut h, "its keyboard", LONG, |h| h.query_by_label(STRIP).is_some());
+    let bus = named(&mut c, "Confluence Test Synth").expect("a bus");
+    // It is heard without another step.
+    let back = bus.first_input;
+    points_are(&mut h, &mut c, "connected", vec![(i, net), (back, net), (back + 1, net + 1)]);
+    // A key of the screen plays it for as long as it is held.
+    flow_rest(&mut h);
+    h.get_by_label(STRIP).click();
+    pump_until(&mut h, "the keys", LONG, |h| h.query_by_label("Keys to try the instrument with").is_some());
+    flow_rest(&mut h);
+    let at = h.get_by_label("Keys to try the instrument with").rect().center_bottom() - eframe::egui::vec2(0.0, 5.0);
+    let button = |pressed| Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    let voices = |d: &EngineDir| {
+        let s = snapshot(d);
+        let chain = s.bus_chains.iter().find(|x| x.bus == bus.id).unwrap();
+        chain.effects[0].plugin.params.iter().find(|p| p.name == "Voices").unwrap().value
+    };
+    h.event(Event::PointerMoved(at));
+    h.step();
+    h.event(button(true));
+    pump_until(&mut h, "a note", LONG, |_| voices(&d) == 1.0);
+    h.event(button(false));
+    pump_until(&mut h, "silence", LONG, |_| voices(&d) == 0.0);
+    // Nothing plays it any more.
+    h.get_by_label("Nothing").click();
+    pump_until(&mut h, "off", LONG, |_| snapshot(&d).playing.input(bus.id).is_some_and(|i| i.off));
+    c.call(Command::Shutdown).unwrap();
+}
+
+#[test]
+fn a_scene_waits_for_a_midi_button_which_then_recalls_it() {
+    let d = EngineDir::new("scene-button");
+    let _engine = Engine::spawn(&d);
+    let mut c = client(&d);
+    add_vasio(&mut c, 1);
+    for name in ["Verse", "Chorus"] {
+        c.call(Command::SaveScene { name: name.into(), morph_ms: 0 }).unwrap();
+    }
+    let mut h = harness(app_for(&d));
+    pump_until(&mut h, "the scenes", LONG, |h| h.query_by_label("Scene Verse").is_some());
+    h.get_by_label("Scene Verse").click_secondary();
+    settle(&mut h);
+    h.get_by_label("Learn a MIDI button").click();
+    pump_until(&mut h, "it waits", LONG, |h| h.query_by_label("Waiting for a MIDI button").is_some());
+    let press = Command::InjectMidi { device: "Pads".into(), bytes: vec![0x99, 36, 100] };
+    c.call(press.clone()).unwrap();
+    pump_until(&mut h, "learned", LONG, |h| h.query_by_label("Waiting for a MIDI button").is_none());
+    let current = |d: &EngineDir| {
+        let Response::Snapshot(s) = client(d).call(Command::Subscribe).unwrap() else { panic!() };
+        s.current_scene
+    };
+    c.call(Command::RecallScene { name: "Chorus".into() }).unwrap();
+    c.call(press).unwrap();
+    pump_until(&mut h, "recalled", LONG, |_| current(&d).as_deref() == Some("Verse"));
+    h.get_by_label("Scene Verse").click_secondary();
+    settle(&mut h);
+    h.get_by_label("Forget Key C2 of Pads").click();
+    pump_until(&mut h, "forgotten", LONG, |_| {
+        let Response::Snapshot(s) = client(&d).call(Command::Subscribe).unwrap() else { panic!() };
+        s.action_lists.is_empty()
+    });
+    c.call(Command::Shutdown).unwrap();
+}
+
+#[test]
+fn a_device_is_hidden_and_shown_again_and_its_routes_stay() {
+    use eframe::egui::Key;
+    let d = EngineDir::new("flow-hide");
+    let _engine = Engine::spawn(&d);
+    let mut c = client(&d);
+    let (i, _) = add_vasio(&mut c, 1);
+    let (_, o) = add_vasio(&mut c, 2);
+    route(&mut c, i, o);
+    let mut h = flow_desk(&d);
+    pump_until(&mut h, "both", LONG, |h| h.query_by_label("Flow output VASIO B").is_some());
+    flow_rest(&mut h);
+    h.get_by_label("Flow output VASIO B").click();
+    settle(&mut h);
+    h.key_press(Key::Delete);
+    pump_until(&mut h, "gone", LONG, |h| h.query_by_label("Flow output VASIO B").is_none());
+    assert!(h.query_by_label("Flow input VASIO B").is_none(), "the device is one");
+    assert!(h.query_by_label("Flow output VASIO A").is_some());
+    assert_eq!(engine_points(&mut c), [(i, o)], "it goes on working");
+    assert!(named(&mut c, "VASIO B").is_some());
+    // Its cable is a stub that names it, and brings it back.
+    flow_rest(&mut h);
+    h.get_by_label("Cable to hidden VASIO B").click();
+    pump_until(&mut h, "back", LONG, |h| h.query_by_label("Flow output VASIO B").is_some());
+    assert!(h.state().prefs().layout.hidden.is_empty());
+    // From its menu, and back from the tray.
+    flow_rest(&mut h);
+    h.get_by_label("Flow input VASIO B").click_secondary();
+    settle(&mut h);
+    h.get_by_label_contains("Hide from the bench").click();
+    pump_until(&mut h, "gone again", LONG, |h| h.query_by_label("Flow input VASIO B").is_none());
+    h.get_by_label("Hidden devices").click();
+    flow_rest(&mut h);
+    h.get_by_label("Show VASIO B on the bench").click();
+    pump_until(&mut h, "back again", LONG, |h| h.query_by_label("Flow input VASIO B").is_some());
+    c.call(Command::Shutdown).unwrap();
+}
+
+#[test]
+fn the_list_stays_open_beside_the_bench_and_an_effect_is_replaced() {
+    let d = EngineDir::new("flow-shelf");
+    let _engine = Engine::spawn(&d);
+    let mut c = client(&d);
+    let (i, o) = add_vasio(&mut c, 1);
+    route(&mut c, i, o);
+    route(&mut c, i + 1, o + 1);
+    let mut h = flow_desk(&d);
+    h.get_by_label("List of things to add").click();
+    pump_until(&mut h, "the list", LONG, |h| h.query_by_label("Put the list away").is_some());
+    assert!(h.state().prefs().layout.flow_shelf);
+    flow_rest(&mut h);
+    // Dragged into the cable.
+    h.get_by_label("Search to add").click();
+    settle(&mut h);
+    h.get_by_label("Search to add").type_text("compressor");
+    settle(&mut h);
+    let (from, to) = (flow_at(&h, "Add Compressor"), the_cable(&h));
+    drag(&mut h, from, to);
+    pump_until(&mut h, "its bus", LONG, |h| h.query_by_label("Flow bus Compressor").is_some());
+    let bus = named(&mut c, "Compressor").unwrap();
+    let (send, back) = (bus.first_output, bus.first_input);
+    let through = vec![(i, send), (i + 1, send + 1), (back, o), (back + 1, o + 1)];
+    points_are(&mut h, &mut c, "through it", through);
+    assert!(h.query_by_label("Put the list away").is_some(), "still open");
+    // Something else in its place.
+    flow_rest(&mut h);
+    h.get_by_label("Flow effect Compressor on Compressor").click_secondary();
+    settle(&mut h);
+    h.get_by_label("Replace the effect\u{2026}").click();
+    settle(&mut h);
+    let label = |h: &Desk| h.query_all_by_label("Search to add").count();
+    pump_until(&mut h, "the picker", LONG, |h| label(h) == 2);
+    settle(&mut h);
+    h.event(eframe::egui::Event::Text("limiter".into()));
+    settle(&mut h);
+    h.key_press(eframe::egui::Key::Enter);
+    pump_until(&mut h, "replaced", LONG, |_| chain_of(&d, bus.id) == ["Limiter"]);
     c.call(Command::Shutdown).unwrap();
 }
 

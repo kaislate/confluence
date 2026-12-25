@@ -112,6 +112,8 @@ fn views<'a>(s: &'a State, health: &'a [SlotHealth], meters: Option<&'a MeterFra
         HashMap<(u32, u32), f64>,
         HashMap<(u32, u32, u32), f64>,
         BTreeMap<String, [f32; 2]>,
+        std::collections::BTreeSet<String>,
+        crate::rack_screen::stock::LocalLibrary,
     )> = std::sync::OnceLock::new();
     let none = NONE.get_or_init(Default::default);
     Views {
@@ -120,14 +122,20 @@ fn views<'a>(s: &'a State, health: &'a [SlotHealth], meters: Option<&'a MeterFra
         health,
         meters,
         effect_levels: &[],
+        loads: &[],
+        notes: &[],
         pending: &none.0,
         fx_pending: &none.1,
         palette: &skins::DEVICE_PALETTE,
         selection: Selection::None,
         editable: true,
         patching: true,
+        taking: true,
         builtins: true,
         places: &none.2,
+        hidden: &none.3,
+        shelf: false,
+        library: &none.4,
         taken: &[],
         silent: false,
     }
@@ -192,10 +200,29 @@ fn a_bus_nothing_feeds_or_uses_is_two_issues() {
     assert_eq!(list.len(), 2, "{list:?}");
     assert!(list.iter().any(|i| i.title.contains("nothing sends to it")), "{list:?}");
     assert!(list.iter().any(|i| i.title.contains("return goes nowhere")), "{list:?}");
+    // An instrument makes its own sound.
+    let mut s = s;
+    s.playing.instruments = vec![(2, 0)];
+    let list = issues(&views(&s, &[], None));
+    assert!(list.len() == 1 && list[0].title.contains("return goes nowhere"), "{list:?}");
     // A send in and a return out: both quiet.
     let slots = vec![slot(1, "In", 0, 1, 0, 0), bus(2, "Verb", 1, 1, 2, 1), slot(3, "Out", 0, 0, 3, 1)];
     let s = state(slots, vec![point(0, 2), point(1, 3)], vec![]);
     assert!(issues(&views(&s, &[], None)).is_empty());
+}
+
+#[test]
+fn a_daw_that_is_not_open_lights_no_lamp_but_a_missing_device_does() {
+    let slots = || vec![slot(1, "In", 0, 1, 0, 0), slot(2, "Out", 0, 0, 1, 1)];
+    let ps = vec![position("vasio:A", &[2], PositionStatus::On { online: false }, false)];
+    let s = state(slots(), vec![point(0, 1)], ps);
+    let v = views(&s, &[], None);
+    assert!(issues(&v).iter().any(|i| i.id == "route:0:1"), "it is in the list all the same");
+    assert_eq!(super::model::ailing(&v), (0, false));
+    let mut away = slots();
+    away[1].online = false;
+    let s = state(away, vec![point(0, 1)], vec![]);
+    assert_eq!(super::model::ailing(&views(&s, &[], None)), (1, false));
 }
 
 #[test]
@@ -412,6 +439,44 @@ fn a_click_on_a_cable_selects_the_pair_and_delete_cuts_it_in_one_step() {
     let cut = |c| Edit::RemovePoint { input: c, output: c };
     let whole = FlowAction::Together { label: "deleting a cable".into(), edits: vec![cut(0), cut(1)] };
     assert!(actions.contains(&whole), "{actions:?}");
+}
+
+#[test]
+fn hidden_devices_are_known_by_their_place_and_an_emptied_place_forgets() {
+    let slots = vec![slot(1, "In", 0, 2, 0, 0), bus(2, "Verb", 2, 2, 2, 2), slot(3, "Out", 0, 0, 4, 2)];
+    let on = PositionStatus::Filled { online: true };
+    let places = vec![position("win-in:1", &[1], on, false), position("win-out:1", &[3], on, false)];
+    let mut s = state(slots, vec![point(0, 2)], places);
+    let none = std::collections::BTreeSet::new();
+    let gone = hidden::with(&s, &none, &[1, 2, 3], true);
+    assert_eq!(gone.iter().collect::<Vec<_>>(), ["pos:win-in:1", "pos:win-out:1"], "a bus stays");
+    assert_eq!(hidden::slots(&s, &gone), [1, 3].into());
+    assert_eq!(hidden::idle(&views(&s, &[], None)), [3], "nothing goes to the output");
+    let v = Views { hidden: &gone, ..views(&s, &[], None) };
+    assert_eq!(hidden::list(&v), [1, 3]);
+    assert!(hidden::idle(&v).is_empty(), "what is hidden is not offered again");
+    assert_eq!(hidden::with(&s, &gone, &[1], false).len(), 1);
+    assert_eq!(hidden::pruned(&s, &gone), None);
+    s.positions[1].status = PositionStatus::Empty;
+    let left = hidden::pruned(&s, &gone).expect("one less");
+    assert_eq!(left.iter().collect::<Vec<_>>(), ["pos:win-in:1"]);
+}
+
+#[test]
+fn a_hidden_device_leaves_a_stub_and_select_all_leaves_its_cables_alone() {
+    let mut s = two_devices(vec![point(0, 0), point(1, 1)]);
+    s.slots.push(slot(3, "More", 0, 0, 2, 2));
+    s.points.push(point(0, 2));
+    let gone = [s.slots[1].color_key()].into();
+    let mut d = Desk::new();
+    let v = Views { hidden: &gone, ..views(&s, &[], None) };
+    d.frames(&v, 60);
+    assert!(d.ctx.read_response(egui::Id::new(("flow-stub", true, 0u32, 2u32))).is_some(), "the pair's stub");
+    let key = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+    let ctrl = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+    d.frame(&v, vec![key(egui::Key::A, ctrl)]);
+    let cables: Vec<_> = d.st.picked().iter().filter(|i| matches!(i, Item::Cable(_))).collect();
+    assert_eq!(cables, [&Item::Cable(CableId { input: 0, output: 2, stereo: false })]);
 }
 
 /// A desk of `n` routes: eight devices of 16 in and 16 out.

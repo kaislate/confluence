@@ -251,7 +251,7 @@ pub fn show(
     let to = if memory.folded { 1.0 } else { 0.0 };
     memory.fold = bench.motion.spring_from(id.with("fold"), from, to, SETTLE).clamp(0.0, 1.0);
     let (r, _) = ui.allocate_exact_size(Vec2::new(width, height(unit, memory, width)), Sense::hover());
-    let accent = unit.accent();
+    let accent = bench.skin.muted(unit.accent());
     let skin = bench.skin.for_device(Some(accent));
     let v: Vec<f64> = unit.params.iter().map(|p| p.value).collect();
     let (input, _) = bench.motion.ppm(id.with("in"), levels.input);
@@ -369,7 +369,7 @@ pub fn miniature(ui: &mut Ui, r: Rect, unit: &Unit, levels: Levels, memory: &mut
     let mut glass = Glass {
         p,
         r: r.shrink2(r.size() * 0.05),
-        accent: unit.accent(),
+        accent: bench.skin.muted(unit.accent()),
         params: &unit.params,
         v: &v,
         sample_rate: bench.sample_rate.max(8_000.0),
@@ -382,7 +382,7 @@ pub fn miniature(ui: &mut Ui, r: Rect, unit: &Unit, levels: Levels, memory: &mut
         plain: plan.name != "tuner",
     };
     let mut out = Vec::new();
-    let accent = unit.accent();
+    let accent = bench.skin.muted(unit.accent());
     let mut desk = Desk { skin: bench.skin, accent, motion: bench.motion, hands, out: &mut out, id, wires: None };
     let mut still = ui.new_child(egui::UiBuilder::new().max_rect(r).id_salt(id));
     still.disable();
@@ -436,7 +436,7 @@ fn window(
     if resp.clicked() {
         out.push(Change::Select);
     }
-    let accent = unit.accent();
+    let accent = s.muted(unit.accent());
     let near = ui.ctx().animate_bool_with_time(id.with("near"), ui.rect_contains_pointer(art), 0.18);
     let pointer = ui.ctx().pointer_hover_pos();
     let radius = if art.width() > 90.0 { 10.0 } else { 6.0 };
@@ -577,7 +577,7 @@ fn header(
     let y = r.top() + HEAD / 2.0 + 2.0;
     let right = r.right() - EAR - PAD;
     let ok = *unit.status == PluginStatus::Running;
-    let (lamp, lit) = if ok { (unit.accent(), glow) } else { (RED, 1.0) };
+    let (lamp, lit) = if ok { (s.muted(unit.accent()), glow) } else { (RED, 1.0) };
     paint::led_glow(ui.painter(), Pos2::new(left + 6.0, y), s, lamp, lit);
 
     // From the right: what can be done, the levels, the display.
@@ -619,7 +619,7 @@ fn header(
         for (name, db) in [("OUT", output), ("IN", input)] {
             let w = (room * 0.13).clamp(54.0, 110.0);
             let bar = Rect::from_min_max(Pos2::new(x - w, y - 4.0), Pos2::new(x, y + 4.0));
-            ladder(ui.painter(), bar, db, unit.accent(), if unit.bypassed() { 0.25 } else { 1.0 });
+            ladder(ui.painter(), bar, db, s.muted(unit.accent()), if unit.bypassed() { 0.25 } else { 1.0 });
             let tag = Pos2::new(bar.left() - 6.0, y);
             let drawn =
                 paint::etched_text(ui.painter(), tag, Align2::RIGHT_CENTER, name, s, s.ink, 9.5, true, 0.08, 0.6);
@@ -633,13 +633,15 @@ fn header(
         let display = Rect::from_min_max(Pos2::new(x - w, y - 11.0), Pos2::new(x, y + 11.0));
         let learning = unit.wires.is_some_and(|w| w.learns_on(unit.key.1));
         let (text, ink) = match (touched.and_then(|id| unit.params.iter().find(|p| p.id == id)), unit.status) {
-            _ if learning => ("Move a MIDI control".into(), unit.accent()),
-            (Some(p), _) => (format!("{} {}", p.name, p.text), unit.accent()),
-            (None, _) if unit.bypassed() => ("Bypassed".into(), paint::alpha(unit.accent(), 0.6)),
+            _ if learning => ("Move a MIDI control".into(), s.muted(unit.accent())),
+            (Some(p), _) => (format!("{} {}", p.name, p.text), s.muted(unit.accent())),
+            (None, _) if unit.bypassed() => ("Bypassed".into(), paint::alpha(s.muted(unit.accent()), 0.6)),
             (None, PluginStatus::Running) if unit.latency == 0 => {
-                ("No latency".into(), paint::alpha(unit.accent(), 0.6))
+                ("No latency".into(), paint::alpha(s.muted(unit.accent()), 0.6))
             }
-            (None, PluginStatus::Running) => (format!("Latency {}", unit.latency), paint::alpha(unit.accent(), 0.6)),
+            (None, PluginStatus::Running) => {
+                (format!("Latency {}", unit.latency), paint::alpha(s.muted(unit.accent()), 0.6))
+            }
             (None, _) => ("Not running".into(), RED),
         };
         paint::oled_line(ui.painter(), display, s, &text, paint::OLED_S, ink);

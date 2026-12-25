@@ -360,6 +360,22 @@ pub fn led_color(f: f32) -> Color32 {
     }
 }
 
+/// A finished meter in the finish's own colours: a calm one mutes its LEDs and
+/// keeps down what they throw round them.
+pub fn finished(ctx: &egui::Context, mut m: Mesh) -> Shape {
+    let skin = super::skin(ctx);
+    if skin.calm() {
+        for v in &mut m.vertices {
+            let halo = v.color.a() == 0;
+            v.color = skin.muted(v.color);
+            if halo {
+                v.color = v.color.gamma_multiply(0.4);
+            }
+        }
+    }
+    Shape::mesh(m)
+}
+
 /// `c` as light added to what is under it.
 fn added(c: Color32, k: f32) -> Color32 {
     let m = |v: u8| (v as f32 * k.clamp(0.0, 1.0)).round() as u8;
@@ -645,7 +661,7 @@ pub fn paint_meter(p: &egui::Painter, l: &MeterLayout, groups: &[Group], levels:
         let px = r.height() / pixel_font::H as f32;
         pixel_font::draw(&mut m, Pos2::new(r.right() - w, r.top()), &text, px, LIT, dot);
     }
-    p.add(Shape::mesh(m));
+    p.add(finished(p.ctx(), m));
     shine(p.ctx(), l, levels, look.style);
 }
 

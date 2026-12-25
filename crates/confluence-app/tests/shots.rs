@@ -38,8 +38,12 @@ fn the_desk_in_pictures() {
     let safe = confluence_api::RecallSafe { inputs: vec![1], outputs: vec![1] };
     let _ = c.call(Command::SetRecallSafe { safe });
 
-    for (finish, tag) in [(Finish::Graphite, "graphite"), (Finish::Silver, "silver"), (Finish::Broadcast, "broadcast")]
-    {
+    for (finish, tag) in [
+        (Finish::Graphite, "graphite"),
+        (Finish::Silver, "silver"),
+        (Finish::Broadcast, "broadcast"),
+        (Finish::Slate, "slate"),
+    ] {
         let mut app = app_for(&d);
         app.set_finish(finish);
         let mut h = harness(app);
@@ -154,6 +158,7 @@ fn the_desk_in_pictures() {
         (Finish::Silver, "silver"),
         (Finish::Candy, "candy"),
         (Finish::Broadcast, "broadcast"),
+        (Finish::Slate, "slate"),
     ] {
         let mut app = app_for(&d);
         app.set_finish(finish);
@@ -203,6 +208,7 @@ fn the_flow_in_pictures() {
     let only = std::env::var("FLOW_SHOTS").unwrap_or_default();
     let wanted = |tag: &str| only.is_empty() || only.split(',').any(|t| tag.starts_with(t));
     let d = EngineDir::new("flow-shots");
+    d.add_test_plugin();
     let _engine = Engine::spawn(&d);
     let mut c = client(&d);
     for name in ["1:8x8", "2:4x4"] {
@@ -263,6 +269,7 @@ fn the_flow_in_pictures() {
         (Finish::Silver, "silver"),
         (Finish::Candy, "candy"),
         (Finish::Broadcast, "broadcast"),
+        (Finish::Slate, "slate"),
     ] {
         if wanted(tag) {
             let mut h = open(finish, 1500.0, 900.0);
@@ -370,6 +377,41 @@ fn the_flow_in_pictures() {
         h.query_all_by_label_contains("Health").next().unwrap().click();
         shot(&mut h, "help-health");
     }
+    if wanted("list") {
+        // The list beside the bench, an instrument and what plays it, a
+        // device in the tray and the stubs of its cables.
+        let until = std::time::Instant::now() + LONG;
+        let plugin = loop {
+            if let Some(p) = c_state(&d).plugins.into_iter().find(|p| p.name == "Confluence Test Synth") {
+                break p;
+            }
+            assert!(std::time::Instant::now() < until, "the scan");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        let source = confluence_api::EffectSource::Plugin { path: plugin.path, plugin_id: plugin.id };
+        let to = vec![a.first_output + 2, a.first_output + 3];
+        let add = Command::SpliceEffect { routes: vec![], from: vec![], to, source, name: "Lead".into() };
+        assert!(matches!(c.call(add).unwrap(), Response::Added { .. }));
+        for (finish, tag) in
+            [(Finish::Graphite, "list"), (Finish::Slate, "list-slate"), (Finish::Silver, "list-silver")]
+        {
+            let mut h = open(finish, 1700.0, 950.0);
+            h.get_by_label("List of things to add").click();
+            settle(&mut h);
+            h.query_all_by_label_contains("Flow output VASIO B").next().unwrap().click();
+            settle(&mut h);
+            h.key_press(Key::Delete);
+            settle(&mut h);
+            h.get_by_label("Fit all").click();
+            settle(&mut h);
+            h.get_by_label("Hidden devices").click();
+            shot(&mut h, tag);
+            h.get_by_label("Hidden devices").click();
+            settle(&mut h);
+            h.get_by_label_contains("Lead is played by").click();
+            shot(&mut h, &format!("{tag}-keys"));
+        }
+    }
     if wanted("small") {
         let mut h = open(Finish::Graphite, 1100.0, 700.0);
         shot(&mut h, "small");
@@ -470,6 +512,7 @@ fn the_matrix_in_pictures() {
         (Finish::Silver, "silver", (1600.0, 960.0)),
         (Finish::Candy, "candy", (1280.0, 800.0)),
         (Finish::Broadcast, "broadcast", (1100.0, 700.0)),
+        (Finish::Slate, "slate", (1600.0, 960.0)),
         (Finish::Graphite, "smallest", (720.0, 420.0)),
     ] {
         let mut app = app_for(&d);
@@ -622,7 +665,7 @@ fn the_rack_in_pictures() {
     }
     let add = Command::AddBus { name: "Spare".into(), channels: 2, first_input: None, first_output: None };
     let _ = c.call(add);
-    for (finish, tag) in [(Finish::Graphite, "graphite"), (Finish::Silver, "silver")] {
+    for (finish, tag) in [(Finish::Graphite, "graphite"), (Finish::Silver, "silver"), (Finish::Slate, "slate")] {
         let mut app = app_for(&d);
         app.set_finish(finish);
         app.inspector_open = false;
@@ -711,6 +754,7 @@ fn the_stage_in_pictures() {
         ("stage-silver", Finish::Silver, small),
         ("stage-candy", Finish::Candy, small),
         ("stage-broadcast", Finish::Broadcast, small),
+        ("stage-slate", Finish::Slate, small),
         ("stage-smallest", Finish::Graphite, (720.0, 420.0)),
         ("stage-full", Finish::Graphite, (1920.0, 1080.0)),
     ] {
@@ -747,11 +791,12 @@ fn wanted(name: &str) -> bool {
 fn the_shell_in_pictures() {
     use confluence_api::{Action, ActionList, Setlist, Song, SoundPad, Trigger};
     use confluence_app::app::Screen;
-    const EVERY: [(Finish, &str); 4] = [
+    const EVERY: [(Finish, &str); 5] = [
         (Finish::Graphite, "graphite"),
         (Finish::Silver, "silver"),
         (Finish::Broadcast, "broadcast"),
         (Finish::Candy, "candy"),
+        (Finish::Slate, "slate"),
     ];
     let shot = |h: &mut egui_kittest::Harness<'static, confluence_app::app::ConfluenceApp>, name: &str| {
         h.snapshot(name);

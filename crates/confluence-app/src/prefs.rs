@@ -110,6 +110,17 @@ pub struct LayoutPrefs {
     pub hidden_sections: BTreeSet<String>,
     /// Where the Flow screen's modules stand (by band key and side: `win-in:3/in`).
     pub flow: BTreeMap<String, [f32; 2]>,
+    /// The Flow screen's list of things to add stays open beside the bench.
+    pub flow_shelf: bool,
+    /// Devices taken off the Flow screen, by band key.
+    pub hidden: BTreeSet<String>,
+    /// The matrix leaves those out too.
+    pub leave_out_hidden: bool,
+    /// Buses patched in series take one band on the matrix: the first one's
+    /// sends and the last one's returns.
+    pub chain_ends: bool,
+    /// The band keys of the buses in series that are shown in full all the same.
+    pub open_chains: BTreeSet<String>,
 }
 
 impl ViewPrefs {
@@ -182,9 +193,15 @@ mod tests {
         p.layout.folded_outputs.insert("pos:asio:1".into());
         p.layout.cards.insert("Windows".into(), vec!["win-out:2".into(), "win-out:1".into()]);
         p.layout.section_sizes.insert("Apps".into(), crate::rack::SectionSize::Collapsed);
+        p.layout.chain_ends = true;
+        p.layout.open_chains.insert("bus:6".into());
+        p.layout.hidden.insert("pos:asio:1".into());
+        p.layout.leave_out_hidden = true;
         assert_eq!(ViewPrefs::from_storage(Some(&p.to_storage())), p);
         let old = ViewPrefs::from_storage(Some(r#"{"only_custom_names":true}"#));
         assert_eq!(old.layout, LayoutPrefs::default(), "older saves arrange nothing");
+        let l = LayoutPrefs::default();
+        assert!(!l.chain_ends && !l.leave_out_hidden, "every bus and every device is shown at first");
         let round7 =
             ViewPrefs::from_storage(Some(r#"{"layout":{"folded_cards":["app:1"],"cards":{"Windows":["win-out:2"]}}}"#));
         assert_eq!(round7.layout.cards.get("Windows").map(Vec::len), Some(1), "round 7 saves still read");
