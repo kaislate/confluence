@@ -7,6 +7,7 @@ use confluence_api::{
 
 use super::notes::{synth, Stage};
 use super::*;
+use crate::midi::MidiEvent;
 
 /// The drive of the limiter (0 to 24 dB).
 const DRIVE: u32 = 0;
@@ -287,6 +288,45 @@ fn an_instrument_takes_its_keys_along_and_leaves_none_down() {
     s.play(&[0x90, 50, 90]);
     assert_eq!(*heard.lock().unwrap(), [[0xB0, 64, 127], [0x90, 62, 90]], "the pedal is still down");
     assert_eq!(s.e.playing().instruments, [(own, 0)]);
+}
+
+/// The bus it leaves fades out first: what is played meanwhile is not lost.
+#[test]
+fn what_is_played_while_an_instrument_moves_reaches_it() {
+    let mut s = Stage::new();
+    let (bus, heard) = s.instrument("Synth", 8);
+    let own = extract(&mut s, BusRef::IdFx(bus, 0), &[(8, 3)], &[], &[]);
+    s.play(&[0x90, 50, 90]);
+    s.play(&[0xE0, 0, 100]);
+    s.play(&[0x90, 52, 90]);
+    s.play(&[0x80, 50, 0]);
+    assert!(heard.lock().unwrap().is_empty() && s.e.is_arriving(&BusRef::IdFx(own, 0)), "still on its way");
+    s.run(60);
+    assert_eq!(*heard.lock().unwrap(), [[0x90, 50, 90], [0xE0, 0, 100], [0x90, 52, 90], [0x80, 50, 0]]);
+    assert_eq!(s.run(1), 0.25, "one key is down");
+}
+
+/// Far more keys than anyone plays in that time: some are left out, but none
+/// that is pressed stays down.
+#[test]
+fn a_flood_while_an_instrument_moves_leaves_no_key_down() {
+    let mut s = Stage::new();
+    let (bus, heard) = s.instrument("Synth", 8);
+    extract(&mut s, BusRef::IdFx(bus, 0), &[(8, 3)], &[], &[]);
+    let event = |bytes: [u8; 3]| MidiEvent { device: "Keys".into(), bytes: bytes.to_vec() };
+    for round in 0..4 {
+        for key in 0..128 {
+            s.e.midi_event(&event([0x90 | round, key, 90]));
+        }
+    }
+    for round in 0..4 {
+        for key in 0..128 {
+            s.e.midi_event(&event([0x80 | round, key, 0]));
+        }
+    }
+    s.run(60);
+    assert!(heard.lock().unwrap().len() > 100);
+    assert_eq!(s.run(1), 0.0);
 }
 
 #[test]

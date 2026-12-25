@@ -529,7 +529,7 @@ impl AudioEngine {
                     // Held notes keep reaching a draining (or suspended) rack:
                     // its effects are still there to take the note-off.
                     if let Some(b) = self.buses.iter_mut().find(|b| b.id == bus) {
-                        b.chain.midi(&bytes, &b.faults);
+                        b.chain.midi(bytes, &b.faults);
                     }
                 }
                 AudioMsg::DrainBus(bus) => {
@@ -627,7 +627,7 @@ impl AudioEngine {
         while let Some(e) = self.moving.pop() {
             let place = e.bound_for.and_then(|(id, key)| Some((self.buses.iter_mut().find(|b| b.id == id)?, key)));
             let mut left = match place {
-                Some((b, key)) => b.chain.arrive(key, e),
+                Some((b, key)) => b.chain.arrive(key, e, &b.faults),
                 None => e,
             };
             if let Some(p) = left.processor.as_mut() {

@@ -39,6 +39,11 @@ const LOAD_TIME_CONSTANT_S: f64 = 1.0;
 /// click is better than losing one.
 const MAX_PENDING: usize = 64;
 
+/// Most MIDI messages kept for an effect on its way from another bus. What
+/// presses or bends something only gets half of it: a key that is down can
+/// always be let go.
+const MAX_KEPT: usize = 256;
+
 /// Where a block comes from and goes to.
 pub(crate) struct Io<'a> {
     pub sends: &'a PlanarBuffer,
@@ -108,6 +113,8 @@ pub(crate) struct Effect {
     /// Its processor is on its way here from another bus: what comes in goes
     /// on until it arrives.
     waiting: bool,
+    /// What was played on it while it was on its way.
+    kept: Vec<[u8; 3]>,
     /// It is leaving for this effect: the bus, and its key there.
     pub bound_for: Option<(u32, u32)>,
 }
@@ -140,6 +147,7 @@ impl Effect {
             quiet: 0,
             load: 0.0,
             waiting: false,
+            kept: Vec::new(),
             bound_for: None,
         }
     }
@@ -154,7 +162,8 @@ impl Effect {
         rate: f64,
         bypass: bool,
     ) -> Effect {
-        Effect { waiting: true, wet: 0.0, bypass, ..Effect::new(key, None, watch, latency, channels, rate) }
+        let kept = Vec::with_capacity(MAX_KEPT);
+        Effect { waiting: true, kept, wet: 0.0, bypass, ..Effect::new(key, None, watch, latency, channels, rate) }
     }
 
     /// The place of an effect that could not be loaded.
@@ -167,6 +176,22 @@ impl Effect {
         self.watch.faults.fetch_add(1, Ordering::Relaxed);
         bus_faults.fetch_add(1, Ordering::Relaxed);
         self.faulted = true;
+    }
+
+    /// A MIDI message; kept if the processor is not here yet.
+    fn midi(&mut self, bytes: [u8; 3], bus_faults: &AtomicU64) {
+        if self.waiting {
+            let lets_go = bytes[0] & 0xF0 == 0x80 || bytes[2] == 0;
+            if self.kept.len() < if lets_go { MAX_KEPT } else { MAX_KEPT / 2 } {
+                self.kept.push(bytes);
+            }
+            return;
+        }
+        let Some(p) = self.processor.as_mut().filter(|_| !self.faulted) else { return };
+        self.quiet = 0;
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.midi(&bytes))).is_err() {
+            self.fault(bus_faults);
+        }
     }
 
     /// Runs the processor; silence without a working one, so a bad effect
@@ -405,17 +430,27 @@ impl Chain {
     /// An effect comes from another bus: its processor goes on in the place
     /// kept for it. Gives the effect back as it is to go to the control side:
     /// emptied, or with its processor if the place is gone.
-    pub(crate) fn arrive(&mut self, key: u32, mut from: Box<Effect>) -> Box<Effect> {
-        let waiting = self.pending.iter_mut().filter_map(|op| match op {
-            ChainOp::Insert { effect, .. } => Some(effect),
-            _ => None,
-        });
-        if let Some(e) = self.effects.iter_mut().chain(waiting).find(|e| e.waiting && e.key == key) {
+    pub(crate) fn arrive(&mut self, key: u32, mut from: Box<Effect>, bus_faults: &AtomicU64) -> Box<Effect> {
+        if let Some(e) = self.awaiting().find(|e| e.key == key) {
             e.processor = from.processor.take();
             e.faulted = from.faulted;
             e.waiting = false;
+            for i in 0..e.kept.len() {
+                e.midi(e.kept[i], bus_faults);
+            }
+            e.kept.clear();
         }
         from
+    }
+
+    /// The places kept for effects on their way here, also the ones that wait
+    /// for a fade-out themselves.
+    fn awaiting(&mut self) -> impl Iterator<Item = &mut Box<Effect>> {
+        let pending = self.pending.iter_mut().filter_map(|op| match op {
+            ChainOp::Insert { effect, .. } => Some(effect),
+            _ => None,
+        });
+        self.effects.iter_mut().chain(pending).filter(|e| e.waiting)
     }
 
     /// Makes every waiting change now: the bus is going.
@@ -431,13 +466,12 @@ impl Chain {
 
     /// A MIDI message, for every effect. One that panics on it faults like one
     /// that panics on audio.
-    pub(crate) fn midi(&mut self, bytes: &[u8], bus_faults: &AtomicU64) {
-        for e in &mut self.effects {
-            let Some(p) = e.processor.as_mut().filter(|_| !e.faulted) else { continue };
-            e.quiet = 0;
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.midi(bytes))).is_err() {
-                e.fault(bus_faults);
-            }
+    pub(crate) fn midi(&mut self, bytes: [u8; 3], bus_faults: &AtomicU64) {
+        for e in self.effects.iter_mut().filter(|e| !e.waiting) {
+            e.midi(bytes, bus_faults);
+        }
+        for e in self.awaiting() {
+            e.midi(bytes, bus_faults);
         }
     }
 
