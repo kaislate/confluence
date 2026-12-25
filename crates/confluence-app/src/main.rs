@@ -48,6 +48,9 @@ fn main() -> eframe::Result {
             }
             let prefs = cc.storage.and_then(|s| s.get_string(confluence_app::prefs::PREFS_KEY));
             app.set_prefs(confluence_app::prefs::ViewPrefs::from_storage(prefs.as_deref()));
+            if app.prefs().start_engine {
+                app.start_engine_if_none();
+            }
             let ctx = cc.egui_ctx.clone();
             app.set_tray(confluence_app::tray::Link::start(move || ctx.request_repaint()));
             Ok(Box::new(app))

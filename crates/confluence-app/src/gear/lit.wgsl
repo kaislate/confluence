@@ -81,7 +81,9 @@ fn shade(s: Surface, at: vec2<f32>, z: f32) -> vec3<f32> {
     let eye = vec3(g.screen * vec2(0.5, 0.42), 820.0);
     let v = normalize(eye - vec3(at, z));
     let f0 = mix(vec3(0.04), s.albedo, s.metal);
-    let nv = max(dot(s.n, v), 0.02);
+    // Rounding takes it past 1 where the surface faces the eye, and `pow` of a
+    // negative number is not a number: black specks.
+    let nv = clamp(dot(s.n, v), 0.02, 1.0);
     let fres = f0 + (max(vec3(1.0 - s.rough), f0) - f0) * pow(1.0 - nv, 5.0);
     let body = s.albedo * (1.0 - 0.55 * s.metal);
     // The key light hangs over the upper left and falls off across the window.

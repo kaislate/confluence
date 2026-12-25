@@ -42,6 +42,33 @@ fn the_engine_can_be_started_from_the_window() {
 }
 
 #[test]
+fn opening_the_window_starts_the_engine_once_if_none_runs() {
+    let d = EngineDir::new("start-with");
+    let _cleanup = ShutdownOnDrop(d.pipe.clone());
+    let mut app = app_for(&d);
+    app.start_engine_if_none();
+    let mut h = harness(app);
+    pump_until(&mut h, "Live", LONG, |h| h.query_by_label("Live").is_some());
+    let shown = h.state().notices();
+    assert!(shown.is_empty(), "{shown:?}");
+    // A second window finds it, and starts none.
+    let mut app = app_for(&d);
+    app.start_engine_if_none();
+    let mut second = harness(app);
+    pump_until(&mut second, "Live too", LONG, |h| h.query_by_label("Live").is_some());
+    assert!(!second.state().started_an_engine());
+    // Stopped by hand, it stays stopped.
+    client(&d).call(Command::Shutdown).unwrap();
+    pump_until(&mut h, "it to be gone", LONG, |h| h.query_by_label("Live").is_none());
+    let until = std::time::Instant::now() + Duration::from_secs(2);
+    while std::time::Instant::now() < until {
+        h.step();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(h.query_by_label("Live").is_none(), "it came back by itself");
+}
+
+#[test]
 fn a_click_selects_a_cell_and_space_or_a_double_click_toggles_its_route() {
     let d = EngineDir::new("click");
     let _engine = Engine::spawn(&d);

@@ -256,9 +256,18 @@ pub fn screen(
         section(ui, 6, r);
         hotkeys::pane(ui, r, &mut prefs.close_to_tray, &mut prefs.hotkeys, hotkeys, around, skin);
         // Engine: what it starts with.
-        let r = pane(ui, width, 236.0, "ENGINE", "Applied when the engine restarts.", skin);
+        let r = pane(ui, width, 288.0, "ENGINE", "Rate and buffer apply when the engine restarts.", skin);
         section(ui, 7, r);
-        engine_pane(ui, r, engine, master, skin, &mut edits);
+        let sw = Rect::from_min_size(r.min + Vec2::new(PANE_PAD, 54.0), Vec2::new(r.width() - 2.0 * PANE_PAD, 44.0));
+        paint::switch(
+            ui,
+            sw,
+            &mut prefs.start_engine,
+            "Start the engine with Confluence",
+            "Opening the window starts the sound, if it is not running yet.",
+            skin,
+        );
+        engine_pane(ui, Rect::from_min_max(r.min + Vec2::new(0.0, 52.0), r.max), engine, master, skin, &mut edits);
         // Advanced.
         let r = pane(ui, width, 200.0, "ADVANCED", "Options most people never need.", skin);
         section(ui, 8, r);

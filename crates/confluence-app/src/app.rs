@@ -251,6 +251,9 @@ pub struct ConfluenceApp {
     store: StateStore,
     worker: Worker,
     launcher: Launcher,
+    pipe: String,
+    /// Since when an engine is looked for, to start one if there is none.
+    start_from: Option<Instant>,
     /// The context the store and worker wake, set on the first frame.
     repaint: Arc<Mutex<Option<egui::Context>>>,
     view: Arc<StoreView>,
@@ -433,6 +436,8 @@ impl ConfluenceApp {
             store,
             worker,
             launcher: Launcher::new(config.engine_exe, config.engine_args),
+            pipe: config.pipe,
+            start_from: None,
             repaint,
             view,
             pending: Pending::default(),
@@ -957,6 +962,39 @@ impl ConfluenceApp {
         self.hidden
     }
 
+    /// Starts the engine unless one is running already.
+    pub fn start_engine_if_none(&mut self) {
+        self.start_from = Some(Instant::now());
+    }
+
+    /// See [`start_engine_if_none`](Self::start_engine_if_none). Only a pipe
+    /// that is not there means that no engine runs: one that is there may
+    /// belong to an engine still starting, or to another version's.
+    fn start_if_none(&mut self, ctx: &egui::Context, now: Instant) {
+        let Some(since) = self.start_from else { return };
+        let waited = now.saturating_duration_since(since);
+        if !matches!(self.view.conn, ConnState::Connecting) || self.launcher.pid().is_some() {
+            self.start_from = None;
+        } else if waited >= Duration::from_millis(300) {
+            match confluence_client::Client::connect(&self.pipe, Duration::ZERO) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    self.start_from = None;
+                    if let Err(e) = self.launcher.start(now) {
+                        self.notes.error(e, now);
+                    }
+                }
+                _ if waited >= Duration::from_secs(5) => {
+                    self.start_from = None;
+                    let text = "An engine is running but does not answer this window: it may be another version's. \
+                                End confluence-engine.exe in the Task Manager, then press Start engine.";
+                    self.notes.error(text.into(), now);
+                }
+                _ => {}
+            }
+        }
+        ctx.request_repaint_after(Duration::from_millis(150));
+    }
+
     /// The engine's news, the outcome of edits, and restarts.
     fn housekeeping(&mut self, ctx: &egui::Context, now: Instant) {
         self.view = self.store.view();
@@ -982,6 +1020,7 @@ impl ConfluenceApp {
             }
             None => {}
         }
+        self.start_if_none(ctx, now);
         // An engine this window did not start (it was already running) has no
         // one watching it: once it has stopped for a restart, start it here.
         if let Some(t) = self.restart_at {
@@ -1595,6 +1634,16 @@ impl ConfluenceApp {
     /// Restores the preferences saved last time (see [`crate::prefs::PREFS_KEY`]).
     pub fn set_prefs(&mut self, prefs: crate::prefs::ViewPrefs) {
         self.prefs = prefs;
+    }
+
+    /// The notes on screen (for tests).
+    pub fn notices(&self) -> Vec<String> {
+        self.notes.shown().iter().map(|n| n.text.clone()).collect()
+    }
+
+    /// This window started the engine (for tests).
+    pub fn started_an_engine(&self) -> bool {
+        self.launcher.pid().is_some()
     }
 
     /// The engine's state as last heard (for tests).
